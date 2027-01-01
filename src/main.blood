@@ -56,8 +56,61 @@ priv fn say(s: str) needs { std.sys.Stdio } {
     let _: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())
 }
 
-/// One line of standard input without its newline, or `.None` at the end.
-priv fn read_line(mut left: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+/// Waits until `fd` can be read. False when `stop` became readable first, the wait was cancelled,
+/// or neither can be watched.
+priv fn wait_for(fds: Vec<i32>) -> Option<u64> needs { std.sys.Poll, std.tasks.Tasks } {
+    let p = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return .None }
+    defer { let _: Option<()> = try std.sys.Poll.close(mut p) }
+    for i in 0..fds.len() {
+        let on: Option<()> = try std.sys.Poll.register(mut p, fds[i], std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))
+        if on is .None { return .None }
+    }
+    let out: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let n: Option<u64> = try std.sys.Poll.wait(mut p, mut out, .Some(1_000_000_000))
+        let .Some(n) = n else { return .None }
+        if n > 0 { return .Some(out[0].token.raw) }
+    }
+    .None
+}
+
+/// Cancels `turn` when a signal arrives.
+priv fn watch(fd: i32, turn: std.tasks.CancelToken) needs { std.sys.Poll, std.tasks.Tasks } {
+    if wait_for([fd]) is .Some(_) { turn.cancel() }
+}
+
+/// Runs one turn that Ctrl-C can stop. A cancelled scope takes the model call, the running
+/// command and every subagent down with it.
+priv fn stoppable_turn(mut ag: Agent, text: str, sig: i32) -> std.Result<str, LlmError>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, sql.Db, Llm, Web } {
+    let end: std.Result<str, LlmError> = .Err(LlmError { why: "Interrupted", retry: false })
+    scope {
+        let turn = std.tasks.scope_token()
+        scope {
+            let t = fork { watch(sig, turn) }
+            end = try ag.turn(text)
+            t.cancel()
+        }
+    }
+    ag.mend()
+    end
+}
+
+/// The signals that arrived since the last look: 0 none, 1 Ctrl-C, 2 a request to end.
+priv fn taken_signal(w: std.sys.SignalWatcher) -> u8 needs { std.sys.Signals } {
+    let worst: u8 = 0
+    loop {
+        let got: Option<std.sys.Signal> = match try std.sys.Signals.try_recv(w) { .Ok(x) => x, .Err(_) => .None }
+        match got {
+            .Some(.Int) => if worst == 0 { worst = 1 }
+            .Some(_) => worst = 2
+            .None => return worst
+        }
+    }
+}
+
+/// One line of standard input without its newline, or `.None` at the end or after a signal.
+priv fn read_line(mut left: std.bytes.Bytes, sig: i32) -> Option<str> needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
     loop {
         let n = std.bytes.find_byte(left.view_of(), 0, left.len(), '\n')
         if n < left.len() {
@@ -65,6 +118,8 @@ priv fn read_line(mut left: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdi
             left.consume(n + 1)
             return .Some(line)
         }
+        // A plain file cannot be watched and never blocks, so `.None` just reads.
+        if wait_for([0, sig]) is .Some(1) { return .None }
         let got: Option<u64> = try std.sys.Stdio.read_in(mut left)
         if (got ?? 0) == 0 {
             if left.len() == 0 { return .None }
@@ -82,22 +137,22 @@ priv fn show_sessions() needs { sql.Db, std.sys.Stdio } {
     }
 }
 
-priv fn repl(mut ag: Agent)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, sql.Db, Llm, Web } {
+priv fn repl(mut ag: Agent, w: std.sys.SignalWatcher, sig: i32)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, sql.Db, Llm, Web } {
     ag.live = true
     let left = std.bytes.Bytes.new()
     let started = !ag.msgs.is_empty()
     say("Hermes core on Blood. Model: ${ag.cfg.model}. Type /help for commands.\n")
     loop {
         say("\n> ")
-        let .Some(raw) = read_line(mut left) else { break }
+        let .Some(raw) = read_line(mut left, sig) else { break }
         let line = raw.trim()
         if line.is_empty() { continue }
         match line {
             "/quit" | "/exit" => break
             "/help" => say("/new  start over    /compress  shorten the history    /sessions  list    /quit  leave\n")
             "/sessions" => show_sessions()
-            "/compress" => say(if ag.compact() { "Shortened.\n" } else { "Nothing to shorten.\n" })
+            "/compress" => say(if ag.compact_hard() { "Shortened.\n" } else { "Nothing to shorten.\n" })
             "/new" => {
                 close_shell(ag.cfg, ag.sid)
                 let fresh = Agent.new(ag.cfg, new_session_id(), ag.cwd, ag.mode, system_prompt(ag.cfg, ag.cwd))
@@ -113,17 +168,21 @@ priv fn repl(mut ag: Agent)
                 }
                 if !started { ag.start(line) }
                 started = true
-                match try ag.turn(line) {
+                let end = stoppable_turn(mut ag, line, sig)
+                let signal = taken_signal(w)
+                match end {
                     .Ok(_) => say("\n")
-                    .Err(e) => std.sys.Stdio.eprintln("\nbhermes: ${e.why}")
+                    .Err(e) => std.sys.Stdio.eprintln(if signal == 1 { "\n[stopped; /quit leaves]" } else { "\nbhermes: ${e.why}" })
                 }
+                if signal == 2 { break }
             }
         }
     }
 }
 
-priv fn session(c: Config, a: Args, cwd: str) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, sql.Db, Llm, Web } fails { sql.Error } {
+priv fn session(c: Config, a: Args, cwd: str, w: std.sys.SignalWatcher) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, sql.Db, Llm, Web } fails { sql.Error } {
+    let sig = match std.sys.Signals.poll_fd(w) { .Some(f) => f.raw_fd(), .None => -1 }
     open_store()?
     if a.list {
         show_sessions()
@@ -153,22 +212,22 @@ priv fn session(c: Config, a: Args, cwd: str) -> u8
     match a.prompt {
         .Some(p) => {
             if !old { ag.start(p) }
-            match try ag.turn(p) {
+            match stoppable_turn(mut ag, p, sig) {
                 .Ok(text) => say("$text\n")
                 .Err(e) => {
                     std.sys.Stdio.eprintln("bhermes: ${e.why}")
-                    code = 1
+                    code = if taken_signal(w) > 0 { 130 } else { 1 }
                 }
             }
         }
-        .None => repl(mut ag)
+        .None => repl(mut ag, w, sig)
     }
     close_shell(c, ag.sid)
     code
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup } {
+    provide { std.sys.Host } {
         let a = parse_args(std.os.args())
         if a.help {
             say(USAGE)
@@ -185,20 +244,30 @@ pub fn main() -> u8 {
             return 2
         }
         let cwd = std.sys.Fs.resolve(".") ?? "/"
-        match try std.sys.Fs.make_dir_all(c.home) {
+        match try make_private_dir(c.home) {
             .Ok(_) => {}
             .Err(e) => {
                 std.sys.Stdio.eprintln("bhermes: $e")
                 return 1
             }
         }
+        // Before any worker thread starts, so that no thread takes a signal the old way.
+        let w = match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) {
+            .Ok(w) => w
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bhermes: $e")
+                return 1
+            }
+        }
+        defer { let _: Option<()> = try std.sys.Signals.close(move w) }
         try {
             provide {
+                std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup
                 http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
                 Llm.Http("${c.base_url}/chat/completions", c.api_key)
                 Web.Live(c.allow_private_urls)
                 sql.sqlite.Open(db_path(c), .{ trusted: true })
-            } { session(c, a, cwd)? }
+            } { session(c, a, cwd, w)? }
         } catch {
             e => {
                 std.sys.Stdio.eprintln("bhermes: $e")

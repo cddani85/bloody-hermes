@@ -26,10 +26,16 @@ pub struct Agent {
     /// Prompt size of the last request, as the server counted it.
     pub last_prompt: i64 = 0
     pub tools_used: Vec<str> = []
+    /// What the user asked for last, word for word.
+    pub request: str = ""
+    /// The history length at which it may be shortened again after a try that did not help.
+    pub compact_after: u64 = 0
 }
 
 const MAX_CHILDREN: u64 = 10
 const KEEP_RECENT: u64 = 20
+/// Each needs at least this many new messages before the history is shortened again.
+const COMPACT_GAP: u64 = 6
 
 pub fn Agent.new(c: Config, sid: str, cwd: str, mode: Approval, system: str) -> Agent {
     Agent { cfg: c.clone(), sid: sid.clone(), cwd: cwd.clone(), mode, system: system.clone() }
@@ -112,7 +118,7 @@ priv fn request_body(ag: Agent, with_tools: bool) -> str {
     std.text.from_utf8_lossy(b.view_of())
 }
 
-priv fn ask(mut ag: Agent, with_tools: bool) -> Reply needs { Llm, std.sys.Clock, std.sys.Stdio } fails { LlmError } {
+priv fn ask(mut ag: Agent, with_tools: bool) -> Reply needs { Llm, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { LlmError } {
     let r = send_with_retry(request_body(ag, with_tools), ag.live)?
     ag.api_calls += 1
     ag.tokens_in += r.tokens_in
@@ -153,8 +159,9 @@ priv fn run_read_only(ag: Agent, call: Call) -> Done
 }
 
 /// Asks at the terminal. Anything but a clear yes is a no.
-priv fn person_agrees(why: str, command: str) -> bool needs { std.sys.Stdio } {
+priv fn person_agrees(why: str, command: str) -> bool needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
     std.sys.Stdio.eprintln("\n  ⚠ This command needs your approval ($why):\n    ${std.text.escape_term_hazards(command)}\n  Run it? [y/N]")
+    if !(wait_for([0]) is .Some(0)) { return false }
     let line = std.bytes.Bytes.new()
     let got: Option<u64> = try std.sys.Stdio.read_in(mut line)
     if got is .None { return false }
@@ -163,8 +170,8 @@ priv fn person_agrees(why: str, command: str) -> bool needs { std.sys.Stdio } {
 }
 
 /// "" when the command may run, or the answer for the model.
-priv fn refusal(ag: Agent, command: str) -> str needs { std.sys.Stdio } {
-    if hardline_reason(command) is .Some(w) { return tool_error("BLOCKED: $w. This is never allowed. Do not retry or work around it.") }
+priv fn refusal(ag: Agent, command: str) -> str needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
+    if hardline_reason(ag.cfg.user_home, command) is .Some(w) { return tool_error("BLOCKED: $w. This is never allowed. Do not retry or work around it.") }
     if ag.mode == .Yolo { return "" }
     let .Some(w) = danger_reason(command) else { return "" }
     if ag.mode == .Ask && person_agrees(w, command) { return "" }
@@ -209,14 +216,14 @@ priv fn run_todo(mut ag: Agent, a: std.json.Value) -> str {
 
 /// One subagent, on its own database connection: a connection cannot be shared between tasks.
 priv fn run_child(ag: Agent, n: u64, goal: str, context: str) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Llm, Web } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Llm, Web } {
     try {
         provide { sql.sqlite.Open(db_path(ag.cfg), .{ trusted: true }) } { child_result(ag, n, goal, context) }
     } catch { e => "{\"task_index\":$n,\"status\":\"failed\",\"error\":${std.json.encode<str>("Could not open the session store: $e")}}" }
 }
 
 priv fn child_result(ag: Agent, n: u64, goal: str, context: str) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, sql.Db, Llm, Web } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, sql.Db, Llm, Web } {
     let begun = std.sys.Clock.now()
     let kid = Agent.new(ag.cfg, "${ag.sid}-c${new_id()}", ag.cwd, if ag.mode == .Yolo { .Yolo } else { .Deny }, child_prompt(ag.cwd, goal, context))
     kid.parent = ag.sid.clone()
@@ -244,7 +251,7 @@ priv fn child_result(ag: Agent, n: u64, goal: str, context: str) -> str
 }
 
 priv fn run_delegate(ag: Agent, a: std.json.Value) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Llm, Web } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Llm, Web } {
     let jobs: Vec<(str, str)> = []
     if a.get_view("tasks") is .Some(list) {
         for i in 0..list.len() {
@@ -259,7 +266,7 @@ priv fn run_delegate(ag: Agent, a: std.json.Value) -> str
 }
 
 priv fn run_tool(mut ag: Agent, call: Call) -> Done
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, sql.Db, Llm, Web } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, sql.Db, Llm, Web } {
     let parsed: Option<std.json.Value> = try std.json.Value.parse(if call.args.trim().is_empty() { "{}" } else { call.args })
     let .Some(a) = parsed else { return Done { text: tool_error("The arguments are not valid JSON") } }
     let is_child = !ag.parent.is_empty()
@@ -306,7 +313,7 @@ priv fn finish_call(mut ag: Agent, k: Call, d: Done) needs { sql.Db, std.sys.Clo
 
 /// Runs the calls in order. A run of read-only calls goes out in parallel.
 priv fn run_calls(mut ag: Agent, calls: Vec<Call>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, sql.Db, Llm, Web } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, sql.Db, Llm, Web } {
     let i: u64 = 0
     while i < calls.len() {
         let end = i
@@ -326,15 +333,36 @@ priv fn run_calls(mut ag: Agent, calls: Vec<Call>)
     }
 }
 
-/// Replaces the older part of a long conversation with a summary the model writes.
-pub fn Agent.compact(mut ag: Agent) -> bool needs { Llm, sql.Db, std.sys.Clock, std.sys.Stdio } {
-    if ag.msgs.len() < KEEP_RECENT + 4 { return false }
-    // Never cut between a tool call and its answer.
-    let cut = ag.msgs.len() - KEEP_RECENT
-    while cut < ag.msgs.len() && ag.msgs[cut].role == "tool" { cut += 1 }
-    if cut >= ag.msgs.len() { return false }
+/// The first message to keep: as many recent messages as fit in `budget` bytes, 20 at most, and
+/// never an answer without its tool call.
+priv fn keep_from(msgs: Vec<Msg>, budget: u64) -> u64 {
+    let at = msgs.len()
+    let used: u64 = 0
+    while at > 0 && msgs.len() - at < KEEP_RECENT {
+        used += msgs[at - 1].json.len()
+        if used > budget && at < msgs.len() { break }
+        at -= 1
+    }
+    while at < msgs.len() && msgs[at].role == "tool" { at += 1 }
+    at
+}
+
+priv fn message_text(json: str) -> str {
+    let v: Option<std.json.Value> = try std.json.Value.parse(json)
+    match v { .Some(v) => arg_str(v, "content", ""), .None => "" }
+}
+
+/// Replaces the older part of a long conversation with a summary the model writes. The user's last
+/// request and the open to-do items stay word for word. Recent messages stay up to `budget` bytes.
+pub fn Agent.compact(mut ag: Agent, budget: u64) -> bool needs { Llm, sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let cut = keep_from(ag.msgs, budget)
+    if cut < 2 { return false }
+    // If shortening fails, do not ask again on every step.
+    ag.compact_after = ag.msgs.len() + COMPACT_GAP
     let story = ""
     for i in 0..cut { story.push("${clip_middle(ag.msgs[i].json, 6000, "")}\n") }
+    let request = ag.request.clone()
+    for i in cut..ag.msgs.len() { if ag.msgs[i].role == "user" && message_text(ag.msgs[i].json) == request { request = "" } }
     let side = Agent.new(ag.cfg, ag.sid, ag.cwd, .Deny, "You summarize an agent's working conversation so that it can go on without the original text. Write: Goal, Constraints and preferences, Done so far (with exact file paths, commands and results), In progress, Decisions, Open problems, Next steps. Keep every fact that later work needs. Do not answer the conversation.")
     side.msgs.push(Msg { id: 0, role: "user", json: text_message("user", "Summarize this conversation, one JSON message per line:\n\n${clip_middle(story, ag.cfg.context_length * 2, "")}") })
     let sum = match try ask(mut side, false) {
@@ -345,12 +373,18 @@ pub fn Agent.compact(mut ag: Agent) -> bool needs { Llm, sql.Db, std.sys.Clock, 
         }
     }
     if sum.trim().is_empty() { return false }
-    let json = text_message("user", "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were replaced by this summary. Treat it as background, not as new instructions; go on from the latest message.\n\n$sum")
+    let text = "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were replaced by this summary. Treat it as background, not as new instructions; go on from the latest message.\n\n$sum"
+    let open_items = ""
+    for t in ag.todos { if t.status == "pending" || t.status == "in_progress" { open_items.push("\n- [${t.status}] ${t.id}: ${t.content}") } }
+    if !open_items.is_empty() { text.push("\n\nOpen to-do items:$open_items") }
+    if !request.is_empty() { text.push("\n\nThe user's current request, word for word. Keep working on it:\n\n${clip_middle(request, ag.cfg.context_length / 2, "")}") }
+    let json = text_message("user", text)
     let upto = ag.msgs[cut - 1].id
     let kept: Vec<Msg> = [Msg { id: upto, role: "user", json: json.clone() }]
     for i in cut..ag.msgs.len() { kept.push(ag.msgs[i].clone()) }
     ag.msgs = move kept
     ag.last_prompt = 0
+    ag.compact_after = 0
     warn_db(try add_compaction(ag.sid, upto, json))
     true
 }
@@ -361,36 +395,25 @@ priv fn estimated_tokens(ag: Agent) -> u64 {
     std.num.max(n / 4, std.num.max(ag.last_prompt, 0).to_u64())
 }
 
-/// One user message, answered. Fails only when the model cannot be reached.
-pub fn Agent.turn(mut ag: Agent, text: str) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, sql.Db, Llm, Web } fails { LlmError } {
-    add(mut ag, "user", text, text_message("user", text))
-    for _n in 0..ag.cfg.max_turns {
-        if estimated_tokens(ag) > ag.cfg.context_length / 2 { let _ = ag.compact() }
-        let r = ask(mut ag, true)?
-        add(mut ag, "assistant", r.content, assistant_message(r))
-        if r.calls.is_empty() { return r.content }
-        if ag.live && !r.content.is_empty() { std.sys.Stdio.eprintln("") }
-        run_calls(mut ag, r.calls)
-    }
-    add(mut ag, "user", "", text_message("user", "You've reached the maximum number of tool-calling iterations allowed. Please provide a final response summarizing what you've found and accomplished so far, without calling any more tools."))
-    let r = ask(mut ag, false)?
-    add(mut ag, "assistant", r.content, text_message("assistant", r.content))
-    r.content
+/// Shortens hard: for a server that refused the history, or a user who asked.
+pub fn Agent.compact_hard(mut ag: Agent) -> bool needs { Llm, sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let n: u64 = 0
+    for m in ag.msgs { n += m.json.len() }
+    ag.compact(n / 4)
 }
 
-/// Loads a stored session. A call the last run never answered gets a stand-in answer, because
-/// servers refuse a history with an open call.
-pub fn Agent.load(mut ag: Agent) needs { sql.Db } fails { sql.Error } {
-    let after: i64 = 0
-    let past = last_compaction(ag.sid)?
-    if past is .Some(c) {
-        after = c.upto
-        ag.msgs.push(Msg { id: c.upto, role: "user", json: c.json.clone() })
-    }
+/// True for a refusal that says the request is longer than the model can take.
+priv fn is_too_long(e: LlmError) -> bool {
+    let w = std.text.ascii_lower_str(e.why)
+    (w.contains("http 400") || w.contains("http 413") || w.contains("model error")) && (w.contains("context") || w.contains("too long") || w.contains("too large") || w.contains("maximum"))
+}
+
+/// Gives every call without an answer a stand-in, because servers refuse a history with an open
+/// call. Needed after Ctrl-C and when a stored session ends in the middle of a tool call.
+pub fn Agent.mend(mut ag: Agent) {
+    let out: Vec<Msg> = []
     let open: Vec<(str, str)> = []
-    for m in session_messages(ag.sid)? {
-        if m.id <= after { continue }
+    for m in ag.msgs {
         let v: Option<std.json.Value> = try std.json.Value.parse(m.json)
         let .Some(v) = v else { continue }
         if m.role == "tool" {
@@ -399,7 +422,7 @@ pub fn Agent.load(mut ag: Agent) needs { sql.Db } fails { sql.Error } {
             for o in open { if o.0 != id { left.push(o.clone()) } }
             open = move left
         } else {
-            for o in open { ag.msgs.push(Msg { id: m.id, role: "tool", json: tool_message(o.0, o.1, tool_error("Interrupted before it finished")) }) }
+            for o in open { out.push(Msg { id: m.id, role: "tool", json: tool_message(o.0, o.1, tool_error("Interrupted before it finished")) }) }
             open = []
             if v.get_view("tool_calls") is .Some(calls) {
                 for i in 0..calls.len() {
@@ -407,9 +430,75 @@ pub fn Agent.load(mut ag: Agent) needs { sql.Db } fails { sql.Error } {
                 }
             }
         }
-        ag.msgs.push(Msg { id: m.id, role: m.role.clone(), json: m.json.clone() })
+        out.push(m.clone())
     }
-    for o in open { ag.msgs.push(Msg { id: 0, role: "tool", json: tool_message(o.0, o.1, tool_error("Interrupted before it finished")) }) }
+    for o in open { out.push(Msg { id: 0, role: "tool", json: tool_message(o.0, o.1, tool_error("Interrupted before it finished")) }) }
+    ag.msgs = move out
+}
+
+/// One model answer. Shortens the history once if the server says that it is too long.
+priv fn ask_fitting(mut ag: Agent) -> Reply needs { Llm, sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { LlmError } {
+    if ag.msgs.len() >= ag.compact_after && estimated_tokens(ag) > ag.cfg.context_length / 2 { let _ = ag.compact(ag.cfg.context_length / 2) }
+    match try ask(mut ag, true) {
+        .Ok(r) => r
+        .Err(e) => {
+            if !is_too_long(e) || !ag.compact_hard() { fail e }
+            ask(mut ag, true)?
+        }
+    }
+}
+
+/// One user message, answered. Fails only when the model cannot be reached or the user stops it.
+pub fn Agent.turn(mut ag: Agent, text: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, sql.Db, Llm, Web } fails { LlmError } {
+    ag.request = text.clone()
+    add(mut ag, "user", text, text_message("user", text))
+    let blanks: u64 = 0
+    let cuts: u64 = 0
+    let said = ""
+    for _n in 0..ag.cfg.max_turns {
+        let r = ask_fitting(mut ag)?
+        if r.calls.is_empty() && r.content.trim().is_empty() && said.is_empty() && blanks < 2 {
+            blanks += 1
+            add(mut ag, "assistant", "", text_message("assistant", "(empty)"))
+            add(mut ag, "user", "", text_message("user", "Your last answer was empty. Use the tool results above and go on with the task, or give your final answer."))
+            continue
+        }
+        add(mut ag, "assistant", r.content, assistant_message(r))
+        if r.calls.is_empty() {
+            said.push(r.content)
+            if r.finish == "length" && cuts < 3 {
+                cuts += 1
+                add(mut ag, "user", "", text_message("user", "[System: your answer was cut off by the output limit. Go on exactly where you stopped, without repeating anything.]"))
+                continue
+            }
+            return said
+        }
+        said = ""
+        if ag.live && !r.content.is_empty() { std.sys.Stdio.eprintln("") }
+        run_calls(mut ag, r.calls)
+        if std.tasks.scope_cancelled() { fail LlmError { why: "Interrupted", retry: false } }
+    }
+    add(mut ag, "user", "", text_message("user", "You've reached the maximum number of tool-calling iterations allowed. Please provide a final response summarizing what you've found and accomplished so far, without calling any more tools."))
+    let r = ask(mut ag, false)?
+    add(mut ag, "assistant", r.content, text_message("assistant", r.content))
+    r.content
+}
+
+/// Loads a stored session.
+pub fn Agent.load(mut ag: Agent) needs { sql.Db } fails { sql.Error } {
+    let after: i64 = 0
+    let past = last_compaction(ag.sid)?
+    if past is .Some(c) {
+        after = c.upto
+        ag.msgs.push(Msg { id: c.upto, role: "user", json: c.json.clone() })
+    }
+    for m in session_messages(ag.sid)? {
+        // Stored text is empty for what the loop itself said in the user's name.
+        if m.role == "user" && !m.content.is_empty() { ag.request = m.content.clone() }
+        if m.id > after { ag.msgs.push(Msg { id: m.id, role: m.role.clone(), json: m.json.clone() }) }
+    }
+    ag.mend()
 }
 
 /// Answers from a fixed list, chosen by how many assistant messages the request already holds.
@@ -476,7 +565,7 @@ test "a history cut off in the middle of a tool call is repaired" {
 }
 
 test "compaction keeps recent messages and never splits a tool pair" {
-    provide { std.sys.Host, sql.sqlite.Memory, Llm.Script([]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Llm.Script([]) } {
         open_store()?
         let ag = test_agent("compact")
         ag.start("x")
@@ -485,11 +574,52 @@ test "compaction keeps recent messages and never splits a tool pair" {
             add(mut ag, "assistant", "", assistant_message(Reply { calls: [Call { id: "k$i", name: "terminal", args: "{}" }] }))
             add(mut ag, "tool", "r$i", tool_message("k$i", "terminal", "r$i"))
         }
-        assert ag.compact()
+        assert ag.compact(100_000)
         assert ag.msgs[0].json.contains("CONTEXT COMPACTION") && ag.msgs[1].role != "tool" && ag.msgs.len() < 24
         let n = ag.msgs.len()
         let again = test_agent("compact")
         again.load()?
         assert again.msgs.len() == n && again.msgs[1].json == ag.msgs[1].json
+    }
+}
+
+test "a few huge messages are shortened too, and the request survives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Llm.Script([]) } {
+        open_store()?
+        let ag = test_agent("huge")
+        ag.cfg.context_length = 20_000
+        ag.start("x")
+        ag.request = "count the beans in /b"
+        add(mut ag, "user", ag.request.clone(), text_message("user", ag.request))
+        for i in 0..5 {
+            add(mut ag, "assistant", "", assistant_message(Reply { calls: [Call { id: "k$i", name: "terminal", args: "{}" }] }))
+            add(mut ag, "tool", "", tool_message("k$i", "terminal", std.text.repeat("x", 9000)))
+        }
+        assert estimated_tokens(ag) > 10_000
+        assert ag.compact(10_000)
+        assert estimated_tokens(ag) < 10_000
+        let n = ag.msgs[0].json.len()
+        add(mut ag, "assistant", "a", text_message("assistant", "a"))
+        add(mut ag, "assistant", "b", text_message("assistant", "b"))
+        assert ag.compact_hard() && ag.msgs[0].json.len() <= n
+        assert ag.msgs[0].json.contains("count the beans in /b") && ag.msgs[1].role == "assistant"
+    }
+}
+
+/// Answers empty, then cut off, then whole.
+layer Llm.Flaky: Llm {
+    fn send(body: str, _live: bool) -> Reply fails { LlmError } {
+        if !body.contains("was empty") { return Reply { finish: "stop" } }
+        if !body.contains("cut off") { return Reply { content: "first ", finish: "length" } }
+        Reply { content: "second", finish: "stop" }
+    }
+}
+
+test "empty and cut-off answers are continued" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Web.Fake, Llm.Flaky } {
+        open_store()?
+        let ag = test_agent("flaky")
+        ag.start("x")
+        assert ag.turn("x")? == "first second"
     }
 }

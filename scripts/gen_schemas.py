@@ -29,6 +29,7 @@ rep('delegate_task', '- Durable work that must survive this session -> cronjob o
 rep('delegate_task', ', memory, or cronjob_manage', ' or memory')
 rep('delegate_task', ' unless pinned via delegation.provider / delegation.model in config.yaml', '')
 for p in ('images', 'output_schema'): tools['delegate_task']['parameters']['properties']['tasks']['items']['properties'].pop(p, None)
+rep('delegate_task', ' Results list the checks it ran, recorded by Hermes; run only what is missing, failed or stale.', ' Results list the tools it used.')
 drop('session_search', 'sort', 'detail', 'after', 'before', 'exclude_session_ids', 'profile')
 tools['session_search']['description'] = "Search or read past conversations (FTS5). `query` = top matching sessions with snippets; `session_id` + `around_message_id` = window of messages around an anchor; `session_id` alone = read a session; no args = recent sessions. Results are actual DB messages, no LLM. Use for questions about past conversations: 'what did we do about X', 'where did we leave Y'."
 pm = tools['process_manage']; pm['description'] = 'Poll, wait on, or kill terminal(background=true) processes. poll: status + recent output. log: full output. wait: block until exit or timeout. kill: terminate. list: all background processes.'
