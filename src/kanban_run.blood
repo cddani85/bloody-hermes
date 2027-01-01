@@ -21,7 +21,7 @@ pub fn kb_age(at: i64, now: i64) -> str {
     let s = std.num.max(now - at, 0)
     if s < 60 { "just now" } else if s < 3600 { "${s / 60}m ago" } else if s < 86_400 { "${s / 3600}h ago" } else { "${s / 86_400}d ago" }
 }
-pub fn kb_stamp(z: time.TimeZone, at: i64) -> str { if at <= 0 { "-" } else { civil(z, at * SEC, "yyyy-MM-dd HH:mm") } }
+pub fn kb_stamp(z: time.TimeZone, at: i64) -> str { if at <= 0 { "-" } else { civil(z, at * SEC, "%Y-%m-%d %H:%M") } }
 
 /// The newest `most` items, and a line about the ones left out.
 priv fn kb_newest(all: Vec<Rec>, most: u64, noun: str, mut out: Vec<str>) -> u64 {
@@ -158,14 +158,18 @@ pub fn kb_running(pid: i64, ticks: i64) -> bool needs { Sys } {
 /// Ends a worker and everything it started: first by asking, then by force.
 pub fn kb_kill(pid: i64, ticks: i64) needs { Sys } {
     if !kb_running(pid, ticks) { return }
+    // It started in a session of its own, so its group holds only what it started.
+    let ps = std.sys.command("ps")
+    ps.args = ["-o", "pgid=", "-p", "$pid"]
+    let found: Option<Ran> = try run_bounded(ps, 5 * 1_000_000_000)
+    let group = match found { .Some(r) => parsed_i64(r.out.trim()) ?? 0, .None => 0 }
     let _: Option<()> = try std.sys.Process.kill(pid.to_u64(), 15)
     for _ in 0..50 {
         if !kb_running(pid, ticks) { break }
         let _: Option<()> = try std.tasks.sleep(std.time.millis(100))
     }
-    // A worker leads its own group.
     let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", "kill -9 -- \"-$$0\"", "$pid"]
+    cmd.args = if group > 1 { ["-c", "kill -9 -- \"-$$0\"", "$group"].to_vec() } else { ["-c", "kill -9 \"$$0\"", "$pid"].to_vec() }
     let _: Option<Ran> = try run_bounded(cmd, 5 * 1_000_000_000)
 }
 
@@ -176,8 +180,8 @@ pub fn start_apart(vars: Vec<str>, args: Vec<str>, cwd: str, log: str) -> i64 ne
         let cmd = std.sys.command("env")
         cmd.cwd = cwd.clone()
         for v in vars { cmd.args.push(v.clone()) }
-        // `set -m` gives the program its own process group.
-        for a in ["/bin/sh", "-c", "set -m; log=$$1; shift; \"$$@\" </dev/null >>\"$$log\" 2>&1 & echo $$!", "sh", log.clone()] { cmd.args.push(a.clone()) }
+        // `detached` gives them a session of their own, and the shell leaves at once.
+        for a in ["/bin/sh", "-c", "log=$$1; shift; \"$$@\" </dev/null >>\"$$log\" 2>&1 & echo $$!", "sh", log.clone()] { cmd.args.push(a.clone()) }
         cmd.args.push(std.sys.Process.self_path()?)
         for a in args { cmd.args.push(a.clone()) }
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
@@ -547,11 +551,11 @@ layer Front.Worker: Front needs { CronPulse, std.sys.Stdio } {
     fn text(_delta: str) { CronPulse.beat() }
     fn tool(name: str, args: str) {
         CronPulse.beat()
-        cli_say("  ┊ $name ${std.text.escape_term_hazards(clip(args, 200))}")
+        cli_say("  ┊ $name ${safe_text(clip(args, 200))}")
     }
     fn note(s: str) {
         CronPulse.beat()
-        cli_say(std.text.escape_term_hazards(s))
+        cli_say(safe_text(s))
     }
     fn agree(_why: str, _command: str) -> bool { false }
     fn ask(_question: str, _choices: Vec<str>) -> Option<str> { .None }
@@ -679,25 +683,30 @@ pub fn kb_worker(c: Config, sig: i32) -> u8 needs { Sys, sql.Db, Llm, Web, Api }
     let turns: i64 = 1
     let nudges: i64 = 0
     let closing = false
+    let silly: i64 = 0
     loop {
         let said = match kb_worker_turn(k, b, id, run, sid, cwd, prompt, sig) {
             .Ok(s) => s
             .Err(e) => {
-                cli_say("[stopped: ${std.text.escape_term_hazards(e.why)}]")
+                cli_say("[stopped: ${safe_text(e.why)}]")
                 if !kb_ours(b, id, run) { return 0 }
+                // Whoever stops a worker books the end of its run.
+                if e.why == "Interrupted" { return 1 }
                 let low = e.why.lower()
                 let wall = low.contains("429") || low.contains("rate limit") || low.contains("quota") || low.contains("402")
                 kb_worker_lost(c, b, id, run, if wall { "rate_limited" } else { "crashed" }, clip(e.why, 500))
                 return 1
             }
         }
-        cli_say("\n${std.text.escape_term_hazards(said.trim())}\n")
+        cli_say("\n${safe_text(said.trim())}\n")
         if !kb_ours(b, id, run) { return 0 }
         if goal {
             let t = kb_peek(b, id) ?? t.clone()
             let j = provide { Front.Nobody } { judge_goal(k, "${t.str("title")}\n\n${t.str("body")}".trim(), said, Rec.new(), kb_now()) }
-            cli_say("[goal turn $turns/$most: ${j.verdict} — ${std.text.escape_term_hazards(clip(j.reason, 200))}]")
-            if !j.down {
+            cli_say("[goal turn $turns/$most: ${j.verdict} — ${safe_text(clip(j.reason, 200))}]")
+            // A judge that makes no sense three times in a row is no judge.
+            silly = if j.garbled { silly + 1 } else { 0 }
+            if !j.down && silly < 3 {
                 let why = clip(j.reason, 400)
                 let stop = ""
                 if j.verdict == "blocked" || j.verdict == "needs_user" || j.verdict == "needs_external" { stop = "Goal-mode judge ruled the goal unachievable: $why" }
@@ -830,7 +839,7 @@ priv fn kb_notify_in(c: Config, b: Board, mut wakes: Vec<(str, str)>, mut sent: 
                     let files: Vec<str> = []
                     for f in e.rec("payload").strs("artifacts") { if read_refusal(c, f).is_empty() && (try std.sys.Fs.exists(f)).ok() is .Some(true) { files.push(f.clone()) } }
                     if (try Deliver.deliver(target, text, files)) is .Err(x) {
-                        std.sys.Stdio.eprintln("bhermes kanban: $target: ${std.text.escape_term_hazards(x.why)}")
+                        std.sys.Stdio.eprintln("bhermes kanban: $target: ${safe_text(x.why)}")
                         if kb_now() - e.int("created_at", 0) < 86_400 { break }
                     } else { sent += 1 }
                 }
@@ -877,7 +886,7 @@ pub fn kb_serve(c: Config, every: i64) needs { Sys, sql.Db, Deliver, Llm } {
     loop {
         let lock: std.Result<std.sys.Fs.Lock, std.sys.IoError> = try std.sys.Fs.lock_path_within("$dir/.dispatcher.lock", std.time.millis(200))
         if move lock is .Ok(held) {
-            for e in kb_tick(c) { std.sys.Stdio.eprintln("bhermes kanban: ${std.text.escape_term_hazards(e)}") }
+            for e in kb_tick(c) { std.sys.Stdio.eprintln("bhermes kanban: ${safe_text(e)}") }
             std.sys.Fs.Lock.release(move held)
         }
         let slept: Option<()> = try std.tasks.sleep(std.time.seconds(secs))
