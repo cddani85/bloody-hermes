@@ -1,0 +1,87 @@
+/// LINE: the Messaging API and a signed webhook. Settings follow Hermes Agent's adapter (MIT, Nous
+/// Research).
+namespace bhermes
+
+pub fn ln_caps() -> Caps { Caps { label: "LINE", limit: 4500, utf16: true, typing_ms: 20_000, tier: "low" } }
+
+priv fn ln_token(c: Config) -> str { chat_opt(c, "line", "channel_access_token", "LINE_CHANNEL_ACCESS_TOKEN", "") }
+priv fn ln_secret(c: Config) -> str { chat_opt(c, "line", "channel_secret", "LINE_CHANNEL_SECRET", "") }
+priv fn ln_base(c: Config) -> str { chat_base(c, "line", "LINE_BASE_URL", "https://api.line.me") }
+
+pub fn ln_problem(c: Config) -> str {
+    if ln_token(c).is_empty() { return "LINE_CHANNEL_ACCESS_TOKEN is not set" }
+    if ln_secret(c).is_empty() { "LINE_CHANNEL_SECRET is not set" } else { "" }
+}
+
+pub fn ln_spots(c: Config) -> Vec<HookSpot> { [HookSpot { platform: "line", host: chat_opt(c, "line", "host", "LINE_HOST", "0.0.0.0"), port: parsed_u64(chat_opt(c, "line", "port", "LINE_PORT", "8646")) ?? 8646, path: chat_opt(c, "line", "webhook_path", "LINE_WEBHOOK_PATH", "/line/webhook") }] }
+
+pub fn ln_hook(c: Config, h: HookCall) -> HookReply needs { GwHub } {
+    let tag: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(h.header("x-line-signature")), .Standard)
+    let .Some(tag) = tag else { return HookReply { status: 401, body: "bad signature" } }
+    if tag.len() != 32 || ln_secret(c).is_empty() || !std.crypto.ct_eq(std.crypto.hmac_sha256(std.bytes.of_str(ln_secret(c)), h.body), tag) { return HookReply { status: 401, body: "bad signature" } }
+    hook_accept("line", h.text(), HookReply { body: "ok" })
+}
+
+priv fn ln_call(c: Config, method: str, path: str, body: str) -> std.json.Value needs { Api } fails { ChatError } {
+    match try chat_call(json_call(method, "${ln_base(c)}/v2/bot/$path", ln_token(c), body), [ln_token(c)]) {
+        .Ok(r) => r.json()
+        .Err(e) => fail ChatError { why: "LINE ${e.why}", retry: e.retry, wait_ms: e.wait_ms }
+    }
+}
+
+/// Answers with the free reply token while it is fresh, and pushes otherwise, which counts against
+/// the plan's monthly number.
+pub fn ln_send(c: Config, to: Source, md: str) -> str needs { Api, GwHub, std.sys.Clock } fails { ChatError } {
+    let all = "[{\"type\":\"text\",\"text\":${std.json.encode<str>(render_markup(.Plain, md))}}]"
+    let kept = GwHub.take("ln:reply:${to.chat_id}").split(" ")
+    if kept.len() == 2 && now_ms() < (parsed_i64(kept[0]) ?? 0) {
+        let v: Option<std.json.Value> = try ln_call(c, "POST", "message/reply", "{\"replyToken\":${std.json.encode<str>(kept[1])},\"messages\":$all}")
+        if v is .Some(v) { return ln_sent(v) }
+    }
+    ln_sent(ln_call(c, "POST", "message/push", "{\"to\":${std.json.encode<str>(to.chat_id)},\"messages\":$all}")?)
+}
+
+priv fn ln_sent(v: std.json.Value) -> str {
+    let all = json_items(json_member(v, "sentMessages"))
+    if all.is_empty() { "" } else { json_text(all[0], "id") }
+}
+
+pub fn ln_typing(c: Config, to: Source) needs { Api } {
+    if to.chat_type != "dm" { return }
+    let _: Option<std.json.Value> = try ln_call(c, "POST", "chat/loading/start", "{\"chatId\":${std.json.encode<str>(to.chat_id)},\"loadingSeconds\":60}")
+}
+
+pub fn ln_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    for x in json_items(json_member(v, "events")) {
+        if json_text(x, "type") != "message" { continue }
+        let s = json_member(x, "source")
+        let (key, kind) = match json_text(s, "type") { "user" => ("userId", "dm"), "group" => ("groupId", "group"), "room" => ("roomId", "group"), _ => continue }
+        let chat = json_text(s, key)
+        let user = json_text(s, "userId")
+        let m = json_member(x, "message")
+        let id = json_text(m, "id")
+        let type_ = json_text(m, "type")
+        if chat.is_empty() { continue }
+        let e = Event { src: Source { platform: "line", chat_id: chat.clone(), chat_type: kind.clone(), user_id: if user.is_empty() { chat.clone() } else { user.clone() }, user_name: user }, id: id.clone(), to_me: kind == "dm", quoted: "" }
+        // A group on the list is open to everyone in it.
+        if kind == "group" && (chat_list(c, "line", "allowed_groups", "LINE_ALLOWED_GROUPS").contains(chat) || chat_list(c, "line", "allowed_rooms", "LINE_ALLOWED_ROOMS").contains(chat)) { e.trusted = true }
+        for w in json_items(chat_json_at(m, "mention.mentionees")) { if arg_bool(w, "isSelf", false) { e.to_me = true } }
+        e.text = match type_ {
+            "text" => json_text(m, "text")
+            "sticker" => "[sticker: ${std.text.join(json_strings(json_member(m, "keywords")), ", ")}]"
+            "location" => "[location: ${clip(json_text(m, "title"), 100)} ${clip(json_text(m, "address"), 200)}]"
+            _ => ""
+        }
+        if may_talk(c, e) {
+            let token = json_text(x, "replyToken")
+            if !token.is_empty() && !token.contains(" ") { GwHub.set("ln:reply:$chat", "${now_ms() + 50_000} $token") }
+            if type_ == "image" || type_ == "video" || type_ == "audio" || type_ == "file" {
+                let t = ln_token(c)
+                let data = chat_base(c, "line", "LINE_BASE_URL", "https://api-data.line.me")
+                let name = json_text(m, "fileName")
+                if fetch_incoming(c, "$data/v2/bot/message/${chat_url_part(id)}/content", [("Authorization", "Bearer $t")], [t.clone()], name, "") is .Some(p) { e.files.push(p) } else { e.text = lost_file(if name.is_empty() { type_ } else { name }) }
+            }
+        }
+        if !e.text.is_empty() || !e.files.is_empty() { GwHub.push(e) }
+    }
+}
