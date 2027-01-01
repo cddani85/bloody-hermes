@@ -22,6 +22,7 @@ ok('caps: a codex model has none', caps['gpt-5.3-codex'] && !caps['gpt-5.3-codex
 
 const a = (await c.call('session.create', { cwd: h.work, source: 'desktop' })).session_id, b = (await c.call('session.create', { cwd: h.work, source: 'desktop' })).session_id
 let j = await ask(a, 'one'); ok('normal: no tier is sent', j && !('service_tier' in j), j)
+ok('the window is that of the plan', info(a).usage?.context_max === 500000, info(a).usage)
 ok('fast: set for one chat', (await call('config.set', { session_id: a, key: 'fast', value: 'fast' })).scope === 'session' && info(a).fast === true && info(a).service_tier === 'priority' && !config().includes('service_tier'), info(a))
 j = await ask(a, 'two'); ok('fast: sent as priority', j?.service_tier === 'priority', j?.service_tier)
 j = await ask(b, 'three'); ok('fast: the other chat is as it was', j && !('service_tier' in j), j?.service_tier)

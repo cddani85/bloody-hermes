@@ -8,7 +8,7 @@ A call marked with * has no answer from `bhermes serve` yet: see `docs/desktop-p
 | Original | File | What it does | Calls |
 |---|---|---|---|
 | Chat `/`, `/:session` | `chat/` | Transcript, streaming, thinking, tools, diffs, subagents, queue, steer, edit, retry, branch | `session.create` `.resume` `.interrupt` `.steer` `.redirect` `.branch_stored` `.events.since`, `prompt.submit`, `subagent.tail` `.interrupt` |
-| Composer menus | `chat/composer` `complete` `attach` | Model, effort, approval mode, folder, `/` and `@` completion, pictures and files | `model.options`, `config.set` `.get`, `complete.slash` `.path`, `image.attach_bytes`, `file.attach`, `slash.exec` |
+| Composer menus | `chat/composer` `complete` `attach` | Model, effort, speed (Fast and Ultrafast, only where the model has them), approval mode, folder, `/` and `@` completion, pictures and files | `model.options`, `config.set` `.get`, `complete.slash` `.path`, `image.attach_bytes`, `file.attach`, `slash.exec` |
 | Approval, question, secret | `chat/asks` | Once, session, always, deny; choices and several answers; hidden text | requests `srq-…` of the server |
 | Sidebar | `shell/sidebar` | Sessions by date, project, profile or status; search, pin, archive, rename, delete | `/api/profiles/sessions`, `/api/sessions/search`, `/api/sessions/ID`, `sessions.changed` |
 | Command palette, session picker and switcher | `shell/palette` `keys` | Screens, commands and sessions by name; Ctrl+Tab goes through the open chats | the same |
