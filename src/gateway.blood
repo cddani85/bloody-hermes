@@ -310,58 +310,67 @@ fn serve_chats(c: Config, on: Vec<str>, pid: str, began: i64, sig: i32) needs { 
     let most = std.num.clamp(parsed_u64(gateway_opt(c, "max_concurrent_sessions", "32")) ?? 32, 1, 100)
     let queue = std.sync.Channel<Start>.unbounded()
     defer std.sync.Channel.release(move queue)
-    let services = side_services(c)
     scope {
         let lanes = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _i in 0..most { lanes.push_linear(fork { lane_task(c, queue) }) }
-        scope {
-            let listeners = std.tasks.scope_token()
-            let side = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for i in 0..on.len() { side.push_linear(fork { chat_listen(c, on[i]) }) }
-            for i in 0..ports.len() { side.push_linear(fork { serve_hooks(c, ports[i]) }) }
-            side.push_linear(fork { minute_task(c) })
-            side.push_linear(fork { due_task(c, queue) })
-            for i in 0..services.len() { side.push_linear(fork { side_service(c, services[i]) }) }
-            side.push_linear(fork { signal_task(sig) })
-            scope {
-                let out = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                let sending = std.tasks.scope_token()
-                for i in 0..on.len() { out.push_linear(fork { outbox_task(c, on[i]) }) }
-                let held: Vec<(Event, i64)> = []
-                let turns: u64 = 0
-                welcome_back(c)
-                while GwHub.get("drain").is_empty() {
-                    let begun = now_ms()
-                    let got = GwHub.next(if held.is_empty() { 500 } else { 100 })
-                    let ready: Vec<Event> = []
-                    let now_c = fresh_config(c)
-                    if got is .Some(e) { if !hold_parts(now_c, e, mut held) { ready.push(e.clone()) } }
-                    let still: Vec<(Event, i64)> = []
-                    for h in held {
-                        let left = if got is .Some(_) { h.1 } else { h.1 - std.num.max(now_ms() - begun, 1) }
-                        if left <= 0 { ready.push(h.0.clone()) } else { still.push((h.0.clone(), left)) }
-                    }
-                    held = move still
-                    for e in ready {
-                        let starts: Vec<Start> = []
-                        let r: std.Result<(), sql.Error> = try gw_dispatch(now_c, e, mut starts)
-                        if r is .Err(x) { gw_log("A message was not handled: $x") }
-                        for st in starts { let _ = std.sync.Channel.send(queue, st.clone()) }
-                    }
-                    turns += 1
-                    if turns % 4 == 0 { write_state(c, pid, began, "running") }
-                    if !GwHub.get("restart").is_empty() { GwHub.set("drain", "restart") }
-                }
-                // No new messages from here on. Running turns may end, then they are stopped.
-                drain(c)
-                sending.cancel()
-                Vec.drain_with(move out) { move t => std.tasks.Task.join_ok(move t) }
-            }
-            listeners.cancel()
-            Vec.drain_with(move side) { move t => std.tasks.Task.join_ok(move t) }
-        }
+        lanes.push_linear(fork { due_task(c, queue) })
+        chat_sides(c, on, ports, queue, pid, began, sig)
         std.sync.Channel.close(queue)
         Vec.drain_with(move lanes) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Everything that runs beside the turns: listeners, web addresses, services, and the dispatcher.
+fn chat_sides(c: Config, on: Vec<str>, ports: Vec<Vec<HookSpot>>, queue: std.sync.Channel<Start>, pid: str, began: i64, sig: i32) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client, sql.Db } {
+    let services = side_services(c)
+    scope {
+        let listeners = std.tasks.scope_token()
+        let side = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..on.len() { side.push_linear(fork { chat_listen(c, on[i]) }) }
+        for i in 0..ports.len() { side.push_linear(fork { serve_hooks(c, ports[i]) }) }
+        for i in 0..services.len() { side.push_linear(fork { side_service(c, services[i]) }) }
+        side.push_linear(fork { signal_task(sig) })
+        chat_rounds(c, on, queue, pid, began)
+        listeners.cancel()
+        Vec.drain_with(move side) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Hands messages to turns and answers to the senders, until the gateway is asked to end.
+fn chat_rounds(c: Config, on: Vec<str>, queue: std.sync.Channel<Start>, pid: str, began: i64) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client, sql.Db } {
+    scope {
+        let out = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let sending = std.tasks.scope_token()
+        for i in 0..on.len() { out.push_linear(fork { outbox_task(c, on[i]) }) }
+        let held: Vec<(Event, i64)> = []
+        let turns: u64 = 0
+        welcome_back(c)
+        while GwHub.get("drain").is_empty() {
+            let begun = now_ms()
+            let got = GwHub.next(if held.is_empty() { 500 } else { 100 })
+            let ready: Vec<Event> = []
+            let now_c = fresh_config(c)
+            if got is .Some(e) { if !hold_parts(now_c, e, mut held) { ready.push(e.clone()) } }
+            let still: Vec<(Event, i64)> = []
+            for h in held {
+                let left = if got is .Some(_) { h.1 } else { h.1 - std.num.max(now_ms() - begun, 1) }
+                if left <= 0 { ready.push(h.0.clone()) } else { still.push((h.0.clone(), left)) }
+            }
+            held = move still
+            for e in ready {
+                let starts: Vec<Start> = []
+                let r: std.Result<(), sql.Error> = try gw_dispatch(now_c, e, mut starts)
+                if r is .Err(x) { gw_log("A message was not handled: $x") }
+                for st in starts { let _ = std.sync.Channel.send(queue, st.clone()) }
+            }
+            turns += 1
+            if turns % 4 == 0 { write_state(c, pid, began, "running") }
+            if !GwHub.get("restart").is_empty() { GwHub.set("drain", "restart") }
+        }
+        // No new messages from here on. Running turns may end, then they are stopped.
+        drain(c)
+        sending.cancel()
+        Vec.drain_with(move out) { move t => std.tasks.Task.join_ok(move t) }
     }
 }
 
