@@ -1,0 +1,366 @@
+/// Sending to chats: whole answers in pieces, with retries, files, and a list of chats that are gone.
+/// Also `bhermes send` and the `Deliver` layer for scheduled jobs.
+namespace bhermes
+
+const SEND_TRIES: u64 = 4
+
+fn dead_file(c: Config) -> str { "${c.home}/gateway/dead_targets.json" }
+
+fn dead_read(c: Config) -> std.json.Value needs { std.sys.Fs } {
+    let v = json_value(std.sys.Fs.read_text(dead_file(c)) ?? "{}")
+    if v.is_object() { v } else { json_value("{}") }
+}
+
+/// True for a chat that no longer exists or blocked the bot.
+pub fn is_dead_chat(c: Config, to: Source) -> bool needs { std.sys.Fs } { !json_member(dead_read(c), "${to.platform}:${to.chat_id}").is_null() }
+
+/// Several tasks may note a chat at once, so the file changes under a lock.
+fn mark_chat(c: Config, to: Source, why: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let key = "${to.platform}:${to.chat_id}"
+    if why is .None && !is_dead_chat(c, to) { return }
+    let _: Option<()> = try {
+        make_private_dir("${c.home}/gateway")?
+        std.sys.Fs.with_lock("${c.home}/gateway/.dead.lock", .Exclusive, || {
+            let next: Option<str> = match why {
+                .Some(w) => {
+                    let o = Obj.new()
+                    o.text("platform", to.platform)
+                    o.text("chat_id", to.chat_id)
+                    o.text("reason", clip(w, 200))
+                    o.num("marked_at", now_ms() / 1000)
+                    .Some(o.done())
+                }
+                .None => .None
+            }
+            write_private(dead_file(c), std.bytes.of_str(json_with(dead_read(c), [key.clone()], next)))?
+        })?
+    }
+    if why is .Some(w) { gw_log("$key cannot be reached any more: $w") } else { gw_log("$key can be reached again") }
+}
+
+/// Runs one send until it works or cannot work.
+fn send_piece(c: Config, to: Source, md: str, reply_to: str, buttons: Vec<Button>) -> str needs { Chat, Api, Hub } fails { ChatError } {
+    let wait: u64 = 1000
+    let n: u64 = 0
+    loop {
+        n += 1
+        match try chat_send(c, to, md, reply_to, buttons) {
+            .Ok(id) => return id
+            .Err(e) => {
+                if !e.retry || n >= SEND_TRIES || e.wait_ms > 120_000 || std.tasks.scope_cancelled() { fail e }
+                nap(std.num.max(wait, e.wait_ms))
+                wait *= 2
+            }
+        }
+    }
+}
+
+/// Sends Markdown of any length, and answers the ids of the messages.
+pub fn send_text(c: Config, to: Source, md: str, reply_to: str, buttons: Vec<Button>) -> Vec<str> needs { Chat, Api, Hub } fails { ChatError } {
+    let caps = chat_caps(to.platform)
+    let ids: Vec<str> = []
+    let parts = split_message(if caps.tables { md.clone() } else { tables_to_lists(md) }, caps.limit, caps.utf16, caps.tier != "low" && caps.tier != "minimal")
+    for i in 0..parts.len() {
+        let all = chat_opt(c, to.platform, "reply_to_mode", "${env_name(to.platform)}_REPLY_TO_MODE", "first")
+        let answer = if all == "off" || i > 0 && all != "all" { "" } else { reply_to.clone() }
+        match try send_piece(c, to, parts[i], answer, if i + 1 == parts.len() { buttons.clone() } else { Vec<Button>.new() }) {
+            .Ok(id) => ids.push(id)
+            .Err(e) => {
+                if e.dead { mark_chat(c, to, .Some(e.why.clone())) }
+                fail e
+            }
+        }
+    }
+    mark_chat(c, to, .None)
+    ids
+}
+
+/// Sends the files of an answer. Answers a line for each that could not go.
+pub fn send_files(c: Config, to: Source, files: Vec<str>, voice: bool, as_document: bool) -> Vec<str> needs { Chat, Api, Hub } {
+    let bad: Vec<str> = []
+    for f in files {
+        match media_allowed(c, f) {
+            .Err(why) => bad.push("⚠️ `${file_leaf(f)}` was not sent: $why.")
+            .Ok(real) => {
+                let wait: u64 = 1000
+                let n: u64 = 0
+                loop {
+                    n += 1
+                    match try chat_file(c, to, real, "", voice, as_document) {
+                        .Ok(_) => break
+                        .Err(e) => {
+                            if e.retry && n < 3 && !std.tasks.scope_cancelled() {
+                                nap(std.num.max(wait, e.wait_ms))
+                                wait *= 2
+                                continue
+                            }
+                            gw_log("${to.platform}: a file was not sent: ${e.why}")
+                            bad.push("⚠️ `${file_leaf(f)}` could not be sent: ${clip(e.why, 160)}")
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bad
+}
+
+/// The variable that names a platform's home channel.
+pub fn home_var(platform: str) -> str {
+    match platform { "matrix" => "MATRIX_HOME_ROOM", "email" => "EMAIL_HOME_ADDRESS", _ => "${env_name(platform)}_HOME_CHANNEL" }
+}
+
+/// Where a platform's scheduled results go, "" when nobody chose a chat.
+pub fn home_chat(c: Config, platform: str) -> str {
+    let v = chat_opt(c, platform, "home_channel", home_var(platform), "")
+    if v.starts_with("{") || v.is_empty() { chat_opt(c, platform, "home_channel.chat_id", "", if v.starts_with("{") { "" } else { v.clone() }) } else { v }
+}
+
+/// "platform", "platform:chat", "platform:chat:thread" or "platform:#name" as a place to send to.
+pub fn parse_target(c: Config, target: str) -> std.Result<Source, str> needs { std.sys.Fs } {
+    let t = target.trim()
+    let (p, rest) = if (try std.text.find(t, ":")).ok() is .Some(i) { (std.text.ascii_lower_str(t[..i].clone()), t[i + 1..].clone()) } else { (std.text.ascii_lower_str(t), "") }
+    if !chat_platforms().contains(p) { return .Err("Unknown platform: $p. Known: ${CHAT_PLATFORMS.replace(" ", ", ")}") }
+    if !chat_enabled(c, p) { return .Err("$p is not set up: ${chat_problem(c, p)}") }
+    if rest.is_empty() {
+        rest = home_chat(c, p)
+        if rest.is_empty() { return .Err("No home channel is set for $p. Send /sethome in a chat, set ${home_var(p)}, or name a chat: $p:CHAT_ID") }
+    }
+    let to = Source { platform: p.clone(), chat_id: rest.clone(), chat_type: "group" }
+    for known in seen_chats(c, p) {
+        if known.chat_id == rest || !known.chat_name.is_empty() && std.text.eq_ignore_ascii_case(known.chat_name, if rest.starts_with("#") { rest[1..].clone() } else { rest.clone() }) { return .Ok(known.clone()) }
+        if !known.chat_id.is_empty() && rest.starts_with("${known.chat_id}:") {
+            let at = known.clone()
+            at.thread_id = rest[known.chat_id.len() + 1..].clone()
+            return .Ok(at)
+        }
+    }
+    if rest.starts_with("#") { return .Err("No chat named '$rest' is known on $p. The gateway learns names as messages arrive; an id always works.") }
+    // Ids of Matrix, email and Teams hold colons themselves.
+    if p != "matrix" && p != "teams" && p != "email" && p != "a2a" && p != "google_chat" && (try rest.rfind(":")).ok() is .Some(i) && i > 0 {
+        to.chat_id = rest[..i].clone()
+        to.thread_id = rest[i + 1..].clone()
+    }
+    .Ok(to)
+}
+
+/// The chats the gateway has seen, for names and for `send --list`.
+pub fn seen_chats(c: Config, platform: str) -> Vec<Source> needs { std.sys.Fs } {
+    let out: Vec<Source> = []
+    let v = json_value(std.sys.Fs.read_text("${c.home}/channel_directory.json") ?? "{}")
+    for x in json_items(json_member(json_member(v, "platforms"), platform)) {
+        out.push(Source { platform: platform.clone(), chat_id: json_text(x, "id"), chat_type: if json_text(x, "type").is_empty() { "group" } else { json_text(x, "type") }, chat_name: json_text(x, "name"), scope_id: json_text(x, "scope_id") })
+    }
+    out
+}
+
+/// Adds the chat of `s` to that list.
+pub fn note_chat(c: Config, s: Source) needs { std.sys.Fs, Hub } {
+    let name = if s.chat_name.is_empty() { s.user_name.clone() } else { s.chat_name.clone() }
+    if s.chat_id.is_empty() || !Hub.claim("chat:${s.platform}:${s.chat_id}:$name") { return }
+    let file = "${c.home}/channel_directory.json"
+    let v = json_value(std.sys.Fs.read_text(file) ?? "{}")
+    if !v.is_object() { v = json_value("{}") }
+    let rows: Vec<str> = []
+    for x in json_items(json_member(json_member(v, "platforms"), s.platform)) { if json_text(x, "id") != s.chat_id { rows.push(x.encode()) } }
+    if rows.len() > 500 { rows = rows.slice(rows.len() - 500, rows.len()) }
+    let o = Obj.new()
+    o.text("id", s.chat_id)
+    o.text("name", clip(name, 100))
+    o.text("type", s.chat_type)
+    if !s.scope_id.is_empty() { o.text("scope_id", s.scope_id) }
+    rows.push(o.done())
+    let _: Option<()> = try write_private(file, std.bytes.of_str(json_with(v, ["platforms", s.platform.clone()], .Some(json_array(rows)))))
+}
+
+/// Sends a text with its `MEDIA:` files. Answers a warning for what did not go, or fails.
+pub fn deliver_to(c: Config, target: str, text: str, files: Vec<str>) -> str needs { Chat, Api, Hub } fails { DeliverError } {
+    let to = match parse_target(c, target) { .Ok(t) => t, .Err(why) => fail DeliverError { why } }
+    if is_dead_chat(c, to) && !Hub.claim("dead-try:${to.platform}:${to.chat_id}") { fail DeliverError { why: "${to.platform}:${to.chat_id} cannot be reached any more" } }
+    let a = take_media(c, text)
+    for f in files { if !a.files.contains(f) { a.files.push(f.clone()) } }
+    let sent: Vec<str> = []
+    if !a.text.is_empty() {
+        sent = match try send_text(c, to, a.text, "", []) { .Ok(ids) => ids, .Err(e) => fail DeliverError { why: e.why } }
+    }
+    let bad = send_files(c, to, a.files, a.as_voice, a.as_document)
+    if sent.is_empty() && bad.len() == a.files.len() { fail DeliverError { why: if bad.is_empty() { "There is nothing to send" } else { std.text.join(bad, " ") } } }
+    std.text.join(bad, " ")
+}
+
+/// Sends the results of scheduled jobs to chats. `local` and unknown places stay files under `dir`.
+pub layer Deliver.Gateway(c: Config): Deliver needs { Chat, Api, Hub } {
+    fn deliver(target: str, text: str, files: Vec<str>) -> () fails { DeliverError } {
+        let warn = deliver_to(fresh_config(c), target, text, files)?
+        if !warn.is_empty() { gw_log("A scheduled result arrived without all its files: $warn") }
+    }
+}
+
+/// `c` with the settings files read again, so that changes work without a restart.
+pub fn fresh_config(c: Config) -> Config needs { std.sys.Fs } {
+    let d = c.clone()
+    let yaml: Option<str> = try std.sys.Fs.read_text("${c.home}/config.yaml")
+    let env: Option<str> = try std.sys.Fs.read_text("${c.home}/.env")
+    if yaml is .Some(t) { if yaml_to_json(t) is .Some(_) { d.yaml_text = t } }
+    if env is .Some(t) {
+        // The environment comes before the file's text and ends with this mark.
+        let mark = "\nBHERMES_ENV_ENDS=1\n"
+        if (try std.text.find(c.env_text, mark)).ok() is .Some(i) { d.env_text = "${c.env_text[..i]}$mark$t" }
+    }
+    d
+}
+
+/// Splits the environment from `.env` inside `env_text`, once at the start.
+pub fn mark_env(c: Config) -> Config needs { std.sys.Fs } {
+    let d = c.clone()
+    let file = std.sys.Fs.read_text("${c.home}/.env") ?? ""
+    let env = if !file.is_empty() && c.env_text.ends_with(file) { c.env_text[..c.env_text.len() - file.len()].clone() } else { c.env_text.clone() }
+    d.env_text = "$env\nBHERMES_ENV_ENDS=1\n$file"
+    d
+}
+
+const SEND_USAGE: str = """
+Usage: bhermes send --to TARGET [MESSAGE]
+
+  -t, --to TARGET      platform (its home channel), platform:chat_id,
+                       platform:chat_id:thread_id or platform:#name
+  -f, --file PATH      read the message from a text file, - for standard input
+  -s, --subject LINE   put a line above the message
+  -l, --list           list the known targets (optionally of one platform)
+  -q, --quiet          print nothing when it worked
+  --json               print the result as JSON
+
+Write MEDIA:/path/to/file in the message to attach a file.
+Exit codes: 0 sent, 1 not delivered, 2 wrong usage.
+"""
+
+/// `bhermes send ...`
+pub fn send_command(c0: Config, args: Vec<str>) -> u8 needs { Chat, Api, Hub } {
+    let c = mark_env(c0)
+    let (to, file, subject, text) = ("", "", "", "")
+    let (list, quiet, as_json, given) = (false, false, false, false)
+    let i: u64 = 0
+    while i < args.len() {
+        let k = args[i].clone()
+        let v = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match k {
+            "-t" | "--to" => { to = v; i += 1 }
+            "-f" | "--file" => { file = v; i += 1 }
+            "-s" | "--subject" => { subject = v; i += 1 }
+            "-l" | "--list" => list = true
+            "-q" | "--quiet" => quiet = true
+            "--json" => as_json = true
+            "-h" | "--help" => {
+                say(SEND_USAGE)
+                return 0
+            }
+            _ => {
+                if k.starts_with("-") && k.len() > 1 || given {
+                    std.sys.Stdio.eprintln("bhermes send: unknown argument: $k\n\n$SEND_USAGE")
+                    return 2
+                }
+                text = k
+                given = true
+            }
+        }
+        i += 1
+    }
+    if list { return list_targets(c, text, as_json) }
+    if to.is_empty() {
+        std.sys.Stdio.eprintln("bhermes send: --to PLATFORM[:channel[:thread]] is required\n\n$SEND_USAGE")
+        return 2
+    }
+    if !given {
+        if !file.is_empty() && file != "-" {
+            let body: Option<str> = try std.sys.Fs.read_text(file)
+            text = match body {
+                .Some(t) => t
+                .None => {
+                    std.sys.Stdio.eprintln("bhermes send: cannot read $file as text. To send it as an attachment, write \"MEDIA:/absolute/path\" in the message.")
+                    return 2
+                }
+            }
+        } else if file == "-" || !std.sys.Stdio.is_tty(0) {
+            let b = std.bytes.Bytes.new()
+            loop {
+                let n: Option<u64> = try std.sys.Stdio.read_in(mut b)
+                if (n ?? 0) == 0 || b.len() > 5_000_000 { break }
+            }
+            text = std.text.from_utf8_lossy(b.view_of())
+        }
+    }
+    if text.trim().is_empty() {
+        std.sys.Stdio.eprintln("bhermes send: no message provided. Pass text as an argument, use --file PATH, or pipe data via stdin.")
+        return 2
+    }
+    if !subject.is_empty() { text = "$subject\n\n${text.trim_start()}" }
+    let (ok, why) = match try deliver_to(c, to, text, []) { .Ok(w) => (true, w), .Err(e) => (false, e.why) }
+    if as_json {
+        let o = Obj.new()
+        if ok { o.flag("success", true) } else { o.text("error", why) }
+        o.text("target", to)
+        if ok && !why.is_empty() { o.raw("warnings", json_array([std.json.encode<str>(why)])) }
+        say("${o.done()}\n")
+    } else if !ok { std.sys.Stdio.eprintln("bhermes send: ${std.text.escape_term_hazards(why)}") } else {
+        if !why.is_empty() { std.sys.Stdio.eprintln("bhermes send: warning: ${std.text.escape_term_hazards(why)}") }
+        if !quiet { say("sent\n") }
+    }
+    if ok { 0 } else { 1 }
+}
+
+fn list_targets(c: Config, only: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let all = Obj.new()
+    let text = ""
+    let n: u64 = 0
+    for p in chat_platforms() {
+        if !chat_enabled(c, p) || !only.is_empty() && !std.text.eq_ignore_ascii_case(only, p) { continue }
+        n += 1
+        let rows: Vec<str> = []
+        text.push("$p:\n")
+        let home = home_chat(c, p)
+        if !home.is_empty() { text.push("  $p  [home: ${std.text.escape_term_hazards(home)}]\n") }
+        for s in seen_chats(c, p) {
+            let o = Obj.new()
+            o.text("id", s.chat_id)
+            o.text("name", s.chat_name)
+            o.text("type", s.chat_type)
+            rows.push(o.done())
+            text.push("  $p:${std.text.escape_term_hazards(s.chat_id)}  ${std.text.escape_term_hazards(s.chat_name)}\n")
+        }
+        all.raw(p, json_array(rows))
+    }
+    if as_json { say("{\"platforms\":${all.done()}}\n") } else if n > 0 { say(text) } else if only.is_empty() { say("No messaging platforms are set up. Set one up with `bhermes gateway setup`.\n") }
+    if n == 0 && !only.is_empty() {
+        std.sys.Stdio.eprintln("bhermes send: no targets found for platform '$only'")
+        return 1
+    }
+    0
+}
+
+test "targets name a home channel, a chat or a thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Hub.Live } {
+        let c = test_config("targets")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        std.sys.Fs.make_dir_all(c.home)?
+        assert parse_target(c, "telegram") is .Err(_) && parse_target(c, "nope:1") is .Err(_)
+        c.env_text = "TELEGRAM_BOT_TOKEN=1:x\n"
+        assert parse_target(c, "telegram") is .Err(_)
+        c.env_text = "TELEGRAM_BOT_TOKEN=1:x\nTELEGRAM_HOME_CHANNEL=42\n"
+        assert parse_target(c, "telegram") is .Ok(t) && t.chat_id == "42"
+        assert parse_target(c, "Telegram:-100:17") is .Ok(t) && t.chat_id == "-100" && t.thread_id == "17"
+        note_chat(c, Source { platform: "telegram", chat_id: "-7", chat_type: "group", chat_name: "Ops" })
+        note_chat(c, Source { platform: "telegram", chat_id: "-7", chat_type: "group", chat_name: "Ops" })
+        assert seen_chats(c, "telegram").len() == 1 && parse_target(c, "telegram:#ops") is .Ok(t) && t.chat_id == "-7"
+        assert parse_target(c, "telegram:#gone") is .Err(_)
+        let to = Source { platform: "telegram", chat_id: "1" }
+        mark_chat(c, to, .Some("blocked"))
+        assert is_dead_chat(c, to)
+        mark_chat(c, to, .None)
+        assert !is_dead_chat(c, to)
+        let d = mark_env(c)
+        std.sys.Fs.write("${c.home}/.env", std.bytes.of_str("X=2\n"))?
+        assert fresh_config(d).secret("X") == "2" && fresh_config(d).secret("TELEGRAM_HOME_CHANNEL") == "42"
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}
