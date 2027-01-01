@@ -1,0 +1,318 @@
+/// When a scheduled job runs: schedule phrases, cron expressions and time zones. The forms and the
+/// error texts are Hermes Agent's `cron/jobs.py` (MIT, Nous Research).
+namespace bhermes
+
+const SEC: i64 = 1_000_000_000
+
+pub struct Sched {
+    /// "once", "interval" or "cron".
+    pub kind: str
+    pub run_at: str = ""
+    pub minutes: i64 = 0
+    pub expr: str = ""
+    pub display: str
+}
+
+pub struct SchedError { pub why: str }
+impl std.Show for SchedError { fn show(x: Self, mut s: str) { s.push(x.why) } }
+
+pub fn Sched.done(s: Sched) -> str {
+    let r = Rec.new()
+    r.put("kind", s.kind)
+    match s.kind {
+        "once" => r.put("run_at", s.run_at)
+        "interval" => r.put_int("minutes", s.minutes)
+        _ => r.put("expr", s.expr)
+    }
+    r.put("display", s.display)
+    r.done()
+}
+
+pub fn Sched.of(r: Rec) -> Sched {
+    Sched { kind: r.str("kind"), run_at: r.str("run_at"), minutes: r.int("minutes", 0), expr: r.str("expr"), display: r.str("display") }
+}
+
+/// The zone called `name`, or `.None` when there is no such zone.
+pub fn named_zone(name: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
+    if name == "UTC" { return .Some(time.TimeZone.utc()) }
+    let z: Option<time.TimeZone> = try time.load_system(name)
+    z
+}
+
+/// The job's own zone, else `HERMES_TIMEZONE`, else `timezone` in the config, else the machine's.
+pub fn zone_for(c: Config, pin: str) -> time.TimeZone needs { std.sys.Fs } {
+    for name in [pin.trim(), c.secret("HERMES_TIMEZONE"), c.at("timezone", ""), c.secret("TZ")] {
+        if !name.is_empty() && named_zone(name) is .Some(z) { return z }
+    }
+    let raw: Option<Vec<u8>> = try std.sys.Fs.read("/etc/localtime")
+    if raw is .Some(b) {
+        let z: Option<time.TimeZone> = try time.TimeZone.parse(b.view_of())
+        if z is .Some(z) { return z }
+    }
+    time.TimeZone.utc()
+}
+
+priv fn floor_secs(ns: i64) -> i64 { if ns >= 0 { ns / SEC } else { (ns - SEC + 1) / SEC } }
+priv fn offset_text(o: i64) -> str {
+    let a = if o < 0 { -o } else { o }
+    "${if o < 0 { "-" } else { "+" }}${two(a / 3600)}:${two(a / 60 % 60)}"
+}
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `2026-06-01T09:00:00+02:00`.
+pub fn iso_at(z: time.TimeZone, ns: i64) -> str {
+    let o = z.offset_at(floor_secs(ns)).offset_secs.to_i64()
+    "${civil(z, ns, "%Y-%m-%dT%H:%M:%S")}${offset_text(o)}"
+}
+
+/// The wall clock of `z` at `ns`; see `std.time.format_civil` for `fmt`.
+pub fn civil(z: time.TimeZone, ns: i64, fmt: str) -> str {
+    std.time.format_civil(z.date_time_at(std.time.Timestamp { ns }), fmt)
+}
+
+/// An ISO time as UTC nanoseconds. Without an offset it is the wall clock of `z`.
+pub fn iso_ns(z: time.TimeZone, text: str) -> Option<i64> {
+    let t = text.trim()
+    if t.len() < 10 { return .None }
+    for i in 0..t.len() { if t.byte(i) > 127 { return .None } }
+    let day: Option<std.time.Date> = try std.time.parse_date(t[0..10])
+    let .Some(day) = day else { return .None }
+    let secs = std.time.days_from_civil(day) * 86_400
+    let rest = t[10..].clone()
+    let frac: i64 = 0
+    let offset: Option<i64> = .None
+    if !rest.is_empty() {
+        if rest.byte(0) != 'T' && rest.byte(0) != ' ' && rest.byte(0) != 't' { return .None }
+        rest = rest[1..].clone()
+        let cut = rest.len()
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            if b == '+' || b == '-' || b == 'Z' || b == 'z' {
+                cut = i
+                break
+            }
+        }
+        let zone = rest[cut..].clone()
+        let clock = rest[..cut].clone()
+        if zone == "Z" || zone == "z" { offset = .Some(0) } else if !zone.is_empty() {
+            let d = zone[1..].clone().replace(":", "")
+            if d.len() < 2 || d.len() > 4 { return .None }
+            let hh = parsed_u64(d[0..2]) ?? 99
+            let mm = if d.len() == 4 { parsed_u64(d[2..]) ?? 99 } else { 0 }
+            if hh > 18 || mm > 59 { return .None }
+            let o = (hh * 3600 + mm * 60).to_i64()
+            offset = .Some(if zone.starts_with("-") { -o } else { o })
+        }
+        let parts = clock.split(":")
+        if parts.len() < 2 || parts.len() > 3 { return .None }
+        let sec: Vec<str> = if parts.len() == 3 { parts[2].split(".") } else { ["0"] }
+        let h = parsed_u64(parts[0]) ?? 99
+        let m = parsed_u64(parts[1]) ?? 99
+        let s = parsed_u64(sec[0]) ?? 99
+        if h > 23 || m > 59 || s > 59 || sec.len() > 2 { return .None }
+        if sec.len() == 2 {
+            let digits = clip("${sec[1]}000000000", 9)
+            let .Some(f) = parsed_i64(digits) else { return .None }
+            frac = f
+        }
+        secs += (h * 3600 + m * 60 + s).to_i64()
+    }
+    if secs > 9_000_000_000 || secs < -9_000_000_000 { return .None }
+    let o = match offset {
+        .Some(o) => o
+        .None => match z.resolve_local(secs) {
+            .Unique(i) => i.offset_secs.to_i64()
+            .Ambiguous { earlier, .. } => earlier.offset_secs.to_i64()
+            .Gap { before, .. } => before.offset_secs.to_i64()
+        }
+    }
+    .Some((secs - o) * SEC + frac)
+}
+
+/// "30m", "2 hours", "day": minutes.
+pub fn duration_minutes(text: str) -> Option<i64> {
+    let t = std.text.ascii_lower_str(text.trim())
+    let n: u64 = 0
+    while n < t.len() && std.text.is_ascii_digit(t.byte(n)) { n += 1 }
+    let unit = t[n..].trim()
+    let each: i64 = match unit {
+        "m" | "min" | "mins" | "minute" | "minutes" => 1
+        "h" | "hr" | "hrs" | "hour" | "hours" => 60
+        "d" | "day" | "days" => 1440
+        _ => return .None
+    }
+    if n == 0 { return .Some(each) }
+    let v = parsed_i64(t[..n]) ?? 0
+    if v < 1 || v > 5_000_000 { .None } else { .Some(v * each) }
+}
+
+priv fn cron_day(w: str) -> str {
+    match w {
+        "sunday" | "sun" => "0"
+        "monday" | "mon" => "1"
+        "tuesday" | "tue" | "tues" => "2"
+        "wednesday" | "wed" | "weds" => "3"
+        "thursday" | "thu" | "thur" | "thurs" => "4"
+        "friday" | "fri" => "5"
+        "saturday" | "sat" => "6"
+        _ => ""
+    }
+}
+
+/// "9am", "9:30 pm", "14:00", "7", "noon".
+priv fn clock_time(text: str) -> Option<(u64, u64)> {
+    let t = text.replace(" ", "")
+    match t {
+        "noon" | "midday" => return .Some((12, 0))
+        "midnight" => return .Some((0, 0))
+        _ => {}
+    }
+    let half: u64 = if t.ends_with("am") { 1 } else if t.ends_with("pm") { 2 } else { 0 }
+    let parts = (if half > 0 { t[..t.len() - 2].clone() } else { t }).split(":")
+    if parts.len() > 2 || parts[0].len() > 2 || parts.len() == 2 && parts[1].len() != 2 { return .None }
+    let h = parsed_u64(parts[0]) ?? 99
+    let m = if parts.len() == 2 { parsed_u64(parts[1]) ?? 99 } else { 0 }
+    if half > 0 {
+        if h < 1 || h > 12 { return .None }
+        h = h % 12 + if half == 2 { 12 } else { 0 }
+    }
+    if h > 23 || m > 59 { .None } else { .Some((h, m)) }
+}
+
+/// "monday 9am", "weekdays at 9am", "mon, wed and fri at 18:00" as a cron expression, or "".
+priv fn phrase_to_cron(text: str) -> str {
+    let w = std.text.split_whitespace(std.text.ascii_lower_str(text).replace(",", " "))
+    if w.is_empty() { return "" }
+    let days = match w[0] {
+        "day" | "daily" | "everyday" => "*"
+        "weekday" | "weekdays" => "1-5"
+        "weekend" | "weekends" => "0,6"
+        _ => ""
+    }
+    let at: u64 = 1
+    if days.is_empty() {
+        let list: Vec<str> = []
+        at = 0
+        while at < w.len() {
+            let d = cron_day(w[at])
+            if d.is_empty() && w[at] != "and" { break }
+            if !d.is_empty() && !list.contains(d) { list.push(d) }
+            at += 1
+        }
+        if list.is_empty() { return "" }
+        days = std.text.join(list, ",")
+    }
+    if at < w.len() && w[at] == "at" { at += 1 }
+    if at >= w.len() { return "" }
+    match clock_time(std.text.join(w[at..].to_vec(), " ")) {
+        .Some(t) => "${t.1} ${t.0} * * $days"
+        .None => ""
+    }
+}
+
+priv fn cron_sched(expr: str, display: str, label: str) -> Sched fails { SchedError } {
+    match try schedule.CronSchedule.parse(expr) {
+        .Ok(_) => Sched { kind: "cron", expr: expr.clone(), display: display.clone() }
+        .Err(e) => fail SchedError { why: "Invalid $label '$display': $e" }
+    }
+}
+
+priv fn looks_cron(parts: Vec<str>) -> bool {
+    if parts.len() < 5 { return false }
+    for i in 0..5 {
+        for b in std.bytes.of_str(parts[i]) { if !std.text.is_ascii_alnum(b) && b != '*' && b != '-' && b != ',' && b != '/' { return false } }
+    }
+    true
+}
+
+/// `z` is the clock that a time without an offset is read on.
+pub fn parse_sched(z: time.TimeZone, text: str, now: i64) -> Sched fails { SchedError } {
+    let s = text.trim()
+    let low = std.text.ascii_lower_str(s)
+    let every = low.starts_with("every ")
+    let rest = if every { low[6..].trim() } else { low.clone() }
+    let cron = phrase_to_cron(rest)
+    if !cron.is_empty() { return cron_sched(cron, s, "schedule")? }
+    if every {
+        let .Some(m) = duration_minutes(rest) else { fail SchedError { why: "Invalid duration: '$rest'. Use format like '30m', '2h', '1d', or a bare unit like 'hour' (defaults to 1)." } }
+        return Sched { kind: "interval", minutes: m, display: "every ${m}m" }
+    }
+    if looks_cron(std.text.split_whitespace(s)) { return cron_sched(s, s, "cron expression")? }
+    if low.starts_with("in ") {
+        let d = s[3..].trim()
+        let .Some(m) = duration_minutes(d) else { fail SchedError { why: "Invalid duration '$d' after 'in '. Use e.g. 'in 30m', 'in 2h'." } }
+        return Sched { kind: "once", run_at: iso_at(z, now + m * 60 * SEC), display: "once in $d" }
+    }
+    if duration_minutes(s) is .Some(m) { return Sched { kind: "interval", minutes: m, display: "every ${m}m" } }
+    if s.len() >= 10 && s.byte(4) == '-' {
+        let .Some(at) = iso_ns(z, s) else { fail SchedError { why: "Invalid timestamp '$s'" } }
+        return Sched { kind: "once", run_at: iso_at(z, at), display: "once at ${civil(z, at, "%Y-%m-%d %H:%M")}" }
+    }
+    fail SchedError { why: "Invalid schedule '$s'. Use:\n  - Interval: '30m', 'every 30m', 'every 2h' (recurring)\n  - One-shot delay: 'in 30m', 'in 2h' (fires once)\n  - Weekly/daily: 'every monday 9am', 'weekdays at 9am' (recurring)\n  - Cron: '0 9 * * *' (cron expression)\n  - Timestamp: '2026-02-03T14:00:00' (one-shot at time)" }
+}
+
+const ONESHOT_GRACE: i64 = 120
+
+/// The next run after `last` (or after `now` when it never ran), as UTC nanoseconds. A one-shot has
+/// one only until two minutes after its time.
+pub fn next_run(z: time.TimeZone, s: Sched, last: Option<i64>, now: i64) -> Option<i64> {
+    match s.kind {
+        "once" => {
+            if last is .Some(_) { return .None }
+            let .Some(at) = iso_ns(z, s.run_at) else { return .None }
+            if now - at <= ONESHOT_GRACE * SEC { .Some(at) } else { .None }
+        }
+        "interval" => if s.minutes < 1 { .None } else { .Some((last ?? now) + s.minutes * 60 * SEC) }
+        "cron" => {
+            let e: Option<schedule.CronSchedule> = try schedule.CronSchedule.parse(s.expr)
+            let .Some(e) = e else { return .None }
+            // A job with a fixed hour runs once in the hour that autumn repeats; an hourly one runs in both.
+            let hours = std.text.split_whitespace(s.expr)
+            let both = hours.len() > 1 && hours[1].contains("*")
+            e.next_after_with_offset(last ?? now, { t => z.offset_at(floor_secs(t)).offset_secs }, .ShiftForward, if both { .Both } else { .First })
+        }
+        _ => .None
+    }
+}
+
+/// The time between two runs in seconds, which decides how late a run may still be.
+pub fn cadence_secs(z: time.TimeZone, s: Sched, now: i64) -> i64 {
+    if s.kind == "interval" { return s.minutes * 60 }
+    let .Some(a) = next_run(z, s, .None, now) else { return 0 }
+    let .Some(b) = next_run(z, s, .Some(a), now) else { return 0 }
+    (b - a) / SEC
+}
+
+priv fn test_zone(name: str) -> time.TimeZone needs { std.sys.Fs } { named_zone(name) ?? time.TimeZone.utc() }
+
+test "schedule phrases" {
+    let z = time.TimeZone.fixed(7200, "X")
+    let now = iso_ns(z, "2026-06-01T10:00:00") ?? 0
+    let kinds: Vec<str> = []
+    for s in ["30m", "every 2h", "every hour", "every monday 9am", "weekdays at 9:30pm", "every mon, wed and fri at noon", "0 9 * * MON", "in 2h", "2026-06-02", "2026-06-02T08:00:00-01:00"] {
+        let p = parse_sched(z, s, now)?
+        kinds.push("${p.kind}|${p.minutes}|${p.expr}|${p.run_at}")
+    }
+    assert kinds == ["interval|30||", "interval|120||", "interval|60||", "cron|0|0 9 * * 1|", "cron|0|30 21 * * 1-5|", "cron|0|0 12 * * 1,3,5|", "cron|0|0 9 * * MON|", "once|0||2026-06-01T12:00:00+02:00", "once|0||2026-06-02T00:00:00+02:00", "once|0||2026-06-02T11:00:00+02:00"]
+    for s in ["", "soon", "every", "every 0m", "99 9 * * *", "in a while", "2026-13-01", "every monday", "0 0 31 2 *"] { assert (try parse_sched(z, s, now)) is .Err(_) }
+}
+
+test "next runs follow the wall clock through a change of the clocks" {
+    provide { std.sys.Host, Mcp.Off } {
+        let z = test_zone("America/New_York")
+        let nine = Sched { kind: "cron", expr: "0 9 * * *", display: "" }
+        let a = next_run(z, nine, .None, iso_ns(z, "2026-03-07T12:00:00") ?? 0) ?? 0
+        assert iso_at(z, a) == "2026-03-08T09:00:00-04:00"
+        let back = next_run(z, nine, .None, iso_ns(z, "2026-10-31T12:00:00") ?? 0) ?? 0
+        assert iso_at(z, back) == "2026-11-01T09:00:00-05:00"
+        // 01:30 happens twice that night; a daily job takes only the first.
+        let half = Sched { kind: "cron", expr: "30 1 * * *", display: "" }
+        let first = next_run(z, half, .None, iso_ns(z, "2026-11-01T00:00:00") ?? 0) ?? 0
+        assert iso_at(z, first) == "2026-11-01T01:30:00-04:00"
+        assert iso_at(z, next_run(z, half, .Some(first), first) ?? 0) == "2026-11-02T01:30:00-05:00"
+        assert cadence_secs(z, half, first) == 86_400
+        let once = Sched { kind: "once", run_at: "2026-06-01T09:00:00", display: "" }
+        let t = iso_ns(z, "2026-06-01T09:01:00") ?? 0
+        assert next_run(z, once, .None, t) is .Some(_) && next_run(z, once, .Some(t), t) is .None && next_run(z, once, .None, t + 90 * SEC) is .None
+    }
+}

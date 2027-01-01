@@ -1,0 +1,759 @@
+/// Webhooks: other programs start the agent, a scheduled job or a message with a signed POST. The
+/// rules, answers and texts are those of Hermes Agent's `gateway/platforms/webhook*.py` (MIT, Nous
+/// Research), and so is the format of `webhook_subscriptions.json`.
+///
+/// This file decides about one request: routes, signatures, filters, templates, and the queue in the
+/// database that webhook_run.blood works through. The queue outlives a restart.
+namespace bhermes
+
+const HOOK_FILE: str = "webhook_subscriptions.json"
+const HOOK_OPEN: str = "INSECURE_NO_AUTH"
+const HOOK_SCHEMES: str = "generic github gitlab linear"
+/// A delivery that comes again within this time is a retry.
+const HOOK_SEEN_MS: i64 = 3_600_000
+/// More than this of a payload does not go into a prompt.
+const HOOK_PROMPT_CAP: u64 = 50_000
+
+const HOOK_TABLES: str = "CREATE TABLE IF NOT EXISTS webhook_seen(route TEXT NOT NULL, delivery TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(route, delivery));
+CREATE TABLE IF NOT EXISTS webhook_hits(route TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS webhook_queue(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, route TEXT NOT NULL, grp TEXT NOT NULL DEFAULT '', job TEXT NOT NULL DEFAULT '', event TEXT NOT NULL, delivery TEXT NOT NULL, prompt TEXT NOT NULL, target TEXT NOT NULL, due INTEGER NOT NULL, first INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'new', pid INTEGER NOT NULL DEFAULT 0, ticks INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0);"
+
+/// One request. Header names are lower case.
+pub struct HookIn { pub method: str, pub path: str, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+/// The answer, always JSON.
+pub struct HookOut { pub status: u16, pub body: str }
+priv struct HookStop { status: u16, body: str }
+
+pub fn HookIn.header(h: HookIn, name: str) -> str {
+    for x in h.headers { if x.0 == name { return x.1.clone() } }
+    ""
+}
+
+priv fn hook_error(status: u16, why: str) -> HookStop { HookStop { status, body: "{\"error\":${std.json.encode<str>(why)}}" } }
+priv fn hook_log(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("[webhook] ${safe_line(s)}") }
+priv fn hook_ms() -> i64 needs { std.sys.Clock } { cron_now() / 1_000_000 }
+
+// ---- Routes ----
+
+/// A setting of `platforms.webhook.extra`. `WEBHOOK_PORT` and `WEBHOOK_SECRET` win over the file.
+pub fn hook_extra(c: Config, name: str, fallback: str) -> str {
+    let env = if name == "port" || name == "secret" { c.secret("WEBHOOK_${std.text.ascii_upper_str(name)}") } else { "" }
+    if !env.is_empty() { return env }
+    let v = c.at("platforms.webhook.extra.$name", "")
+    if v.is_empty() || v == "null" { fallback.clone() } else { v }
+}
+
+pub fn hook_enabled(c: Config) -> bool {
+    let env = std.text.ascii_lower_str(c.secret("WEBHOOK_ENABLED"))
+    c.at("platforms.webhook.enabled", "") == "true" || env == "true" || env == "1" || env == "yes" || env == "on"
+}
+
+/// YAML as JSON.
+priv fn yaml_json_cron(d: yaml.Doc, at: yaml.NodeId, depth: u64) -> str {
+    let n = d.child_count(at)
+    if depth > 40 { return "null" }
+    match d.kind(at) {
+        .Map => {
+            let o = Obj.new()
+            let i: u64 = 0
+            while i + 1 < n {
+                if d.at(at, i) is .Some(k) && d.at(at, i + 1) is .Some(v) { o.raw(d.as_str(k) ?? "", yaml_json_cron(d, v, depth + 1)) }
+                i += 2
+            }
+            o.done()
+        }
+        .Seq => {
+            let out: Vec<str> = []
+            for i in 0..n { if d.at(at, i) is .Some(v) { out.push(yaml_json_cron(d, v, depth + 1)) } }
+            json_array(out)
+        }
+        _ => {
+            let s = d.as_str(at) ?? ""
+            if d.scalar_style(at) == .Plain {
+                let low = std.text.ascii_lower_str(s)
+                if low == "true" || low == "false" { return low }
+                if low.is_empty() || low == "~" || low == "null" { return "null" }
+                let v: Option<std.json.Value> = try std.json.Value.parse(s)
+                if v is .Some(x) && x.is_number() { return s }
+            }
+            std.json.encode<str>(s)
+        }
+    }
+}
+
+priv fn hook_static(c: Config) -> Rec {
+    let d: Option<yaml.Doc> = try yaml.Doc.parse(c.yaml_text)
+    let .Some(d) = d else { return Rec.new() }
+    let .Some(at) = d.root_id() else { return Rec.new() }
+    for k in ["platforms", "webhook", "extra", "routes"] {
+        let .Some(next) = d.get(at, k) else { return Rec.new() }
+        at = next
+    }
+    Rec.parse(yaml_json_cron(d, at, 0)) ?? Rec.new()
+}
+
+pub fn hook_subs(c: Config) -> Rec needs { std.sys.Fs } { Rec.parse(std.sys.Fs.read_text("${c.home}/$HOOK_FILE") ?? "") ?? Rec.new() }
+
+/// The route `name`: a fixed one from config.yaml, or a subscription.
+priv fn hook_route(c: Config, name: str) -> Option<(Rec, bool)> needs { std.sys.Fs } {
+    let fixed = hook_static(c)
+    if fixed.has(name) { return .Some((fixed.rec(name), true)) }
+    let subs = hook_subs(c)
+    if !subs.has(name) { return .None }
+    .Some((subs.rec(name), false))
+}
+
+pub fn hook_known_target(t: str) -> bool {
+    if t == "log" || t == "github_comment" { return true }
+    for p in CRON_PLATFORMS { if p == t { return true } }
+    false
+}
+
+priv fn hook_secret(c: Config, r: Rec) -> str { if r.has("secret") { r.str("secret") } else { hook_extra(c, "secret", "") } }
+
+pub fn hook_loopback(host: str) -> bool { ["127.0.0.1", "localhost", "::1", "ip6-localhost", "ip6-loopback"].to_vec().contains(std.text.ascii_lower_str(host.trim())) }
+
+priv fn hook_positive(r: Rec, k: str) -> bool {
+    let v = r.value(k)
+    v.is_null() || v.is_number() && (v.as_f64() ?? 0.0) > 0.0 && (v.as_f64() ?? 0.0) < 1.0e9
+}
+
+/// What is wrong with a route, or "". A route with a fault takes no requests.
+pub fn hook_fault(c: Config, host: str, name: str, r: Rec) -> str {
+    let secret = hook_secret(c, r)
+    if secret.trim().is_empty() { return "Route '$name' HMAC secret is missing, blank, or not a string. Set 'secret' on the route or globally." }
+    if secret == HOOK_OPEN && !hook_loopback(host) { return "Route '$name' uses $HOOK_OPEN but the server is bound to '$host', which others can reach. $HOOK_OPEN is for local testing only." }
+    if r.has("signature") && !HOOK_SCHEMES.split(" ").contains(r.str("signature")) { return "Route '$name' has signature ${r.raw("signature")}; expected one of generic, github, gitlab, linear (or omit it to accept every supported scheme)." }
+    let to = if r.has("deliver") { r.str("deliver") } else { "log" }
+    if !hook_known_target(to) { return "Route '$name' has an unknown delivery target '$to'." }
+    let direct = r.bool("deliver_only", false)
+    let job = !r.str("cron_job").is_empty()
+    if direct && to == "log" { return "Route '$name' has deliver_only=true but deliver is 'log'. Direct delivery requires a real target (telegram, discord, slack, github_comment, etc.)." }
+    if direct && job { return "Route '$name' sets both deliver_only and cron_job. They are mutually exclusive." }
+    if r.has("coalesce") && !r.value("coalesce").is_null() {
+        let k = r.rec("coalesce")
+        if direct || job { return "Route '$name' combines coalesce with deliver_only or cron_job. Coalescing only applies to agent-mode routes." }
+        if k.str("key").trim().is_empty() { return "Route '$name' has a coalesce block without a non-empty string 'key'." }
+        for f in ["window_seconds", "max_wait_seconds"] { if !hook_positive(k, f) { return "Route '$name' coalesce.$f must be a positive number." } }
+    }
+    if r.has("batch") && !r.value("batch").is_null() {
+        let k = r.rec("batch")
+        if !r.value("batch").is_object() || !job { return "Route '$name' sets batch without cron_job, or not as a mapping. Agent routes use coalesce instead." }
+        for f in ["window_seconds", "max_wait_seconds"] { if !hook_positive(k, f) { return "Route '$name' batch.$f must be a positive number." } }
+        let most = k.int("max_events", 20)
+        if most < 1 || most > 200 { return "Route '$name' batch.max_events must be an integer from 1 to 200." }
+    }
+    ""
+}
+
+/// Faults in config.yaml's own routes stop the server, so that a typing error does not go unseen.
+pub fn hook_check(c: Config, host: str) fails { CronError } {
+    let fixed = hook_static(c)
+    for n in fixed.keys() {
+        let why = hook_fault(c, host, n, fixed.rec(n))
+        if !why.is_empty() { fail cron_bad(why) }
+    }
+}
+
+/// The name of the profile this home belongs to.
+pub fn hook_profile(c: Config) -> str {
+    let parts = c.home.split("/")
+    if parts.len() > 2 && parts[parts.len() - 2] == "profiles" { parts[parts.len() - 1].clone() } else { "default" }
+}
+
+// ---- Signatures ----
+
+priv fn hook_mac(key: [u8], body: [u8]) -> Vec<u8> { std.crypto.hmac_sha256(key, body).to_vec() }
+/// Compares secrets in constant time.
+priv fn hook_same(a: str, b: str) -> bool { std.crypto.ct_eq(std.crypto.sha256(std.bytes.of_str(a)), std.crypto.sha256(std.bytes.of_str(b))) }
+
+priv fn hook_fresh(stamp: str, now_s: i64) -> bool {
+    let .Some(t) = parsed_i64(stamp) else { return false }
+    t > now_s - 300 && t < now_s + 300
+}
+
+/// `<timestamp>.<body>` and the like.
+priv fn hook_signed(head: str, body: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.of_str(head)
+    b.push_bytes(body.view_of())
+    b.view_of().to_vec()
+}
+
+priv fn hook_standard_ok(h: HookIn, secret: str, now_s: i64) -> bool {
+    let svix = !h.header("svix-id").is_empty() || !h.header("svix-timestamp").is_empty() || !h.header("svix-signature").is_empty()
+    let p = if svix { "svix" } else { "webhook" }
+    let id = h.header("$p-id")
+    let stamp = h.header("$p-timestamp")
+    if id.is_empty() || !hook_fresh(stamp, now_s) { return false }
+    let key = std.bytes.of_str(secret).view_of().to_vec()
+    if secret.starts_with("whsec_") {
+        let raw: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(secret[6..]).view_of(), .Standard)
+        key = raw ?? []
+        // A key of nothing but zeros signs like no key at all.
+        let real = false
+        for x in key { if x != 0 && x > 32 { real = true } }
+        if !real { return false }
+    }
+    let want = std.enc.base64_str(hook_mac(key, hook_signed("$id.$stamp.", h.body)).view_of(), .Standard)
+    for part in h.header("$p-signature").split(" ") { if part.starts_with("v1,") && hook_same(part[3..], want) { return true } }
+    false
+}
+
+/// The kind of signature that proves this request, or "". `pin` is the route's own `signature`.
+pub fn hook_proof(h: HookIn, secret: str, pin: str, now_s: i64) -> str {
+    let any_standard = !h.header("svix-id").is_empty() || !h.header("svix-timestamp").is_empty() || !h.header("svix-signature").is_empty() || !h.header("webhook-signature").is_empty()
+    // The first one there counts. None falls back to another, or a captured request could be
+    // passed off as an easier kind.
+    let kind = if any_standard { "standard" } else if !h.header("linear-signature").is_empty() { "linear" } else if !h.header("x-hub-signature-256").is_empty() { "github" } else if !h.header("x-gitlab-token").is_empty() { "gitlab" } else if !h.header("x-webhook-signature-v2").is_empty() { "v2" } else { "" }
+    let allowed = match pin { "" => true, "generic" => kind == "v2" || kind == "standard", "gitlab" => kind == "gitlab" || kind == "standard", _ => kind == pin }
+    if kind.is_empty() || !allowed { return "" }
+    let key = std.bytes.of_str(secret)
+    let ok = match kind {
+        "standard" => hook_standard_ok(h, secret, now_s)
+        "linear" => hook_same(h.header("linear-signature"), std.enc.hex_str(hook_mac(key.view_of(), h.body).view_of()))
+        "github" => hook_same(h.header("x-hub-signature-256"), "sha256=${std.enc.hex_str(hook_mac(key.view_of(), h.body).view_of())}")
+        "gitlab" => hook_same(h.header("x-gitlab-token"), secret)
+        _ => {
+            let stamp = h.header("x-webhook-timestamp")
+            hook_fresh(stamp, now_s) && hook_same(h.header("x-webhook-signature-v2"), std.enc.hex_str(hook_mac(key.view_of(), hook_signed("$stamp.", h.body)).view_of()))
+        }
+    }
+    if ok { kind } else { "" }
+}
+
+/// Headers that sign `body` as the route's provider would.
+pub fn hook_sign(pin: str, secret: str, body: str, now_s: i64) -> Vec<(str, str)> {
+    let b = std.bytes.of_str(body).view_of().to_vec()
+    let key = std.bytes.of_str(secret)
+    let mac = std.enc.hex_str(hook_mac(key.view_of(), b).view_of())
+    match pin {
+        "github" => [("X-Hub-Signature-256", "sha256=$mac"), ("X-GitHub-Event", "test")]
+        "linear" => [("Linear-Signature", mac)]
+        "gitlab" => [("X-Gitlab-Token", secret.clone()), ("X-Gitlab-Event", "test")]
+        _ => [("X-Webhook-Signature-V2", std.enc.hex_str(hook_mac(key.view_of(), hook_signed("$now_s.", b)).view_of())), ("X-Webhook-Timestamp", "$now_s")]
+    }
+}
+
+/// What makes this delivery itself. It comes from what the signature covers: an id header that
+/// nobody signed would let a captured request run again under a new id.
+priv fn hook_delivery(h: HookIn, proof: str) -> str needs { std.sys.Random } {
+    if proof == "standard" { return if h.header("svix-id").is_empty() { h.header("webhook-id") } else { h.header("svix-id") } }
+    if !proof.is_empty() {
+        let signed = if proof == "v2" { hook_signed("${h.header("x-webhook-timestamp")}.", h.body) } else { h.body.clone() }
+        return "sha256:${std.enc.hex_str(std.crypto.sha256(signed.view_of()))}"
+    }
+    for n in ["x-github-delivery", "svix-id", "webhook-id", "x-request-id"] { if !h.header(n).is_empty() { return h.header(n) } }
+    new_id()
+}
+
+// ---- Templates ----
+
+/// A JSON value as Python prints it.
+priv fn hook_plain(v: std.json.Value) -> str {
+    if v.is_null() { return "None" }
+    if v.is_bool() { return if v.as_bool() ?? false { "True" } else { "False" } }
+    v.as_str() ?? v.encode()
+}
+
+priv fn hook_pretty(v: std.json.Value) -> str { std.json.format_pretty(v.encode()) ?? v.encode() }
+
+/// Cuts a big value for people or for a key. An agent gets a wider share, from both ends.
+priv fn hook_cut(s: str, cap: u64, reader: str, share: u64) -> str {
+    if reader == "agent" { return if s.len() > share { clip_middle(s, share, "The rest of this webhook payload was left out.") } else { s.clone() } }
+    if s.len() <= cap { return s.clone() }
+    "${clip(s, cap)}${if reader == "chat" { "\n[cut: the first $cap of ${s.len()} characters]" } else { "" }}"
+}
+
+priv fn hook_is_key(ch: u8) -> bool { std.text.is_ascii_alnum(ch) || ch == '_' || ch == '.' }
+
+/// Fills `{pull_request.title}`, `{event_type}` and `{__raw__}` in `template`. What is not there stays
+/// as it is. `reader` is "agent", "chat" (people read it) or "value" (a chat id or a key).
+pub fn hook_fill(template: str, payload: std.json.Value, event: str, reader: str) -> str {
+    let b = std.bytes.of_str(template)
+    // Pieces of text and, after each, the value that follows.
+    let parts: Vec<(str, str, u64)> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '{' {
+            i += 1
+            continue
+        }
+        let j = i + 1
+        while j < b.len() && hook_is_key(b[j]) { j += 1 }
+        if j == i + 1 || j >= b.len() || b[j] != '}' {
+            i += 1
+            continue
+        }
+        let key = template[i + 1..j].clone()
+        let big: u64 = 0
+        let text = ""
+        if key == "__raw__" {
+            text = hook_pretty(payload)
+            big = 4000
+        } else if key == "event_type" { text = event.clone() } else {
+            let v = payload.clone()
+            let found = true
+            for p in key.split(".") {
+                let next: Option<std.json.Value> = if v.is_object() { try v.get(p) } else { .None }
+                match next { .Some(n) => v = n, .None => found = false }
+                if !found { break }
+            }
+            if !found { text = "{$key}" } else if v.is_object() || v.is_array() {
+                text = hook_pretty(v)
+                big = 2000
+            } else { text = hook_plain(v) }
+        }
+        parts.push((template[from..i].clone(), text, big))
+        i = j + 1
+        from = i
+    }
+    let total: u64 = 0
+    let dumps: u64 = 0
+    for p in parts {
+        total += p.1.len()
+        if p.2 > 0 { dumps += 1 }
+    }
+    let share = if total <= HOOK_PROMPT_CAP || dumps == 0 { total + 1 } else { std.num.max(HOOK_PROMPT_CAP / dumps, 3000) }
+    let out = ""
+    for p in parts {
+        out.push(p.0)
+        out.push(if p.2 > 0 { hook_cut(p.1, p.2, reader, share) } else { p.1.clone() })
+    }
+    out.push(template[from..])
+    out
+}
+
+priv fn hook_prompt(r: Rec, name: str, payload: std.json.Value, event: str, reader: str) -> str {
+    if !r.str("prompt").is_empty() { return hook_fill(r.str("prompt"), payload, event, reader) }
+    // Names are data here, not part of a template.
+    "Webhook event '$event' on route '$name':\n\n```json\n${hook_fill("{__raw__}", payload, event, reader)}\n```"
+}
+
+// ---- Filters ----
+
+priv struct HookSeen { payload: std.json.Value, event: str, headers: Vec<(str, str)> }
+
+priv fn hook_field(x: HookSeen, field: str) -> Option<std.json.Value> {
+    let parts: Vec<str> = []
+    for p in field.trim().split(".") { if !p.is_empty() { parts.push(p.clone()) } }
+    if parts.is_empty() { return .None }
+    let v = x.payload.clone()
+    let from: u64 = 1
+    match parts[0] {
+        "payload" => v = x.payload.get("payload") ?? x.payload.clone()
+        "event" | "event_type" => v = std.json.Value.parse(std.json.encode<str>(x.event)) ?? std.json.Value.Null
+        "headers" => {
+            if parts.len() != 2 { return .None }
+            let low = std.text.ascii_lower_str(parts[1])
+            for h in x.headers { if h.0 == low { return try std.json.Value.parse(std.json.encode<str>(h.1)) } }
+            return .None
+        }
+        _ => from = 0
+    }
+    for i in from..parts.len() {
+        let next: Option<std.json.Value> = if v.is_object() { try v.get(parts[i]) } else if v.is_array() && parsed_u64(parts[i]) is .Some(n) && n < v.len() { try v.at(n) } else { .None }
+        let .Some(n) = next else { return .None }
+        v = n
+    }
+    .Some(v)
+}
+
+priv fn hook_filter_text(v: std.json.Value) -> str { if v.is_object() || v.is_array() { v.encode() } else { hook_plain(v) } }
+
+priv fn hook_in(v: std.json.Value, list: std.json.Value) -> bool {
+    let want = v.encode()
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.encode() == want { return true } }
+    false
+}
+
+/// `.None` when `spec` is nested too deep, which fails the whole filter even inside a `not`.
+priv fn hook_match(c: Config, spec: std.json.Value, x: HookSeen, depth: u64) -> Option<bool> needs { std.sys.Fs } {
+    if depth > 32 { return .None }
+    if !spec.is_object() { return .Some(false) }
+    for k in ["all", "any"] {
+        if spec.get_view(k) is .Some(items) {
+            if !items.is_array() { return .Some(false) }
+            for i in 0..items.len() {
+                let .Some(one) = items.at_view(i) else { continue }
+                let .Some(yes) = hook_match(c, one, x, depth + 1) else { return .None }
+                if yes != (k == "all") { return .Some(yes) }
+            }
+            return .Some(k == "all")
+        }
+    }
+    if spec.get_view("not") is .Some(inner) {
+        let .Some(yes) = hook_match(c, inner, x, depth + 1) else { return .None }
+        return .Some(!yes)
+    }
+    let v = hook_field(x, arg_str(spec, "field", ""))
+    if spec.get_view("exists") is .Some(want) { return .Some((v is .Some(_)) == (want.as_bool() ?? !want.is_null())) }
+    if arg_bool(spec, "missing", false) { return .Some(v is .None) }
+    if spec.get_view("equals") is .Some(want) { return .Some(match v { .Some(v) => v.encode() == want.encode(), .None => false }) }
+    if spec.get_view("not_equals") is .Some(want) { return .Some(match v { .Some(v) => v.encode() != want.encode(), .None => true }) }
+    let .Some(v) = v else { return .Some(false) }
+    if spec.get_view("contains") is .Some(want) {
+        return .Some(if v.is_array() { hook_in(want, v) } else if v.is_object() { v.get_view(want.as_str() ?? "") is .Some(_) } else { hook_filter_text(v).contains(hook_filter_text(want)) })
+    }
+    if spec.get_view("in") is .Some(list) { return .Some(list.is_array() && hook_in(v, list)) }
+    if spec.has_member("in_file") {
+        let p = arg_str(spec, "in_file", "").trim()
+        for own in ["~/.hermes/", "~/.bhermes/"] { if p.starts_with(own) { p = "${c.home}/${p[own.len()..]}" } }
+        if p.is_empty() { return .Some(false) }
+        let text = std.sys.Fs.read_text(full_path(c, c.home, p)) ?? ""
+        let list: Option<std.json.Value> = try std.json.Value.parse(text)
+        if list is .Some(l) {
+            return .Some(if l.is_array() { hook_in(v, l) } else if l.is_object() { l.get_view(v.as_str() ?? "") is .Some(_) } else { l.encode() == v.encode() })
+        }
+        for l in text.lines() { if !l.trim().is_empty() && v.as_str() == .Some(l.trim()) { return .Some(true) } }
+        return .Some(false)
+    }
+    if spec.has_member("regex") {
+        let m: Option<regex.Matcher> = try regex.Matcher.compile(arg_str(spec, "regex", ""), regex.CompileOptions { budget: .Runtime })
+        return .Some(match m { .Some(m) => m.find_bytes_at(std.bytes.of_str(hook_filter_text(v)).view_of(), 0) is .Some(_), .None => false })
+    }
+    .Some(false)
+}
+
+priv fn std.json.Value.has_member(v: std.json.Value, k: str) -> bool { v.get_view(k) is .Some(_) }
+
+/// Whether the route wants this event. A filter that makes no sense lets nothing through.
+priv fn hook_wanted(c: Config, r: Rec, x: HookSeen) -> bool needs { std.sys.Fs } {
+    let f = r.value("filters")
+    if f.is_object() { return f.len() == 0 || (hook_match(c, f, x, 0) ?? false) }
+    if f.is_null() { return true }
+    if !f.is_array() { return false }
+    for i in 0..f.len() { if f.at_view(i) is .Some(s) && !(hook_match(c, s, x, 0) ?? false) { return false } }
+    true
+}
+
+// ---- One request ----
+
+/// JSON, or else the fields of a form. `.None` when the JSON is not an object.
+priv fn hook_payload_cron(body: Vec<u8>) -> Option<std.json.Value> {
+    let v: Option<std.json.Value> = try std.json.Value.parse_bytes(body.view_of())
+    if v is .Some(x) { return if x.is_object() { .Some(x.clone()) } else { .None } }
+    let text: Option<str> = try std.text.from_utf8_slice(body.view_of())
+    let .Some(text) = text else { return .None }
+    let o = Rec.new()
+    for pair in text.split("&") {
+        let at = (try std.text.find(pair, "=")).ok() ?? pair.len()
+        if at + 1 >= pair.len() { continue }
+        o.put(hook_unform(pair[..at]), hook_unform(pair[at + 1..]))
+    }
+    try std.json.Value.parse(o.done())
+}
+
+priv fn hook_unform(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s.replace("+", " "))
+    out
+}
+
+/// Where an answer goes, with the payload's values filled in.
+priv fn hook_target(r: Rec, name: str, payload: std.json.Value) -> Rec {
+    let o = Rec.new()
+    o.put("deliver", if r.str("deliver").is_empty() { "log" } else { r.str("deliver") })
+    let extra = r.rec("deliver_extra")
+    for k in ["chat_id", "message_thread_id", "thread_id", "repo", "pr_number"] {
+        if !extra.has(k) { continue }
+        let v = extra.value(k)
+        o.put(k, if v.is_str() { hook_fill(extra.str(k), payload, "", "value") } else { v.encode() })
+    }
+    o.put("route", name)
+    o.put_bool("mirror", r.bool("mirror_to_session", false))
+    o
+}
+
+/// What a request is about, once it has shown that it may ask.
+priv struct HookFor { name: str, route: Rec, proof: str, batch: bool }
+
+/// Handles one request and never fails. It can take as long as the route's script, so do not call it
+/// on a server's only thread. `host` is the address the server listens on. A server that mounts this
+/// also forks `webhook_work`; `webhook_serve` does all of it.
+pub fn webhook_handle(c: Config, host: str, h: HookIn) -> HookOut needs { Sys, sql.Db, Deliver } {
+    match try hook_answer_cron(c, host, h) { .Ok(o) => o, .Err(e) => HookOut { status: e.status, body: e.body } }
+}
+
+priv fn hook_admit_who(c: Config, host: str, h: HookIn) -> HookFor needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { HookStop } {
+    let p: Vec<str> = []
+    for s in h.path.split("/") { if !s.is_empty() { p.push(s.clone()) } }
+    let named = ""
+    if p.len() > 2 && p[0] == "p" {
+        named = p[1].clone()
+        p = p[2..].to_vec()
+        if named != hook_profile(c) { fail hook_error(404, "Unknown or unconfigured profile") }
+    }
+    let batch = p.len() == 3 && p[2] == "batch"
+    if p.len() != 2 && !batch || p[0] != "webhooks" { fail hook_error(404, "Not found") }
+    if h.method != "POST" { fail hook_error(405, "Method not allowed") }
+    let name = p[1].clone()
+    let unknown = hook_error(404, "Unknown route: $name")
+    let .Some(found) = hook_route(c, name) else { fail unknown }
+    let r = found.0.clone()
+    let bound = if r.has("profile") { r.str("profile").trim() } else { "default" }
+    if bound != "default" && bound != hook_profile(c) || bound.is_empty() { fail unknown }
+    if !r.bool("enabled", true) { fail hook_error(403, "Route disabled: $name") }
+    let why = hook_fault(c, host, name, r)
+    if !why.is_empty() {
+        hook_log(why)
+        if hook_secret(c, r).trim().is_empty() { fail hook_error(403, "Webhook route is missing an HMAC secret") }
+        fail unknown
+    }
+    let secret = hook_secret(c, r)
+    let proof = if secret == HOOK_OPEN { "open" } else { hook_proof(h, secret, r.str("signature"), cron_now() / SEC) }
+    if proof.is_empty() {
+        hook_log("Invalid signature for route $name")
+        // The same answer as for a route that is not there, so that nobody can find out the names.
+        fail unknown
+    }
+    HookFor { name, route: r, proof: if proof == "open" { "" } else { proof }, batch }
+}
+
+priv fn hook_db<T>(move r: std.Result<T, CronError>) -> T needs { std.sys.Stdio } fails { HookStop } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => {
+            hook_log(e.why)
+            fail hook_error(503, "Admission unavailable; retry this delivery")
+        }
+    }
+}
+
+priv fn hook_answer_cron(c: Config, host: str, h: HookIn) -> HookOut needs { Sys, sql.Db, Deliver } fails { HookStop } {
+    if h.path == "/health" { return HookOut { status: 200, body: "{\"status\":\"ok\",\"platform\":\"webhook\"}" } }
+    let w = hook_admit_who(c, host, h)?
+    let r = w.route
+    let name = w.name
+    if w.batch { return hook_batch(r, name, h)? }
+    let now = hook_ms()
+    if !hook_db(try hook_hit(name, parsed_i64(hook_extra(c, "rate_limit", "")) ?? 30, now))? { fail hook_error(429, "Rate limit exceeded") }
+    let .Some(payload) = hook_payload_cron(h.body) else { fail hook_error(400, "Cannot parse body") }
+    let id = hook_delivery(h, w.proof)
+    let event = ""
+    for e in [h.header("x-github-event"), h.header("x-gitlab-event"), arg_str(payload, "event_type", ""), arg_str(payload, "type", ""), "unknown"] { if event.is_empty() { event = e.clone() } }
+    let only = r.strs("events")
+    let o = Obj.new()
+    if !only.is_empty() && !only.contains(event) {
+        o.text("status", "ignored")
+        o.text("event", event)
+        return HookOut { status: 200, body: o.done() }
+    }
+    if !hook_wanted(c, r, HookSeen { payload: payload.clone(), event: event.clone(), headers: h.headers.clone() }) { return hook_ignored(name, "filter") }
+    if hook_db(try hook_was_seen(name, id, now))? { return hook_again(id) }
+    if !r.str("script").is_empty() {
+        let .Some(changed) = hook_script_cron(c, r, payload) else { return hook_ignored(name, "script") }
+        payload = changed
+    }
+    let direct = r.bool("deliver_only", false)
+    let job = r.str("cron_job")
+    let prompt = hook_prompt(r, name, payload, event, if direct { "chat" } else { "agent" })
+    let to = hook_target(r, name, payload)
+    if direct {
+        if !hook_db(try hook_claim(name, id, now))? { return hook_again(id) }
+        let sent = hook_deliver(c, to, prompt)
+        o.text("status", if sent.is_empty() { "delivered" } else { "error" })
+        if !sent.is_empty() {
+            hook_log("Could not deliver $name: $sent")
+            hook_db(try hook_release(name, [id.clone()]))?
+            o.text("error", "Delivery failed")
+            o.text("delivery_id", id)
+            return HookOut { status: 502, body: o.done() }
+        }
+        o.text("route", name)
+        o.text("target", to.str("deliver"))
+        o.text("delivery_id", id)
+        return HookOut { status: 200, body: o.done() }
+    }
+    let n = HookNew { kind: "agent", route: name.clone(), event: event.clone(), delivery: id.clone(), prompt, target: to.done() }
+    if !job.is_empty() {
+        n.kind = "cron"
+        n.job = job.clone()
+        if r.value("batch").is_object() { n.grp = job.clone() }
+    } else {
+        if !r.strs("skills").is_empty() { n.prompt = hook_with_skill(c, r.strs("skills"), n.prompt) }
+        n.grp = hook_group(r, name, payload, event)
+    }
+    let put = hook_db(try hook_put(n, r, now))?
+    if put.0 == "duplicate" { return hook_again(id) }
+    o.text("status", if put.0 == "full" { "error" } else { put.0 })
+    if put.0 == "full" { o.text("error", "Batch queue is full") }
+    o.text("route", name)
+    if !job.is_empty() { o.text("cron_job", job) }
+    o.text("event", event)
+    o.text("delivery_id", id)
+    if n.kind == "cron" && !n.grp.is_empty() {
+        o.num("pending", put.1)
+        o.flag("running", put.2)
+    }
+    HookOut { status: if put.0 == "full" { 429 } else { 202 }, body: o.done() }
+}
+
+priv fn hook_ignored(route: str, why: str) -> HookOut { HookOut { status: 200, body: "{\"status\":\"ignored\",\"reason\":\"$why\",\"route\":${std.json.encode<str>(route)}}" } }
+priv fn hook_again(id: str) -> HookOut { HookOut { status: 200, body: "{\"status\":\"duplicate\",\"delivery_id\":${std.json.encode<str>(id)}}" } }
+
+/// The first of `skills` that exists, before the prompt.
+priv fn hook_with_skill(c: Config, skills: Vec<str>, prompt: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    for s in skills {
+        if skill_named(c, s) is .Some(_) {
+            let j = Rec.new()
+            j.put_strs("skills", [s.clone()])
+            return "${cron_skills_text(c, j)}$prompt"
+        }
+        hook_log("Skill '$s' not found")
+    }
+    prompt.clone()
+}
+
+/// Runs the route's script on the payload. `.None` drops the event.
+priv fn hook_script_cron(c: Config, r: Rec, payload: std.json.Value) -> Option<std.json.Value> needs { Sys } {
+    let secs = std.num.clamp(parsed_i64(hook_extra(c, "script_timeout_seconds", "")) ?? 30, 1, 600)
+    let ran = cron_script_on(c, "", r.str("script"), "", payload.encode(), secs)
+    if !ran.ok {
+        hook_log("script ignored webhook: ${clip(ran.text, 300)}")
+        return .None
+    }
+    let out = ran.text.trim()
+    if out.is_empty() || out == "[SILENT]" { return .None }
+    let v: Option<std.json.Value> = try std.json.Value.parse(out)
+    match v {
+        .Some(x) => if !x.is_object() || arg_bool(x, "[SILENT]", false) || arg_bool(x, "__hermes_ignore__", false) { .None } else { .Some(x) }
+        .None => {
+            let o = Rec.from_value(payload) ?? Rec.new()
+            o.put("script_output", out)
+            try std.json.Value.parse(o.done())
+        }
+    }
+}
+
+// ---- The queue ----
+
+priv struct HookNew { kind: str, route: str, grp: str = "", job: str = "", event: str, delivery: str, prompt: str, target: str }
+
+/// Events about the same thing share a group. "" when the key is not in the payload: events about
+/// different things must not replace each other.
+priv fn hook_group(r: Rec, name: str, payload: std.json.Value, event: str) -> str {
+    let key = r.rec("coalesce").str("key").trim()
+    if key.is_empty() { return "" }
+    if !key.contains("{") { key = "{$key}" }
+    // A missing value stays as `{name}`.
+    let marks = hook_fill(key, std.json.Value.parse("{}") ?? std.json.Value.Null, "", "value")
+    let full = hook_fill(key, payload, event, "value")
+    for part in marks.split("{") {
+        let end = (try std.text.find(part, "}")).ok() ?? 0
+        if end > 0 && full.contains("{${part[..end]}}") { return "" }
+    }
+    "$name|$full"
+}
+
+priv fn hook_tables() needs { sql.Db } fails { CronError } { cron_ok(try sql.exec_script(HOOK_TABLES))? }
+
+/// Counts a request. False when the route had its share for this minute.
+priv fn hook_hit(route: str, most: i64, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    hook_tables()?
+    let old = now - 60_000
+    let _ = cron_ok(try sql"DELETE FROM webhook_hits WHERE at < ${old}".exec())?
+    let n = cron_ok(try sql"INSERT INTO webhook_hits(route, at) SELECT ${route}, ${now} WHERE (SELECT count(*) FROM webhook_hits WHERE route = ${route}) < ${most}".exec())?
+    n == 1
+}
+
+priv fn hook_was_seen(route: str, id: str, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    let old = now - HOOK_SEEN_MS
+    cron_ok(try sql"SELECT count(*) FROM webhook_seen WHERE route = ${route} AND delivery = ${id} AND at >= ${old}".scalar<i64>())? > 0
+}
+
+/// Notes a delivery. False when it was there already.
+priv fn hook_claim(route: str, id: str, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    let old = now - HOOK_SEEN_MS
+    let _ = cron_ok(try sql"DELETE FROM webhook_seen WHERE at < ${old}".exec())?
+    cron_ok(try sql"INSERT OR IGNORE INTO webhook_seen(route, delivery, at) VALUES(${route}, ${id}, ${now})".exec())? == 1
+}
+
+/// Forgets deliveries that had no effect, so that the sender's next try counts.
+priv fn hook_release(route: str, ids: Vec<str>) needs { sql.Db } fails { CronError } {
+    for id in ids { let _ = cron_ok(try sql"DELETE FROM webhook_seen WHERE route = ${route} AND delivery = ${id}".exec())? }
+}
+
+/// The milliseconds of a setting in seconds.
+priv fn hook_wait(r: Rec, k: str, fallback: i64) -> i64 { ((r.value(k).as_f64() ?? fallback.to_f64()) * 1000.0).to_i64() }
+
+/// Queues an event: what became of it, how many wait in its batch, and whether that job runs.
+priv fn hook_put(n: HookNew, r: Rec, now: i64) -> (str, i64, bool) needs { sql.Db } fails { CronError } {
+    let tx = cron_ok(try sql.Db.begin(sql.TxMode.Immediate))?
+    let out = provide { sql.InTx(tx) } { try hook_put_in(n, r, now) }
+    kb_close(tx, move out)?
+}
+
+priv fn hook_put_in(n: HookNew, r: Rec, now: i64) -> (str, i64, bool) needs { sql.Db } fails { CronError } {
+    if !hook_claim(n.route, n.delivery, now)? { return ("duplicate", 0, false) }
+    let due = now
+    let first = now
+    let count: i64 = 1
+    let batch = n.kind == "cron" && !n.grp.is_empty()
+    let waiting: i64 = 0
+    let busy = false
+    if batch {
+        let k = r.rec("batch")
+        let most = k.int("max_events", 20)
+        waiting = cron_ok(try sql"SELECT count(*) FROM webhook_queue WHERE kind = 'cron' AND grp = ${n.grp} AND status = 'new'".scalar<i64>())?
+        busy = cron_ok(try sql"SELECT count(*) FROM webhook_queue WHERE kind = 'cron' AND grp = ${n.grp} AND status = 'running'".scalar<i64>())? > 0
+        if waiting >= most {
+            hook_release(n.route, [n.delivery.clone()])?
+            return ("full", waiting, busy)
+        }
+        if waiting > 0 { first = cron_ok(try sql"SELECT min(first) FROM webhook_queue WHERE kind = 'cron' AND grp = ${n.grp} AND status = 'new'".scalar<i64>())? }
+        due = std.num.min(now + hook_wait(k, "window_seconds", 30), first + hook_wait(k, "max_wait_seconds", 300))
+        waiting += 1
+        if waiting >= most { due = now }
+        // A batch that is due already, and only waits for the run before it, stays due.
+        let _ = cron_ok(try sql"UPDATE webhook_queue SET due = ${due} WHERE kind = 'cron' AND grp = ${n.grp} AND status = 'new' AND due > ${now}".exec())?
+    } else if !n.grp.is_empty() {
+        let k = r.rec("coalesce")
+        let before = cron_ok(try sql"SELECT count FROM webhook_queue WHERE kind = 'agent' AND grp = ${n.grp} AND status = 'new'".query_as<CountRow>())?
+        if !before.is_empty() {
+            first = cron_ok(try sql"SELECT min(first) FROM webhook_queue WHERE kind = 'agent' AND grp = ${n.grp} AND status = 'new'".scalar<i64>())?
+            count = before[0].count + 1
+            let _ = cron_ok(try sql"DELETE FROM webhook_queue WHERE kind = 'agent' AND grp = ${n.grp} AND status = 'new'".exec())?
+        }
+        due = std.num.min(now + hook_wait(k, "window_seconds", 30), first + hook_wait(k, "max_wait_seconds", 300))
+    }
+    let _ = cron_ok(try sql"INSERT INTO webhook_queue(kind, route, grp, job, event, delivery, prompt, target, due, first, count) VALUES(${n.kind}, ${n.route}, ${n.grp}, ${n.job}, ${n.event}, ${n.delivery}, ${n.prompt}, ${n.target}, ${due}, ${first}, ${count})".exec())?
+    (if batch { "queued" } else if !n.grp.is_empty() { "coalesced" } else { "accepted" }, waiting, busy)
+}
+
+@derive(sql.Row) priv struct CountRow { count: i64 }
+
+/// What waits for a batched job: the deliveries, and whether the job runs.
+pub fn hook_pending(job: str) -> (Vec<str>, bool) needs { sql.Db } fails { CronError } {
+    hook_tables()?
+    let ids = cron_ok(try sql.column<str>(sql"SELECT delivery FROM webhook_queue WHERE kind = 'cron' AND grp = ${job} AND status = 'new' ORDER BY id"))?
+    let busy = cron_ok(try sql"SELECT count(*) FROM webhook_queue WHERE kind = 'cron' AND grp = ${job} AND status = 'running'".scalar<i64>())? > 0
+    (ids, busy)
+}
+
+pub fn hook_flush(job: str) needs { sql.Db } fails { CronError } {
+    let _ = cron_ok(try sql"UPDATE webhook_queue SET due = 0 WHERE kind = 'cron' AND grp = ${job} AND status = 'new'".exec())?
+}
+
+/// `POST /webhooks/<route>/batch`, signed like a delivery: reads the queue or starts it now.
+priv fn hook_batch(r: Rec, name: str, h: HookIn) -> HookOut needs { sql.Db, std.sys.Stdio } fails { HookStop } {
+    if !r.value("batch").is_object() { fail hook_error(404, "Route $name has no batch queue") }
+    let asked = if h.body.is_empty() { Rec.new() } else { Rec.parse(std.text.from_utf8_lossy(h.body.view_of())) ?? Rec.new() }
+    let what = if asked.has("action") { asked.str("action") } else { "status" }
+    if what != "status" && what != "flush" { fail hook_error(400, "action must be 'status' or 'flush'") }
+    let job = r.str("cron_job")
+    let q = hook_db(try hook_pending(job))?
+    let o = Obj.new()
+    o.text("route", name)
+    o.text("cron_job", job)
+    let gone = what == "flush" && !q.1
+    o.num("pending", if gone { 0 } else { q.0.len().to_i64() })
+    o.raw("delivery_ids", if gone { "[]" } else { std.json.encode<Vec<str>>(q.0) })
+    o.flag("running", q.1 || gone && !q.0.is_empty())
+    if what == "flush" {
+        hook_db(try hook_flush(job))?
+        o.num("flushed", q.0.len().to_i64())
+        o.flag("started", gone && !q.0.is_empty())
+    }
+    HookOut { status: 200, body: o.done() }
+}

@@ -1,0 +1,1037 @@
+/// Runs the task board: gives waiting tasks to worker processes, notices workers that died or hang,
+/// and tells the people who asked. What a worker reads, the limits and the messages are Hermes
+/// Agent's `kanban_db_dispatch.py`, `kanban_db_context.py` and `kanban_watchers*.py` (MIT, Nous
+/// Research).
+namespace bhermes
+
+const KB_STALE_BEAT: i64 = 3600
+const KB_WORKERS: i64 = 8
+
+// ---- What a worker reads ----
+
+priv fn kb_cap(s: str, id: str, capped: bool, most: u64) -> str {
+    let t = s.trim()
+    if !capped || t.len() <= most { return t }
+    let kept = clip(t, most)
+    "$kept… [truncated, ${t.len() - kept.len()} chars omitted; kanban_show(task_id=\"$id\") has the full text]"
+}
+
+pub fn kb_age(at: i64, now: i64) -> str {
+    if at <= 0 { return "" }
+    let s = std.num.max(now - at, 0)
+    if s < 60 { "just now" } else if s < 3600 { "${s / 60}m ago" } else if s < 86_400 { "${s / 3600}h ago" } else { "${s / 86_400}d ago" }
+}
+pub fn kb_stamp(z: time.TimeZone, at: i64) -> str { if at <= 0 { "-" } else { civil(z, at * SEC, "%Y-%m-%d %H:%M") } }
+
+/// The newest `most` items, and a line about the ones left out.
+priv fn kb_newest(all: Vec<Rec>, most: u64, noun: str, mut out: Vec<str>) -> u64 {
+    if all.len() <= most { return 0 }
+    let gone = all.len() - most
+    out.push("_($gone earlier $noun${if gone == 1 { "" } else { "s" }} omitted; showing most recent $most)_")
+    gone
+}
+
+priv fn kb_run_text(r: Rec, id: str, capped: bool, mut out: Vec<str>) {
+    if !r.str("summary").trim().is_empty() { out.push(kb_cap(r.str("summary"), id, capped, 4096)) }
+    if !r.str("error").trim().is_empty() { out.push("_error_: ${kb_cap(r.str("error"), id, capped, 4096)}") }
+    let m = r.raw("metadata")
+    if !m.is_empty() && m != "null" && m != "{}" { out.push("_metadata_: `${kb_cap(m, id, capped, 4096)}`") }
+}
+
+/// The task as one text: its body, files, earlier attempts, what its parents found, and comments.
+pub fn kb_context(z: time.TimeZone, id: str, capped: bool, now: i64) -> str needs { sql.Db } fails { CronError } {
+    let t = kb_need(id)?
+    let out = ["# Kanban task $id: ${t.str("title")}", "", "Assignee: ${if t.has("assignee") { t.str("assignee") } else { "(unassigned)" }}", "Status:   ${t.str("status")}"].to_vec()
+    if t.has("tenant") { out.push("Tenant:   ${t.str("tenant")}") }
+    out.push("Workspace: ${t.str("workspace_kind")} @ ${if t.has("workspace_path") { t.str("workspace_path") } else { "(unresolved)" }}")
+    if t.has("max_runtime_seconds") { out.push("Max runtime: ${t.int("max_runtime_seconds", 0)}s") }
+    if t.has("branch_name") { out.push("Branch:   ${t.str("branch_name")}") }
+    out.push("")
+    if !t.str("body").trim().is_empty() {
+        out.push("## Body")
+        out.push(kb_cap(t.str("body"), id, capped, 8192))
+        out.push("")
+    }
+    let files = kb_files(id)?
+    if !files.is_empty() {
+        out.push("## Attachments")
+        out.push("Files attached to this task. Read them with the file/terminal tools at the absolute paths below:")
+        for f in files {
+            let kind = if f.has("content_type") { ", ${f.str("content_type")}" } else { "" }
+            out.push("- `${f.str("filename")}`$kind, ${std.num.max((f.int("size", 0) + 1023) / 1024, 1)} KB → `${f.str("stored_path")}`")
+        }
+        out.push("")
+    }
+    let past: Vec<Rec> = []
+    for r in kb_runs(id)? { if r.has("ended_at") { past.push(r.clone()) } }
+    if !past.is_empty() {
+        out.push("## Prior attempts on this task")
+        let from = kb_newest(past, 10, "attempt", mut out)
+        for i in from..past.len() {
+            let r = past[i]
+            let at = r.int("started_at", 0)
+            out.push("### Attempt ${i + 1} — ${if r.has("outcome") { r.str("outcome") } else { r.str("status") }} (${if r.has("profile") { r.str("profile") } else { "(unknown)" }}, ${kb_stamp(z, at)}, ${kb_age(at, now)})")
+            kb_run_text(r, id, capped, mut out)
+            out.push("")
+        }
+    }
+    let headed = false
+    for pid in kb_parents(id)? {
+        let .Some(p) = kb_task(pid)? else { continue }
+        if p.str("status") != "done" { continue }
+        if !headed {
+            headed = true
+            out.push("## Parent task results")
+            out.push("_Handoffs from upstream tasks, captured when each parent completed (see age below). These are point-in-time snapshots, not live state — if a result drives your current work and it's not recent, re-verify against the source before acting on it as current._")
+        }
+        let run: Option<Rec> = .None
+        for r in kb_runs(pid)? { if r.str("outcome") == "completed" { run = .Some(r.clone()) } }
+        let age = kb_age(p.int("completed_at", 0), now)
+        out.push("### $pid${if age.is_empty() { "" } else { " (completed $age)" }}")
+        let before = out.len()
+        if run is .Some(r) { kb_run_text(r, pid, capped, mut out) }
+        if out.len() == before { out.push(if p.has("result") { kb_cap(p.str("result"), pid, capped, 4096) } else { "(no result recorded)" }) }
+        out.push("")
+    }
+    let who = t.str("assignee")
+    if !who.is_empty() {
+        let rows = kb_rows(sql"SELECT json_object('id', t.id, 'title', t.title, 'summary', r.summary, 'at', r.ended_at) FROM task_runs r JOIN tasks t ON r.task_id = t.id WHERE r.profile = ${who} AND r.task_id <> ${id} AND r.outcome = 'completed' ORDER BY r.ended_at DESC LIMIT 5")?
+        if !rows.is_empty() {
+            out.push("## Recent work by @$who")
+            for r in rows {
+                let said = kb_first(r.str("summary"), 200)
+                out.push("- ${r.str("id")} — ${r.str("title")} (${kb_stamp(z, r.int("at", 0))}, ${kb_age(r.int("at", 0), now)}): ${if said.is_empty() { "(no summary)" } else { said }}")
+            }
+            out.push("")
+        }
+    }
+    let talk = kb_comments(id)?
+    if !talk.is_empty() {
+        out.push("## Comment thread")
+        let from = kb_newest(talk, 30, "comment", mut out)
+        for i in from..talk.len() {
+            let m = talk[i]
+            let at = m.int("created_at", 0)
+            out.push("comment from worker `${m.str("author").replace("`", "")}` at ${kb_stamp(z, at)}, ${kb_age(at, now)}:")
+            out.push(kb_cap(m.str("body"), id, capped, 2048))
+            out.push("")
+        }
+    }
+    "${std.text.join(out, "\n").trim()}\n"
+}
+
+// ---- Processes ----
+
+pub fn kb_host() -> str needs { std.sys.Fs } {
+    let n: Option<str> = try std.sys.Fs.read_text("/proc/sys/kernel/hostname")
+    (n ?? "local").trim()
+}
+
+/// When process `pid` started, in the kernel's ticks. 0 when it is gone or a zombie, and `.None`
+/// on a system without /proc.
+priv fn kb_ticks(pid: i64) -> Option<i64> needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists("/proc/self/stat")).ok() ?? false) { return .None }
+    let got: Option<str> = try std.sys.Fs.read_text("/proc/$pid/stat")
+    let .Some(s) = got else { return .Some(0) }
+    // The name in brackets may hold anything, so count from the last bracket.
+    let parts = s.split(")")
+    let f = (parts[parts.len() - 1]).trim().split(" ")
+    if f.len() < 20 || f[0] == "Z" || f[0] == "X" { return .Some(0) }
+    .Some(parsed_i64(f[19]) ?? 0)
+}
+
+/// Whether the worker that started as `pid` at `ticks` still runs, and not another process that got
+/// its number.
+pub fn kb_running(pid: i64, ticks: i64) -> bool needs { Sys } {
+    if pid <= 1 { return false }
+    match kb_ticks(pid) {
+        .Some(now) => now > 0 && (ticks == 0 || ticks == now)
+        .None => {
+            let cmd = std.sys.command("ps")
+            cmd.args = ["-o", "command=", "-p", "$pid"]
+            let r: Option<Ran> = try run_bounded(cmd, 5 * 1_000_000_000)
+            match r { .Some(x) => x.out.contains("kanban worker"), .None => false }
+        }
+    }
+}
+
+/// Ends a worker and everything it started: first by asking, then by force.
+pub fn kb_kill(pid: i64, ticks: i64) needs { Sys } {
+    if !kb_running(pid, ticks) { return }
+    // It started in a session of its own, so its group holds only what it started.
+    let ps = std.sys.command("ps")
+    ps.args = ["-o", "pgid=", "-p", "$pid"]
+    let found: Option<Ran> = try run_bounded(ps, 5 * 1_000_000_000)
+    let group = match found { .Some(r) => parsed_i64(r.out.trim()) ?? 0, .None => 0 }
+    let _: Option<()> = try std.sys.Process.kill(pid.to_u64(), 15)
+    for _ in 0..50 {
+        if !kb_running(pid, ticks) { break }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(100))
+    }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = if group > 1 { ["-c", "kill -9 -- \"-$$0\"", "$group"].to_vec() } else { ["-c", "kill -9 \"$$0\"", "$pid"].to_vec() }
+    let _: Option<Ran> = try run_bounded(cmd, 5 * 1_000_000_000)
+}
+
+/// Starts this program again with `args`, apart from this process: it survives us and never becomes
+/// our zombie. `vars` are `NAME=value`. What it prints goes to the file `log`. Answers its number.
+pub fn start_apart(vars: Vec<str>, args: Vec<str>, cwd: str, log: str) -> i64 needs { std.sys.Process, std.sys.Fs } fails { CronError } {
+    let r: std.Result<std.sys.Output, std.sys.IoError> = try {
+        let cmd = std.sys.command("env")
+        cmd.cwd = cwd.clone()
+        for v in vars { cmd.args.push(v.clone()) }
+        // `detached` gives them a session of their own, and the shell leaves at once.
+        for a in ["/bin/sh", "-c", "log=$$1; shift; \"$$@\" </dev/null >>\"$$log\" 2>&1 & echo $$!", "sh", log.clone()] { cmd.args.push(a.clone()) }
+        cmd.args.push(std.sys.Process.self_path()?)
+        for a in args { cmd.args.push(a.clone()) }
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        (move child).close()?
+    }
+    match move r {
+        .Err(e) => fail cron_bad("Could not start bhermes: $e")
+        .Ok(o) => {
+            let n = parsed_i64(o.stdout.trim()) ?? 0
+            if n <= 0 { fail cron_bad("Could not start bhermes") }
+            n
+        }
+    }
+}
+
+// ---- Workspaces ----
+
+priv fn kb_git(dir: str, args: [str]) -> Ran needs { Sys } fails { CronError } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", dir.clone()]
+    for a in args { cmd.args.push(a.clone()) }
+    match try run_bounded(cmd, 120 * 1_000_000_000) { .Ok(r) => r, .Err(e) => fail cron_bad("git did not run: $e") }
+}
+
+/// The repository that `dir`, or the nearest folder above it that exists, belongs to. "" for none.
+priv fn kb_repo(dir: str) -> str needs { Sys } fails { CronError } {
+    let d = dir.clone()
+    while !((try std.sys.Fs.exists(d)).ok() ?? false) {
+        if d == "/" || d.is_empty() { return "" }
+        d = std.path.parent(d) ?? "/"
+    }
+    let r = kb_git(d, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let g = r.out.trim()
+    if r.code != 0 || !g.ends_with("/.git") { return "" }
+    g[..g.len() - 5].clone()
+}
+
+priv fn kb_branch_ok(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") || s.contains("..") { return false }
+    for b in std.bytes.of_str(s) { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '/' || b == '.' || b == '+') { return false } }
+    true
+}
+
+/// Makes the folder that the task's worker starts in, and answers it with its git branch.
+priv fn kb_workspace(c: Config, b: Board, t: Rec) -> (str, str) needs { Sys } fails { CronError } {
+    let id = t.str("id")
+    let asked = t.str("workspace_path")
+    let kind = t.str("workspace_kind")
+    if kind == "scratch" {
+        let dir = if asked.is_empty() { "${b.dir}/workspaces/$id" } else { asked }
+        let made: std.Result<(), std.sys.IoError> = try { make_private_dir("${b.dir}/workspaces")?; std.sys.Fs.make_dir_all(dir)? }
+        if made is .Err(e) { fail cron_bad("Could not make the workspace $dir: $e") }
+        return (dir, "")
+    }
+    let want = if asked.is_empty() { board_meta(b).str("default_workdir") } else { asked }
+    if want.starts_with("~/") { want = "${c.user_home}/${want[2..]}" }
+    if want.is_empty() { fail cron_bad("task $id has workspace_kind=$kind but no workspace_path, and board '${b.slug}' has no default_workdir set. Set a board default workdir or create the task with --workspace $kind:<absolute path>.") }
+    if !want.starts_with("/") { fail cron_bad("task $id has non-absolute workspace path '$want'; use an absolute path") }
+    want = std.path.normalize(want)
+    if kind == "dir" {
+        let made: std.Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(want)
+        if made is .Err(e) { fail cron_bad("Could not make the workspace $want: $e") }
+        return (want, "")
+    }
+    let repo = kb_repo(want)?
+    if repo.is_empty() { fail cron_bad("task $id worktree path '$want' is not inside a git repo and does not point at a git repo root") }
+    let branch = if t.has("branch_name") { t.str("branch_name") } else { "wt/$id" }
+    if !kb_branch_ok(branch) { fail cron_bad("task $id has a branch name git would not take: '$branch'") }
+    let own = "$repo/.worktrees/$id"
+    let dir = if want == repo || asked.is_empty() { own } else { want }
+    if (try std.sys.Fs.exists("$dir/.git")).ok() is .Some(true) {
+        let now = kb_git(dir, ["branch", "--show-current"])?
+        if now.out.trim() == branch { return (dir, branch) }
+        // The folder belongs to another task's branch: this task gets its own.
+        if dir == own { return (dir, now.out.trim()) }
+        dir = own
+        if (try std.sys.Fs.exists("$dir/.git")).ok() is .Some(true) { return (dir, branch) }
+    }
+    let known = kb_git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/$branch"])?.code == 0
+    let r = if known { kb_git(repo, ["worktree", "add", dir.clone(), branch.clone()])? } else { kb_git(repo, ["worktree", "add", "-b", branch.clone(), dir.clone()])? }
+    if r.code != 0 { fail cron_bad("git worktree add failed: ${clip(r.out.trim(), 300)}") }
+    (dir, branch)
+}
+
+// ---- The dispatcher ----
+
+/// Ends run `run` of a task without a result, and says whether that happened and whether the task
+/// is blocked now. `counts` is false for an end that is not the worker's fault.
+priv fn kb_end(id: str, run: i64, outcome: str, why: str, extra: Rec, counts: bool, limit: i64, now: i64) -> (bool, bool) needs { sql.Db } fails { CronError } {
+    let tx = cron_ok(try sql.Db.begin(sql.TxMode.Immediate))?
+    let r = provide { sql.InTx(tx) } { try kb_end_in(id, run, outcome, why, extra, counts, limit, now) }
+    kb_close(tx, move r)?
+}
+priv fn kb_end_in(id: str, run: i64, outcome: str, why: str, extra: Rec, counts: bool, limit: i64, now: i64) -> (bool, bool) needs { sql.Db } fails { CronError } {
+    let .Some(t) = kb_task(id)? else { return (false, false) }
+    if t.str("status") != "running" || (run != 0 && t.int("current_run_id", 0) != run) { return (false, false) }
+    if !kb_release(id, outcome, why, extra, now)? { return (false, false) }
+    (true, counts && kb_failed(id, why, outcome, limit, now)?)
+}
+
+/// Keeps the changes of a transaction, or undoes them when `r` is a failure.
+pub fn kb_close<T>(tx: u64, move r: std.Result<T, CronError>) -> T needs { sql.Db } fails { CronError } {
+    match move r {
+        .Ok(x) => {
+            cron_ok(try sql.Db.commit(tx))?
+            x
+        }
+        .Err(e) => {
+            let _: Option<()> = try sql.Db.rollback(tx)
+            fail e
+        }
+    }
+}
+
+/// Runs `kb_recompute` and the like in one step: wakes what is due and lets tasks start.
+priv fn kb_wake_all(limit: i64, now: i64) -> i64 needs { sql.Db } fails { CronError } {
+    let tx = cron_ok(try sql.Db.begin(sql.TxMode.Immediate))?
+    let r = provide { sql.InTx(tx) } { try kb_recompute(limit, now) }
+    kb_close(tx, move r)?
+}
+
+priv fn kb_says(c: Config, name: str, fallback: i64) -> i64 { parsed_i64(c.at("kanban.$name", "")) ?? fallback }
+
+/// Takes back the tasks of workers that died, hang or ran too long. Only this machine's processes
+/// can be looked at; a claim from elsewhere just runs out.
+priv fn kb_sweep(c: Config, limit: i64, now: i64, mut out: Rec) needs { Sys, sql.Db } fails { CronError } {
+    let host = "${kb_host()}:"
+    let stale_after = kb_says(c, "dispatch_stale_timeout_seconds", 14_400)
+    let lists: Vec<(str, Vec<str>)> = []
+    let reclaimed: i64 = 0
+    for t in kb_list("", "running", "", "", false, "", 1000)? {
+        let id = t.str("id")
+        let run = t.int("current_run_id", 0)
+        let pid = t.int("worker_pid", 0)
+        let ticks = t.int("worker_started_at", 0)
+        let local = t.str("claim_lock").starts_with(host)
+        let expired = t.int("claim_expires", 0) < now
+        let began = kb_num(sql"SELECT coalesce((SELECT started_at FROM task_runs WHERE id = ${run}), 0)")?
+        let beat = std.num.max(t.int("last_heartbeat_at", 0), began)
+        let most = t.int("max_runtime_seconds", 0)
+        let p = Rec.new()
+        let outcome = ""
+        let why = ""
+        let counts = true
+        if !local || pid <= 0 {
+            if !expired { continue }
+            outcome = "reclaimed"
+            why = "the claim ran out without a worker on this machine"
+        } else {
+            p.put_int("pid", pid)
+            if !kb_running(pid, ticks) {
+                // Its last words may still be on their way to the board.
+                if now - began < 3 { continue }
+                outcome = "crashed"
+                why = "pid $pid not alive"
+            } else if most > 0 && now - began > most {
+                outcome = "timed_out"
+                why = "ran for ${now - began}s, over its limit of ${most}s"
+                p.put_int("limit_seconds", most)
+            } else if stale_after > 0 && now - began > stale_after && now - beat > KB_STALE_BEAT {
+                outcome = "stale"
+                why = "no heartbeat for ${now - beat}s"
+                counts = false
+            } else if expired && now - beat > KB_STALE_BEAT {
+                outcome = "reclaimed"
+                why = "the claim ran out and there was no heartbeat for ${now - beat}s"
+            } else {
+                if expired {
+                    let until = now + KB_CLAIM_TTL
+                    let _ = kb_do(sql"UPDATE tasks SET claim_expires = ${until} WHERE id = ${id} AND current_run_id = ${run} AND status = 'running'")?
+                }
+                continue
+            }
+            kb_kill(pid, ticks)
+        }
+        let (done, blocked) = kb_end(id, run, outcome, why, p, counts, limit, now)?
+        if !done { continue }
+        if outcome == "reclaimed" { reclaimed += 1 } else { lists.push((outcome, [id.clone()].to_vec())) }
+        if blocked { lists.push(("auto_blocked", [id.clone()].to_vec())) }
+    }
+    out.put_int("reclaimed", reclaimed)
+    for k in ["crashed", "timed_out", "stale", "auto_blocked"] {
+        let ids: Vec<str> = []
+        for l in lists { if l.0 == k { ids.push(l.1[0].clone()) } }
+        out.put_strs(k, ids)
+    }
+}
+
+/// How long a task waits after the model's limits stopped its last runs. 0: it may start.
+priv fn kb_cooling(id: str, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    let runs = kb_runs(id)?
+    let wait: i64 = 300
+    let last: i64 = 0
+    let n = runs.len()
+    while n > 0 && runs[n - 1].str("outcome") == "rate_limited" {
+        if last == 0 { last = runs[n - 1].int("ended_at", 0) } else { wait = std.num.min(wait * 2, 21_600) }
+        n -= 1
+    }
+    last > 0 && now - last < wait
+}
+
+/// A task that this process has claimed: its run, and the lane it came from.
+priv struct KbTaken { t: Rec, run: i64, lane: str }
+
+/// Claims what may start now, at most up to `most` workers at once on this board.
+priv fn kb_take(c: Config, most: i64, dry: bool, now: i64, mut out: Rec) -> Vec<KbTaken> needs { Sys, sql.Db } fails { CronError } {
+    let taken: Vec<KbTaken> = []
+    let running = kb_list("", "running", "", "", false, "", 1000)?
+    let busy = running.len().to_i64()
+    let each = kb_says(c, "max_in_progress_per_profile", 0)
+    let fallback = c.at("kanban.default_assignee", "").trim()
+    let only = c.names("kanban.dispatch_profiles")
+    let limited = !only.is_empty() || c.at("kanban.dispatch_profiles", "-") != "-"
+    let lock = "${kb_host()}:${std.sys.Process.pid()}"
+    let unassigned: Vec<str> = []
+    let nobody: Vec<str> = []
+    let assigned: Vec<str> = []
+    let capped: Vec<str> = []
+    let guarded: Vec<str> = []
+    let per = std.Map<str, i64>.new()
+    let folders: Vec<str> = []
+    for t in running {
+        let n = per.get(t.str("assignee")) ?? 0
+        per.insert(t.str("assignee"), n + 1)
+        if t.str("workspace_kind") != "scratch" && t.has("workspace_path") { folders.push(t.str("workspace_path")) }
+    }
+    for lane in ["review", "ready"] {
+        if lane == "review" && c.at("kanban.review_dispatch", "true") == "false" { continue }
+        for t in kb_list("", lane, "", "", false, "", 1000)? {
+            if busy >= most { break }
+            let id = t.str("id")
+            let who = t.str("assignee")
+            if who.is_empty() {
+                if fallback.is_empty() || profile_home(c, fallback) is .None {
+                    unassigned.push(id)
+                    continue
+                }
+                who = fallback.clone()
+                assigned.push(id.clone())
+                if !dry { kb_assign(id, who, now)? }
+            }
+            if profile_home(c, who) is .None || (limited && !only.contains(who)) {
+                nobody.push(id)
+                continue
+            }
+            let has = per.get(who) ?? 0
+            if each > 0 && has >= each {
+                let r = Rec.new()
+                r.put("task_id", id)
+                r.put("assignee", who)
+                r.put_int("current", has)
+                capped.push(r.done())
+                continue
+            }
+            let held = if kb_cooling(id, now)? { "rate_limit_cooldown" } else if t.str("workspace_kind") == "dir" && t.has("workspace_path") && folders.contains(t.str("workspace_path")) { "workspace_busy" } else { "" }
+            if !held.is_empty() {
+                let r = Rec.new()
+                r.put("task_id", id)
+                r.put("reason", held)
+                guarded.push(r.done())
+                continue
+            }
+            let run: i64 = 0
+            if !dry {
+                run = kb_claim(id, lane, lock, KB_CLAIM_TTL, now)?
+                if run == 0 { continue }
+            }
+            busy += 1
+            per.insert(who.clone(), has + 1)
+            if t.str("workspace_kind") != "scratch" && t.has("workspace_path") { folders.push(t.str("workspace_path")) }
+            let fresh = if dry { t.clone() } else { kb_need(id)? }
+            fresh.put("assignee", who)
+            taken.push(KbTaken { t: fresh, run, lane: lane.clone() })
+        }
+    }
+    out.put_strs("skipped_unassigned", unassigned)
+    out.put_strs("skipped_nonspawnable", nobody)
+    out.put_raw("skipped_per_profile_capped", json_array(capped))
+    out.put_strs("auto_assigned_default", assigned)
+    out.put_raw("respawn_guarded", json_array(guarded))
+    taken
+}
+
+/// The file that a worker of task `id` writes to. It starts anew when it gets big.
+pub fn kb_log(b: Board, id: str) -> str { "${b.dir}/logs/$id.log" }
+
+priv fn kb_spawn(c: Config, b: Board, k: KbTaken, home: str) -> (i64, str) needs { Sys, sql.Db } fails { CronError } {
+    let id = k.t.str("id")
+    let (dir, branch) = kb_workspace(c, b, k.t)?
+    let _ = kb_do(sql"UPDATE tasks SET workspace_path = ${dir}, branch_name = coalesce(nullif(${branch}, ''), branch_name) WHERE id = ${id} AND current_run_id = ${k.run}")?
+    let log = kb_log(b, id)
+    let made: std.Result<(), std.sys.IoError> = try {
+        make_private_dir("${b.dir}/logs")?
+        if std.sys.Fs.exists(log)? { if std.sys.Fs.stat(log)?.len.to_i64() > kb_says(c, "worker_log_rotate_bytes", 2_097_152) { std.sys.Fs.rename(log, "$log.1")? } }
+    }
+    if made is .Err(e) { fail cron_bad("Could not open the worker's log: $e") }
+    let vars = [
+        "BHERMES_HOME=$home", "HERMES_PROFILE=${k.t.str("assignee")}", "HERMES_SESSION_SOURCE=kanban", "HERMES_KANBAN_TASK=$id", "HERMES_KANBAN_WORKSPACE=$dir",
+        "HERMES_KANBAN_RUN_ID=${k.run}", "HERMES_KANBAN_CLAIM_LOCK=${k.t.str("claim_lock")}", "HERMES_KANBAN_DB=${b.db}", "HERMES_KANBAN_BOARD=${b.slug}", "HERMES_KANBAN_WORKSPACES_ROOT=${b.dir}/workspaces",
+        "HERMES_KANBAN_BRANCH=$branch", "HERMES_TENANT=${k.t.str("tenant")}", "HERMES_KANBAN_GOAL_MODE=${if k.t.int("goal_mode", 0) == 1 { "1" } else { "" }}",
+    ].to_vec()
+    let pid = start_apart(vars, ["kanban", "worker"].to_vec(), dir, log)?
+    let ticks = kb_ticks(pid) ?? 0
+    // A worker that is through already has closed its run.
+    let _ = kb_do(sql"UPDATE tasks SET worker_pid = ${pid}, worker_started_at = ${ticks} WHERE id = ${id} AND current_run_id = ${k.run} AND status = 'running'")?
+    let _ = kb_do(sql"UPDATE task_runs SET worker_pid = ${pid}, worker_started_at = ${ticks} WHERE id = ${k.run}")?
+    let p = Rec.new()
+    p.put_int("pid", pid)
+    kb_event(id, k.run, "spawned", p, kb_now())?
+    (pid, dir)
+}
+
+/// One look at one board: takes back lost tasks, lets waiting ones start and gives them to workers.
+/// `max` is how many may run at once (0: as configured). The answer says what happened.
+pub fn kb_dispatch(c: Config, b: Board, max: i64, limit: i64, dry: bool) -> Rec needs { Sys } fails { CronError } {
+    board_ready(b)?
+    let most = if max > 0 { max } else { kb_says(c, "max_in_progress", kb_says(c, "max_spawn", KB_WORKERS)) }
+    let limit = if limit > 0 { limit } else { kb_says(c, "failure_limit", KB_FAILURE_LIMIT) }
+    let r: std.Result<Rec, CronError> = .Err(CronError { why: "the board did not open" })
+    let opened: Option<()> = try {
+        provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { r = try kb_dispatch_in(c, b, most, limit, dry) }
+    }
+    if opened is .None { fail cron_bad("Could not open the board ${b.db}") }
+    match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+
+priv fn kb_dispatch_in(c: Config, b: Board, most: i64, limit: i64, dry: bool) -> Rec needs { Sys, sql.Db } fails { CronError } {
+    kb_tables()?
+    let out = Rec.new()
+    let now = kb_now()
+    if dry { for k in ["crashed", "timed_out", "stale", "auto_blocked"] { out.put_strs(k, []) } } else { kb_sweep(c, limit, now, mut out)? }
+    out.put_int("promoted", if dry { 0 } else { kb_wake_all(limit, now)? })
+    let taken = if dry { kb_take(c, most, true, now, mut out)? } else {
+        let tx = cron_ok(try sql.Db.begin(sql.TxMode.Immediate))?
+        let r = provide { sql.InTx(tx) } { try kb_take(c, most, false, now, mut out) }
+        kb_close(tx, move r)?
+    }
+    let spawned: Vec<str> = []
+    let blocked = out.strs("auto_blocked")
+    for k in taken {
+        let id = k.t.str("id")
+        let r = Rec.new()
+        r.put("task_id", id)
+        r.put("assignee", k.t.str("assignee"))
+        r.put("workspace", k.t.str("workspace_path"))
+        if !dry {
+            match try kb_spawn(c, b, k, profile_home(c, k.t.str("assignee")) ?? c.home) {
+                .Ok(x) => r.put("workspace", x.1)
+                .Err(e) => {
+                    let (_, gone) = kb_end(id, k.run, "spawn_failed", e.why, Rec.new(), true, limit, kb_now())?
+                    if gone { blocked.push(id.clone()) }
+                    r.put("error", e.why)
+                }
+            }
+        }
+        spawned.push(r.done())
+    }
+    out.put_strs("auto_blocked", blocked)
+    out.put_raw("spawned", json_array(spawned))
+    out
+}
+
+// ---- The worker ----
+
+/// Prints what the worker does to its log, and notes that it is alive.
+layer Front.Worker: Front needs { CronPulse, std.sys.Stdio } {
+    fn text(_delta: str) { CronPulse.beat() }
+    fn tool(name: str, args: str) {
+        CronPulse.beat()
+        cli_say("  ┊ $name ${safe_text(clip(args, 200))}")
+    }
+    fn note(s: str) {
+        CronPulse.beat()
+        cli_say(safe_text(s))
+    }
+    fn agree(_why: str, _command: str) -> bool { false }
+    fn ask(_question: str, _choices: Vec<str>) -> Option<str> { .None }
+}
+
+/// The task as the board has it now, or `.None` when the board cannot be read.
+pub fn kb_peek(b: Board, id: str) -> Option<Rec> needs { Sys } {
+    let got: Option<Option<Rec>> = try { provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { kb_task(id)? } }
+    got ?? .None
+}
+
+priv fn kb_ours(b: Board, id: str, run: i64) -> bool needs { Sys } {
+    match kb_peek(b, id) { .Some(t) => t.str("status") == "running" && t.int("current_run_id", 0) == run, .None => true }
+}
+
+/// Runs beside a worker's turn: renews the claim while the worker does something, and stops the
+/// turn when the task is no longer its own.
+priv fn kb_guard(b: Board, id: str, run: i64, turn: std.tasks.CancelToken) needs { Sys, CronPulse } {
+    let n: i64 = 0
+    let lost: i64 = 0
+    loop {
+        let slept: Option<()> = try std.tasks.sleep(std.time.seconds(2))
+        if slept is .None || std.tasks.scope_cancelled() { return }
+        n += 1
+        if n % 30 == 0 && CronPulse.idle() < 60 {
+            let _: Option<bool> = try { provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { kb_heartbeat(id, run, "", false, kb_now())? } }
+        }
+        if kb_ours(b, id, run) { continue }
+        lost += 1
+        // Its own call may have ended the run: leave it time for its last words.
+        if lost < 30 && kb_peek(b, id) is .Some(t) { if !["running", "ready", "archived"].to_vec().contains(t.str("status")) { continue } }
+        turn.cancel()
+        return
+    }
+}
+
+priv fn kb_worker_turn(c: Config, b: Board, id: str, run: i64, sid: str, cwd: str, text: str, sig: i32) -> std.Result<str, LlmError> needs { Sys, sql.Db, Llm, Web, Api } {
+    let end: std.Result<str, LlmError> = .Err(LlmError { why: "Interrupted", retry: false })
+    provide { CronPulse.Live(std.sync.Atomic.new(kb_now()), std.sync.Atomic.new(0)) } {
+        provide { Llm.Noted, Front.Worker } {
+            scope {
+                let all = std.tasks.scope_token()
+                scope {
+                    let w = fork { watch(sig, all) }
+                    let g = fork { kb_guard(b, id, run, all) }
+                    end = try headless_turn(c, sid, cwd, if c.yolo { .Yolo } else { .Deny }, KANBAN_GUIDANCE, text)
+                    w.cancel()
+                    g.cancel()
+                }
+            }
+        }
+    }
+    end
+}
+
+const KB_NO_HANDOFF: str = "worker exited cleanly (rc=0) without kanban_complete, kanban_block or kanban_request_review — protocol violation. If the prior run already did the work, verify it and hand it off with one of these calls."
+
+/// How many runs in a row ended without a handoff.
+priv fn kb_silent_runs(id: str) -> i64 needs { sql.Db } fails { CronError } {
+    let n: i64 = 0
+    for r in kb_runs(id)? { n = if r.str("error").contains("protocol violation") { n + 1 } else { 0 } }
+    n
+}
+
+/// Writes down that run `run` ended without a handoff, as its own process knows best why.
+priv fn kb_worker_lost(c: Config, b: Board, id: str, run: i64, outcome: str, why: str) needs { Sys } {
+    let _: Option<(bool, bool)> = try {
+        provide { sql.sqlite.Open(b.db, .{ trusted: true }) } {
+            let limit = kb_says(c, "failure_limit", KB_FAILURE_LIMIT)
+            let p = Rec.new()
+            p.put_int("pid", std.sys.Process.pid().to_i64())
+            let now = kb_now()
+            if outcome != "protocol_violation" { kb_end(id, run, outcome, why, p, outcome != "rate_limited", limit, now)? } else {
+                // The work is often done and only the call is missing, so this has its own, longer limit.
+                let done = kb_end(id, run, outcome, why, p, false, limit, now)?
+                let most = kb_need(id)?.int("max_retries", 3)
+                if done.0 && kb_silent_runs(id)? >= most {
+                    let _ = kb_do(sql"UPDATE tasks SET consecutive_failures = max(consecutive_failures, ${most - 1}) WHERE id = ${id}")?
+                    let _ = kb_failed(id, why, "crashed", most, now)?
+                }
+                done
+            }
+        }
+    }
+}
+
+priv fn kb_worker_block(b: Board, id: str, run: i64, why: str) needs { Sys } {
+    let _: Option<bool> = try { provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { kb_block(id, why, "needs_input", run, kb_now())? } }
+}
+
+/// The instruction that starts a worker, with the skills its task asks for.
+priv fn kb_worker_prompt(c: Config, t: Rec) -> str needs { std.sys.Fs } {
+    let j = Rec.new()
+    j.put_strs("skills", t.strs("skills"))
+    "${cron_visible(cron_skills_text(c, j))}work kanban task ${t.str("id")}"
+}
+
+/// `bhermes kanban worker`: what the dispatcher starts. Works on the task that the environment names
+/// until it is handed on.
+pub fn kb_worker(c: Config, sig: i32) -> u8 needs { Sys, sql.Db, Llm, Web, Api } {
+    let id = c.secret("HERMES_KANBAN_TASK")
+    let run = parsed_i64(c.secret("HERMES_KANBAN_RUN_ID")) ?? 0
+    let b = match try board_for(c, "") { .Ok(b) => b, .Err(e) => { std.sys.Stdio.eprintln(e.why); return 2 } }
+    let task: Option<Rec> = if id.is_empty() || run == 0 { .None } else { kb_peek(b, id) }
+    let .Some(t) = task else {
+        std.sys.Stdio.eprintln("bhermes kanban worker: this is started by the dispatcher (bhermes kanban dispatch)")
+        return 2
+    }
+    if !kb_ours(b, id, run) {
+        cli_say("Run $run of $id is no longer current; nothing to do.")
+        return 0
+    }
+    let k = c.clone()
+    if t.has("model_override") { k.model = t.str("model_override") }
+    let cwd = if t.has("workspace_path") { t.str("workspace_path") } else { c.home.clone() }
+    let sid = new_session_id()
+    cli_say("[${iso_at(zone_for(c, ""), cron_now())}] $id, run $run, session $sid, model ${k.model}")
+    if k.model.is_empty() {
+        kb_worker_lost(c, b, id, run, "crashed", "No model is set for this profile. Add model.default to ${c.home}/config.yaml.")
+        return 1
+    }
+    let goal = t.int("goal_mode", 0) == 1
+    let most = std.num.max(t.int("goal_max_turns", GOAL_TURNS), 1)
+    let prompt = kb_worker_prompt(c, t)
+    let turns: i64 = 1
+    let nudges: i64 = 0
+    let closing = false
+    let silly: i64 = 0
+    loop {
+        let said = match kb_worker_turn(k, b, id, run, sid, cwd, prompt, sig) {
+            .Ok(s) => s
+            .Err(e) => {
+                cli_say("[stopped: ${safe_text(e.why)}]")
+                if !kb_ours(b, id, run) { return 0 }
+                // Whoever stops a worker books the end of its run.
+                if e.why == "Interrupted" { return 1 }
+                let low = e.why.lower()
+                let wall = low.contains("429") || low.contains("rate limit") || low.contains("quota") || low.contains("402")
+                kb_worker_lost(c, b, id, run, if wall { "rate_limited" } else { "crashed" }, clip(e.why, 500))
+                return 1
+            }
+        }
+        cli_say("\n${safe_text(said.trim())}\n")
+        if !kb_ours(b, id, run) { return 0 }
+        if goal {
+            let t = kb_peek(b, id) ?? t.clone()
+            let j = provide { Front.Nobody } { judge_goal(k, "${t.str("title")}\n\n${t.str("body")}".trim(), said, Rec.new(), kb_now()) }
+            cli_say("[goal turn $turns/$most: ${j.verdict} — ${safe_text(clip(j.reason, 200))}]")
+            // A judge that makes no sense three times in a row is no judge.
+            silly = if j.garbled { silly + 1 } else { 0 }
+            if !j.down && silly < 3 {
+                let why = clip(j.reason, 400)
+                let stop = ""
+                if j.verdict == "blocked" || j.verdict == "needs_user" || j.verdict == "needs_external" { stop = "Goal-mode judge ruled the goal unachievable: $why" }
+                else if j.verdict == "done" && closing { stop = "Goal-mode worker's output looked complete but it never called kanban_complete after a finalize nudge ($why)." }
+                else if turns >= most { stop = "Goal-mode worker exhausted its turn budget ($turns/$most) without completing the task. Last judge verdict: $why" }
+                if !stop.is_empty() {
+                    kb_worker_block(b, id, run, stop)
+                    return 1
+                }
+                closing = closing || j.verdict == "done"
+                prompt = fill(if j.verdict == "done" { KB_GOAL_END } else { KB_GOAL_ON }, [("reason", why)])
+                turns += 1
+                continue
+            }
+        }
+        if nudges >= 2 {
+            kb_worker_lost(c, b, id, run, "protocol_violation", "$KB_NO_HANDOFF Worker's last output: ${clip(said.trim(), 200)}")
+            return 1
+        }
+        nudges += 1
+        prompt = fill(KB_NUDGE, [("task", id.clone())])
+    }
+}
+
+// ---- Telling people ----
+
+/// Notes for an idle session that the board changed: `wake_due` hands them out.
+pub fn kb_wake_put(sid: str, text: str) needs { sql.Db } {
+    let r = Rec.parse(meta_get("kanban:$sid")) ?? Rec.new()
+    let old = r.str("text")
+    r.put("text", if old.is_empty() { text.clone() } else { "$old\n\n$text" })
+    r.put("status", "active")
+    meta_put("kanban:$sid", r.done())
+}
+pub fn kb_wake_take(sid: str) -> str needs { sql.Db } {
+    let was = meta_get("kanban:$sid")
+    let t = (Rec.parse(was) ?? Rec.new()).str("text")
+    if t.is_empty() || !meta_swap("kanban:$sid", was, "{}") { return "" }
+    t
+}
+
+/// Who hears about a task. `mode` is `notify`, or `notify+wake` to also give its session a turn.
+pub fn kb_subscribe(id: str, platform: str, chat: str, thread: str, user: str, mode: str, now: i64) needs { sql.Db } fails { CronError } {
+    let _ = kb_need(id)?
+    let at = kb_num(sql"SELECT coalesce(max(id), 0) FROM task_events WHERE task_id = ${id}")?
+    let _ = kb_do(sql"INSERT INTO kanban_notify_subs(task_id, platform, chat_id, thread_id, user_id, delivery_mode, created_at, last_event_id, last_ping_event_id) VALUES(${id}, ${platform}, ${chat}, ${thread}, nullif(${user}, ''), ${mode}, ${now}, ${at}, ${at}) ON CONFLICT(task_id, platform, chat_id, thread_id) DO UPDATE SET delivery_mode = excluded.delivery_mode")?
+}
+pub fn kb_unsubscribe(id: str, platform: str, chat: str, thread: str) -> bool needs { sql.Db } fails { CronError } {
+    kb_do(sql"DELETE FROM kanban_notify_subs WHERE task_id = ${id} AND platform = ${platform} AND chat_id = ${chat} AND thread_id = ${thread}")? > 0
+}
+pub fn kb_subs(id: str) -> Vec<Rec> needs { sql.Db } fails { CronError } {
+    kb_rows(sql"SELECT json_object('task_id',task_id,'platform',platform,'chat_id',chat_id,'thread_id',thread_id,'user_id',user_id,'delivery_mode',delivery_mode,'created_at',created_at,'last_event_id',last_event_id) FROM kanban_notify_subs WHERE ${id} = '' OR task_id = ${id} ORDER BY created_at, task_id")?
+}
+
+/// What a person reads about one event. "" for events that are not worth a message.
+priv fn kb_ping(b: Board, t: Rec, e: Rec) -> str {
+    let id = t.str("id")
+    let p = e.rec("payload")
+    let title = clip(t.str("title"), 120)
+    let tag = if b.slug == "default" { "" } else { "[${b.slug}] " }
+    let head = "$tag${if t.has("assignee") { "@${t.str("assignee")} " } else { "" }}Kanban $id"
+    let reason = if p.str("reason").is_empty() { "" } else { ": ${clip(p.str("reason"), 160)}" }
+    let gone = p.strs("missing_artifacts")
+    let files = if gone.is_empty() { "" } else { "\n⚠️ Not attached, no such file in the task's workspace: ${clip(std.text.join(gone, ", "), 300)}" }
+    match e.str("kind") {
+        "completed" => {
+            let said = if p.str("summary").is_empty() { kb_first(t.str("result"), 160) } else { kb_first(p.str("summary"), 200) }
+            "✔ $head done — $title${if said.is_empty() { "" } else { "\n$said" }}$files"
+        }
+        "review_requested" => "👀 $head ready for review — $title${if p.str("summary").is_empty() { "" } else { "\n${clip(p.str("summary"), 200)}" }}$files"
+        "changes_requested" => "🛑 ${tag}Kanban $id review requested changes/BLOCK: ${if p.str("reason").is_empty() { "reviewer feedback requires changes" } else { clip(p.str("reason"), 300) }}${if p.str("reviewer").is_empty() { "" } else { " — reviewer @${p.str("reviewer")}" }}${if p.str("implementer").is_empty() { "" } else { " → implementer @${p.str("implementer")}" }}"
+        "block_loop_detected" => "🛑 $head routed to TRIAGE — ${if p.str("kind") == "needs_input" { "needs a human decision" } else { "for orchestration attention" }}${if p.has("recurrences") { " (blocked ${p.int("recurrences", 0)}x for the same cause)" } else { "" }}$reason"
+        "gave_up" => "⛔ $head is now blocked: it failed ${p.int("failures", 1)} times in a row${if p.str("error").is_empty() { "" } else { " (last: ${clip(p.str("error"), 160)})" }}. Fix the cause, then `bhermes kanban unblock $id` (or `bhermes kanban reassign $id`). Logs: `bhermes kanban log $id`."
+        "blocked" => "⏸ $head blocked$reason"
+        "crashed" | "protocol_violation" => "✖ $head — its worker stopped unexpectedly; it will be retried automatically."
+        "timed_out" => "⏱ $head ran past ${if p.int("limit_seconds", 0) >= 60 { "its ${(p.int("limit_seconds", 0) + 30) / 60}-minute limit" } else { "its time limit" }} and was stopped; it will be retried automatically."
+        "status" => "🔄 $head → ${p.str("status")}"
+        _ => ""
+    }
+}
+
+const KB_WAKES: [(str, str); 9] = [("completed", "completed"), ("gave_up", "gave up (retries exhausted)"), ("crashed", "crashed (worker exited); dispatcher will retry"), ("protocol_violation", "crashed (worker exited); dispatcher will retry"), ("timed_out", "timed out; dispatcher will retry"), ("blocked", "blocked; needs attention"), ("review_requested", "handed off for review; the implementation is done"), ("changes_requested", "review requested changes (BLOCK); implementation is not approved"), ("block_loop_detected", "routed to triage after repeated blocks; orchestration attention needed")]
+
+/// What the agent that made the task reads about its news. "" when nothing is worth a turn.
+priv fn kb_wake_text(b: Board, t: Rec, news: Vec<Rec>) -> str {
+    let parts: Vec<str> = []
+    let more = ""
+    for e in news {
+        for w in KB_WAKES { if w.0 == e.str("kind") && !parts.contains(w.1) { parts.push(w.1.clone()) } }
+        let p = e.rec("payload")
+        if (e.str("kind") == "completed" || e.str("kind") == "review_requested") && !p.str("summary").is_empty() { more = "\nResult: ${kb_first(p.str("summary"), 200)}" }
+        if e.str("kind") == "changes_requested" { more = "\nReview feedback: ${clip(p.str("reason"), 300)}\nInspect the existing card and its current review run; return work to the same implementation task. Do not treat this BLOCK as approval and do not create a duplicate task." }
+    }
+    if parts.is_empty() { return "" }
+    "[kanban] Task ${t.str("id")} ${std.text.join(parts, ", ")}.\nTitle: ${clip(t.str("title"), 120)}\nAssignee: @${t.str("assignee")}\nBoard: ${b.slug}\n\nCheck the result or decide the next step.$more\n\nThis is an automatic task-status notification, not a request to decompose the task again. Inspect the current board before creating follow-up tasks; do not recreate tasks or graphs that already exist."
+}
+
+/// Sends what is new to everyone who asked. `sql.Db` is the sessions database. A message that could
+/// not be sent is tried again at the next call, for a day.
+pub fn kb_notify(c: Config, b: Board) -> i64 needs { Sys, sql.Db, Deliver } fails { CronError } {
+    let wakes: Vec<(str, str)> = []
+    let sent: i64 = 0
+    let r: std.Result<(), CronError> = .Ok(())
+    let opened: Option<()> = try {
+        provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { r = try kb_notify_in(c, b, mut wakes, mut sent) }
+    }
+    for w in wakes { kb_wake_put(w.0, w.1) }
+    if opened is .None { fail cron_bad("Could not open the board ${b.db}") }
+    match move r { .Ok(_) => sent, .Err(e) => fail e }
+}
+
+priv fn kb_notify_in(c: Config, b: Board, mut wakes: Vec<(str, str)>, mut sent: i64) needs { Sys, sql.Db, Deliver } fails { CronError } {
+    kb_tables()?
+    for s in kb_subs("")? {
+        let id = s.str("task_id")
+        let seen = s.int("last_event_id", 0)
+        let news = kb_rows(sql"SELECT ${sql.unsafe_raw(KB_EVENT)} FROM task_events WHERE task_id = ${id} AND id > ${seen} ORDER BY id LIMIT 50")?
+        let task = kb_task(id)?
+        if task is .None || news.is_empty() { continue }
+        let t = task ?? Rec.new()
+        let to = s.str("platform")
+        let target = if s.str("thread_id").is_empty() { "$to:${s.str("chat_id")}" } else { "$to:${s.str("chat_id")}:${s.str("thread_id")}" }
+        let told: Vec<Rec> = []
+        let at = seen
+        for e in news {
+            let text = kb_ping(b, t, e)
+            if !text.is_empty() {
+                // A terminal session has no address: its news waits for its next turn.
+                if to != "tui" {
+                    let files: Vec<str> = []
+                    for f in e.rec("payload").strs("artifacts") { if read_refusal(c, f).is_empty() && (try std.sys.Fs.exists(f)).ok() is .Some(true) { files.push(f.clone()) } }
+                    if (try Deliver.deliver(target, text, files)) is .Err(x) {
+                        std.sys.Stdio.eprintln("bhermes kanban: $target: ${safe_text(x.why)}")
+                        if kb_now() - e.int("created_at", 0) < 86_400 { break }
+                    } else { sent += 1 }
+                }
+                told.push(e.clone())
+            }
+            at = e.int("id", at)
+            // After each one, so that a stop in between sends nothing twice.
+            let _ = kb_do(sql"UPDATE kanban_notify_subs SET last_event_id = ${at}, last_ping_event_id = ${at} WHERE task_id = ${id} AND platform = ${to} AND chat_id = ${s.str("chat_id")} AND thread_id = ${s.str("thread_id")}")?
+        }
+        let sid = if to == "tui" { s.str("chat_id") } else { t.str("session_id") }
+        if s.str("delivery_mode").contains("wake") && !sid.is_empty() {
+            let w = kb_wake_text(b, t, told)
+            if !w.is_empty() { wakes.push((sid, w)) }
+        }
+        if t.str("status") == "archived" || t.str("status") == "done" && kb_now() - t.int("completed_at", 0) > kb_says(c, "done_sub_retention_days", 30) * 86_400 { let _ = kb_unsubscribe(id, to, s.str("chat_id"), s.str("thread_id"))? }
+    }
+}
+
+// ---- The service ----
+
+/// One round over every board: dispatch, then messages. What went wrong comes back as text.
+pub fn kb_tick(c: Config) -> Vec<str> needs { Sys, sql.Db, Deliver, Llm } {
+    let bad: Vec<str> = []
+    for slug in board_slugs(c) {
+        let b = board_of(c, slug)
+        if !((try std.sys.Fs.exists(b.db)).ok() ?? false) { continue }
+        if c.at("kanban.auto_decompose", "true") != "false" {
+            let n = parsed_u64(c.at("kanban.auto_decompose_per_tick", "")) ?? 3
+            if (try kb_decompose_some(c, b, n)) is .Err(e) { bad.push("$slug: ${e.why}") }
+        }
+        match try kb_dispatch(c, b, 0, 0, false) { .Ok(_) => {}, .Err(e) => bad.push("$slug: ${e.why}") }
+        if c.at("kanban.notify_in_gateway", "true") != "false" { if (try kb_notify(c, b)) is .Err(e) { bad.push("$slug: ${e.why}") } }
+    }
+    bad
+}
+
+/// Runs the boards until its task is cancelled. The gateway forks this; `bhermes kanban daemon` runs
+/// it alone. Only one process per home does it at a time.
+pub fn kb_serve(c: Config, every: i64) needs { Sys, sql.Db, Deliver, Llm } {
+    let secs = std.num.clamp(if every > 0 { every } else { kb_says(c, "dispatch_interval_seconds", 60) }, 1, 3600)
+    let dir = "${kb_root(c)}/kanban"
+    let made: std.Result<(), std.sys.IoError> = try make_private_dir(dir)
+    if made is .Err(_) { return }
+    loop {
+        let lock: std.Result<std.sys.Fs.Lock, std.sys.IoError> = try std.sys.Fs.lock_path_within("$dir/.dispatcher.lock", std.time.millis(200))
+        if move lock is .Ok(held) {
+            for e in kb_tick(c) { std.sys.Stdio.eprintln("bhermes kanban: ${safe_text(e)}") }
+            std.sys.Fs.Lock.release(move held)
+        }
+        let slept: Option<()> = try std.tasks.sleep(std.time.seconds(secs))
+        if slept is .None || std.tasks.scope_cancelled() { return }
+    }
+}
+
+// ---- From an idea to tasks ----
+
+/// How one triage task was worked out. `ids` are its new children.
+pub struct KbPlan { pub ok: bool, pub reason: str, pub title: str = "", pub fanout: bool = false, pub ids: Vec<str> = [] }
+
+priv fn kb_triage(id: str) -> Rec needs { sql.Db } fails { CronError } {
+    let .Some(t) = kb_task(id)? else { fail cron_bad("unknown task id") }
+    if t.str("status") != "triage" { fail cron_bad("task is not in triage (status='${t.str("status")}')") }
+    t
+}
+
+/// Gives a triage task its finished text and lets it start.
+priv fn kb_specified(id: str, title: str, body: str, who: str, by: str, now: i64) needs { sql.Db } fails { CronError } {
+    let _ = kb_triage(id)?
+    let _ = kb_do(sql"UPDATE tasks SET title = coalesce(nullif(${title}, ''), title), body = coalesce(nullif(${body}, ''), body), assignee = coalesce(assignee, nullif(${who}, '')), status = 'todo', block_kind = NULL, block_recurrences = 0 WHERE id = ${id}")?
+    let p = Rec.new()
+    p.put("author", by)
+    kb_event(id, 0, "specified", p, now)?
+    let _ = kb_recompute(KB_FAILURE_LIMIT, now)?
+}
+
+priv fn kb_ask(c: Config, task: str, system: str, text: str) -> str needs { Sys, Llm } fails { CronError } {
+    let r: std.Result<str, LlmError> = provide { Front.Nobody } { try side_ask(c, task, system, text) }
+    match r { .Ok(s) => s, .Err(e) => fail cron_bad("LLM error: ${clip(e.why, 200)}") }
+}
+
+/// Turns a rough triage task into a clear one. The board is `sql.Db`.
+pub fn kb_specify(c: Config, id: str, by: str) -> KbPlan needs { Sys, sql.Db, Llm } fails { CronError } {
+    let t = match try kb_triage(id) { .Ok(t) => t, .Err(e) => return KbPlan { ok: false, reason: e.why } }
+    let body = if t.str("body").trim().is_empty() { "(no body)" } else { clip_middle(t.str("body"), 40_000, "") }
+    let said = match try kb_ask(c, "triage_specifier", KB_SPECIFY, fill(KB_SPECIFY_ASK, [("task_id", id.clone()), ("title", clip(t.str("title"), 400)), ("body", body)])) { .Ok(s) => s.trim(), .Err(e) => return KbPlan { ok: false, reason: e.why } }
+    if said.is_empty() { return KbPlan { ok: false, reason: "LLM returned an empty response" } }
+    let (title, text) = match first_object(said) { .Some(o) => (o.str("title").trim(), o.str("body").trim()), .None => ("", said) }
+    if title.is_empty() && text.is_empty() { return KbPlan { ok: false, reason: "LLM response missing title and body" } }
+    if (try kb_specified(id, title, text, "", by, kb_now())) is .Err(_) { return KbPlan { ok: false, reason: "task moved out of triage before promotion" } }
+    KbPlan { ok: true, reason: "specified", title }
+}
+
+/// Splits a triage task into tasks for several profiles. The task itself waits for all of them.
+pub fn kb_decompose(c: Config, b: Board, id: str, by: str) -> KbPlan needs { Sys, sql.Db, Llm } fails { CronError } {
+    let t = match try kb_triage(id) { .Ok(t) => t, .Err(e) => return KbPlan { ok: false, reason: e.why } }
+    let names = profile_names(c)
+    let roster = ""
+    for n in names {
+        let home = profile_home(c, n) ?? ""
+        let about: Option<str> = try std.sys.Fs.read_text("$home/profile.yaml")
+        let d = ""
+        for l in (about ?? "").lines() { if l.starts_with("description:") { d = (l[12..]).trim().replace("\"", "") } }
+        roster.push("  - $n${if d.is_empty() { " ⚠ undescribed: (no description; profile named '$n')" } else { ": $d" }}\n")
+    }
+    let fallback = kb_owner(c, "default_assignee", t, names)
+    let body = if t.str("body").trim().is_empty() { "(no body)" } else { clip_middle(t.str("body"), 40_000, "") }
+    let said = match try kb_ask(c, "kanban_decomposer", KB_DECOMPOSE, fill(KB_DECOMPOSE_ASK, [("task_id", id.clone()), ("title", clip(t.str("title"), 400)), ("body", body), ("roster", roster.trim_end()), ("default_assignee", fallback.clone())])) { .Ok(s) => s, .Err(e) => return KbPlan { ok: false, reason: e.why } }
+    let .Some(o) = first_object(said) else { return KbPlan { ok: false, reason: "LLM returned malformed JSON" } }
+    if !o.bool("fanout", false) {
+        if o.str("title").trim().is_empty() && o.str("body").trim().is_empty() { return KbPlan { ok: false, reason: "decomposer returned fanout=false with no title/body" } }
+        let who = if names.contains(o.str("assignee").trim()) { o.str("assignee").trim() } else { fallback }
+        if (try kb_specified(id, o.str("title").trim(), o.str("body").trim(), who, by, kb_now())) is .Err(_) { return KbPlan { ok: false, reason: "task moved out of triage before promotion" } }
+        return KbPlan { ok: true, reason: "single task (no fanout)", title: o.str("title").trim() }
+    }
+    let tx = cron_ok(try sql.Db.begin(sql.TxMode.Immediate))?
+    let r = provide { sql.InTx(tx) } { try kb_fan_out(c, b, t, recs_of(o.raw("tasks")), names, fallback, by, kb_now()) }
+    match try kb_close(tx, move r) { .Ok(ids) => KbPlan { ok: true, reason: "decomposed into ${ids.len()} children", fanout: true, ids }, .Err(e) => KbPlan { ok: false, reason: e.why } }
+}
+
+/// The profile that `kanban.KEY` names, else the task's own, else this one.
+priv fn kb_owner(c: Config, key: str, t: Rec, names: Vec<str>) -> str {
+    for n in [c.at("kanban.$key", "").trim(), t.str("assignee")] { if !n.is_empty() && names.contains(n) { return n.clone() } }
+    let own = kb_profile(c)
+    if names.contains(own) { own } else { "default" }
+}
+
+priv fn kb_fan_out(c: Config, b: Board, t: Rec, parts: Vec<Rec>, names: Vec<str>, fallback: str, by: str, now: i64) -> Vec<str> needs { Sys, sql.Db } fails { CronError } {
+    let id = t.str("id")
+    let _ = kb_triage(id)?
+    if parts.is_empty() { fail cron_bad("decomposer returned fanout=true with empty tasks list") }
+    if parts.len() > 50 { fail cron_bad("decomposer returned ${parts.len()} tasks") }
+    if !kb_parents(id)?.is_empty() { fail cron_bad("task already decomposed or moved out of triage") }
+    let ids: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let title = p.str("title").trim()
+        if title.is_empty() { fail cron_bad("tasks[$i].title is missing or empty") }
+        let w = Rec.new()
+        w.put("title", clip(title, 200))
+        w.put("body", p.str("body").trim())
+        w.put("assignee", if names.contains(p.str("assignee").trim()) { p.str("assignee").trim() } else { fallback })
+        if t.has("tenant") { w.put("tenant", t.str("tenant")) }
+        if t.has("session_id") { w.put("session_id", t.str("session_id")) }
+        // Children work where the idea lives, except in its own scratch folder.
+        if t.str("workspace_kind") != "scratch" {
+            w.put("workspace_kind", t.str("workspace_kind"))
+            if t.has("workspace_path") { w.put("workspace_path", t.str("workspace_path")) }
+        }
+        // They start once every link is made.
+        w.put_bool("triage", true)
+        ids.push(kb_create(b, w, by, id, now)?)
+    }
+    for i in 0..parts.len() {
+        let v: Option<std.json.Value> = try std.json.Value.parse(parts[i].raw("parents"))
+        if v is .Some(a) { for k in 0..a.len() { if a.at_view(k) is .Some(x) && x.as_i64() is .Some(n) { if n >= 0 && n < ids.len().to_i64() && n != i.to_i64() { let _ = kb_link(ids[n.to_u64()], ids[i], 0, now)? } } } }
+    }
+    let owner = kb_owner(c, "orchestrator_profile", t, names)
+    for k in ids { let _ = kb_link(k, id, 0, now)? }
+    let to = if c.at("kanban.auto_promote_children", "true") == "false" { "triage" } else { "todo" }
+    for k in ids { let _ = kb_do(sql"UPDATE tasks SET status = ${to} WHERE id = ${k}")? }
+    let _ = kb_do(sql"UPDATE tasks SET status = 'todo', assignee = ${owner}, block_kind = NULL, block_recurrences = 0 WHERE id = ${id}")?
+    let p = Rec.new()
+    p.put("author", by)
+    p.put_strs("child_ids", ids)
+    kb_event(id, 0, "decomposed", p, now)?
+    let _ = kb_recompute(KB_FAILURE_LIMIT, now)?
+    ids
+}
+
+/// Works out up to `n` new triage tasks. Ones that were sent to triage after repeated blocks wait
+/// for a person, and so does one that could not be worked out.
+priv fn kb_decompose_some(c: Config, b: Board, n: u64) needs { Sys, Llm } fails { CronError } {
+    let r: std.Result<(), CronError> = .Ok(())
+    let opened: Option<()> = try {
+        provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { r = try kb_decompose_all(c, b, n) }
+    }
+    if opened is .None { fail cron_bad("Could not open the board ${b.db}") }
+    match move r { .Ok(_) => {}, .Err(e) => fail e }
+}
+priv fn kb_decompose_all(c: Config, b: Board, n: u64) needs { Sys, sql.Db, Llm } fails { CronError } {
+    kb_tables()?
+    let left = n
+    for t in kb_list("", "triage", "", "", false, "", 200)? {
+        let id = t.str("id")
+        if left == 0 { return }
+        if kb_parked(id)? || kb_last(id, "decompose_failed", 0)? is .Some(_) { continue }
+        left -= 1
+        let p = kb_decompose(c, b, id, "decomposer")?
+        if !p.ok {
+            let e = Rec.new()
+            e.put("reason", p.reason)
+            kb_event(id, 0, "decompose_failed", e, kb_now())?
+        }
+    }
+}
