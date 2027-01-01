@@ -24,7 +24,9 @@ await prompt(plan(write)); ok('edit refused', c.asks.length === 1 && c.asks[0].p
 c.onask = answer('allow_once'); await prompt(plan(write)); ok('edit allowed', fs.existsSync(h.work + '/e.txt'))
 await c.call('session/set_mode', { sessionId: sid, modeId: 'accept_edits' }); await prompt(plan(write)); ok('accept edits', c.asks.length === 2, c.asks.length)
 await prompt(plan({ steps: [[['write_file', { path: h.work + '/.env', content: 'e' }]]], final: 'end' })); ok('a delicate file still asks', c.asks.length === 3, c.asks.length)
-c.onask = answer(null); await prompt(plan({ steps: [[['terminal', { command: 'rm -rf e.txt' }]]], final: 'end' })); ok('command refused', c.asks.length === 4 && fs.existsSync(h.work + '/e.txt'))
+fs.mkdirSync(h.dir + '/outside'); fs.symlinkSync(h.dir + '/outside', h.work + '/link'); fs.symlinkSync(h.dir + '/outside/new', h.work + '/dangling')
+for (const x of ['link/f', 'dangling']) { const had = c.asks.length; c.onask = answer('deny'); await prompt(plan({ steps: [[['write_file', { path: x, content: 'e' }]]], final: 'end' })); ok('a link out of the workspace asks: ' + x, c.asks.length === had + 1) }
+c.asks.length = 3; c.onask = answer(null); await prompt(plan({ steps: [[['terminal', { command: 'rm -rf e.txt' }]]], final: 'end' })); ok('command refused', c.asks.length === 4 && fs.existsSync(h.work + '/e.txt'))
 c.onask = answer('allow_once'); await prompt(plan({ steps: [[['terminal', { command: 'rm -rf e.txt' }]]], final: 'end' })); ok('command allowed', !fs.existsSync(h.work + '/e.txt'))
 // Cancel
 from = c.notes.length; const long = prompt(plan({ final: 'w '.repeat(200), wait: 30 })); await until(() => kinds(from).includes('agent_message_chunk'))

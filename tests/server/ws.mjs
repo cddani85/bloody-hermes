@@ -49,7 +49,7 @@ ok('numbered', mine.every((e, i) => e.seq === i + 1), mine.map(e => e.seq))
 ok('file is there', fs.readFileSync(h.work + '/a.txt', 'utf8') === 'hi\n')
 ok('usage', (await c.call('session.usage', { session_id: a.session_id })).calls === 3)
 const since = await c.call('session.events.since', { session_id: a.session_id, last_seen: 3 })
-ok('replay', since.count === mine.length - 3 && !since.truncated, since.count)
+const last = await until(() => c.events.filter(e => e.session_id === a.session_id).at(-1).seq >= 3 + since.count); ok('replay', last && !since.truncated && since.count >= mine.length - 3 && since.events.every((e, i) => (e.params || e).seq === i + 4), [since.count, since.events?.[0]])
 
 // Approval: no, then yes, then for the session
 const risky = { steps: [[['terminal', { command: 'rm -rf a.txt && echo gone' }]]], final: 'after' }
