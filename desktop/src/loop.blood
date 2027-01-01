@@ -1,0 +1,133 @@
+/// The window loop: draws, takes input, and carries messages between the store and the two threads
+/// that talk to the server and to the disk.
+namespace desk
+
+pub struct Launch {
+    pub prefs: Prefs = Prefs {}
+    pub config: str = ""
+    pub route: str = "chat"
+    /// Where the picture of `--shot` goes; "" opens a real window.
+    pub shot: str = ""
+    pub steps: Steps = Steps {}
+    pub target: Target
+}
+
+pub fn run(move o: Launch) -> u8
+    needs { ui.WindowHost, Poke, std.sys.Process, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
+    let shot = !o.shot.is_empty()
+    let r = if shot { ui.app.Runner.open_headless<ui.app.Main, Msg>(ui.BackingScale.Retina2x) } else { ui.app.Runner.open<ui.app.Main, Msg>() }
+    defer r.close()
+    if shot { r.set_idle_wait_ms(20) }
+    let a = App.new(o.prefs)
+    a.headless = !o.shot.is_empty()
+    a.now = std.sys.Clock.wall().ns / 1_000_000_000
+    a.zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    a.route = o.route
+    a.chooser.home = std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? "/")
+    a.out.push(.Dial)
+    let (w0, h0) = (o.prefs.w, o.prefs.h)
+    let down: std.sync.Channel<LinkDown> = std.sync.Channel.new(0)
+    let up: std.sync.Channel<LinkUp> = std.sync.Channel.new(0)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let done: std.sync.Channel<Done> = std.sync.Channel.new(0)
+    let host: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let code = 0u8
+    scope {
+        let link = fork { link_run(down, up, host) }
+        let work = fork { work_run(jobs, done, host) }
+        let (going, first, save, saved) = (true, true, false, 0u64)
+        (screen_of(a.route).open)(mut a)
+        while going {
+            going = r.next(mut a, { a, mut sh => window(a, mut sh, w0, h0) }, { _w, a, mut v => draw(a, mut v) }, { mut a, move m, mut _c => update(mut a, move m) })
+            if !going { break }
+            a.now = std.sys.Clock.wall().ns / 1_000_000_000
+            let now = std.sys.Clock.now()
+            let dirty = first
+            if first {
+                first = false
+                r.set_fonts(font_set())
+                let _ = r.with_window(ui.app.MAIN) { mut w => a.t.metrics = Metrics.read(w) }
+                host.store(r.window_handle(ui.app.MAIN), .SeqCst)
+                if look_zoom(a) != 100 { a.out.push(.Zoom(look_zoom(a))) }
+            }
+            while up.try_recv() is .Ok(x) { link_got(mut a, move x); dirty = true }
+            while done.try_recv() is .Ok(x) { if work_got(mut a, mut r, move x) { dirty = true } }
+            let play: Play = .Wait
+            if r.take_slot(0) is .Some(slot) {
+                if settle(mut a, slot.session.scene) { dirty = true }
+                // As an input, so that the one who gets the keyboard hears of it like of a click.
+                if focus_due(mut a) is .Some(id) { slot.session.scene.input_with(mut a, .Focus { id }, { a, mut v => draw(a, mut v) }, { mut a, move m, move c => update(mut a, move m); move c }); dirty = true }
+                if shot { if dirty { o.steps.news = now }; play = o.steps.next(a, slot.session.scene, now) }
+                if play is .Input(list) {
+                    for x in list { slot.session.scene.input_with(mut a, x.clone(), { a, mut v => draw(a, mut v) }, { mut a, move m, move c => update(mut a, move m); move c }) }
+                    dirty = true
+                }
+                r.restore_slot(0, move slot)
+            }
+            match move play {
+                .Send(m) => { update(mut a, move m); dirty = true }
+                .Shot(path) => snap(mut r, path)
+                .Finished => { snap(mut r, o.shot); going = false }
+                _ => {}
+            }
+            for x in std.mem.replace(mut a.out, []) {
+                match x {
+                    .Send(l) => { let _ = down.try_send(.Line(l.clone())) }
+                    .Dial => { let _ = down.try_send(.Dial(if a.link.met || !shot { target_of(a.prefs) } else { o.target.clone() })) }
+                    .Copy(s) => { let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.clipboard_write(s) } } }
+                    .Paste { who, tag } => {
+                        let text = ""
+                        let _ = r.with_window(ui.app.MAIN) { mut w => text = w.clipboard_read() ?? "" }
+                        tell(mut a, who, Reply { tag: tag.clone(), v: .Str { value: text } })
+                        dirty = true
+                    }
+                    .OpenUrl(u) => { let _ = jobs.try_send(.OpenUrl(u.clone())) }
+                    .OpenFile(p) => { let _ = jobs.try_send(.OpenFile(p.clone())) }
+                    .Read { who, tag, path } => { let _ = jobs.try_send(.Read { who: who.clone(), tag: tag.clone(), path: path.clone() }) }
+                    .Folder { who, tag, path } => { let _ = jobs.try_send(.Folder { who: who.clone(), tag: tag.clone(), path: path.clone() }) }
+                    .Picture { key, path, data } => { let _ = jobs.try_send(.Picture { key: key.clone(), path: path.clone(), data: data.clone() }) }
+                    .Notify { title, text, sound } => if !shot { let _ = jobs.try_send(.Notify { title: title.clone(), text: text.clone(), sound }) }
+                    .Zoom(z) => { let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_ui_scale(z * 10) } } }
+                    .SavePrefs => save = true
+                    .Quit => r.request_quit()
+                }
+            }
+            // A drag changes the settings with every step; they are written at most twice a second.
+            if save && now - saved > 500_000_000 && !shot { save = false; saved = now; let _ = jobs.try_send(.Save { path: o.config.clone(), json: a.prefs.json() }) }
+            if dirty { chats_fresh(mut a); r.invalidate_all() }
+        }
+        if save && !shot { let _ = jobs.try_send(.Save { path: o.config.clone(), json: a.prefs.json() }) }
+        host.store(0, .SeqCst)
+        let _ = jobs.try_send(.Stop)
+        let _ = down.try_send(.Stop)
+        let _ = work.join()
+        link.cancel()
+    }
+    if !o.steps.bad.is_empty() { std.sys.Stdio.eprintln("bhermes-desktop: ${o.steps.bad}"); code = 1u8 }
+    let _ = (std.sync.Channel.into_vec(move down), std.sync.Channel.into_vec(move up), std.sync.Channel.into_vec(move jobs), std.sync.Channel.into_vec(move done))
+    code
+}
+
+fn window(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>, w: f32, h: f32) {
+    let theme = if a.t.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    sh.window_with(ui.app.MAIN, "Bloody Hermes", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w, h }, min: .Some(ui.Size { w: 480.0, h: 400.0 }) }, theme, capacity: 4096 })
+    sh.on_change { i => .Shell(.Resized { w: i.w, h: i.h, on: i.focused }) }
+    sh.every("tick", std.time.seconds(1), .Shell(.Tick))
+}
+
+fn snap(mut r: ui.app.Runner<ui.app.Main, Msg>, path: str) needs { ui.WindowHost, std.sys.Stdio } {
+    let _ = r.with_window(ui.app.MAIN) { mut w => if !w.screenshot(path) { std.sys.Stdio.eprintln("bhermes-desktop: $path could not be written") } }
+}
+
+/// What the second thread has done. Pictures go to the window, the rest to the screen that asked.
+fn work_got(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>, move x: Done) -> bool needs { ui.WindowHost } {
+    match move x {
+        .Told { who, tag, json, bad } => tell(mut a, who, Reply { tag, v: parsed(json), bad })
+        .Pixels { key, w, h, rgba } => {
+            let id = ui.ImageId.none()
+            if w > 0u32 { let _ = r.with_window(ui.app.MAIN) { mut win => id = win.upload_image(rgba, w.to_u64(), h.to_u64()) } }
+            a.pictures = [Picture { key: p.key.clone(), id: if p.key == key { id } else { p.id }, w: if p.key == key { std.num.max<u32>(w, 1u32) } else { p.w }, h: if p.key == key { h } else { p.h } } for p in a.pictures]
+        }
+    }
+    true
+}

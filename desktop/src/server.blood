@@ -1,0 +1,118 @@
+/// What the app knows about its server, and where its messages go.
+namespace desk
+
+@derive(Copy, Eq)
+pub enum Phase { Starting, Online, Waiting, Down }
+
+pub struct LinkState {
+    pub phase: Phase = .Starting
+    /// Why it is not online.
+    pub why: str = ""
+    /// When it is tried again.
+    pub retry: i64 = 0
+    /// Whether it ever was online in this run.
+    pub met: bool = false
+    pub name: str = ""
+}
+
+pub fn online(a: App) -> bool { a.link.phase == .Online }
+
+/// The server to use: an address from the settings, or a program to start.
+pub fn target_of(p: Prefs) -> Target needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !p.address.trim().is_empty() { return .Socket { url: socket_url(p.address, p.token) } }
+    let own = if p.server.trim().is_empty() { std.sys.Env.var_non_empty("BHERMES_BIN") ?? "" } else { p.server.trim() }
+    if std.os.target_os() == WINDOWS {
+        // The server runs in the Linux that Windows has; a login shell knows where it was installed.
+        return .Child { argv: if own.is_empty() { ["wsl.exe", "--", "sh", "-lc", "exec bhermes serve --stdio"] } else { ["wsl.exe", "--", own, "serve", "--stdio"] } }
+    }
+    .Child { argv: [if own.is_empty() { find_server() } else { own }, "serve", "--stdio"] }
+}
+
+/// `bhermes` beside this program, or the one on the PATH.
+fn find_server() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? ""
+    let i: Option<u64> = try me.rfind("/")
+    if i is .Some(n) { let near = "${me[0..n]}/bhermes"; if std.sys.Fs.exists(near) ?? false { return near } }
+    "bhermes"
+}
+
+/// Takes what the link thread brought.
+pub fn link_got(mut a: App, move x: LinkUp) {
+    match move x {
+        .Trying => a.link.phase = .Starting
+        .Lost { why, retry_ms } => {
+            a.link.phase = if retry_ms == 0 { .Down } else { .Waiting }
+            a.link.why = why
+            a.link.retry = a.now + (retry_ms / 1000).to_i64() + 1
+            // Nobody will answer these any more.
+            let open = std.mem.replace(mut a.calls, [])
+            for c in open { if c.who != "shell" { (screen_of(c.who).got)(mut a, Reply { tag: c.tag.clone(), v: null_value(), bad: "The server is not connected.", code: -1 }) } }
+            chats_offline(mut a)
+        }
+        .Got(v) => server_got(mut a, v)
+    }
+}
+
+pub fn server_got(mut a: App, v: std.json.Value) {
+    let method = js(v, "method")
+    let params = at(v, "params") ?? null_value()
+    if method == "event" {
+        let e = Event { kind: js(params, "type"), session: js(params, "session_id"), v: at(params, "payload") ?? null_value(), seq: jn(params, "seq") }
+        if e.kind == "gateway.ready" { server_ready(mut a, e.v) }
+        if e.kind == "sessions.changed" || e.kind == "projects.changed" { side_load(mut a) }
+        for s in screens() { (s.event)(mut a, e) }
+        return
+    }
+    if !method.is_empty() {
+        // The server asks the user something. What this app does not know is declined by name.
+        let id = at(v, "id") ?? null_value()
+        if !chat_asked(mut a, as_text(id), method, params) { a.out.push(.Send("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"error\":{\"code\":-32601,\"message\":\"method not found: $method\"}}")) }
+        return
+    }
+    let id = jn(v, "id").to_u64()
+    for i in 0..a.calls.len() {
+        if a.calls[i].id == id {
+            let .Ok(c) = try a.calls.remove(i) else { return }
+            let r = reply_of(c, v)
+            tell(mut a, c.who, r)
+            return
+        }
+    }
+}
+
+/// The answer to a call, with the status and body of a REST route taken out of its wrapping.
+priv fn reply_of(c: Call, v: std.json.Value) -> Reply {
+    if at(v, "error") is .Some(e) { return Reply { tag: c.tag.clone(), v: null_value(), bad: js(e, "message"), code: jn(e, "code") } }
+    let res = at(v, "result") ?? null_value()
+    if !c.rest { return Reply { tag: c.tag.clone(), v: move res } }
+    let status = jn(res, "status")
+    let body = if has(res, "base64") { res.clone() } else { at(res, "body") ?? null_value() }
+    let bad = if status < 400 { "" } else { let d = js(body, "detail"); let e = js(body, "error"); if !d.is_empty() { d } else if !e.is_empty() { e } else { "The server answered with error $status." } }
+    Reply { tag: c.tag.clone(), v: move body, bad, code: status }
+}
+
+priv fn server_ready(mut a: App, v: std.json.Value) {
+    a.link.phase = .Online
+    a.link.why = ""
+    a.link.met = true
+    a.link.name = js(v, "skin.branding.agent_name")
+    a.ask("shell", "caps", "client.capabilities", "{\"server_requests\":true}")
+    side_load(mut a)
+    chats_online(mut a); setup_look(mut a)
+    for r in [a.route.clone(), a.prefs.panel.clone()] { if !r.is_empty() && r != "chat" { (screen_of(r).open)(mut a) } }
+}
+
+test "answers and events find their way" {
+    let a = App.new(Prefs {})
+    a.ask("settings", "x", "config.get", "{}")
+    a.rest("settings", "y", "GET", "/api/none", "")
+    assert a.calls.len() == 2
+    server_got(mut a, parsed("{\"id\":2,\"result\":{\"status\":404,\"body\":{\"detail\":\"No such page\"}}}"))
+    assert a.calls.len() == 1
+    assert a.toasts[0].text == "No such page"
+    server_got(mut a, parsed("{\"id\":9,\"method\":\"tour\",\"params\":{}}"))
+    let last = a.out[a.out.len() - 1]
+    assert last is .Send(s) && s.contains("-32601")
+    link_got(mut a, .Lost { why: "gone", retry_ms: 1000 })
+    assert a.calls.is_empty() && a.link.phase == .Waiting
+}

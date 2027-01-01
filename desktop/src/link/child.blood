@@ -1,0 +1,92 @@
+/// A server of our own: `bhermes serve --stdio`, one JSON message per line on its standard streams.
+namespace desk
+
+/// Talks with a child until the window wants something else or the child ends.
+pub fn child_talk(argv: Vec<str>, down: std.sync.Channel<LinkDown>, up: std.sync.Channel<LinkUp>, host: std.sync.Atomic<u64>) -> Ended
+    needs { Poke, std.sys.Process, std.sys.Clock } {
+    if argv.is_empty() { return .Lost { why: "No server program is set.", final: true, worked: false } }
+    let opt = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = match try std.sys.spawn_io(std.sys.Command { program: argv[0].clone(), args: argv[1..].to_vec(), cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0, env: .None }, opt) {
+        .Ok(c) => move c
+        .Err(e) => return .Lost { why: "${argv[0]} could not be started: $e", final: false, worked: false }
+    }
+    let end = child_loop(mut child, down, up, host)
+    child.close_stdin()
+    // It ends by itself when its input closes. One that does not is stopped.
+    let gone: Option<Option<std.sys.Exit>> = try child.wait_within(1_500_000_000)
+    let _ = gone
+    child.abort()
+    move end
+}
+
+priv fn child_loop(mut child: std.sys.IoChild, down: std.sync.Channel<LinkDown>, up: std.sync.Channel<LinkUp>, host: std.sync.Atomic<u64>) -> Ended
+    needs { Poke, std.sys.Clock } {
+    let (buf, noise) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (seen, busy): (bool, u64) = (false, std.sys.Clock.now())
+    loop {
+        // Everything that waits to go out.
+        loop {
+            match down.try_recv() {
+                .Ok(.Dial(t)) => return .Dial(move t)
+                .Ok(.Stop) => return .Stop
+                .Ok(.Line(l)) => {
+                    busy = std.sys.Clock.now()
+                    let sent: std.Result<(), std.sys.IoError> = try child.write_all(std.bytes.of_str("$l\n").view_of())
+                    if sent is .Err(_) { return .Lost { why: child_why(noise), final: false, worked: seen } }
+                }
+                .Err(.Empty) => break
+                .Err(_) => return .Stop
+            }
+        }
+        let quick = std.sys.Clock.now() - busy < 3_000_000_000
+        let got: std.Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, if quick { 4_000_000 } else { 25_000_000 })
+        let _: Option<u64> = try child.read_stderr_within(mut noise, 0)
+        if noise.len() > 16_384 { noise = tail_of(noise, 4096) }
+        match got {
+            .Ok(0) => {
+                // Nothing in time, or the end of the stream.
+                let over: Option<Option<std.sys.Exit>> = try child.try_wait()
+                if over is .Some(.Some(_)) || over is .None { return .Lost { why: child_why(noise), final: false, worked: seen } }
+            }
+            .Ok(_) => {
+                busy = std.sys.Clock.now()
+                seen = true
+                for l in take_lines(mut buf) { link_line(up, host, l) }
+                if buf.len() > 256_000_000 { return .Lost { why: "The server sent a line without end.", final: true, worked: true } }
+            }
+            .Err(e) => if e.kind != .TimedOut { return .Lost { why: child_why(noise), final: false, worked: seen } }
+        }
+    }
+}
+
+/// The whole lines at the start of `buf`, which keeps what follows them.
+pub fn take_lines(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let all = buf.view_of()
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..all.len() { if all[i] == '\n' { if i > from { out.push(std.text.from_utf8_lossy(all[from..i])) }; from = i + 1 } }
+    if from > 0 { buf = tail_of(buf, all.len() - from) }
+    out
+}
+priv fn tail_of(b: std.bytes.Bytes, n: u64) -> std.bytes.Bytes {
+    let all = b.view_of()
+    let left = std.bytes.Bytes.new()
+    left.push_bytes(all[all.len() - std.num.min<u64>(n, all.len())..])
+    move left
+}
+
+/// The last thing the child complained about, as the reason why it is gone.
+priv fn child_why(noise: std.bytes.Bytes) -> str {
+    let last = ""
+    for l in std.text.from_utf8_lossy(noise.view_of()).split("\n") { if !l.trim().is_empty() { last = l.trim() } }
+    if last.is_empty() { "The server has stopped." } else { "The server has stopped: $last" }
+}
+
+test "lines come out whole" {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.bytes.of_str("one\ntwo\n\nthr").view_of())
+    assert take_lines(mut b) == ["one", "two"]
+    b.push_bytes(std.bytes.of_str("ee\n").view_of())
+    assert take_lines(mut b) == ["three"]
+    assert b.len() == 0
+}
