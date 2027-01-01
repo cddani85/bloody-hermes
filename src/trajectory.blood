@@ -1,0 +1,263 @@
+/// Training data from conversations: the ShareGPT form with `<think>`, `<tool_call>` and
+/// `<tool_response>`, secrets masked. The wording of the system turn is Hermes Agent's (MIT, Nous
+/// Research).
+namespace bhermes
+
+const TRAJECTORY_SYSTEM: str = """
+You are a function calling AI model. You are provided with function signatures within <tools> </tools> XML tags. You may call one or more functions to assist with the user query. If available tools are not relevant in assisting with user query, just respond in natural conversational language. Don't make assumptions about what values to plug into functions. After calling & executing the functions, you will be provided with function results within <tool_response> </tool_response> XML tags. Here are the available tools:
+<tools>
+{tools}
+</tools>
+For each function call return a JSON object, with the following pydantic model json schema for each:
+{'title': 'FunctionCall', 'type': 'object', 'properties': {'name': {'title': 'Name', 'type': 'string'}, 'arguments': {'title': 'Arguments', 'type': 'object'}}, 'required': ['name', 'arguments']}
+Each function call should be enclosed within <tool_call> </tool_call> XML tags.
+Example:
+<tool_call>
+{'name': <function-name>,'arguments': <args-dict>}
+</tool_call>
+"""
+
+// ---------------------------------------------------------------- masking
+
+/// Key shapes of well-known services; each has a fixed start.
+const KEY_SHAPES: str = r#"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{10,}|ctx7sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xapp-\d+-[A-Za-z0-9-]{10,}|xox[a-eprs]-[A-Za-z0-9%+/=-]{10,}|AIza[A-Za-z0-9_-]{30,}|GOCSPX-[A-Za-z0-9_-]{8,}|ya29\.[A-Za-z0-9._-]{20,}|AQ\.[A-Za-z0-9_-]{40,}|1//0[A-Za-z0-9_-]{20,}|pplx-[A-Za-z0-9]{10,}|fal_[A-Za-z0-9_-]{10,}|fc-[A-Za-z0-9]{10,}|bb_live_[A-Za-z0-9_-]{10,}|gAAAA[A-Za-z0-9_=-]{20,}|AKIA[A-Z0-9]{16}|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|SG\.[A-Za-z0-9_-]{22,}\.[A-Za-z0-9_-]{10,}|(?:hf|r8|npm|exa|gsk|syt|retaindb|mem0|brv|ntn|sk)_[A-Za-z0-9]{10,}|pypi-[A-Za-z0-9_-]{10,}|do[op]_v1_[A-Za-z0-9]{10,}|am_(?:org_)?[A-Za-z0-9]{20,}|tvly-[A-Za-z0-9-]{10,}|hsk-[A-Za-z0-9]{10,}|xai-[A-Za-z0-9]{30,}|f(?:w-|w_|pk_)[A-Za-z0-9]{30,}|gl(?:pat|oas|dt|rt|rtr|cbt|ptt|ft|imt|agent|soat|ffct|wt)-[A-Za-z0-9_.-]{10,}|GR1348941[A-Za-z0-9_-]{10,}|glsa_[A-Za-z0-9_]{10,}|glc_eyJ[A-Za-z0-9+/=]{29,}|pk-lf-[A-Za-z0-9-]{8,}|AGE-SECRET-KEY-1[0-9A-Z]{20,}|eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_=-]{4,}){1,2})"#
+
+/// Each with the part to keep as group 1 and the secret as group 2.
+const SECRET_PLACES: str = r#"(?i)((?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+)([^\s"',]+)
+(?i)(\b(?:x-api-key|api-key|cookie|set-cookie)["']?\s*:\s*["']?)([^\s"'][^"'\r\n]*)
+(?i)((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^:\s/@]*:)([^@\s]+)(?=@)
+(?i)((?:https?|wss?|ftp)://(?:[^\s:/@]*:)?)([^\s:/@"]{8,})(?=@)
+((?<![A-Za-z0-9_])[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PW|CREDENTIAL|AUTH)\s*=\s*["']?)([^\s"']+)
+(?i)((?<![A-Za-z0-9_])[a-z0-9_]+_(?:key|pass|pw|token|secret|password|passwd|credential|auth)\s*=\s*["']?)([^\s"']+)
+(?i)("(?:api_?key|token|secret|password|access_token|refresh_token|auth_token|bearer|[\w.-]*(?:secret|private|signing|encryption|master|access)[_.-]?key)"\s*:\s*")((?:[^"\\]|\\.)+)
+(?i)(--(?:password|passwd|token|secret|api-key|access-token)[= ]["']?)([^\s"']+)"#
+
+/// The rules, compiled once per export.
+pub struct Masker { priv shapes: regex.PcreMatcher, priv places: Vec<regex.PcreMatcher>, priv own: Vec<str> }
+
+pub fn Masker.new(c: Config) -> Masker fails { MediaError } {
+    let places: Vec<regex.PcreMatcher> = []
+    for p in SECRET_PLACES.lines() {
+        match try regex.compile_pcre(p) { .Ok(r) => places.push(r), .Err(e) => fail MediaError { why: "masking rule: $e" } }
+    }
+    let shapes = match try regex.compile_pcre(KEY_SHAPES) { .Ok(r) => r, .Err(e) => fail MediaError { why: "masking rule: $e" } }
+    // The user's own secrets, whatever they look like.
+    let own: Vec<str> = []
+    if c.api_key.len() >= 8 { own.push(c.api_key.clone()) }
+    for l in c.env_text.lines() {
+        let at = l.split("=")[0].clone()
+        let v = dotenv_get(l, at) ?? ""
+        let secret = false
+        for w in ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"] { secret = secret || at.contains(w) }
+        if secret && v.len() >= 8 && !v.starts_with("/") { own.push(v) }
+    }
+    Masker { shapes, places, own }
+}
+
+priv fn masked(s: str) -> str {
+    if s.len() < 18 || !s.is_char_boundary(6) || !s.is_char_boundary(s.len() - 4) { "***" } else { "${s[0..6]}...${s[s.len() - 4..]}" }
+}
+
+priv fn is_mask(s: str) -> bool { s.starts_with("***") || s.len() == 13 && s.contains("...") }
+
+/// Masks group `which` of every match.
+priv fn mask_group(re: regex.PcreMatcher, text: str, which: u64) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at <= text.len() {
+        let .Some(m) = re.captures_at(text, at) else { break }
+        let .Some(all) = m[0] else { break }
+        if m[which] is .Some(g) {
+            let hit = text[g.lo..g.hi]
+            out.push(text[from..g.lo])
+            out.push(if is_mask(hit) { hit.clone() } else { masked(hit) })
+            from = g.hi
+        }
+        at = std.num.max(all.hi, at + 1)
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+    }
+    out.push(text[from..])
+    out
+}
+
+/// `text` without the secrets in it.
+pub fn Masker.plain(k: Masker, text: str) -> str {
+    let t = text.clone()
+    for o in k.own { if t.contains(o) { t = t.replace(o, "***") } }
+    if t.contains("PRIVATE KEY") { t = re_sub(t, r#"-----BEGIN[A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END[A-Z ]*PRIVATE KEY(?: BLOCK)?-----"#, "[REDACTED PRIVATE KEY]") }
+    t = mask_group(k.shapes, t, 0)
+    for p in k.places { t = mask_group(p, t, 2) }
+    t
+}
+
+/// Masks the strings inside a JSON value, so that the result stays JSON. `name` is the field's name.
+pub fn Masker.json(k: Masker, name: str, v: std.json.Value) -> str {
+    match v {
+        .Str(s) => {
+            let t = k.plain(s)
+            if t == s && !name.is_empty() && !s.is_empty() {
+                let pair = "\"$name\": \"${s.replace("\\", "").replace("\"", "")}\""
+                let clean = k.plain(pair)
+                if clean != pair { t = "***" }
+            }
+            std.json.encode<str>(t)
+        }
+        .List(all) => {
+            let rows: Vec<str> = []
+            for i in 0..all.len() { rows.push(k.json("", all[i])) }
+            json_array(rows)
+        }
+        .Object { .. } => {
+            let o = Obj.new()
+            for f in json_keys(v) { o.raw(f, k.json(f, json_field(v, f))) }
+            o.done()
+        }
+        _ => v.encode()
+    }
+}
+
+// ---------------------------------------------------------------- the form
+
+priv fn think_tags(s: str) -> str { s.replace("<REASONING_SCRATCHPAD>", "<think>").replace("</REASONING_SCRATCHPAD>", "</think>") }
+
+/// Every answer starts with a thinking block, empty if there was none.
+priv fn with_think(s: str) -> str { if s.contains("<think>") { s.clone() } else { "<think>\n</think>\n$s" } }
+
+priv fn turn_json(from: str, value: str) -> str {
+    let o = Obj.new()
+    o.text("from", from)
+    o.text("value", value)
+    o.done()
+}
+
+/// What the model thought before each of its answers, matched from the end because the start of a
+/// long history may have been summarized.
+pub fn thoughts_for(ag: Agent) -> Vec<str> {
+    let answers: u64 = 0
+    for m in ag.msgs { if m.role == "assistant" { answers += 1 } }
+    let out: Vec<str> = []
+    for i in 0..answers { out.push(if i + ag.thoughts.len() >= answers { ag.thoughts[i + ag.thoughts.len() - answers].clone() } else { "" }) }
+    out
+}
+
+/// The conversation as a JSON array of turns. With a `mask`, everything in it is masked.
+pub fn trajectory_of(ag: Agent, query: str, mask: Masker) -> str {
+    let shown: Vec<str> = []
+    let tools = catalog_of(ag.tools)
+    if tools is .List(all) {
+        for i in 0..all.len() {
+            let f = json_field(all[i], "function")
+            let o = Obj.new()
+            o.text("name", arg_str(f, "name", ""))
+            o.text("description", arg_str(f, "description", ""))
+            o.raw("parameters", json_field(f, "parameters").encode())
+            o.raw("required", "null")
+            shown.push(o.done())
+        }
+    }
+    let turns: Vec<str> = [turn_json("system", TRAJECTORY_SYSTEM.trim().replace("{tools}", json_array(shown))), turn_json("human", mask.plain(query))]
+    let thoughts = thoughts_for(ag)
+    let nth: u64 = 0
+    let names: Vec<str> = []
+    let results: Vec<str> = []
+    for i in 0..ag.msgs.len() {
+        let m = ag.msgs[i]
+        let v = catalog_of(m.json)
+        if m.role == "tool" {
+            let content = arg_str(v, "content", "")
+            let inner = catalog_of(content)
+            let o = Obj.new()
+            o.text("tool_call_id", arg_str(v, "tool_call_id", ""))
+            o.text("name", if results.len() < names.len() { names[results.len()].clone() } else { "unknown" })
+            o.raw("content", if inner is .List(_) || inner is .Object { .. } { mask.json("", inner) } else { std.json.encode<str>(mask.plain(content)) })
+            results.push("<tool_response>\n${o.done()}\n</tool_response>")
+            if i + 1 == ag.msgs.len() || ag.msgs[i + 1].role != "tool" {
+                turns.push(turn_json("tool", std.text.join(results, "\n")))
+                results = []
+            }
+            continue
+        }
+        let content = arg_str(v, "content", "")
+        if m.role == "assistant" {
+            let thought = if nth < thoughts.len() { thoughts[nth].clone() } else { "" }
+            nth += 1
+            let out = if thought.trim().is_empty() { "" } else { "<think>\n${mask.plain(thought)}\n</think>\n" }
+            names = []
+            let calls = json_field(v, "tool_calls")
+            if calls is .List(all) && all.len() > 0 {
+                if !content.trim().is_empty() { out.push("${mask.plain(think_tags(content))}\n") }
+                for j in 0..all.len() {
+                    let f = json_field(all[j], "function")
+                    let a = catalog_of(arg_str(f, "arguments", ""))
+                    names.push(arg_str(f, "name", ""))
+                    out.push("<tool_call>\n{\"name\": ${std.json.encode<str>(arg_str(f, "name", ""))}, \"arguments\": ${if a is .Null { "{}" } else { mask.json("", a) }}}\n</tool_call>\n")
+                }
+                turns.push(turn_json("gpt", std.text.trim_end(with_think(out))))
+            } else {
+                out.push(mask.plain(think_tags(content)))
+                turns.push(turn_json("gpt", with_think(out).trim()))
+            }
+        } else if i > 0 { turns.push(turn_json("human", mask.plain(content))) }
+    }
+    json_array(turns)
+}
+
+/// Adds the conversation to `trajectory_samples.jsonl`, or to `failed_trajectories.jsonl` when it did
+/// not end well, in the folder `dir`.
+pub fn save_trajectory(ag: Agent, query: str, completed: bool, dir: str) needs { std.sys.Fs, std.sys.Clock } fails { MediaError } {
+    let mask = Masker.new(ag.cfg)?
+    let o = Obj.new()
+    o.raw("conversations", trajectory_of(ag, query, mask))
+    o.text("timestamp", stamp_iso())
+    o.text("model", ag.cfg.model)
+    o.flag("completed", completed)
+    append_line("$dir/${if completed { "trajectory_samples" } else { "failed_trajectories" }}.jsonl", o.done())?
+}
+
+pub fn stamp_iso() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall())[0..19].clone() }
+
+/// Appends one line in a single write, and waits until it is on the disk.
+pub fn append_line(path: str, line: str) needs { std.sys.Fs } fails { MediaError } {
+    let r: std.Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer { let _: Option<()> = try std.sys.Fs.close(move fd) }
+        std.sys.Fs.lock(fd, .Exclusive)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n").view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if r is .Err(e) { fail MediaError { why: "Could not write $path: $e" } }
+}
+
+test "secrets are masked and JSON stays JSON" {
+    let c = test_config("mask")
+    c.env_text = "MY_TOKEN=hunter2hunter2\nPATH=/usr/bin:/bin\n"
+    let k = Masker.new(c)?
+    assert k.plain("use hunter2hunter2 now") == "use *** now"
+    assert k.plain("key sk-abcdefghijklmnopqrstuv!") == "key sk-abc...stuv!"
+    assert k.plain("OPENAI_API_KEY=abcdef and KEYBOARD=qwerty") == "OPENAI_API_KEY=*** and KEYBOARD=qwerty"
+    assert k.plain("postgres://u:secretpw@db/x") == "postgres://u:***@db/x"
+    assert k.plain("Authorization: Bearer abc") == "Authorization: Bearer ***"
+    let j = k.json("", catalog_of(r#"{"api_key":"qq\"q","n":1,"deep":[{"password":"p p"},"plain"]}"#))
+    assert j == r#"{"api_key":"***","n":1,"deep":[{"password":"***"},"plain"]}"#
+    let once = k.plain("TOKEN=abcdefghijklmnopqrstuvwxyz")
+    assert k.plain(once) == once
+}
+
+test "a conversation becomes turns" {
+    let ag = test_agent("traj")
+    ag.tools = r#"[{"type":"function","function":{"name":"terminal","description":"runs","parameters":{"type":"object"}}}]"#
+    ag.msgs = [
+        Msg { id: 1, role: "user", json: text_message("user", "list") }
+        Msg { id: 2, role: "assistant", json: assistant_message(Reply { calls: [Call { id: "a", name: "terminal", args: "{\"command\":\"ls\"}" }] }) }
+        Msg { id: 3, role: "tool", json: tool_message("a", "terminal", "{\"output\":\"x\"}") }
+        Msg { id: 4, role: "assistant", json: text_message("assistant", "done") }
+    ]
+    ag.thoughts = ["let me look", ""]
+    let t = catalog_of(trajectory_of(ag, "list", Masker.new(ag.cfg)?))
+    assert t.len() == 5
+    let .List(all) = t else { assert false; return }
+    assert arg_str(all[2], "value", "") == "<think>\nlet me look\n</think>\n<tool_call>\n{\"name\": \"terminal\", \"arguments\": {\"command\":\"ls\"}}\n</tool_call>"
+    assert arg_str(all[3], "value", "") == "<tool_response>\n{\"tool_call_id\":\"a\",\"name\":\"terminal\",\"content\":{\"output\":\"x\"}}\n</tool_response>"
+    assert arg_str(all[4], "value", "") == "<think>\n</think>\ndone"
+}

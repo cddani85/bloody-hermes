@@ -1,0 +1,644 @@
+/// `bhermes batch`: runs the agent over a file of prompts, several at a time, and keeps the
+/// conversations as training data. Options, files and messages follow Hermes Agent's batch runner,
+/// and the toolset distributions are its own (MIT, Nous Research).
+namespace bhermes
+
+pub const BATCH_USAGE: str = r#"  bhermes batch --dataset_file=F --batch_size=N --run_name=NAME [--resume] [--distribution=D]
+                      [--num_workers=4] [--max_turns=10] [--model=M] [--max_samples=N] ...
+                      run many prompts and save trajectories under data/NAME
+  bhermes batch --list_distributions                 the toolset mixes to choose from
+"#
+
+const BATCH_OPTIONS: str = "dataset_file batch_size run_name distribution model api_key base_url max_turns num_workers ephemeral_system_prompt log_prefix_chars providers_allowed providers_ignored providers_order provider_sort reasoning_effort prefill_messages_file max_samples"
+const BATCH_FLAGS: str = "resume verbose list_distributions reasoning_disabled yolo"
+
+/// The chance in percent of each toolset. Names joined by + are drawn together.
+const DISTRIBUTIONS: str = r#"{
+"default":{"description":"All available tools, all the time","toolsets":{"web":100,"vision":100,"image_gen":100,"terminal":100,"file":100,"browser":100}},
+"image_gen":{"description":"Heavy focus on image generation with vision and web support","toolsets":{"image_gen":90,"vision":90,"web":55,"terminal":45}},
+"research":{"description":"Web research with vision analysis and reasoning","toolsets":{"web":90,"browser":70,"vision":50,"terminal":10}},
+"science":{"description":"Scientific research with web, terminal, file, and browser capabilities","toolsets":{"web":94,"terminal":94,"file":94,"vision":65,"browser":50,"image_gen":15}},
+"development":{"description":"Terminal, file tools, and reasoning with occasional web lookup","toolsets":{"terminal":80,"file":80,"web":30,"vision":10}},
+"safe":{"description":"All tools except terminal for safety","toolsets":{"web":80,"browser":70,"vision":60,"image_gen":60}},
+"balanced":{"description":"Equal probability of all toolsets","toolsets":{"web":50,"vision":50,"image_gen":50,"terminal":50,"file":50,"browser":50}},
+"minimal":{"description":"Only web tools for basic research","toolsets":{"web":100}},
+"terminal_only":{"description":"Terminal and file tools for code execution tasks","toolsets":{"terminal":100,"file":100}},
+"terminal_web":{"description":"Terminal and file tools with web search for documentation lookup","toolsets":{"terminal":100,"file":100,"web":100}},
+"creative":{"description":"Image generation and vision analysis focus","toolsets":{"image_gen":90,"vision":90,"web":30}},
+"reasoning":{"description":"Heavy research/reasoning distribution with minimal other tools","toolsets":{"web":90,"file":60,"terminal":20}},
+"browser_use":{"description":"Full browser-based web interaction with search, vision, and page control","toolsets":{"browser":100,"web":80,"vision":70}},
+"browser_only":{"description":"Only browser automation tools for pure web interaction tasks","toolsets":{"browser":100}},
+"browser_tasks":{"description":"Browser-focused distribution with web_search for finding URLs (Google blocks direct browser searches)","toolsets":{"browser+search":97,"vision":12,"terminal":15}},
+"terminal_tasks":{"description":"Terminal-focused distribution with high terminal/file availability, occasional other tools","toolsets":{"terminal":97,"file":97,"web":97,"browser":75,"vision":50,"image_gen":10}},
+"mixed_tasks":{"description":"Mixed distribution with high browser, terminal, and file availability for complex tasks","toolsets":{"browser":92,"terminal":92,"file":92,"web":35,"vision":15,"image_gen":15}}}"#
+
+/// The toolset a tool belongs to, as far as distributions name it.
+priv fn in_toolset(tool: str, set: str) -> bool {
+    match set {
+        "web" => text_in(tool, ["web_search", "web_extract"])
+        "search" => tool == "web_search"
+        "vision" => tool == "vision_analyze"
+        "image_gen" => tool == "image_generate"
+        "terminal" => text_in(tool, ["terminal", "process_manage"])
+        "file" => text_in(tool, ["read_file", "write_file", "patch", "search_files"])
+        "browser" => tool.starts_with("browser_")
+        _ => false
+    }
+}
+
+priv fn chances(name: str) -> Vec<(str, i64)> {
+    let sets = json_field(json_field(catalog_of(DISTRIBUTIONS), name), "toolsets")
+    let out: Vec<(str, i64)> = []
+    for k in json_keys(sets) { out.push((k.clone(), arg_i64(sets, k, 0))) }
+    out
+}
+
+/// Draws the toolsets of one prompt. `roll` answers a number from 0 up to 100. Never none: if every
+/// draw failed, the likeliest entry counts.
+priv fn drawn_sets(name: str, rolls: Vec<f64>) -> Vec<str> {
+    let all = chances(name)
+    let out: Vec<str> = []
+    let best: (str, i64) = ("", -1)
+    for i in 0..all.len() {
+        if all[i].1 > best.1 { best = all[i].clone() }
+        if rolls[i % rolls.len()] < all[i].1.to_f64() { for s in all[i].0.split("+") { out.push(s.clone()) } }
+    }
+    if out.is_empty() { for s in best.0.split("+") { out.push(s.clone()) } }
+    out
+}
+
+priv fn random_rolls(n: u64) -> Vec<f64> needs { std.sys.Random } {
+    let b: Vec<u8> = (try std.sys.Random.bytes(n * 2)).ok() ?? []
+    let out: Vec<f64> = []
+    for i in 0..n { out.push(if b.len() < 2 * n { 0.0 } else { (b[2 * i].to_u64() * 256 + b[2 * i + 1].to_u64()).to_f64() * 100.0 / 65536.0 }) }
+    out
+}
+
+/// The part of the tool list that belongs to `sets`.
+priv fn tools_of(c: Config, sets: Vec<str>) -> str {
+    let out: Vec<str> = []
+    if catalog_of(tool_list(c, false)) is .List(all) {
+        for i in 0..all.len() {
+            let name = arg_str(json_field(all[i], "function"), "name", "")
+            for s in sets {
+                if in_toolset(name, s) {
+                    out.push(all[i].encode())
+                    break
+                }
+            }
+        }
+    }
+    json_array(out)
+}
+
+/// Every tool there is, so that each row of the data has the same fields.
+priv fn known_tools(c: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in [TOOLS.clone(), tool_list(c, false)] {
+        if catalog_of(t) is .List(all) {
+            for i in 0..all.len() {
+                let n = arg_str(json_field(all[i], "function"), "name", "")
+                if !text_in(n, out) { out.push(n) }
+            }
+        }
+    }
+    for n in ["web_search", "vision_analyze", "image_generate", "text_to_speech", "video_generate", "video_analyze", "xai_video_edit", "xai_video_extend"] { if !text_in(n, out) { out.push(n.clone()) } }
+    out
+}
+
+// ---------------------------------------------------------------- counts
+
+priv struct ToolCount { name: str, count: i64, good: i64, bad: i64 }
+
+priv struct Counts { tools: Vec<ToolCount> = [], turns: i64 = 0, thinking: i64 = 0 }
+
+priv fn Counts.at(mut k: Counts, name: str) -> u64 {
+    for i in 0..k.tools.len() { if k.tools[i].name == name { return i } }
+    k.tools.push(ToolCount { name: name.clone(), count: 0, good: 0, bad: 0 })
+    k.tools.len() - 1
+}
+
+priv fn Counts.add(mut k: Counts, o: Counts) {
+    for t in o.tools {
+        let i = k.at(t.name)
+        k.tools[i].count += t.count
+        k.tools[i].good += t.good
+        k.tools[i].bad += t.bad
+    }
+    k.turns += o.turns
+    k.thinking += o.thinking
+}
+
+/// A tool failed when its JSON answer has an `error` or `success: false`. An exit code is no failure:
+/// the model corrects itself.
+priv fn tool_went_well(text: str) -> bool {
+    let v = catalog_of(text)
+    if v is .Object { .. } {
+        let inner = json_field(v, "content")
+        return json_field(v, "error") is .Null && !(inner is .Object { .. } && !(json_field(inner, "error") is .Null)) && !(json_field(v, "success") is .Bool(false))
+    }
+    !text.is_empty() && !std.text.ascii_lower_str(text.trim()).starts_with("error:")
+}
+
+priv fn counts_of(ag: Agent) -> Counts {
+    let k = Counts {}
+    let names: Map<str, str> = Map.new()
+    let thoughts = thoughts_for(ag)
+    for m in ag.msgs {
+        let v = catalog_of(m.json)
+        if m.role == "assistant" {
+            let thought = if k.turns.to_u64() < thoughts.len() { thoughts[k.turns.to_u64()].clone() } else { "" }
+            k.turns += 1
+            if !thought.trim().is_empty() || arg_str(v, "content", "").contains("<REASONING_SCRATCHPAD>") { k.thinking += 1 }
+            if json_field(v, "tool_calls") is .List(all) {
+                for i in 0..all.len() {
+                    let n = arg_str(json_field(all[i], "function"), "name", "")
+                    let at = k.at(n)
+                    k.tools[at].count += 1
+                    names.insert(arg_str(all[i], "id", ""), n)
+                }
+            }
+        } else if m.role == "tool" {
+            let n = names.get(arg_str(v, "tool_call_id", "")) ?? ""
+            if !n.is_empty() {
+                let at = k.at(n)
+                if tool_went_well(arg_str(v, "content", "")) { k.tools[at].good += 1 } else { k.tools[at].bad += 1 }
+            }
+        }
+    }
+    k
+}
+
+// ---------------------------------------------------------------- one run
+
+priv struct BatchRun {
+    cfg: Config
+    dir: str
+    name: str
+    cwd: str
+    distribution: str
+    ephemeral: str
+    primer: Vec<str>
+    body_extra: str
+    verbose: bool
+    mode: Approval
+    known: Vec<str>
+    begun: str
+}
+
+priv struct Row { index: u64, prompt: str, at: std.json.Value }
+
+/// What all workers add to.
+priv struct Tally {
+    counts: Counts = Counts {}
+    processed: i64 = 0
+    discarded: i64 = 0
+    failed: i64 = 0
+    done: u64 = 0
+    completed: Vec<i64> = []
+    batches: Fields = Fields.new()
+}
+
+/// Text of a data row, a stored conversation or a discarded one.
+priv fn row_prompt(v: std.json.Value) -> str {
+    let p = arg_str(v, "prompt", "").trim()
+    if !p.is_empty() { return p }
+    for k in ["conversations", "messages"] {
+        if json_field(v, k) is .List(all) {
+            for i in 0..all.len() {
+                if text_in(first_text([arg_str(all[i], "role", ""), arg_str(all[i], "from", "")]), ["user", "human"]) {
+                    let t = first_text([arg_str(all[i], "content", ""), arg_str(all[i], "value", "")]).trim()
+                    if !t.is_empty() { return t }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn shown_error(s: str) -> str { std.text.escape_term_hazards(clip(s.replace("\n", " "), 400)) }
+
+priv fn checkpoint_json(r: BatchRun, t: Tally) -> str needs { std.sys.Clock } {
+    let o = Obj.new()
+    o.text("run_name", r.name)
+    let done = t.completed.clone()
+    done.sort()
+    let rows: Vec<str> = []
+    let last: i64 = -1
+    for n in done {
+        if n != last { rows.push("$n") }
+        last = n
+    }
+    o.raw("completed_prompts", json_array(rows))
+    o.raw("batch_stats", t.batches.done())
+    o.text("last_updated", stamp_iso())
+    o.done()
+}
+
+/// Runs one prompt and saves its line. Answers the counts, or the reason it has to be tried again.
+/// `discarded` counts an answer without any thinking, which is useless as training data.
+priv fn run_row(r: BatchRun, batch: u64, row: Row, mask: Masker) -> (Counts, bool)
+    needs { Sys, sql.Db, Llm, Web, Api, Front } fails { MediaError } {
+    if !first_text([arg_str(row.at, "image", ""), arg_str(row.at, "docker_image", "")]).is_empty() { fail MediaError { why: "the row asks for a container image, which this port cannot start" } }
+    if open_store_memory() is .Some(why) { fail MediaError { why } }
+    let sets = drawn_sets(r.distribution, random_rolls(chances(r.distribution).len()))
+    if r.verbose { print_line("   Prompt ${row.index}: Using toolsets ${std.text.join(sets, ", ")}") }
+    let today = std.time.format_rfc3339(std.sys.Clock.wall())
+    let system = "${IDENTITY.trim()}\n\n${GUIDANCE.trim()}\n\nConversation started: ${today[0..10]} (UTC)\nModel: ${r.cfg.model}\nCurrent working directory: ${r.cwd}"
+    if !r.ephemeral.is_empty() { system.push("\n\n${r.ephemeral}") }
+    let ag = Agent.new(r.cfg, "batch-${media_id()}", r.cwd, r.mode, system)
+    ag.tools = tools_of(r.cfg, sets)
+    ag.strict_tools = true
+    ag.primer = r.primer.clone()
+    ag.body_extra = r.body_extra.clone()
+    ag.start(row.prompt)
+    defer close_shell(r.cfg, ag.sid)
+    let end = try ag.turn(row.prompt)
+    if end is .Err(e) { fail MediaError { why: e.why } }
+    // A last answer after the limit of turns is a summary, not the result.
+    let n = ag.msgs.len()
+    let complete = !(n >= 2 && ag.msgs[n - 2].role == "user" && ag.msgs[n - 2].json.contains("You've reached the maximum number of tool-calling iterations"))
+    let counts = counts_of(ag)
+    let file = "${r.dir}/batch_$batch.jsonl"
+    let o = Obj.new()
+    o.num("prompt_index", row.index.to_i64())
+    if counts.thinking == 0 {
+        o.text("discarded", "no_reasoning")
+        o.text("prompt", mask.plain(row.prompt))
+        append_line(file, o.done())?
+        return (counts, true)
+    }
+    o.raw("conversations", trajectory_of(ag, row.prompt, mask))
+    let meta = Obj.new()
+    meta.num("batch_num", batch.to_i64())
+    meta.text("timestamp", stamp_iso())
+    meta.text("model", r.cfg.model)
+    o.raw("metadata", meta.done())
+    o.flag("completed", complete)
+    o.flag("partial", false)
+    o.num("api_calls", ag.api_calls)
+    o.raw("toolsets_used", text_array(sets))
+    let stats = Fields.new()
+    let errors = Fields.new()
+    for k in r.known {
+        stats.set(k, "{\"count\":0,\"success\":0,\"failure\":0}")
+        errors.set(k, "0")
+    }
+    for t in counts.tools {
+        stats.set(t.name, "{\"count\":${t.count},\"success\":${t.good},\"failure\":${t.bad}}")
+        errors.set(t.name, "${t.bad}")
+    }
+    o.raw("tool_stats", stats.done())
+    o.raw("tool_error_counts", errors.done())
+    append_line(file, o.done())?
+    (counts, false)
+}
+
+priv fn open_store_memory() -> Option<str> needs { sql.Db } {
+    let r = try open_store()
+    match r { .Ok(_) => .None, .Err(e) => .Some("$e") }
+}
+
+/// One batch, prompt after prompt. Each has a store of its own in memory.
+priv fn run_batch(r: BatchRun, batch: u64, all: u64, rows: Vec<Row>, mask: Masker, tally: std.sync.Mutex<Tally>)
+    needs { Sys, Llm, Web, Api, Front } {
+    let skip: Vec<i64> = tally.with({ mut t => t.completed.clone() })
+    let todo: Vec<Row> = []
+    for w in rows {
+        let done = false
+        for s in skip { done = done || s == w.index.to_i64() }
+        if !done { todo.push(w.clone()) }
+    }
+    print_line("Batch $batch: ${todo.len()} prompts (${rows.len() - todo.len()} already completed)")
+    let thrown: i64 = 0
+    for w in todo {
+        if std.tasks.scope_cancelled() { return }
+        let got: std.Result<(Counts, bool), MediaError> = .Err(MediaError { why: "no store in memory" })
+        let _: Option<()> = try { provide { sql.sqlite.Memory } { got = try run_row(r, batch, w, mask) } }
+        match got {
+            .Ok(x) => {
+                if x.1 { thrown += 1 }
+                let n = w.index.to_i64()
+                tally.with({ mut t =>
+                    t.completed.push(n)
+                    t.processed += 1
+                    if x.1 { t.discarded += 1 } else { t.counts.add(x.0) }
+                })
+                print_line(if x.1 { "   Prompt ${w.index} discarded (no reasoning in any turn)" } else { "   ✅ Prompt ${w.index} completed" })
+            }
+            .Err(e) => {
+                tally.with({ mut t =>
+                    t.processed += 1
+                    t.failed += 1
+                })
+                print_line("   ❌ Prompt ${w.index} failed (will retry on resume): ${shown_error(e.why)}")
+            }
+        }
+    }
+    let stats = "{\"processed\":${todo.len()},\"skipped\":${rows.len() - todo.len()},\"discarded_no_reasoning\":$thrown}"
+    let bad = tally.with({ mut t =>
+        t.batches.set("$batch", stats)
+        t.done += 1
+        print_line("📦 Batches ${t.done}/$all")
+        let saved = try std.sys.Fs.write_atomic("${r.dir}/checkpoint.json", checkpoint_json(r, t))
+        if saved is .Err(e) { "$e" } else { "" }
+    })
+    if !bad.is_empty() { print_line("⚠️  The checkpoint was not saved: ${shown_error(bad)}") }
+}
+
+// ---------------------------------------------------------------- the files of a run
+
+priv fn batch_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in rows ?? [] { if e.name.starts_with("batch_") && e.name.ends_with(".jsonl") { out.push("$dir/${e.name}") } }
+    out
+}
+
+/// The prompts that need no second run, found by their text in the saved lines.
+priv fn finished_prompts(dir: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    for f in batch_files(dir) {
+        for l in (std.sys.Fs.read_text(f) ?? "").lines() {
+            let v = catalog_of(l)
+            if arg_bool(v, "failed", false) { continue }
+            let p = row_prompt(v)
+            if !p.is_empty() { let _ = out.insert(p) }
+        }
+    }
+    out
+}
+
+/// Puts all batch files together, without discarded and broken lines. Answers the lines and the files.
+priv fn combine(r: BatchRun) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio } fails { MediaError } {
+    let files = batch_files(r.dir)
+    let out = std.bytes.Bytes.new()
+    let kept: u64 = 0
+    let broken: u64 = 0
+    for f in files {
+        for l in (std.sys.Fs.read_text(f) ?? "").lines() {
+            if l.trim().is_empty() { continue }
+            let v = catalog_of(l)
+            if !(v is .Object { .. }) {
+                broken += 1
+                continue
+            }
+            if !arg_str(v, "discarded", "").is_empty() { continue }
+            let odd = ""
+            for k in json_keys(json_field(v, "tool_stats")) { if !text_in(k, r.known) { odd = k.clone() } }
+            if !odd.is_empty() {
+                broken += 1
+                print_line("   ⚠️  Filtering corrupted entry: invalid tool '${shown_error(clip(odd, 50))}'")
+                continue
+            }
+            out.push_str(l)
+            out.push_str("\n")
+            kept += 1
+        }
+    }
+    if broken > 0 { print_line("⚠️  Filtered $broken corrupted entries") }
+    let w = try std.sys.Fs.write("${r.dir}/trajectories.jsonl", out.view_of().to_vec())
+    if w is .Err(e) { fail MediaError { why: "Could not write trajectories.jsonl: $e" } }
+    (kept, files.len())
+}
+
+priv fn percent(part: i64, all: i64, digits: u64) -> str { if all == 0 { "0.0" } else { std.text.fmt_f64_fixed(part.to_f64() * 100.0 / all.to_f64(), digits) } }
+
+priv fn finish_run(r: BatchRun, t: Tally, prompts: u64, batches: u64, size: u64, secs: str) needs { Sys } fails { MediaError } {
+    let files = combine(r)?
+    let tools = t.counts.tools.clone()
+    tools.sort_by({ a, b => b.count.cmp(a.count) })
+    let stats = Fields.new()
+    for k in tools { stats.set(k.name, "{\"count\":${k.count},\"success\":${k.good},\"failure\":${k.bad},\"success_rate\":${percent(k.good, k.good + k.bad, 2)},\"failure_rate\":${percent(k.bad, k.good + k.bad, 2)}}") }
+    let o = Obj.new()
+    o.text("run_name", r.name)
+    o.text("distribution", r.distribution)
+    o.num("total_prompts", prompts.to_i64())
+    o.num("total_batches", batches.to_i64())
+    o.num("batch_size", size.to_i64())
+    o.text("model", r.cfg.model)
+    o.text("completed_at", stamp_iso())
+    o.raw("duration_seconds", secs)
+    o.raw("tool_statistics", stats.done())
+    o.raw("reasoning_statistics", "{\"total_assistant_turns\":${t.counts.turns},\"turns_with_reasoning\":${t.counts.thinking},\"turns_without_reasoning\":${t.counts.turns - t.counts.thinking}}")
+    o.num("discarded_no_reasoning", t.discarded)
+    let w = try std.sys.Fs.write_atomic("${r.dir}/statistics.json", o.done())
+    if w is .Err(e) { fail MediaError { why: "Could not write statistics.json: $e" } }
+    print_line("\n📊 BATCH PROCESSING COMPLETE\n  Prompts processed this run:       ${t.processed}${if t.failed > 0 { " (${t.failed} failed)" } else { "" }}\n  Total trajectories in merged file: ${files.0}\n  Total batch files merged:          ${files.1}\n  Total duration:                    ${secs}s\n\n📈 Tool Usage Statistics:")
+    if tools.is_empty() { print_line("No tool calls were made during this run.") } else { print_line("${padded("Tool Name", 25)} ${padded("Count", 10)} ${padded("Success", 10)} ${padded("Failure", 10)} Success Rate") }
+    for k in tools { print_line("${padded(shown_error(k.name), 25)} ${padded("${k.count}", 10)} ${padded("${k.good}", 10)} ${padded("${k.bad}", 10)} ${percent(k.good, k.good + k.bad, 1)}%") }
+    print_line("\n🧠 Reasoning Coverage:")
+    if t.counts.turns == 0 { print_line("   No assistant turns recorded.") } else { print_line("   Total assistant turns: ${t.counts.turns}\n   With reasoning:        ${t.counts.thinking} (${percent(t.counts.thinking, t.counts.turns, 1)}%)") }
+    if t.discarded > 0 { print_line("   Samples discarded (zero reasoning): ${t.discarded}") }
+    print_line("\n💾 Results saved to: ${r.dir}\n   trajectories.jsonl, batch_*.jsonl, statistics.json, checkpoint.json")
+}
+
+// ---------------------------------------------------------------- the command
+
+priv fn batch_error(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("❌ Error: ${shown_error(s)}")
+    1
+}
+
+/// `--name=value`, `--name value` and `--flag`, with - or _ in the names.
+priv fn batch_args(args: Vec<str>) -> std.Result<Map<str, str>, str> {
+    let out: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("--") { return .Err("unknown argument '$a'") }
+        let eq = (try a.find("=")).ok()
+        let name = a[2..(eq ?? a.len())].clone().replace("-", "_")
+        if text_in(name, BATCH_FLAGS.split(" ")) {
+            out.insert(name, if eq is .Some(n) { std.text.ascii_lower_str(a[n + 1..].clone()) } else { "true" })
+            continue
+        }
+        if !text_in(name, BATCH_OPTIONS.split(" ")) { return .Err("unknown option '--$name'") }
+        if eq is .Some(n) { out.insert(name, a[n + 1..].clone()) } else {
+            if i >= args.len() { return .Err("--$name needs a value") }
+            out.insert(name, args[i].clone())
+            i += 1
+        }
+    }
+    .Ok(out)
+}
+
+priv fn option_of(o: Map<str, str>, k: str, usual: str) -> str {
+    o.get(k) ?? usual.clone()
+}
+
+priv fn comma_list(s: str) -> str {
+    let out: Vec<str> = []
+    for p in s.split(",") { if !p.trim().is_empty() { out.push(p.trim()) } }
+    text_array(out)
+}
+
+/// The request fields for reasoning and for OpenRouter's choice of provider.
+priv fn batch_body(base: str, o: Map<str, str>) -> std.Result<str, str> {
+    let router = base.contains("openrouter.ai")
+    let out = ""
+    let effort = if option_of(o, "reasoning_disabled", "") == "true" { "none" } else { option_of(o, "reasoning_effort", "") }
+    let good: Vec<str> = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+    if !effort.is_empty() && !text_in(effort, good) { return .Err("--reasoning_effort must be one of: ${std.text.join(good, ", ")}") }
+    if router { out.push(if effort == "none" { ",\"reasoning\":{\"effort\":\"none\"}" } else { ",\"reasoning\":{\"enabled\":true,\"effort\":\"${if effort.is_empty() { "medium" } else { effort }}\"}" }) } else if !effort.is_empty() { out.push(",\"reasoning_effort\":\"$effort\"") }
+    let p = Fields.new()
+    for k in [("only", "providers_allowed"), ("ignore", "providers_ignored"), ("order", "providers_order")] { if !option_of(o, k.1, "").is_empty() { p.set(k.0, comma_list(option_of(o, k.1, ""))) } }
+    p.some("sort", option_of(o, "provider_sort", ""))
+    if !p.keys.is_empty() {
+        if !router { return .Err("the --provider options are OpenRouter's; this run uses $base") }
+        out.push(",\"provider\":${p.done()}")
+    }
+    .Ok(out)
+}
+
+priv fn show_distributions() needs { std.sys.Stdio } {
+    print_line("📊 Available Toolset Distributions")
+    let all = catalog_of(DISTRIBUTIONS)
+    let names = json_keys(all)
+    names.sort()
+    for n in names {
+        print_line("\n$n\n   ${arg_str(json_field(all, n), "description", "")}")
+        let c = chances(n)
+        c.sort_by({ a, b => b.1.cmp(a.1) })
+        for k in c { print_line("     • ${padded(k.0, 15)} : ${k.1}% chance") }
+    }
+    print_line("\nUsage: bhermes batch --dataset_file=data.jsonl --batch_size=10 --run_name=my_run --distribution=<name>")
+}
+
+/// `bhermes batch ...`
+pub fn batch_command(c: Config, args: Vec<str>, sig: i32) -> u8 needs { Sys, sql.Db, Llm, Web, Api, Front, http.Client } {
+    let o = match batch_args(args) { .Ok(o) => o, .Err(why) => return batch_error(why) }
+    if option_of(o, "list_distributions", "") == "true" {
+        show_distributions()
+        return 0
+    }
+    let data = option_of(o, "dataset_file", "")
+    let size = parsed_u64(option_of(o, "batch_size", "")) ?? 0
+    let name = option_of(o, "run_name", "")
+    let workers = parsed_u64(option_of(o, "num_workers", "4")) ?? 0
+    let turns = parsed_u64(option_of(o, "max_turns", "10")) ?? 0
+    let distribution = option_of(o, "distribution", "default")
+    if data.is_empty() { return batch_error("--dataset_file is required") }
+    if size == 0 { return batch_error("--batch_size must be a positive integer") }
+    if name.is_empty() { return batch_error("--run_name is required") }
+    if name.contains("/") || name.starts_with(".") || name.contains("\u{0}") { return batch_error("--run_name must be a plain name") }
+    if workers == 0 || workers > 64 || turns == 0 { return batch_error("--num_workers (1 to 64) and --max_turns must be positive integers") }
+    if chances(distribution).is_empty() { return batch_error("Unknown distribution: $distribution. Available: ${std.text.join(json_keys(catalog_of(DISTRIBUTIONS)), ", ")}") }
+    let cfg = c.clone()
+    cfg.model = option_of(o, "model", c.model)
+    if cfg.model.is_empty() { return batch_error("no model is set; pass --model or add one to config.yaml") }
+    cfg.max_turns = turns
+    let base = bare_url(option_of(o, "base_url", c.base_url))
+    // The stored key only goes to the server it was stored for.
+    cfg.api_key = option_of(o, "api_key", if base == c.base_url { c.api_key.clone() } else { "" })
+    cfg.base_url = base.clone()
+    let body_extra = match batch_body(base, o) { .Ok(b) => b, .Err(why) => return batch_error(why) }
+    let cwd = std.sys.Fs.resolve(".") ?? "/"
+    let primer: Vec<str> = []
+    let prefill = option_of(o, "prefill_messages_file", "")
+    if !prefill.is_empty() {
+        let told: Option<str> = try std.sys.Fs.read_text(full_path(c, cwd, prefill))
+        let .Some(text) = told else { return batch_error("cannot read $prefill") }
+        let v = catalog_of(text)
+        let .List(all) = v else { return batch_error("prefill_messages_file must contain a JSON array of messages") }
+        for i in 0..all.len() { primer.push(all[i].encode()) }
+    }
+    let read: Option<str> = try std.sys.Fs.read_text(full_path(c, cwd, data))
+    let .Some(text) = read else { return batch_error("Dataset file not found: $data") }
+    let rows: Vec<Row> = []
+    let line: u64 = 0
+    let most = parsed_u64(option_of(o, "max_samples", "")) ?? 0
+    for l in text.lines() {
+        line += 1
+        if l.trim().is_empty() { continue }
+        let v = catalog_of(l)
+        let p = arg_str(v, "prompt", "")
+        if p.trim().is_empty() {
+            print_line("⚠️  Warning: line $line is not JSON with a 'prompt', skipping")
+            continue
+        }
+        if most == 0 || rows.len() < most { rows.push(Row { index: rows.len(), prompt: p, at: v }) }
+    }
+    if rows.is_empty() { return batch_error("No valid entries found in dataset file: $data") }
+    let total = rows.len()
+    let dir = "$cwd/data/$name"
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if made is .Err(e) { return batch_error("cannot make $dir: $e") }
+    let mask = match try Masker.new(cfg) { .Ok(m) => m, .Err(e) => return batch_error(e.why) }
+    let run = BatchRun { cfg, dir, name, cwd, distribution, ephemeral: option_of(o, "ephemeral_system_prompt", ""), primer, body_extra, verbose: option_of(o, "verbose", "") == "true", mode: if option_of(o, "yolo", "") == "true" { .Yolo } else { .Deny }, known: known_tools(c), begun: stamp_iso() }
+    print_line("📊 Batch Runner Initialized\n   Dataset: $data ($total prompts)\n   Batch size: $size\n   Run name: ${run.name}\n   Distribution: ${run.distribution}\n   Output directory: ${run.dir}\n   Workers: $workers")
+    let tally = Tally {}
+    let before = catalog_of(std.sys.Fs.read_text("${run.dir}/checkpoint.json") ?? "")
+    if arg_str(before, "run_name", "") == run.name {
+        tally.completed = nums(before, "completed_prompts")
+        let b = json_field(before, "batch_stats")
+        for k in json_keys(b) { tally.batches.set(k, json_field(b, k).encode()) }
+    }
+    if option_of(o, "resume", "") == "true" {
+        // The text decides, not the number: the file may have changed.
+        let done = finished_prompts(run.dir)
+        let left: Vec<Row> = []
+        for w in rows { if !done.contains(w.prompt.trim()) && !done.contains(mask.plain(w.prompt).trim()) { left.push(w.clone()) } }
+        print_line("📊 Resume: ${total - left.len()} of $total prompts already completed, ${left.len()} to go")
+        if left.is_empty() {
+            print_line("✅ All prompts have already been processed!")
+            return 0
+        }
+        rows = move left
+        tally.completed = []
+        for p in 0..total { let open = false; for w in rows { open = open || w.index == p }; if !open { tally.completed.push(p.to_i64()) } }
+    }
+    let batches: Vec<Vec<Row>> = []
+    for w in rows {
+        if batches.is_empty() || batches[batches.len() - 1].len() >= size { batches.push([]) }
+        let at = batches.len() - 1
+        batches[at].push(w.clone())
+    }
+    let from = std.sys.Clock.now()
+    let shared = std.sync.Mutex.new<Tally>(move tally)
+    let stopped = false
+    provide { Llm.Http("$base/chat/completions", run.cfg.api_key), Front.Nobody } {
+        scope {
+            let all = std.tasks.scope_token()
+            scope {
+                let t = fork { watch(sig, all) }
+                let _ = std.tasks.for_n_bounded<()>(batches.len(), workers, { i => run_batch(run, i, batches.len(), batches[i], mask, shared) })
+                t.cancel()
+            }
+            stopped = std.tasks.scope_cancelled()
+        }
+    }
+    let end = std.sync.Mutex.into_inner<Tally>(move shared)
+    if stopped {
+        print_line("\n⚠️  Interrupted. Go on later with --resume.")
+        return 130
+    }
+    match try finish_run(run, end, total, batches.len(), size, std.text.fmt_f64_fixed((std.sys.Clock.now() - from).to_f64() / 1e9, 2)) {
+        .Ok(_) => 0
+        .Err(e) => batch_error(e.why)
+    }
+}
+
+test "distributions draw toolsets and always at least one" {
+    for n in json_keys(catalog_of(DISTRIBUTIONS)) { for k in chances(n) { for s in k.0.split("+") { assert in_toolset("web_search", s) || in_toolset("vision_analyze", s) || in_toolset("image_generate", s) || in_toolset("terminal", s) || in_toolset("read_file", s) || in_toolset("browser_open", s) } } }
+    assert drawn_sets("minimal", [99.9]) == ["web"]
+    assert drawn_sets("browser_tasks", [99.0, 99.0, 99.0]) == ["browser", "search"]
+    assert drawn_sets("development", [50.0, 90.0, 10.0, 50.0]) == ["terminal", "web"]
+    let c = test_config("dist")
+    let t = tools_of(c, ["terminal"])
+    assert t.contains("process_manage") && !t.contains("\"name\":\"read_file\"")
+}
+
+test "batch options" {
+    let .Ok(o) = batch_args(["--run-name=x", "--batch_size", "3", "--resume"]) else { assert false; return }
+    assert option_of(o, "run_name", "") == "x" && option_of(o, "batch_size", "") == "3" && option_of(o, "resume", "") == "true"
+    assert batch_args(["--nope=1"]) is .Err(_) && batch_args(["--model"]) is .Err(_)
+    let .Ok(b) = batch_body("https://openrouter.ai/api/v1", batch_args(["--providers_allowed=a, b"]).ok() ?? Map.new()) else { assert false; return }
+    assert b == ",\"reasoning\":{\"enabled\":true,\"effort\":\"medium\"},\"provider\":{\"only\":[\"a\",\"b\"]}"
+}
+
+test "a tool result counts as failed only with an error in it" {
+    assert tool_went_well("{\"exit_code\":1}") && tool_went_well("fine") && !tool_went_well("") && !tool_went_well("Error: x")
+    assert !tool_went_well("{\"error\":\"x\"}") && tool_went_well("{\"error\":null}") && !tool_went_well("{\"success\":false}")
+}
