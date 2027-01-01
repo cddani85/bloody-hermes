@@ -17,7 +17,7 @@ Usage: bhermes gateway COMMAND
 
 /// Runs once a minute for as long as the gateway lives. Scheduled jobs hook in here: a tick gets a
 /// database of its own, and `Deliver.Gateway` sends its results to chats.
-fn gateway_minute(c: Config) needs { Chat, Api, Hub, Llm, Web, http.Client } {
+fn gateway_minute(c: Config) needs { Chat, Api, GwHub, Llm, Web, http.Client } {
     let _done: Option<()> = try {
         provide { sql.sqlite.Open(db_path(c), .{ trusted: true }), Deliver.Gateway(c) } {
             // cron_tick(c, ...) goes here.
@@ -27,9 +27,9 @@ fn gateway_minute(c: Config) needs { Chat, Api, Hub, Llm, Web, http.Client } {
 }
 
 /// Small housekeeping: old attachments go after a week (`gateway.media_cache_days`).
-fn sweep_minute(c: Config) needs { sql.Db, Chat, Hub } fails { sql.Error } {
+fn sweep_minute(c: Config) needs { sql.Db, Chat, GwHub } fails { sql.Error } {
     let hour = now_ms() / 3_600_000
-    if !Hub.claim("sweep:$hour") { return }
+    if !GwHub.claim("sweep:$hour") { return }
     let days = parsed_i64(c.at("gateway.media_cache_days", "7")) ?? 7
     if days <= 0 { return }
     for d in ["images", "audio", "videos", "documents"] {
@@ -71,13 +71,13 @@ fn matches_pattern(pattern: str, text: str) -> bool {
     match m { .Some(m) => m.find_bytes_at(std.bytes.of_str(text).view_of(), 0) is .Some(_), .None => false }
 }
 
-// ---- dispatch -------------------------------------------------------------------------------
+// ---- gw_dispatch -------------------------------------------------------------------------------
 
 /// Decides what happens with one message. Never waits for the network.
-fn dispatch(c: Config, got: Event, mut starts: Vec<Start>) needs { Chat, Hub, sql.Db } fails { sql.Error } {
+fn gw_dispatch(c: Config, got: Event, mut starts: Vec<Start>) needs { Chat, GwHub, sql.Db } fails { sql.Error } {
     let e = got.clone()
     let s = e.src.clone()
-    if !e.id.is_empty() && !Hub.claim("seen:${s.platform}:${s.chat_id}:${e.id}") { return }
+    if !e.id.is_empty() && !GwHub.claim("seen:${s.platform}:${s.chat_id}:${e.id}") { return }
     if !e.press.is_empty() {
         if may_talk(c, e) { answer_press(c, e) }
         return
@@ -93,7 +93,7 @@ fn dispatch(c: Config, got: Event, mut starts: Vec<Start>) needs { Chat, Hub, sq
         return
     }
     note_chat(c, s)
-    Hub.set("place:$key", chat_place(s))
+    GwHub.set("place:$key", chat_place(s))
     if slash is .None && answer_text(c, e) { return }
     let for_me = is_addressed(c, e, known is .Some(_))
     if !for_me && (name.is_empty() || !e.to_me) && !(s.platform == "telegram" && !name.is_empty()) { return }
@@ -129,8 +129,8 @@ fn dispatch(c: Config, got: Event, mut starts: Vec<Start>) needs { Chat, Hub, sq
             say_later(s, "📬 No home channel is set for ${chat_caps(s.platform).label}. A home channel is where Hermes delivers cron job results and cross-platform messages.\n\nType /sethome to make this chat your home channel, or ignore to skip.", "")
         }
     }
-    if !Hub.get("drain").is_empty() {
-        say_later(s, "⏳ Gateway is ${if Hub.get("restart").is_empty() { "shutting down" } else { "restarting" }} and is not accepting another turn right now.", e.id)
+    if !GwHub.get("drain").is_empty() {
+        say_later(s, "⏳ Gateway is ${if GwHub.get("restart").is_empty() { "shutting down" } else { "restarting" }} and is not accepting another turn right now.", e.id)
         return
     }
     if claim_lane(key, e) is .Some(st) {
@@ -141,28 +141,28 @@ fn dispatch(c: Config, got: Event, mut starts: Vec<Start>) needs { Chat, Hub, sq
 }
 
 /// A message for a session whose turn still runs.
-fn busy_message(c: Config, e: Event, key: str) needs { Hub } {
+fn busy_message(c: Config, e: Event, key: str) needs { GwHub } {
     let s = e.src
     let mode = busy_mode(c)
-    let tool = Hub.get("tool:$key")
+    let tool = GwHub.get("tool:$key")
     let detail = if tool.is_empty() || !chat_look(c, s.platform).detail { "" } else { " (running: $tool)" }
     let quiet = !is_yes(c.at("display.busy_ack_enabled", "true"))
     if mode == "steer" && e.files.is_empty() && !e.text.is_empty() {
-        let old = Hub.take("steer:$key")
-        Hub.set("steer:$key", if old.is_empty() { e.text.clone() } else { "$old\n${e.text}" })
+        let old = GwHub.take("steer:$key")
+        GwHub.set("steer:$key", if old.is_empty() { e.text.clone() } else { "$old\n${e.text}" })
         if !quiet { say_later(s, "⏩ Steered into current run$detail. Your message arrives after the next tool call.", e.id) }
         return
     }
-    let queued = Hub.wait_behind(key, e, false)
+    let queued = GwHub.wait_behind(key, e, false)
     // The turn ended in this very moment: start over with the same message.
     if !queued {
         let again = e.clone()
         again.id = ""
-        Hub.push(again)
+        GwHub.push(again)
         return
     }
     if mode == "interrupt" && tool != "delegate_task" {
-        Hub.set("cancel:$key", "message")
+        GwHub.set("cancel:$key", "message")
         if !quiet { say_later(s, "⚡ Interrupting current task$detail. I'll respond to your message shortly.", e.id) }
         return
     }
@@ -171,9 +171,9 @@ fn busy_message(c: Config, e: Event, key: str) needs { Hub } {
 }
 
 /// Sends what the dispatcher queued for one platform.
-fn outbox_task(c: Config, platform: str) needs { Chat, Api, Hub } {
+fn outbox_task(c: Config, platform: str) needs { Chat, Api, GwHub } {
     loop {
-        let got = Hub.hook_take("out:$platform", 500)
+        let got = GwHub.hook_take("out:$platform", 500)
         let .Some(raw) = got else {
             if std.tasks.scope_cancelled() { return }
             continue
@@ -211,30 +211,30 @@ fn hold_parts(c: Config, e: Event, mut held: Vec<(Event, i64)>) -> bool {
 }
 
 /// One of the tasks that run turns. Ends when the queue is closed.
-fn lane_task(c: Config, queue: std.sync.Channel<Start>) needs { Chat, Api, Hub, Llm, Web } {
+fn lane_task(c: Config, queue: std.sync.Channel<Start>) needs { Chat, Api, GwHub, Llm, Web, http.Client } {
     loop {
         match try std.sync.Channel.recv(queue) { .Ok(st) => lane_worker(c, st.key, st.job), .Err(_) => return }
     }
 }
 
 /// Written every few seconds, so that `gateway status` can say what goes on.
-fn write_state(c: Config, pid: str, began: i64, state: str) needs { std.sys.Fs, Hub } {
+fn write_state(c: Config, pid: str, began: i64, state: str) needs { std.sys.Fs, GwHub } {
     let all = Obj.new()
-    for n in Hub.names("up:") { all.text(n[3..], Hub.get(n)) }
+    for n in GwHub.names("up:") { all.text(n[3..], GwHub.get(n)) }
     let o = Obj.new()
     o.num("pid", parsed_i64(pid) ?? 0)
     o.num("started_at", began)
     o.text("gateway_state", state)
     o.raw("platforms", all.done())
-    o.num("active_agents", Hub.running_keys().len().to_i64())
+    o.num("active_agents", GwHub.running_keys().len().to_i64())
     let text = o.done()
-    if Hub.get("state") == text { return }
-    Hub.set("state", text)
-    let _: Option<()> = try write_private("${c.home}/gateway_state.json", std.bytes.of_str(text))
+    if GwHub.get("state") == text { return }
+    GwHub.set("state", text)
+    let _: Option<()> = try gw_write_private("${c.home}/gateway_state.json", std.bytes.of_str(text))
 }
 
 /// Runs until a signal or `/restart`. The exit code 75 asks the service manager to start it again.
-fn gateway_run(c0: Config, sig: i32) -> u8 needs { Chat, Api, Hub, Llm, Web, http.Client } {
+fn gateway_run(c0: Config, sig: i32) -> u8 needs { Chat, Api, GwHub, Llm, Web, http.Client } {
     let c = mark_env(c0)
     let on: Vec<str> = []
     for p in chat_platforms() {
@@ -251,7 +251,7 @@ fn gateway_run(c0: Config, sig: i32) -> u8 needs { Chat, Api, Hub, Llm, Web, htt
     }
     defer std.sys.Fs.Lock.release(move lock)
     let pid = own_pid()
-    let _: Option<()> = try write_private("${c.home}/gateway.pid", std.bytes.of_str(pid))
+    let _: Option<()> = try gw_write_private("${c.home}/gateway.pid", std.bytes.of_str(pid))
     let began = now_ms() / 1000
     gw_log("The gateway starts (pid $pid) with: ${std.text.join(on, ", ")}")
     let code: u8 = 0
@@ -265,19 +265,19 @@ fn gateway_run(c0: Config, sig: i32) -> u8 needs { Chat, Api, Hub, Llm, Web, htt
         gw_log("The gateway ends: the session database could not be used")
         code = 1
     }
-    let back = Hub.get("restart")
+    let back = GwHub.get("restart")
     write_state(c, pid, began, "stopped")
     let _: Option<()> = try std.sys.Fs.remove("${c.home}/gateway.pid")
     gw_log("The gateway has stopped")
     if back.is_empty() { return code }
-    let _: Option<()> = try write_private("${c.home}/gateway/restarted.json", std.bytes.of_str(back))
+    let _: Option<()> = try gw_write_private("${c.home}/gateway/restarted.json", std.bytes.of_str(back))
     if !c.secret("BHERMES_SUPERVISED").is_empty() { return 75 }
     // Nobody starts it again, so it does so itself once the lock is free.
     spawn_gateway(c, 1)
     0
 }
 
-fn serve_chats(c: Config, on: Vec<str>, pid: str, began: i64, sig: i32) needs { Chat, Api, Hub, Llm, Web, http.Client, sql.Db } fails { sql.Error } {
+fn serve_chats(c: Config, on: Vec<str>, pid: str, began: i64, sig: i32) needs { Chat, Api, GwHub, Llm, Web, http.Client, sql.Db } fails { sql.Error } {
     let ports: Vec<Vec<HookSpot>> = []
     for s in chat_spots(c) {
         let found = false
@@ -310,9 +310,9 @@ fn serve_chats(c: Config, on: Vec<str>, pid: str, began: i64, sig: i32) needs { 
                 let held: Vec<(Event, i64)> = []
                 let turns: u64 = 0
                 welcome_back(c)
-                while Hub.get("drain").is_empty() {
+                while GwHub.get("drain").is_empty() {
                     let begun = now_ms()
-                    let got = Hub.next(if held.is_empty() { 500 } else { 100 })
+                    let got = GwHub.next(if held.is_empty() { 500 } else { 100 })
                     let ready: Vec<Event> = []
                     let now_c = fresh_config(c)
                     if got is .Some(e) { if !hold_parts(now_c, e, mut held) { ready.push(e.clone()) } }
@@ -324,13 +324,13 @@ fn serve_chats(c: Config, on: Vec<str>, pid: str, began: i64, sig: i32) needs { 
                     held = move still
                     for e in ready {
                         let starts: Vec<Start> = []
-                        let r: std.Result<(), sql.Error> = try dispatch(now_c, e, mut starts)
+                        let r: std.Result<(), sql.Error> = try gw_dispatch(now_c, e, mut starts)
                         if r is .Err(x) { gw_log("A message was not handled: $x") }
                         for st in starts { let _ = std.sync.Channel.send(queue, st.clone()) }
                     }
                     turns += 1
                     if turns % 4 == 0 { write_state(c, pid, began, "running") }
-                    if !Hub.get("restart").is_empty() { Hub.set("drain", "restart") }
+                    if !GwHub.get("restart").is_empty() { GwHub.set("drain", "restart") }
                 }
                 // No new messages from here on. Running turns may end, then they are stopped.
                 drain(c)
@@ -347,28 +347,28 @@ fn serve_chats(c: Config, on: Vec<str>, pid: str, began: i64, sig: i32) needs { 
 
 /// Says goodbye in chats with a running turn, waits `agent.restart_drain_timeout` seconds and then
 /// stops what still runs. Those turns go on with the next message.
-fn drain(c: Config) needs { Chat, Hub, sql.Db } {
-    let again = !Hub.get("restart").is_empty()
-    let busy = Hub.running_keys()
+fn drain(c: Config) needs { Chat, GwHub, sql.Db } {
+    let again = !GwHub.get("restart").is_empty()
+    let busy = GwHub.running_keys()
     if !busy.is_empty() { gw_log("Waiting for ${busy.len()} running turn(s)") }
     let limit = (parsed_i64(c.at("agent.restart_drain_timeout", "0")) ?? 0) * 1000
     let begun = now_ms()
-    while !Hub.running_keys().is_empty() && now_ms() - begun < limit { nap(100) }
-    for key in Hub.running_keys() {
+    while !GwHub.running_keys().is_empty() && now_ms() - begun < limit { gw_nap(100) }
+    for key in GwHub.running_keys() {
         let g: Option<Option<GwSession>> = try gw_find(key)
         if g is .Some(.Some(row)) {
             let src: Option<Source> = try std.json.decode<Source>(row.origin)
             if src is .Some(s) { say_later(s, if again { "⚠️ Hermes is restarting — your current task will be interrupted. Send any message after the restart and I'll try to resume where you left off." } else { "⚠️ Hermes is shutting down — your current task will be interrupted. When it is back online, send any message and I'll try to pick up where we left off." }, "") }
         }
-        Hub.set("cancel:$key", "shutdown")
+        GwHub.set("cancel:$key", "shutdown")
     }
     let stop = now_ms()
-    while !Hub.running_keys().is_empty() && now_ms() - stop < 15_000 { nap(100) }
+    while !GwHub.running_keys().is_empty() && now_ms() - stop < 15_000 { gw_nap(100) }
     // The sender tasks still have to get the last words out.
-    nap(600)
+    gw_nap(600)
 }
 
-fn minute_task(c: Config) needs { Chat, Api, Hub, Llm, Web, http.Client } {
+fn minute_task(c: Config) needs { Chat, Api, GwHub, Llm, Web, http.Client } {
     let last: i64 = 0
     while !std.tasks.scope_cancelled() {
         let m = now_ms() / 60_000
@@ -376,14 +376,14 @@ fn minute_task(c: Config) needs { Chat, Api, Hub, Llm, Web, http.Client } {
             last = m
             gateway_minute(fresh_config(c))
         }
-        nap(500)
+        gw_nap(500)
     }
 }
 
-fn signal_task(sig: i32) needs { std.sys.Poll, std.tasks.Tasks, Hub } { if wait_for([sig]) is .Some(_) { Hub.set("drain", "stop") } }
+fn signal_task(sig: i32) needs { std.sys.Poll, std.tasks.Tasks, GwHub } { if wait_for([sig]) is .Some(_) { GwHub.set("drain", "stop") } }
 
 /// Tells the chat that asked for a restart that it worked.
-fn welcome_back(c: Config) needs { Chat, Hub } {
+fn welcome_back(c: Config) needs { Chat, GwHub } {
     let file = "${c.home}/gateway/restarted.json"
     let text: Option<str> = try std.sys.Fs.read_text(file)
     let .Some(t) = text else { return }
