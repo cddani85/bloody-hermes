@@ -1,0 +1,313 @@
+/// Telegram: the Bot API with long polling or a webhook.
+namespace bhermes
+
+const TG_LIMIT: u64 = 4096
+
+pub fn tg_caps() -> Caps { Caps { label: "Telegram", limit: TG_LIMIT, utf16: true, edits: true, buttons: true, typing_ms: 4000, tier: "high" } }
+
+priv fn tg_token(c: Config) -> str { chat_opt(c, "telegram", "token", "TELEGRAM_BOT_TOKEN", chat_opt(c, "telegram", "bot_token", "", "")) }
+priv fn tg_base(c: Config) -> str { chat_base(c, "telegram", "TELEGRAM_BASE_URL", "https://api.telegram.org") }
+
+pub fn tg_problem(c: Config) -> str {
+    if tg_token(c).is_empty() { return "TELEGRAM_BOT_TOKEN is not set" }
+    if !tg_hook_url(c).is_empty() && tg_hook_secret(c).is_empty() { return "TELEGRAM_WEBHOOK_URL needs TELEGRAM_WEBHOOK_SECRET, or anyone could send messages as anyone" }
+    ""
+}
+
+priv fn tg_hook_url(c: Config) -> str { chat_opt(c, "telegram", "webhook_url", "TELEGRAM_WEBHOOK_URL", "") }
+priv fn tg_hook_secret(c: Config) -> str { chat_opt(c, "telegram", "webhook_secret", "TELEGRAM_WEBHOOK_SECRET", "") }
+
+pub fn tg_spots(c: Config) -> Vec<HookSpot> {
+    let url = tg_hook_url(c)
+    if url.is_empty() { return [] }
+    let rest = if (try std.text.find(url, "://")).ok() is .Some(i) { url[i + 3..].clone() } else { url.clone() }
+    let path = if (try std.text.find(rest, "/")).ok() is .Some(i) { rest[i..].clone() } else { "/telegram" }
+    [HookSpot { platform: "telegram", host: chat_opt(c, "telegram", "webhook_host", "TELEGRAM_WEBHOOK_HOST", "0.0.0.0"), port: parsed_u64(chat_opt(c, "telegram", "webhook_port", "TELEGRAM_WEBHOOK_PORT", "8443")) ?? 8443, path }]
+}
+
+pub fn tg_hook(c: Config, h: HookCall) -> HookReply needs { Hub } {
+    if !same_secret(tg_hook_secret(c), h.header("x-telegram-bot-api-secret-token")) { return HookReply { status: 401, body: "unauthorized" } }
+    hook_accept("telegram", h.text(), HookReply {})
+}
+
+/// Calls a method and answers its `result`.
+priv fn tg_call(c: Config, method: str, body: str, wait_ms: u64) -> std.json.Value needs { Api } fails { ChatError } {
+    let token = tg_token(c)
+    let call = json_call("POST", "${tg_base(c)}/bot$token/$method", "", body)
+    call.timeout_ms = wait_ms
+    tg_result(call, token)?
+}
+
+priv fn tg_result(call: ApiCall, token: str) -> std.json.Value needs { Api } fails { ChatError } {
+    let r = match try Api.call(call) { .Ok(r) => r, .Err(e) => fail ChatError { why: scrub(e.why, [token.clone()]), retry: true } }
+    let v = r.json()
+    if arg_bool(v, "ok", false) { return json_member(v, "result") }
+    let why = json_text(v, "description")
+    let low = std.text.ascii_lower_str(why)
+    let wait = arg_i64(json_member(v, "parameters"), "retry_after", 0)
+    let dead = (r.status == 403 || r.status == 400) && (low.contains("bot was blocked") || low.contains("user is deactivated") || low.contains("bot was kicked") || low.contains("chat not found") || low.contains("bot is not a member") || low.contains("group chat was deactivated"))
+    fail ChatError { why: "Telegram ${r.status}: $why", retry: r.status == 429 || r.status >= 500, wait_ms: std.num.clamp(wait, 0, 3600).to_u64() * 1000, dead }
+}
+
+priv fn tg_target(mut o: Obj, to: Source) {
+    if parsed_i64(to.chat_id) is .Some(n) { o.num("chat_id", n) } else { o.text("chat_id", to.chat_id) }
+    // Topic 1 is "General", which takes messages only without a topic.
+    if parsed_i64(to.thread_id) is .Some(n) && n != 1 { o.num("message_thread_id", n) }
+}
+
+priv fn tg_buttons(buttons: Vec<Button>) -> str {
+    let rows: Vec<str> = []
+    for b in buttons {
+        let o = Obj.new()
+        o.text("text", clip(b.label, 120))
+        o.text("callback_data", clip(b.value, 64))
+        rows.push("[${o.done()}]")
+    }
+    "{\"inline_keyboard\":${json_array(rows)}}"
+}
+
+pub fn tg_send(c: Config, to: Source, md: str, reply_to: str, buttons: Vec<Button>) -> str needs { Api } fails { ChatError } {
+    let base = Obj.new()
+    tg_target(mut base, to)
+    if parsed_i64(reply_to) is .Some(n) { base.raw("reply_parameters", "{\"message_id\":$n,\"allow_sending_without_reply\":true}") }
+    if !buttons.is_empty() { base.raw("reply_markup", tg_buttons(buttons)) }
+    let rich = base.clone()
+    rich.text("text", render_markup(.Telegram, md))
+    rich.text("parse_mode", "HTML")
+    match try tg_call(c, "sendMessage", rich.done(), 60_000) {
+        .Ok(v) => json_text(v, "message_id")
+        .Err(e) => {
+            if !e.why.contains("parse") && !e.why.contains("too long") { fail e }
+            base.text("text", clip(md, 4000))
+            json_text(tg_call(c, "sendMessage", base.done(), 60_000)?, "message_id")
+        }
+    }
+}
+
+pub fn tg_edit(c: Config, to: Source, id: str, md: str) needs { Api } fails { ChatError } {
+    let o = Obj.new()
+    tg_target(mut o, Source { platform: "telegram", chat_id: to.chat_id.clone() })
+    o.num("message_id", parsed_i64(id) ?? 0)
+    let plain = o.clone()
+    o.text("text", render_markup(.Telegram, md))
+    o.text("parse_mode", "HTML")
+    match try tg_call(c, "editMessageText", o.done(), 30_000) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.why.contains("not modified") { return }
+            if !e.why.contains("parse") { fail e }
+            plain.text("text", clip(md, 4000))
+            let _ = tg_call(c, "editMessageText", plain.done(), 30_000)?
+        }
+    }
+}
+
+pub fn tg_typing(c: Config, to: Source) needs { Api } {
+    let o = Obj.new()
+    tg_target(mut o, to)
+    o.text("action", "typing")
+    let _: Option<std.json.Value> = try tg_call(c, "sendChatAction", o.done(), 10_000)
+}
+
+pub fn tg_delete(c: Config, to: Source, id: str) needs { Api } fails { ChatError } {
+    let o = Obj.new()
+    tg_target(mut o, Source { platform: "telegram", chat_id: to.chat_id.clone() })
+    o.num("message_id", parsed_i64(id) ?? 0)
+    let _ = tg_call(c, "deleteMessage", o.done(), 30_000)?
+}
+
+pub fn tg_react(c: Config, to: Source, id: str, emoji: str) needs { Api } fails { ChatError } {
+    let o = Obj.new()
+    tg_target(mut o, Source { platform: "telegram", chat_id: to.chat_id.clone() })
+    o.num("message_id", parsed_i64(id) ?? 0)
+    o.raw("reaction", if emoji.is_empty() { "[]" } else { "[{\"type\":\"emoji\",\"emoji\":${std.json.encode<str>(emoji)}}]" })
+    let _ = tg_call(c, "setMessageReaction", o.done(), 30_000)?
+}
+
+/// Ends the small wait mark on a pressed button.
+pub fn tg_pressed(c: Config, press_ref: str, note: str) needs { Api } {
+    let o = Obj.new()
+    o.text("callback_query_id", press_ref)
+    o.text("text", clip(note, 190))
+    let _: Option<std.json.Value> = try tg_call(c, "answerCallbackQuery", o.done(), 15_000)
+}
+
+pub fn tg_file(c: Config, to: Source, path: str, caption: str, voice: bool, as_document: bool) -> str needs { Api, std.sys.Fs, std.sys.Random } fails { ChatError } {
+    let ext = file_ext(path)
+    let (method, field) = if as_document { ("sendDocument", "document") } else {
+        match file_kind(path) {
+            "image" => if ext == "gif" { ("sendAnimation", "animation") } else { ("sendPhoto", "photo") }
+            "video" => if ext == "mp4" || ext == "mov" { ("sendVideo", "video") } else { ("sendDocument", "document") }
+            "audio" => if voice && (ext == "ogg" || ext == "opus") { ("sendVoice", "voice") } else if ext == "mp3" || ext == "m4a" { ("sendAudio", "audio") } else { ("sendDocument", "document") }
+            _ => ("sendDocument", "document")
+        }
+    }
+    let parts: Vec<Part> = [text_part("chat_id", to.chat_id), file_part(field, path)?]
+    if !to.thread_id.is_empty() && to.thread_id != "1" { parts.push(text_part("message_thread_id", to.thread_id)) }
+    if !caption.is_empty() { parts.push(text_part("caption", clip(caption, 1000))) }
+    let token = tg_token(c)
+    let call = form_call(ApiCall { method: "POST", url: "${tg_base(c)}/bot$token/$method", timeout_ms: 300_000 }, parts)
+    match try tg_result(call, token) {
+        .Ok(v) => json_text(v, "message_id")
+        .Err(e) => {
+            // A picture Telegram does not take as a photo still goes as a file.
+            if e.retry || e.dead || as_document || method == "sendDocument" { fail e }
+            tg_file(c, to, path, caption, false, true)?
+        }
+    }
+}
+
+priv fn tg_keep(c: Config, id: str, name: str, mime: str) -> Option<str> needs { Chat, Api } {
+    let v: Option<std.json.Value> = try tg_call(c, "getFile", "{\"file_id\":${std.json.encode<str>(id)}}", 30_000)
+    let .Some(v) = v else { return .None }
+    let path = json_text(v, "file_path")
+    if path.is_empty() || path.contains("..") { return .None }
+    let token = tg_token(c)
+    fetch_incoming(c, "${tg_base(c)}/file/bot$token/$path", [], [token.clone()], if name.is_empty() { file_leaf(path) } else { name.clone() }, mime)
+}
+
+/// Downloads what `m` carries and answers a text for what has no file.
+priv fn tg_attachments(c: Config, m: std.json.Value, mut files: Vec<str>) -> str needs { Chat, Api } {
+    let photos = json_items(json_member(m, "photo"))
+    if !photos.is_empty() { if tg_keep(c, json_text(photos[photos.len() - 1], "file_id"), "", "image/jpeg") is .Some(p) { files.push(p) } }
+    for kind in ["document", "voice", "audio", "video", "video_note", "animation"] {
+        let x = json_member(m, kind)
+        // An animation also comes as a document.
+        if !x.is_null() && !(kind == "document" && !json_member(m, "animation").is_null()) {
+            match tg_keep(c, json_text(x, "file_id"), json_text(x, "file_name"), json_text(x, "mime_type")) {
+                .Some(p) => files.push(p)
+                .None => return "[The user sent a file (${clip(json_text(x, "file_name"), 80)}) that could not be downloaded. Telegram lets bots fetch at most 20 MB.]"
+            }
+        }
+    }
+    let sticker = json_member(m, "sticker")
+    if !sticker.is_null() { return "[The user sent a sticker ${json_text(sticker, "emoji")}]" }
+    let place = json_member(m, "location")
+    if !place.is_null() { return "[The user shared a location: latitude ${json_text(place, "latitude")}, longitude ${json_text(place, "longitude")} ${json_text(m, "venue.title")}]" }
+    ""
+}
+
+/// Turns one update into a message for the gateway.
+priv fn tg_update(c: Config, me: str, bot_name: str, u: std.json.Value) needs { Chat, Api, Hub } {
+    let press = json_member(u, "callback_query")
+    let m = if press.is_null() { json_member(u, "message") } else { json_member(press, "message") }
+    if m.is_null() { m = json_member(u, "channel_post") }
+    if m.is_null() { return }
+    let from = json_member(if press.is_null() { m } else { press }, "from")
+    let kind = json_text(m, "chat.type")
+    let topic = json_text(m, "message_thread_id")
+    let src = Source {
+        platform: "telegram", chat_id: json_text(m, "chat.id")
+        chat_type: match kind { "private" => "dm", "channel" => "channel", _ => "group" }
+        chat_name: json_text(m, "chat.title")
+        user_id: json_text(from, "id")
+        user_name: "${json_text(from, "first_name")} ${json_text(from, "last_name")}".trim()
+        thread_id: if arg_bool(m, "is_topic_message", false) { topic } else { "" }
+        is_bot: arg_bool(from, "is_bot", false)
+    }
+    if src.user_id == me { return }
+    let e = Event { src, id: json_text(m, "message_id") }
+    if !press.is_null() {
+        e.press = json_text(press, "data")
+        e.press_ref = json_text(press, "id")
+        e.id = "press:${e.press_ref}"
+        Hub.push(e)
+        return
+    }
+    let text = json_text(m, "text")
+    if text.is_empty() { text = json_text(m, "caption") }
+    let low = std.text.ascii_lower_str(text)
+    let at = "@${std.text.ascii_lower_str(bot_name)}"
+    let reply = json_member(m, "reply_to_message")
+    let answers_me = json_text(reply, "from.id") == me
+    e.to_me = kind == "private" || answers_me || low.contains(at)
+    if !reply.is_null() && json_member(reply, "forum_topic_created").is_null() {
+        let quote = json_text(m, "quote.text")
+        e.quoted = if quote.is_empty() { json_text(reply, "text") } else { quote }
+        if e.quoted.is_empty() { e.quoted = json_text(reply, "caption") }
+    }
+    // "/new@my_bot" and "@my_bot hello". A command for another bot is not for us.
+    if text.starts_with("/") {
+        let word = text.split(" ")[0].split("\n")[0].clone()
+        if (try std.text.find(word, "@")).ok() is .Some(i) {
+            if std.text.ascii_lower_str(word[i..].clone()) != at { return }
+            text = "${word[..i]}${text[word.len()..]}"
+            e.to_me = true
+        }
+    } else if (try std.text.find_fold_from(text, at, 0)).ok() is .Some(i) && !is_wordy(text, i + at.len()) {
+        text = "${text[..i]}${text[i + at.len()..]}".trim()
+    }
+    e.more = !json_text(m, "media_group_id").is_empty() || chat_len(text, true) >= 4000
+    let note = tg_attachments(c, m, mut e.files)
+    e.text = if note.is_empty() { text } else { "$note\n$text".trim() }
+    if !e.text.is_empty() || !e.files.is_empty() { Hub.push(e) }
+}
+
+/// Receives until the task is cancelled.
+pub fn tg_listen(c: Config) needs { Chat, Api, Hub } {
+    let wait: u64 = 1000
+    let me = ""
+    let name = ""
+    loop {
+        match try tg_call(c, "getMe", "{}", 30_000) {
+            .Ok(v) => {
+                me = json_text(v, "id")
+                name = json_text(v, "username")
+                break
+            }
+            .Err(e) => {
+                chat_down("telegram", e, mut wait)
+                if std.tasks.scope_cancelled() { return }
+            }
+        }
+    }
+    let menu: Vec<str> = []
+    for k in CHAT_MENU.split("\n") {
+        let parts = k.split("|")
+        if parts.len() == 2 { menu.push("{\"command\":${std.json.encode<str>(parts[0])},\"description\":${std.json.encode<str>(parts[1])}}") }
+    }
+    let _: Option<std.json.Value> = try tg_call(c, "setMyCommands", "{\"commands\":${json_array(menu)}}", 30_000)
+    let hook = tg_hook_url(c)
+    if !hook.is_empty() {
+        let o = Obj.new()
+        o.text("url", hook)
+        o.text("secret_token", tg_hook_secret(c))
+        o.raw("allowed_updates", TG_UPDATES)
+        while (try tg_call(c, "setWebhook", o.done(), 30_000)) is .Err(e) {
+            chat_down("telegram", e, mut wait)
+            if std.tasks.scope_cancelled() { return }
+        }
+        chat_up("telegram", "@$name, webhook")
+        while !std.tasks.scope_cancelled() { if Hub.hook_take("telegram", 1000) is .Some(b) { tg_update(c, me, name, json_value(b)) } }
+        return
+    }
+    let _: Option<std.json.Value> = try tg_call(c, "deleteWebhook", "{}", 30_000)
+    // The next update to ask for survives a restart, so that "/restart" is not read twice.
+    let mark = "${c.home}/platforms/telegram-$me.offset"
+    let _: Option<()> = try std.sys.Fs.make_dir_all("${c.home}/platforms")
+    let next = parsed_i64((std.sys.Fs.read_text(mark) ?? "").trim()) ?? 0
+    let fine = false
+    while !std.tasks.scope_cancelled() {
+        match try tg_call(c, "getUpdates", "{\"offset\":$next,\"timeout\":${if fine { "25" } else { "0" }},\"allowed_updates\":$TG_UPDATES}", 40_000) {
+            .Ok(v) => {
+                if !fine { chat_up("telegram", "@$name") }
+                fine = true
+                wait = 1000
+                for u in json_items(v) {
+                    let id = arg_i64(u, "update_id", 0)
+                    if id >= next {
+                        next = id + 1
+                        let _: Option<()> = try std.sys.Fs.write(mark, std.bytes.of_str("$next"))
+                        tg_update(c, me, name, u)
+                    }
+                }
+            }
+            .Err(e) => {
+                fine = false
+                chat_down("telegram", e, mut wait)
+            }
+        }
+    }
+}
+
+const TG_UPDATES: str = "[\"message\",\"channel_post\",\"callback_query\"]"
