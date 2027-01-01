@@ -28,9 +28,14 @@ rep('delegate_task', '- Mechanical multi-step work with no reasoning needed -> e
 rep('delegate_task', '- Durable work that must survive this session -> cronjob or terminal(background=True, notify=True, persist_on_release=True); /stop, /new, or process exit halts running subagents (whole tree); each returns an \'interrupted\' completion with partial output.\n', '')
 rep('delegate_task', ', memory, or cronjob_manage', ' or memory')
 rep('delegate_task', ' unless pinned via delegation.provider / delegation.model in config.yaml', '')
-for p in ('images', 'output_schema'): tools['delegate_task']['parameters']['properties']['tasks']['items']['properties'].pop(p, None)
+for p in ('images',): tools['delegate_task']['parameters']['properties']['tasks']['items']['properties'].pop(p, None)
 rep('delegate_task', ' Results list the checks it ran, recorded by Hermes; run only what is missing, failed or stale.', ' Results list the tools it used.')
-drop('session_search', 'sort', 'detail', 'after', 'before', 'exclude_session_ids', 'profile')
+drop('session_search', 'profile')
+SS = tools['session_search']['parameters']['properties']
+SS['detail']['description'] = "Discovery shape only. 'adaptive' returns the window around the match for the top-ranked result and only the exact anchor message for lower-ranked results. 'full' returns the complete anchored window for every result."
+SS['query']['description'] = SS['query']['description'].replace("that session's compression lineage", 'that session')
+SS['session_id']['description'] = SS['session_id']['description'].replace("search its compression lineage; each hit's session_id is the one to scroll", 'search inside it')
+SS['exclude_session_ids']['description'] = 'Discovery shape only. Session ids already inspected this task. Those sessions are omitted so a later query explores instead of repeating the same hit.'
 tools['session_search']['description'] = "Search or read past conversations (FTS5). `query` = top matching sessions with snippets; `session_id` + `around_message_id` = window of messages around an anchor; `session_id` alone = read a session; no args = recent sessions. Results are actual DB messages, no LLM. Use for questions about past conversations: 'what did we do about X', 'where did we leave Y'."
 pm = tools['process_manage']; pm['description'] = 'Poll, wait on, or kill terminal(background=true) processes. poll: status + recent output. log: full output. wait: block until exit or timeout. kill: terminate. list: all background processes.'
 pm['parameters'] = {'type': 'object', 'properties': {'action': {'type': 'string', 'enum': ['list', 'poll', 'log', 'wait', 'kill']}, 'session_id': {'type': 'string', 'description': 'Process id returned by terminal. Required except for list.'}, 'timeout': {'type': 'integer', 'description': 'wait only: max seconds (default 180).'}}, 'required': ['action']}

@@ -32,15 +32,24 @@ pub struct Agent {
     pub compact_after: u64 = 0
     /// The tool list the model gets, as a JSON array.
     pub tools: str = ""
+    /// 0 for a session of the user's, 1 for its subagents, and so on.
+    pub depth: i64 = 0
+    /// The front end shows `delegation_news`, so subagents may run in the background.
+    pub later: bool = false
+    /// Nobody watches, so a tool that keeps failing may end the turn.
+    pub unattended: bool = false
+    /// "background_review" when the program itself wrote the request.
+    pub origin: str = "foreground"
+    pub guard: LoopGuard = LoopGuard {}
+    pub notes: FolderNotes = FolderNotes {}
 }
 
-const MAX_CHILDREN: u64 = 10
 const KEEP_RECENT: u64 = 20
 /// Each needs at least this many new messages before the history is shortened again.
 const COMPACT_GAP: u64 = 6
 
 pub fn Agent.new(c: Config, sid: str, cwd: str, mode: Approval, system: str) -> Agent {
-    Agent { cfg: c.clone(), sid: sid.clone(), cwd: cwd.clone(), mode, system: system.clone(), tools: tool_list(c, false) }
+    Agent { cfg: c.clone(), sid: sid.clone(), cwd: cwd.clone(), mode, system: system.clone(), tools: delegation_tools(c, tool_list(c, false), false) }
 }
 
 priv fn warn_db(r: std.Result<(), sql.Error>) needs { Front } {
@@ -205,57 +214,6 @@ priv fn run_todo(mut ag: Agent, a: std.json.Value) -> str {
     "{\"todos\":${json_array(rows)}}"
 }
 
-/// One subagent, on its own database connection: a connection cannot be shared between tasks.
-priv fn run_child(ag: Agent, n: u64, goal: str, context: str) -> str
-    needs { Sys, Llm, Web, Api, Front } {
-    try {
-        provide { sql.sqlite.Open(db_path(ag.cfg), .{ trusted: true }) } { child_result(ag, n, goal, context) }
-    } catch { e => "{\"task_index\":$n,\"status\":\"failed\",\"error\":${std.json.encode<str>("Could not open the session store: $e")}}" }
-}
-
-priv fn child_result(ag: Agent, n: u64, goal: str, context: str) -> str
-    needs { Sys, sql.Db, Llm, Web, Api, Front } {
-    let begun = std.sys.Clock.now()
-    let kid = Agent.new(ag.cfg, "${ag.sid}-c${new_id()}", ag.cwd, if ag.mode == .Yolo { .Yolo } else { .Deny }, child_prompt(ag.cwd, goal, context))
-    kid.parent = ag.sid.clone()
-    kid.tools = tool_list(ag.cfg, true)
-    kid.start(goal)
-    let end = try kid.turn(goal)
-    close_shell(kid.cfg, kid.sid)
-    let o = Obj.new()
-    o.num("task_index", n.to_i64())
-    match end {
-        .Ok(text) => {
-            o.text("status", "completed")
-            o.text("summary", clip_middle(text, 24_000, ""))
-        }
-        .Err(e) => {
-            o.text("status", "failed")
-            o.text("error", e.why)
-        }
-    }
-    o.num("api_calls", kid.api_calls)
-    o.raw("duration_seconds", std.text.fmt_f64_fixed((std.sys.Clock.now() - begun).to_f64() / 1e9, 2))
-    o.raw("tokens", "{\"input\":${kid.tokens_in},\"output\":${kid.tokens_out}}")
-    o.raw("tool_trace", std.json.encode<Vec<str>>(kid.tools_used))
-    o.done()
-}
-
-priv fn run_delegate(ag: Agent, a: std.json.Value) -> str
-    needs { Sys, Llm, Web, Api, Front } {
-    let jobs: Vec<(str, str)> = []
-    if a.get_view("tasks") is .Some(list) {
-        for i in 0..list.len() {
-            if list.at_view(i) is .Some(t) { jobs.push((arg_str(t, "goal", ""), arg_str(t, "context", ""))) }
-        }
-    }
-    if jobs.is_empty() { return tool_error("delegate_task needs tasks") }
-    if jobs.len() > MAX_CHILDREN { return tool_error("At most $MAX_CHILDREN tasks can run in one call; you sent ${jobs.len()}") }
-    for j in jobs { if j.0.trim().is_empty() { return tool_error("Every task needs a goal") } }
-    let rows = std.tasks.for_n_bounded<str>(jobs.len(), jobs.len(), { i => run_child(ag, i, jobs[i].0, jobs[i].1) })
-    "{\"results\":${json_array(rows)}}"
-}
-
 priv fn tool_ctx(ag: Agent) -> ToolCtx {
     ToolCtx { cfg: ag.cfg.clone(), sid: ag.sid.clone(), cwd: ag.cwd.clone(), mode: ag.mode, child: !ag.parent.is_empty() }
 }
@@ -290,8 +248,8 @@ priv fn run_tool(mut ag: Agent, call: Call) -> Done
         "process_manage" => Done { text: run_process(ag.cfg, ag.sid, a) }
         "todo_list" => Done { text: run_todo(mut ag, a) }
         "skill_manage" => Done { text: run_skill_manage(ag.cfg, a) }
-        "memory" if !is_child => Done { text: run_memory(ag.cfg, a) }
-        "delegate_task" if !is_child => Done { text: run_delegate(ag, a) }
+        "memory" if !is_child => Done { text: run_memory_as(ag.cfg, a, ag.origin) }
+        "delegate_task" => Done { text: run_delegate(ag, a) }
         _ => Done { text: run_extra_tool(tool_ctx(ag), call.name, a) ?? tool_error("Unknown tool '${call.name}'") }
     }
 }
@@ -300,32 +258,71 @@ priv fn announce(ag: Agent, k: Call) needs { Front } {
     if ag.live { Front.tool(k.name, k.args) }
 }
 
-priv fn finish_call(mut ag: Agent, k: Call, d: Done) needs { sql.Db, std.sys.Clock, Front } {
+priv fn finish_call(mut ag: Agent, k: Call, d: Done) needs { std.sys.Fs, sql.Db, std.sys.Clock, Front } {
     if !d.path.is_empty() && !d.stamp.is_empty() { ag.seen.insert(d.path.clone(), d.stamp.clone()) }
     ag.tools_used.push(k.name.clone())
-    add(mut ag, "tool", d.text, tool_message(k.id, k.name, d.text))
+    let text = ag.guard.after(ag.cfg, k, d.text, ag.unattended)
+    text.push(ag.notes.for_call(ag.cfg, ag.cwd, k))
+    add(mut ag, "tool", text, tool_message(k.id, k.name, text))
 }
 
-/// Runs the calls in order. A run of read-only calls goes out in parallel.
-priv fn run_calls(mut ag: Agent, calls: Vec<Call>)
+/// Runs the calls in order. A run of read-only calls goes out in parallel. `bad` holds the answers
+/// of calls that cannot run as they are, and "" for the others.
+priv fn run_calls(mut ag: Agent, calls: Vec<Call>, bad: Vec<str>)
     needs { Sys, sql.Db, Llm, Web, Api, Front } {
     let i: u64 = 0
     while i < calls.len() {
-        let end = i
-        while end < calls.len() && is_read_only(calls[end].name) { end += 1 }
+        announce(ag, calls[i])
+        let no = if bad[i].is_empty() { ag.guard.before(ag.cfg, calls[i]) } else { bad[i].clone() }
+        if !no.is_empty() {
+            add(mut ag, "tool", no, tool_message(calls[i].id, calls[i].name, no))
+            i += 1
+            continue
+        }
+        let end = i + 1
+        if is_read_only(calls[i].name) {
+            while end < calls.len() && is_read_only(calls[end].name) && bad[end].is_empty() && ag.guard.before(ag.cfg, calls[end]).is_empty() {
+                announce(ag, calls[end])
+                end += 1
+            }
+        }
         if end - i > 1 {
-            for j in i..end { announce(ag, calls[j]) }
             let from = i
             let all_done = std.tasks.for_n_bounded<Done>(end - i, 8, { n => run_read_only(ag, calls[from + n]) })
             for n in 0..all_done.len() { finish_call(mut ag, calls[from + n], all_done[n]) }
-            i = end
-            continue
+        } else {
+            let d = if is_read_only(calls[i].name) { run_read_only(ag, calls[i]) } else { run_tool(mut ag, calls[i]) }
+            finish_call(mut ag, calls[i], d)
         }
-        announce(ag, calls[i])
-        let d = if end > i { run_read_only(ag, calls[i]) } else { run_tool(mut ag, calls[i]) }
-        finish_call(mut ag, calls[i], d)
-        i += 1
+        i = end
     }
+}
+
+/// Puts one line in the place of each large tool result before message `cut`. Answers the bytes saved.
+priv fn prune_results(mut ag: Agent, cut: u64) -> u64 {
+    let calls: Map<str, (str, str)> = Map.new()
+    let saved: u64 = 0
+    for i in 0..cut {
+        let role = ag.msgs[i].role.clone()
+        if role == "assistant" && ag.msgs[i].json.contains("\"tool_calls\"") {
+            let v = std.json.Value.parse(ag.msgs[i].json) ?? std.json.Value.Null
+            let list = v.get("tool_calls") ?? std.json.Value.Null
+            for n in 0..list.len() {
+                if list.at_view(n) is .Some(k) && k.get_view("function") is .Some(f) { calls.insert(arg_str(k, "id", ""), (arg_str(f, "name", ""), arg_str(f, "arguments", ""))) }
+            }
+        }
+        if role == "tool" && ag.msgs[i].json.len() > 600 {
+            let v = std.json.Value.parse(ag.msgs[i].json) ?? std.json.Value.Null
+            let id = arg_str(v, "tool_call_id", "")
+            let k = calls.lookup(id) ?? (arg_str(v, "name", "tool"), "{}")
+            let next = tool_message(id, k.0, result_stub(k.0, k.1, arg_str(v, "content", "")))
+            if next.len() < ag.msgs[i].json.len() {
+                saved += ag.msgs[i].json.len() - next.len()
+                ag.msgs[i].json = next
+            }
+        }
+    }
+    saved
 }
 
 /// The first message to keep: as many recent messages as fit in `budget` bytes, 20 at most, and
@@ -454,7 +451,12 @@ pub fn Agent.mend(mut ag: Agent) {
 
 /// One model answer. Shortens the history once if the server says that it is too long.
 priv fn ask_fitting(mut ag: Agent) -> Reply needs { Llm, sql.Db, std.sys.Clock, Front, std.tasks.Tasks } fails { LlmError } {
-    if ag.msgs.len() >= ag.compact_after && estimated_tokens(ag) > ag.cfg.context_length / 2 { let _ = ag.compact(ag.cfg.context_length / 2) }
+    if ag.msgs.len() >= ag.compact_after && estimated_tokens(ag) > ag.cfg.context_length / 2 {
+        // Old results go first. When that frees a good part, the conversation itself can stay.
+        let saved = prune_results(mut ag, keep_from(ag.msgs, ag.cfg.context_length / 2))
+        if saved > 0 { ag.last_prompt = 0 }
+        if saved < ag.cfg.context_length / 2 || estimated_tokens(ag) > ag.cfg.context_length * 2 / 5 { let _ = ag.compact(ag.cfg.context_length / 2) }
+    }
     match try ask(mut ag, true) {
         .Ok(r) => r
         .Err(e) => {
@@ -468,6 +470,7 @@ priv fn ask_fitting(mut ag: Agent) -> Reply needs { Llm, sql.Db, std.sys.Clock, 
 pub fn Agent.turn(mut ag: Agent, text: str) -> str
     needs { Sys, sql.Db, Llm, Web, Api, Front } fails { LlmError } {
     ag.request = text.clone()
+    ag.guard = LoopGuard.new()
     add(mut ag, "user", text, text_message("user", text))
     let blanks: u64 = 0
     let cuts: u64 = 0
@@ -479,6 +482,12 @@ pub fn Agent.turn(mut ag: Agent, text: str) -> str
             add(mut ag, "assistant", "", text_message("assistant", "(empty)"))
             add(mut ag, "user", "", text_message("user", "Your last answer was empty. Use the tool results above and go on with the task, or give your final answer."))
             continue
+        }
+        let bad: Vec<str> = []
+        for i in 0..r.calls.len() {
+            let k = r.calls[i].clone()
+            bad.push(mend_call(ag.tools, mut k, r.finish == "length"))
+            r.calls[i] = k
         }
         add(mut ag, "assistant", r.content, assistant_message(r))
         if r.calls.is_empty() {
@@ -492,10 +501,15 @@ pub fn Agent.turn(mut ag: Agent, text: str) -> str
         }
         said = ""
         if ag.live && !r.content.is_empty() { Front.text("\n") }
-        run_calls(mut ag, r.calls)
+        run_calls(mut ag, r.calls, bad)
         if std.tasks.scope_cancelled() { fail LlmError { why: "Interrupted", retry: false } }
+        for m in take_inbox(ag.sid) {
+            if m.kind == "stop" { fail LlmError { why: "Stopped", retry: false } }
+            add(mut ag, "user", m.text, text_message("user", m.text))
+        }
+        if !ag.guard.halt.is_empty() { break }
     }
-    add(mut ag, "user", "", text_message("user", "You've reached the maximum number of tool-calling iterations allowed. Please provide a final response summarizing what you've found and accomplished so far, without calling any more tools."))
+    add(mut ag, "user", "", text_message("user", if !ag.guard.halt.is_empty() { "${ag.guard.halt} Tell the user what you found and what stopped you, without calling any more tools." } else { "You've reached the maximum number of tool-calling iterations allowed. Please provide a final response summarizing what you've found and accomplished so far, without calling any more tools." }))
     let r = ask(mut ag, false)?
     add(mut ag, "assistant", r.content, text_message("assistant", r.content))
     r.content
@@ -558,7 +572,7 @@ test "the loop runs tools, keeps order and saves everything" {
         for m in ag.msgs { roles.push(m.role.clone()) }
         assert roles == ["user", "assistant", "tool", "assistant", "tool", "tool", "tool", "tool", "assistant"]
         assert ag.msgs[4].json.contains("1|one") && ag.msgs[5].json.contains("File not found")
-        assert ag.msgs[6].json.contains("BLOCKED") && ag.msgs[7].json.contains("not valid JSON")
+        assert ag.msgs[6].json.contains("BLOCKED") && ag.msgs[7].json.contains("does not exist")
         let again = test_agent("loop")
         again.load()?
         assert again.msgs.len() == 9

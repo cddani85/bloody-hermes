@@ -1,0 +1,544 @@
+/// `delegate_task`: subagents that work in parallel, in the same call or in the background, with a
+/// depth limit, their own model, a checked answer format and live control. The prompts are Hermes
+/// Agent's (MIT, Nous Research).
+namespace bhermes
+
+const DELEGATION_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS delegations(id TEXT PRIMARY KEY, session TEXT NOT NULL, spec TEXT NOT NULL, pid INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'running', result TEXT NOT NULL DEFAULT '', started INTEGER NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS inbox(id INTEGER PRIMARY KEY, session TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL);
+"""
+
+const CONTEXT_INTRO: str = "\nThe workspace's project context files are reproduced below. Their conventions and invariants are binding for your work in this workspace.\n\n"
+const COMPLETION: str = "\nComplete this task using the tools available to you. When finished, provide a clear, concise summary of:\n- What you did\n- What you found or accomplished\n- Any files you created or modified\n- Any issues encountered\n\nImportant workspace rule: Never assume a repository lives at /workspace/... or any other container-style path unless the task/context explicitly gives that path. If no exact local path is provided, discover it first before issuing git/workdir-specific commands.\n\nKeep your final summary tight: lead with outcomes, prefer bullet points over paragraphs, and don't replay your whole process. Your response is returned to the parent agent as a summary, and overlong summaries crowd out the parent's context window."
+const ORCHESTRATOR: str = "\n## Subagent Spawning (Orchestrator Role)\nYou have access to the `delegate_task` tool and CAN spawn your own subagents to parallelize independent work.\n\nWHEN to delegate:\n- The goal decomposes into 2+ independent subtasks that can run in parallel (e.g. research A and B simultaneously).\n- A subtask is reasoning-heavy and would flood your context with intermediate data.\n\nWHEN NOT to delegate:\n- Single-step mechanical work — do it directly.\n- Trivial tasks you can execute in one or two tool calls.\n- Re-delegating your entire assigned goal to one worker (that's just pass-through with no value added).\n\nCoordinate your workers' results and synthesize them before reporting back to your parent. You are responsible for the final summary, not your workers.\n\n"
+const LEAVES: str = "Your own children MUST be leaves (cannot delegate further) because they will reach the maximum nesting depth. The system manages this automatically; no parameter override is available."
+const NESTED: str = "Your own children can themselves delegate because depth remains. The system determines this automatically from the nesting depth; children at the maximum depth cannot delegate further. No parameter override is available."
+
+pub fn open_delegations() needs { sql.Db } {
+    let _: Option<()> = try sql.exec_script(DELEGATION_SCHEMA)
+}
+
+/// One subagent to run.
+priv struct ChildJob { n: u64, sid: str, goal: str, context: str, model: str, toolsets: Vec<str>, schema: str, again: bool }
+
+/// Which tools a toolset name stands for.
+pub fn toolset_has(set: str, tool: str) -> bool {
+    match set {
+        "all" | "*" => true
+        "terminal" => tool == "terminal" || tool == "process_manage" || tool == "execute_code"
+        "file" => tool == "read_file" || tool == "write_file" || tool == "patch" || tool == "search_files"
+        "web" | "search" => tool == "web_search" || tool == "web_extract"
+        "browser" => tool.starts_with("browser_")
+        "skills" => tool == "skills_list" || tool == "skill_view" || tool == "skill_manage"
+        "memory" => tool == "memory"
+        "session_search" => tool == "session_search"
+        "delegation" => tool == "delegate_task"
+        "todo" => tool == "todo_list"
+        "code_execution" => tool == "execute_code"
+        "vision" => tool == "vision_analyze"
+        "image_gen" => tool == "image_generate"
+        "video_gen" => tool == "video_generate"
+        "tts" => tool == "text_to_speech"
+        "cronjob" => tool == "cronjob_manage"
+        "messaging" => tool == "send_message"
+        "clarify" => tool == "clarify"
+        "kanban" => tool.starts_with("kanban_")
+        "computer_use" => tool == "computer_use"
+        _ => tool.starts_with("mcp_${set}_") || tool.starts_with("mcp__${set}__") || set.starts_with("mcp-") && tool.starts_with("mcp_${set[4..]}_")
+    }
+}
+
+/// The entries of a tool list whose name is in `names` or in one of `toolsets`.
+pub fn only_tools(tools: str, names: Vec<str>, toolsets: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let list = std.json.Value.parse(tools) ?? std.json.Value.Null
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(t) && t.get_view("function") is .Some(f) {
+            let n = arg_str(f, "name", "")
+            let keep = names.contains(n)
+            for s in toolsets { if toolset_has(s, n) { keep = true } }
+            if keep { out.push(t.encode()) }
+        }
+    }
+    json_array(out)
+}
+
+priv fn spawn_depth(c: Config) -> i64 {
+    let on = c.at("delegation.orchestrator_enabled", "true") != "false"
+    if on { std.num.max(parsed_i64(c.at("delegation.max_spawn_depth", "1")) ?? 1, 1) } else { 1 }
+}
+
+priv fn max_children(c: Config) -> u64 { std.num.max(parsed_u64(c.at("delegation.max_concurrent_children", "10")) ?? 10, 1) }
+
+/// Adapts the `delegate_task` schema to the settings: the entry limit, nesting, and live control for
+/// a session that can take results later.
+pub fn delegation_tools(c: Config, tools: str, later: bool) -> str {
+    let out = tools.clone()
+    out = out.replace("\"maxItems\":10", "\"maxItems\":${max_children(c)}")
+    if spawn_depth(c) > 1 {
+        out = out.replace("- Children cannot call delegate_task or memory.\\n", "- Children cannot call clarify, memory, or cronjob.\\n- Children can themselves delegate while depth remains (max_spawn_depth=${spawn_depth(c)}); the runtime derives this from depth automatically.\\n")
+    }
+    if later {
+        out = out.replace("Parallel children are joined and their results return in this tool call.\\n\\n", "Runs in the background: dispatch returns at once and results re-enter as a new message when subagents finish (one message per call). Background results are delivered only BETWEEN your turns: finish whatever does not depend on them, then give a one-line status and END YOUR TURN. Never wait or poll for a child.\\n\\n")
+        out = out.replace("\"maxItems\":${max_children(c)}}},\"required\":[]}", "\"maxItems\":${max_children(c)}},$CONTROL_PARAMS},\"required\":[]}")
+    }
+    out
+}
+
+const CONTROL_PARAMS: str = r#""action":{"type":"string","enum":["spawn","list","steer","stop","continue"],"default":"spawn","description":"Live control of running children: 'list' = ids/goals/status; 'steer' = queue course-correction text into one child without stopping it; 'stop' = end one child early (partial result still returns); 'continue' = give a FINISHED child a follow-up: it resumes its own conversation and returns like a spawn. Control actions return immediately; tasks are ignored unless spawning."},"subagent_id":{"type":"string","description":"Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."},"message":{"type":"string","description":"Required for action='steer': the course correction, delivered to the child as a user message after its current tool calls. Be directive and specific. For 'continue': the child's next instruction."}"#
+
+/// Lets the session run its subagents in the background. For a front end that shows
+/// `delegation_news` while it waits for the user.
+pub fn Agent.allow_later(mut ag: Agent) needs { sql.Db } {
+    open_delegations()
+    ag.later = true
+    ag.tools = delegation_tools(ag.cfg, tool_list(ag.cfg, false), true)
+}
+
+/// A system prompt without anything about the task, so that siblings share one prompt cache.
+priv fn child_system(c: Config, cwd: str, depth: i64) -> str needs { std.sys.Fs } {
+    let out = "You are a focused subagent working on a specific delegated task.\n\nWORKSPACE PATH:\n$cwd\nUse this exact path for local repository/workdir operations unless the task explicitly says otherwise."
+    let notes = project_context(cwd)
+    if !notes.is_empty() { out.push("\n$CONTEXT_INTRO$notes") }
+    out.push("\n$COMPLETION")
+    let most = spawn_depth(c)
+    if depth < most { out.push("\n${ORCHESTRATOR}NOTE: You are at depth $depth. The delegation tree is capped at max_spawn_depth=$most. ${if depth + 1 >= most { LEAVES } else { NESTED }}") }
+    out.push("\n\nYou cannot ask the user questions.")
+    out
+}
+
+/// One subagent, on its own database connection: a connection cannot be shared between tasks.
+priv fn run_child(ag: Agent, j: ChildJob) -> str needs { Sys, Llm, Web, Api, Front } {
+    try {
+        provide { sql.sqlite.Open(db_path(ag.cfg), .{ trusted: true }) } {
+            let url = ag.cfg.at("delegation.base_url", "")
+            if url.is_empty() {
+                child_result(ag, j)
+            } else {
+                let key = ag.cfg.at("delegation.api_key", "")
+                provide { Llm.OverApi("${without_tail(url, "/")}/chat/completions", if key.is_empty() { ag.cfg.api_key.clone() } else { key }) } { child_result(ag, j) }
+            }
+        }
+    } catch { e => "{\"task_index\":${j.n},\"status\":\"failed\",\"error\":${std.json.encode<str>("Could not open the session store: $e")}}" }
+}
+
+/// The long rest of a summary goes to a file the parent can read.
+priv fn summary_text(c: Config, sid: str, text: str) -> str needs { std.sys.Fs } {
+    let most = parsed_u64(c.at("delegation.max_summary_chars", "24000")) ?? 24_000
+    if most == 0 || text.len() <= most { return text.clone() }
+    let path = "${c.home}/cache/delegation/$sid.md"
+    let _: Option<()> = try store(path, text)
+    clip_middle(text, most, "Full text: $path")
+}
+
+priv fn child_result(ag: Agent, j: ChildJob) -> str needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let begun = std.sys.Clock.now()
+    let depth = ag.depth + 1
+    let c = ag.cfg.clone()
+    let model = if !j.model.is_empty() { j.model.clone() } else { c.at("delegation.model", "") }
+    if !model.is_empty() { c.model = model }
+    c.max_turns = parsed_u64(c.at("delegation.max_iterations", "")) ?? c.max_turns
+    let bold = ag.mode == .Yolo || is_on(c.at("delegation.subagent_auto_approve", "false"))
+    let kid = Agent.new(c, j.sid, ag.cwd, if bold { .Yolo } else { .Deny }, child_system(c, ag.cwd, depth))
+    kid.parent = ag.sid.clone()
+    kid.depth = depth
+    kid.tools = tool_list(c, true)
+    if depth < spawn_depth(c) {
+        let mine = delegation_tools(c, only_tools(TOOLS, ["delegate_task"], []), false)
+        kid.tools = "${kid.tools[0..kid.tools.len() - 1]},${mine[1..]}"
+    }
+    if !j.toolsets.is_empty() { kid.tools = only_tools(kid.tools, [], j.toolsets) }
+    let context = j.context.clone()
+    if !j.schema.is_empty() {
+        if !context.is_empty() { context.push("\n\n") }
+        context.push("OUTPUT CONTRACT (machine-validated):\nYour FINAL response must be ONLY the JSON value that validates against this JSON Schema — no prose before or after it, no code fence, no explanation. Anything else costs a correction turn and, if it fails again, is handed to the caller unvalidated.\n${j.schema}")
+    }
+    let ask = if context.trim().is_empty() { j.goal.clone() } else { "CONTEXT:\n$context\n\nTASK:\n${j.goal}" }
+    if j.again {
+        let _: Option<()> = try kid.load()
+        let _ = take_inbox(j.sid)
+        ask = j.goal.clone()
+    } else {
+        kid.start(j.goal)
+    }
+    let end = try kid.turn(ask)
+    let o = Obj.new()
+    o.num("task_index", j.n.to_i64())
+    o.text("subagent_id", j.sid)
+    match end {
+        .Ok(text) => {
+            if !j.schema.is_empty() {
+                let want = std.json.Value.parse(j.schema) ?? std.json.Value.Null
+                let bad = schema_errors(json_part(text), want)
+                if !bad.is_empty() {
+                    let again = try kid.turn("Your previous final response was rejected by the output contract validator. Validation errors:\n- ${std.text.join(bad, "\n- ")}\n\nReply with ONLY the corrected JSON object matching the OUTPUT CONTRACT schema from your task context. No prose, no explanations.")
+                    if again is .Ok(t) {
+                        text = t
+                        bad = schema_errors(json_part(text), want)
+                    }
+                }
+                o.flag("schema_valid", bad.is_empty())
+                if !bad.is_empty() { o.raw("schema_errors", std.json.encode<Vec<str>>(bad)) }
+            }
+            o.text("status", "completed")
+            o.text("summary", summary_text(c, j.sid, text))
+        }
+        .Err(e) => {
+            o.text("status", if e.why == "Stopped" || e.why == "Interrupted" { "interrupted" } else { "failed" })
+            let said = ""
+            for m in kid.msgs { if m.role == "assistant" && !message_text(m.json).is_empty() { said = message_text(m.json) } }
+            if !said.is_empty() { o.text("summary", summary_text(c, j.sid, said)) }
+            o.text("error", e.why)
+        }
+    }
+    close_shell(kid.cfg, kid.sid)
+    o.num("api_calls", kid.api_calls)
+    o.raw("duration_seconds", std.text.fmt_f64_fixed((std.sys.Clock.now() - begun).to_f64() / 1e9, 2))
+    o.raw("tokens", "{\"input\":${kid.tokens_in},\"output\":${kid.tokens_out}}")
+    o.raw("tool_trace", std.json.encode<Vec<str>>(kid.tools_used))
+    o.done()
+}
+
+/// The JSON value inside an answer that may have a fence or words around it.
+pub fn json_part(text: str) -> std.json.Value {
+    let whole: Option<std.json.Value> = try std.json.Value.parse(text.trim())
+    if whole is .Some(v) { return v }
+    for ends in [("{", "}"), ("[", "]")] {
+        let from: Option<u64> = try text.find_from(ends.0, 0)
+        let to: Option<u64> = try text.rfind(ends.1)
+        if from is .Some(a) && to is .Some(b) && b > a {
+            let v: Option<std.json.Value> = try std.json.Value.parse(text[a..b + 1])
+            if v is .Some(v) { return v }
+        }
+    }
+    .Null
+}
+
+priv fn kind_name(v: std.json.Value) -> str {
+    if v.is_null() { "null" } else if v.is_bool() { "boolean" } else if v.is_number() { "number" } else if v.is_str() { "string" } else if v.is_array() { "array" } else { "object" }
+}
+
+priv fn schema_walk(v: std.json.Value, s: std.json.Value, at: str, mut out: Vec<str>) {
+    if out.len() >= 10 || at.len() > 400 { return }
+    let kinds: Vec<str> = []
+    if s.get_view("type") is .Some(t) {
+        if t.as_str() is .Some(k) { kinds.push(k) }
+        if t.is_array() { for i in 0..t.len() { if t.at_view(i) is .Some(x) { kinds.push(x.as_str() ?? "") } } }
+    }
+    let kind = kind_name(v)
+    let whole = v.as_f64() is .Some(f) && f.floor() == f
+    if !kinds.is_empty() && !kinds.contains(kind) && !(whole && kinds.contains("integer")) {
+        out.push("$at: ${clip(v.encode(), 80)} is not of type '${std.text.join(kinds, "' or '")}'")
+        return
+    }
+    if s.get_view("enum") is .Some(list) {
+        let hit = false
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.encode() == v.encode() { hit = true } }
+        if !hit { out.push("$at: ${clip(v.encode(), 80)} is not one of ${clip(list.encode(), 300)}") }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if s.get_view(key) is .Some(list) {
+            let fits = false
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(x) {
+                    let bad: Vec<str> = []
+                    schema_walk(v, x, at, mut bad)
+                    if bad.is_empty() { fits = true }
+                }
+            }
+            if !fits { out.push("$at: ${clip(v.encode(), 80)} is not valid under any of the given schemas") }
+        }
+    }
+    if v.is_array() {
+        if v.len().to_i64() < arg_i64(s, "minItems", 0) { out.push("$at: has fewer than ${arg_i64(s, "minItems", 0)} items") }
+        if s.get_view("items") is .Some(each) { for i in 0..v.len() { if v.at_view(i) is .Some(x) { schema_walk(x, each, "$at[$i]", mut out) } } }
+    }
+    match v {
+        .Object { keys, values } => {
+            if s.get_view("required") is .Some(need) {
+                for i in 0..need.len() { if need.at_view(i) is .Some(k) && !has_arg(v, k.as_str() ?? "") { out.push("$at: '${k.as_str() ?? ""}' is a required property") } }
+            }
+            for i in 0..keys.len() {
+                if s.get_view("properties") is .Some(props) && props.get_view(keys[i]) is .Some(p) { schema_walk(values[i], p, "$at.${keys[i]}", mut out) } else if !arg_bool(s, "additionalProperties", true) { out.push("$at: additional property '${clip(keys[i], 60)}' is not allowed") }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Why `v` does not fit the JSON schema `s`; empty when it does. Covers type, enum, required,
+/// properties, items, minItems, additionalProperties, anyOf and oneOf.
+pub fn schema_errors(v: std.json.Value, s: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    schema_walk(v, s, "$$", mut out)
+    out
+}
+
+/// A detached copy of this program. Answers its process id, which also leads its process group.
+pub fn start_self(c: Config, args: Vec<str>, log: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let cmd = std.sys.command("bash")
+    cmd.args = ["--norc", "--noprofile", "-c", "umask 077; export BHERMES_HOME=\"$$1\"; l=$$2; shift 2; setsid \"$$@\" > \"$$l\" 2>&1 < /dev/null & echo $$!", "bhermes", c.home.clone(), log.clone(), std.sys.Fs.resolve("/proc/self/exe") ?? "bhermes"]
+    for a in args { cmd.args.push(a.clone()) }
+    match try run_bounded(cmd, 10_000_000_000) { .Ok(r) => parsed_u64(r.out.trim()) ?? 0, .Err(_) => 0 }
+}
+
+priv fn alive(pid: i64) -> bool needs { std.sys.Process } { pid > 0 && (try std.sys.Process.kill(pid.to_u64(), 0)).ok() is .Some(_) }
+
+@derive(sql.Row) priv struct DelegationRow { id: str, session: str, spec: str, pid: i64, state: str, result: str }
+
+priv fn delegations_of(sid: str) -> Vec<DelegationRow> needs { sql.Db } {
+    let rows: Option<Vec<DelegationRow>> = try sql"SELECT id, session, spec, pid, state, result FROM delegations WHERE session = ${sid} OR id = ${sid} ORDER BY started, rowid".query_as<DelegationRow>()
+    rows ?? []
+}
+
+priv fn jobs_of(ag: Agent, a: std.json.Value) -> std.Result<Vec<ChildJob>, str> needs { std.sys.Random } {
+    let jobs: Vec<ChildJob> = []
+    let list = a.get("tasks") ?? std.json.Value.Null
+    for i in 0..list.len() {
+        let .Some(t) = list.at_view(i) else { continue }
+        let goal = arg_str(t, "goal", "").trim()
+        if goal.is_empty() { return .Err("Every task needs a goal") }
+        let sets: Vec<str> = []
+        if t.get_view("toolsets") is .Some(s) { for k in 0..s.len() { if s.at_view(k) is .Some(x) { sets.push(x.as_str() ?? "") } } }
+        let schema = if t.get_view("output_schema") is .Some(s) && s.is_object() { s.encode() } else { "" }
+        jobs.push(ChildJob { n: i, sid: arg_str(t, "sid", "${ag.sid}-c${new_id()}"), goal, context: arg_str(t, "context", ""), model: arg_str(t, "model", ""), toolsets: sets, schema, again: arg_bool(t, "again", false) })
+    }
+    if jobs.is_empty() { return .Err("delegate_task needs tasks") }
+    let most = max_children(ag.cfg)
+    if jobs.len() > most { return .Err("At most $most tasks can run in one call; you sent ${jobs.len()}. The limit is delegation.max_concurrent_children.") }
+    .Ok(jobs)
+}
+
+priv fn run_jobs(ag: Agent, jobs: Vec<ChildJob>) -> str needs { Sys, Llm, Web, Api, Front } {
+    json_array(std.tasks.for_n_bounded<str>(jobs.len(), jobs.len(), { i => run_child(ag, jobs[i]) }))
+}
+
+priv fn job_json(j: ChildJob) -> str {
+    let o = Obj.new()
+    o.text("sid", j.sid)
+    o.text("goal", j.goal)
+    o.text("context", j.context)
+    o.text("model", j.model)
+    o.raw("toolsets", std.json.encode<Vec<str>>(j.toolsets))
+    if !j.schema.is_empty() { o.raw("output_schema", j.schema) }
+    o.flag("again", j.again)
+    o.done()
+}
+
+/// Starts the jobs in a process of their own and returns at once.
+priv fn dispatch(ag: Agent, jobs: Vec<ChildJob>) -> str needs { Sys, sql.Db } {
+    open_delegations()
+    let id = "deleg_${new_id()[0..8]}"
+    let tasks: Vec<str> = []
+    let ids: Vec<str> = []
+    for j in jobs {
+        tasks.push(job_json(j))
+        ids.push(j.sid.clone())
+    }
+    let spec = Obj.new()
+    spec.text("cwd", ag.cwd)
+    spec.text("model", ag.cfg.model)
+    spec.num("depth", ag.depth)
+    spec.flag("yolo", ag.mode == .Yolo)
+    spec.raw("tasks", json_array(tasks))
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let made = try sql"INSERT INTO delegations(id, session, spec, started) VALUES(${id}, ${ag.sid}, ${spec.done()}, ${now})".exec()
+    if made is .Err(e) { return tool_error("Could not store the delegation: $e") }
+    let _: Option<()> = try make_private_dir("${ag.cfg.home}/cache/delegation")
+    let pid = start_self(ag.cfg, ["delegation-run", id.clone()], "${ag.cfg.home}/cache/delegation/$id.log").to_i64()
+    let _: Option<i64> = try sql"UPDATE delegations SET pid = ${pid} WHERE id = ${id}".exec()
+    if pid == 0 {
+        let _: Option<i64> = try sql"DELETE FROM delegations WHERE id = ${id}".exec()
+        return tool_error("Could not start the background process")
+    }
+    let o = Obj.new()
+    o.text("status", "dispatched")
+    o.text("mode", "background")
+    o.num("count", jobs.len().to_i64())
+    o.text("delegation_id", id)
+    o.raw("subagent_ids", std.json.encode<Vec<str>>(ids))
+    o.text("note", "The subagents run in the background. Their results arrive as a new message after your turn ends. Do not wait or poll for them: finish what does not depend on them, give a one-line status and end your turn.")
+    o.done()
+}
+
+priv fn control(ag: Agent, a: std.json.Value, action: str) -> str needs { Sys, sql.Db } {
+    open_delegations()
+    let rows = delegations_of(ag.sid)
+    if action == "list" {
+        let out: Vec<str> = []
+        for r in rows {
+            let spec = std.json.Value.parse(r.spec) ?? std.json.Value.Null
+            let list = spec.get("tasks") ?? std.json.Value.Null
+            for i in 0..list.len() {
+                let .Some(t) = list.at_view(i) else { continue }
+                let o = Obj.new()
+                o.text("subagent_id", arg_str(t, "sid", ""))
+                o.text("delegation_id", r.id)
+                o.text("goal", clip(arg_str(t, "goal", ""), 200))
+                o.text("status", if r.state == "running" && !alive(r.pid) { "lost" } else { r.state.clone() })
+                out.push(o.done())
+            }
+        }
+        return "{\"subagents\":${json_array(out)}}"
+    }
+    let who = arg_str(a, "subagent_id", "")
+    let said = arg_str(a, "message", "").trim()
+    for r in rows {
+        let spec = std.json.Value.parse(r.spec) ?? std.json.Value.Null
+        let list = spec.get("tasks") ?? std.json.Value.Null
+        for i in 0..list.len() {
+            let .Some(t) = list.at_view(i) else { continue }
+            if arg_str(t, "sid", "") != who { continue }
+            let busy = r.state == "running" && alive(r.pid)
+            if action == "continue" {
+                if busy { return tool_error("Subagent '$who' is still running. Use action='steer'.") }
+                if said.is_empty() { return tool_error("action='continue' needs a message") }
+                return dispatch(ag, [ChildJob { n: 0, sid: who, goal: said, context: "", model: arg_str(t, "model", ""), toolsets: [], schema: "", again: true }])
+            }
+            if !busy { return tool_error("Subagent '$who' is not running any more.") }
+            if action == "steer" && said.is_empty() { return tool_error("action='steer' needs a message") }
+            send_inbox(who, action, said)
+            return "{\"success\":true,\"subagent_id\":${std.json.encode<str>(who)},\"status\":\"${if action == "stop" { "stopping" } else { "steer queued" }}\"}"
+        }
+    }
+    tool_error("No subagent '$who' in this session. Use action='list'.")
+}
+
+/// Leaves a message for a running session: kind "steer" reaches the model after its current tool
+/// calls, "stop" ends its turn.
+pub fn send_inbox(sid: str, kind: str, text: str) needs { sql.Db } {
+    open_delegations()
+    let _: Option<i64> = try sql"INSERT INTO inbox(session, kind, text) VALUES(${sid}, ${kind}, ${text})".exec()
+}
+
+@derive(sql.Row) pub struct InboxRow { pub id: i64, pub kind: str, pub text: str }
+
+pub fn take_inbox(sid: str) -> Vec<InboxRow> needs { sql.Db } {
+    let rows: Option<Vec<InboxRow>> = try sql"SELECT id, kind, text FROM inbox WHERE session = ${sid} ORDER BY id".query_as<InboxRow>()
+    let out = rows ?? []
+    for r in out { let _: Option<i64> = try sql"DELETE FROM inbox WHERE id = ${r.id}".exec() }
+    out
+}
+
+pub fn run_delegate(ag: Agent, a: std.json.Value) -> str needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let action = arg_str(a, "action", "spawn")
+    if action != "spawn" {
+        if !ag.later { return tool_error("Live control needs a session that runs subagents in the background") }
+        return control(ag, a, action)
+    }
+    match jobs_of(ag, a) {
+        .Err(why) => tool_error(why)
+        .Ok(jobs) => {
+            if ag.later { return dispatch(ag, jobs) }
+            "{\"results\":${run_jobs(ag, jobs)}}"
+        }
+    }
+}
+
+/// `bhermes delegation-run ID`: the background process behind one call.
+pub fn delegation_command(c: Config, args: Vec<str>) -> u8 needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    open_delegations()
+    if args.is_empty() { return 2 }
+    let rows = delegations_of(args[0])
+    if rows.is_empty() || rows[0].state != "running" || rows[0].id != args[0] { return 2 }
+    let spec = std.json.Value.parse(rows[0].spec) ?? std.json.Value.Null
+    let mine = c.clone()
+    mine.model = arg_str(spec, "model", c.model)
+    let ag = Agent.new(mine, rows[0].session, arg_str(spec, "cwd", "/"), if arg_bool(spec, "yolo", false) { .Yolo } else { .Deny }, "")
+    ag.depth = arg_i64(spec, "depth", 0)
+    let out = match jobs_of(ag, spec) { .Ok(jobs) => run_jobs(ag, jobs), .Err(why) => "[${tool_error(why)}]" }
+    let _: Option<i64> = try sql"UPDATE delegations SET state = 'done', result = ${out} WHERE id = ${args[0]} AND state = 'running'".exec()
+    0
+}
+
+/// The next finished background delegation as a message for the model, or "". Front ends call this
+/// while they wait for the user and send what they get as a new turn.
+pub fn delegation_news(sid: str) -> str needs { sql.Db, std.sys.Process } {
+    let rows: Option<Vec<DelegationRow>> = try sql"SELECT id, session, spec, pid, state, result FROM delegations WHERE session = ${sid} AND delivered = 0 AND state <> 'stopped' ORDER BY started, rowid".query_as<DelegationRow>()
+    for r in rows ?? [] {
+        if r.state == "running" && alive(r.pid) { continue }
+        // It may have finished between the query and the look at its process.
+        let fresh: Option<str> = try sql"SELECT result FROM delegations WHERE id = ${r.id}".scalar<str>()
+        let result = fresh ?? ""
+        let _: Option<i64> = try sql"UPDATE delegations SET delivered = 1, state = 'done' WHERE id = ${r.id}".exec()
+        let spec = std.json.Value.parse(r.spec) ?? std.json.Value.Null
+        let goals = spec.get("tasks") ?? std.json.Value.Null
+        let out = "[ASYNC DELEGATION BATCH COMPLETE — ${r.id}]\nA background fan-out unit you dispatched earlier — ${goals.len()} subagent(s) — has finished; its consolidated results are below. You may have moved on since dispatching — act on these or re-dispatch if things have changed."
+        let list = std.json.Value.parse(result) ?? std.json.Value.Null
+        if !list.is_array() || list.len() == 0 { out.push("\n--- ERROR ---\nThe batch did not complete successfully: its process ended without a result. Inspect evidence before retrying side effects.") }
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { continue }
+            let goal = match goals.at_view(i) { .Some(g) => arg_str(g, "goal", ""), .None => "" }
+            let status = arg_str(x, "status", "?")
+            out.push("\n\n--- ${if status == "completed" { "✓" } else { "✗" }} TASK ${i + 1}/${list.len()}: ${clip(goal, 400)}  (status=$status, subagent_id=${arg_str(x, "subagent_id", "")}, api_calls=${arg_i64(x, "api_calls", 0)}${if arg_bool(x, "schema_valid", true) { "" } else { ", SCHEMA INVALID" }}) ---")
+            if !arg_str(x, "error", "").is_empty() { out.push("\n($status: ${arg_str(x, "error", "")})") }
+            if !arg_str(x, "summary", "").is_empty() { out.push("\n${arg_str(x, "summary", "")}") }
+        }
+        return out
+    }
+    ""
+}
+
+pub fn has_delegations(sid: str) -> bool needs { sql.Db } {
+    let n: Option<i64> = try sql"SELECT count(*) FROM delegations WHERE session = ${sid} AND delivered = 0 AND state <> 'stopped'".scalar<i64>()
+    (n ?? 0) > 0
+}
+
+/// Ends the background subagents of a session that is going away.
+pub fn stop_delegations(sid: str) needs { Sys, sql.Db } {
+    let rows: Option<Vec<DelegationRow>> = try sql"SELECT id, session, spec, pid, state, result FROM delegations WHERE session = ${sid} AND state = 'running'".query_as<DelegationRow>()
+    for r in rows ?? [] {
+        if alive(r.pid) {
+            let cmd = std.sys.command("bash")
+            cmd.args = ["--norc", "--noprofile", "-c", "kill -TERM -- -$$1", "bhermes", "${r.pid}"]
+            let _ = try run_bounded(cmd, 5_000_000_000)
+        }
+        let _: Option<i64> = try sql"UPDATE delegations SET state = 'stopped' WHERE id = ${r.id}".exec()
+    }
+}
+
+/// The model over plain calls, without streaming, for a side task on another server.
+pub layer Llm.OverApi(url: str, key: str): Llm needs { Api } {
+    fn send(body: str, _live: bool) -> Reply fails { LlmError } {
+        let call = json_call("POST", url, key, body.replace(",\"stream\":true,\"stream_options\":{\"include_usage\":true}}", "}"))
+        call.timeout_ms = 600_000
+        let r = match try Api.call(call) {
+            .Ok(r) => r
+            .Err(e) => fail LlmError { why: e.why, retry: true }
+        }
+        if r.status != 200 { fail LlmError { why: "HTTP ${r.status} from the model server: ${clip(r.text(), 600)}", retry: r.status == 408 || r.status == 429 || r.status >= 500 } }
+        let out = Reply {}
+        let text = r.text()
+        let whole: Option<std.json.Value> = try std.json.Value.parse(text)
+        if whole is .Some(v) {
+            take_whole(mut out, v)
+            return out
+        }
+        // Some servers stream whatever the request says.
+        for line in text.lines() {
+            if line.starts_with("data:") {
+                let v: Option<std.json.Value> = try std.json.Value.parse(line[5..].trim())
+                if v is .Some(x) { let _ = take_chunk(mut out, x) }
+            }
+        }
+        if out.finish.is_empty() && out.content.is_empty() { fail LlmError { why: "The model server answered with something that is not JSON", retry: true } }
+        out
+    }
+}
+
+test "an answer is checked against its schema" {
+    let s = cmd_arg(r#"{"type":"object","required":["name","n"],"additionalProperties":false,"properties":{"name":{"type":"string"},"n":{"type":"integer"},"tags":{"type":"array","items":{"enum":["a","b"]}}}}"#)
+    assert schema_errors(json_part("Here:\n```json\n{\"name\":\"x\",\"n\":3,\"tags\":[\"a\"]}\n```"), s).is_empty()
+    assert schema_errors(cmd_arg(r#"{"name":1,"tags":["c"],"z":0}"#), s).len() == 4
+    assert schema_errors(json_part("no json"), s).len() == 1
+}
+
+test "the schema follows the settings" {
+    let c = test_config("deleg")
+    c.yaml_text = "delegation:\n  max_concurrent_children: 3\n  max_spawn_depth: 2\n"
+    let t = delegation_tools(c, TOOLS, true)
+    assert t.contains("\"maxItems\":3") && t.contains("max_spawn_depth=2") && t.contains("\"enum\":[\"spawn\",\"list\"") && t.contains("END YOUR TURN")
+    assert std.json.Value.parse(t)?.len() > 10
+    let only = only_tools(TOOLS, ["memory"], ["file"])
+    assert tool_names(only) == ["memory", "patch", "read_file", "search_files", "write_file"]
+}

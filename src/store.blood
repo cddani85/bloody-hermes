@@ -105,7 +105,19 @@ priv fn messages_json(rows: Vec<MessageRow>, cap: u64) -> str {
     json_array(out)
 }
 
-priv fn search(a: std.json.Value, current: str) -> str needs { sql.Db } fails { sql.Error } {
+/// Seconds since 1970 for an ISO date or for "7d" back from now; 0 for "", -1 when it is neither.
+priv fn time_bound(s: str) -> i64 needs { std.sys.Clock } {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t.is_empty() { return 0 }
+    let unit: i64 = if t.ends_with("h") { 3600 } else if t.ends_with("d") { 86_400 } else if t.ends_with("w") { 604_800 } else { 0 }
+    if unit > 0 && parsed_i64(t[0..t.len() - 1].trim()) is .Some(n) && n >= 0 && n < 1_000_000 { return std.sys.Clock.wall().ns / 1_000_000_000 - n * unit }
+    let iso = s.trim().replace(" ", "T")
+    if iso.len() == 10 { iso.push("T00:00:00Z") } else if iso.len() == 16 { iso.push(":00Z") } else if iso.len() == 19 { iso.push("Z") }
+    let at: Option<std.time.Timestamp> = try std.time.parse_rfc3339(iso)
+    match at { .Some(w) => w.ns / 1_000_000_000, .None => -1 }
+}
+
+priv fn search(a: std.json.Value, current: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let q = arg_str(a, "query", "").trim()
     let sid = arg_str(a, "session_id", "")
     let o = Obj.new()
@@ -135,15 +147,25 @@ priv fn search(a: std.json.Value, current: str) -> str needs { sql.Db } fails { 
         return o.done()
     }
     let roles = ",${arg_str(a, "role_filter", "user,assistant").replace(" ", "")},"
+    let after = time_bound(arg_str(a, "after", ""))
+    let before = time_bound(arg_str(a, "before", ""))
+    if after < 0 || before < 0 { return tool_error("invalid time bound (expected an ISO date/datetime like 2026-07-01, or a relative duration like 7d, 24h, 2w)") }
+    let seen: Vec<str> = []
+    if a.get_view("exclude_session_ids") is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(s) { seen.push(s.as_str() ?? "") } } }
     let first: Option<Vec<HitRow>> = try hits_for(q, sid, current, roles)
     let hits = match first { .Some(h) => h, .None => hits_for(plain_query(q), sid, current, roles)? }
     let limit = std.num.clamp(arg_i64(a, "limit", 3), 1, 10).to_u64()
-    let seen: Vec<str> = []
+    let sort = arg_str(a, "sort", "")
+    if sort == "newest" { hits.sort_by { x, y => y.id.cmp(x.id) } }
+    if sort == "oldest" { hits.sort_by { x, y => x.id.cmp(y.id) } }
+    let full = arg_str(a, "detail", "adaptive") == "full"
     for h in hits {
-        if seen.contains(h.session) { continue }
-        if seen.len() >= limit { break }
-        seen.push(h.session.clone())
+        // Inside one session every hit counts; otherwise one per session.
+        if sid.is_empty() && seen.contains(h.session) { continue }
+        if rows.len() >= limit { break }
         let about = sql"SELECT id, started, cwd, title FROM sessions WHERE id = ${h.session}".query_as<SessionRow>()?
+        if (after > 0 || before > 0) && (about.is_empty() || after > 0 && about[0].started < after || before > 0 && about[0].started >= before) { continue }
+        seen.push(h.session.clone())
         let x = Obj.new()
         x.text("session_id", h.session)
         if about.len() > 0 {
@@ -153,7 +175,7 @@ priv fn search(a: std.json.Value, current: str) -> str needs { sql.Db } fails { 
         x.num("match_message_id", h.id)
         x.text("matched_role", h.role)
         x.text("snippet", snippet_of(h.content, q))
-        x.raw("messages", messages_json(window_around(h.session, h.id, 5)?, 1500))
+        x.raw("messages", messages_json(window_around(h.session, h.id, if full || rows.is_empty() { 5 } else { 0 })?, 1500))
         rows.push(x.done())
     }
     o.text("query", q)
@@ -162,7 +184,7 @@ priv fn search(a: std.json.Value, current: str) -> str needs { sql.Db } fails { 
     o.done()
 }
 
-pub fn run_session_search(a: std.json.Value, current: str) -> str needs { sql.Db } {
+pub fn run_session_search(a: std.json.Value, current: str) -> str needs { sql.Db, std.sys.Clock } {
     match try search(a, current) { .Ok(s) => s, .Err(e) => tool_error("Session search failed: $e") }
 }
 
@@ -178,6 +200,10 @@ test "past sessions can be found, scrolled and listed" {
         let r = run_session_search(cmd_arg(r#"{"query":"fox"}"#), "b")
         assert r.contains("\"session_id\":\"a\"") && r.contains(">>>fox<<<") && r.contains("lazy dog") && !r.contains("again")
         assert run_session_search(cmd_arg(r#"{"query":"what's (broken"}"#), "b").contains("\"count\":0")
+        assert run_session_search(cmd_arg(r#"{"query":"fox","before":"1d"}"#), "b").contains("\"count\":0")
+        assert run_session_search(cmd_arg(r#"{"query":"fox","after":"1d","sort":"newest","detail":"full"}"#), "b").contains("\"count\":1")
+        assert run_session_search(cmd_arg(r#"{"query":"fox","exclude_session_ids":["a"]}"#), "b").contains("\"count\":0")
+        assert run_session_search(cmd_arg(r#"{"query":"fox","after":"soon"}"#), "b").contains("invalid time bound")
         assert run_session_search(cmd_arg("{}"), "b").contains("fox hunt")
         assert run_session_search(cmd_arg(r#"{"session_id":"a","around_message_id":1,"window":1}"#), "b").contains("lazy dog")
     }
