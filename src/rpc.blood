@@ -25,7 +25,7 @@ priv fn rpc_error_line(id: str, e: RpcError) -> str {
 priv fn is_slow(method: str) -> bool {
     match method {
         "session.compress" | "llm.oneshot" | "model.options" | "slash.exec" | "command.dispatch" | "shell.exec" | "cli.exec" | "complete.path" | "prompt.btw" | "prompt.background" | "reload.mcp" | "session.branch" => true
-        _ => false
+        _ => method.starts_with("mcp.") || method.starts_with("plugins.") || method.starts_with("skills.") || method.starts_with("cron.") || method.starts_with("rollback.") || method == "image.generate" || method == "session.control" || method == "session.context_breakdown"
     }
 }
 
@@ -53,17 +53,54 @@ pub fn rpc_take(w: Caller, line: str, later: std.sync.Channel<str>) needs { Hub,
 
 priv fn rpc_id(v: std.json.Value) -> str { match v.get_view("id") { .Some(i) => i.encode(), .None => "null" } }
 
+/// The settings a call is for: of the profile it names, or else of the live session it is about.
+priv fn call_config(w: Caller, p: std.json.Value) -> Option<Config> needs { Hub, std.sys.Fs } {
+    let name = arg_str(p, "profile", "")
+    if !name.is_empty() { return profile_config(w.cfg, name) }
+    let c = w.cfg.clone()
+    let rid = arg_str(p, "session_id", "")
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i >= h.live.len() { i = h.by_key(rid) }
+        if i < h.live.len() && h.live[i].cfg.home != c.home { c = h.live[i].cfg.clone() }
+    })
+    .Some(c)
+}
+
 /// Runs one call and sends its answer.
 pub fn rpc_run(w: Caller, v: std.json.Value) needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
     let id = rpc_id(v)
     let p = v.get("params") ?? std.json.Value.Null
+    let method = arg_str(v, "method", "")
     let line = if !p.is_object() && !p.is_null() { rpc_error_line(id, rpc_err(-32602, "params must be an object")) } else {
-        try {
-            let r = rpc_call(w, arg_str(v, "method", ""), p)?
-            "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$r}"
-        } catch { e => rpc_error_line(id, e) }
+        match call_config(w, p) {
+            .None => rpc_error_line(id, rpc_err(4064, "unknown profile: ${clip(arg_str(p, "profile", ""), 80)}"))
+            .Some(c) if c.home == w.cfg.home => rpc_answer(w, method, id, p)
+            .Some(c) => try {
+                let x = Caller { cfg: c.clone(), slot: w.slot, gen: w.gen, cwd: w.cwd.clone() }
+                provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+                    open_serve_store()?
+                    rpc_answer(x, method, id, p)
+                }
+            } catch { e => rpc_error_line(id, rpc_err(5000, "The session store could not be opened: $e")) }
+        }
     }
-    if id != "null" { Hub.tell(w.slot, line) }
+    if id != "null" && !line.is_empty() { Hub.tell(w.slot, line) }
+}
+
+/// The answer as a line, or "" when it has been sent.
+priv fn rpc_answer(w: Caller, method: str, id: str, p: std.json.Value) -> str needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+    try {
+        let r = rpc_call(w, method, p)?
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$r}"
+        if method == "prompt.btw" {
+            // The app must know the task before its answer comes.
+            Hub.tell(w.slot, line)
+            answer_beside(w, p, arg_str(json_of(r), "task_id", ""))
+            return ""
+        }
+        line
+    } catch { e => rpc_error_line(id, e) }
 }
 
 /// Runs a call that `rpc_take` put aside, with a database connection of its own.
@@ -136,12 +173,12 @@ pub fn opt_text(v: std.json.Value, k: str) -> Option<str> { match v.get_view(k) 
     pub read_at: i64, pub active: i64, pub count: i64, pub preview: str, pub origin: str, pub tokens_in: i64, pub tokens_out: i64
 }
 
-pub struct Find { pub id: str = "", pub title: str = "", pub source: str = "", pub skip_source: str = "", pub archived: i64 = 0, pub hidden: bool = false, pub min_messages: i64 = 0, pub limit: i64 = 50, pub offset: i64 = 0, pub oldest: bool = false }
+pub struct Find { pub id: str = "", pub title: str = "", pub source: str = "", pub skip_source: str = "", pub only_sources: str = "", pub archived: i64 = 0, pub hidden: bool = false, pub min_messages: i64 = 0, pub limit: i64 = 50, pub offset: i64 = 0, pub oldest: bool = false }
 
 /// Stored sessions, last used first. `archived`: 0 leaves them out, 1 takes only them, 2 takes all.
 pub fn stored_sessions(f: Find) -> Vec<StoredRow> needs { sql.Db } fails { sql.Error } {
     let hidden: i64 = if f.hidden { 1 } else { 0 }
-    sql"SELECT * FROM (SELECT s.id AS id, s.started AS started, s.cwd AS cwd, s.model AS model, s.title AS title, COALESCE(NULLIF(m.source, ''), 'cli') AS source, COALESCE(m.archived, 0) AS archived, COALESCE(m.hidden, 0) AS hidden, COALESCE(m.pinned, 0) AS pinned, COALESCE(m.read_at, 0) AS read_at, COALESCE((SELECT at FROM messages WHERE session = s.id ORDER BY id DESC LIMIT 1), s.started) AS active, (SELECT count(*) FROM messages WHERE session = s.id) AS count, COALESCE((SELECT substr(content, 1, 200) FROM messages WHERE session = s.id AND role = 'user' AND content <> '' ORDER BY id LIMIT 1), '') AS preview, COALESCE(m.origin, '') AS origin, COALESCE((SELECT sum(tokens_in) FROM srv_usage WHERE session = s.id), 0) AS tokens_in, COALESCE((SELECT sum(tokens_out) FROM srv_usage WHERE session = s.id), 0) AS tokens_out FROM sessions s LEFT JOIN srv_meta m ON m.id = s.id WHERE s.parent = '' AND (${f.id} = '' OR s.id = ${f.id}) AND (${f.title} = '' OR s.title = ${f.title})) WHERE (${f.source} = '' OR source = ${f.source}) AND (${f.skip_source} = '' OR instr(${f.skip_source}, ',' || source || ',') = 0) AND (${f.archived} = 2 OR archived = ${f.archived}) AND (${hidden} = 1 OR hidden = 0) AND count >= ${f.min_messages} ORDER BY active DESC, started DESC LIMIT ${f.limit} OFFSET ${f.offset}".query_as<StoredRow>()?
+    sql"SELECT * FROM (SELECT s.id AS id, s.started AS started, s.cwd AS cwd, s.model AS model, s.title AS title, COALESCE(NULLIF(m.source, ''), (SELECT platform FROM gw_chats WHERE sid = s.id), CASE WHEN s.id LIKE 'cron!_%' ESCAPE '!' THEN 'cron' ELSE 'cli' END) AS source, COALESCE(m.archived, 0) AS archived, COALESCE(m.hidden, 0) AS hidden, COALESCE(m.pinned, 0) AS pinned, COALESCE(m.read_at, 0) AS read_at, COALESCE((SELECT at FROM messages WHERE session = s.id ORDER BY id DESC LIMIT 1), s.started) AS active, (SELECT count(*) FROM messages WHERE session = s.id) AS count, COALESCE((SELECT substr(content, 1, 200) FROM messages WHERE session = s.id AND role = 'user' AND content <> '' ORDER BY id LIMIT 1), '') AS preview, COALESCE(m.origin, '') AS origin, COALESCE((SELECT sum(tokens_in) FROM usage_log WHERE session = s.id), 0) AS tokens_in, COALESCE((SELECT sum(tokens_out) FROM usage_log WHERE session = s.id), 0) AS tokens_out FROM sessions s LEFT JOIN srv_meta m ON m.id = s.id WHERE s.parent = '' AND (${f.id} = '' OR s.id = ${f.id}) AND (${f.title} = '' OR s.title = ${f.title})) WHERE (${f.source} = '' OR source = ${f.source}) AND (${f.only_sources} = '' OR instr(${f.only_sources}, ',' || source || ',') > 0) AND (${f.skip_source} = '' OR instr(${f.skip_source}, ',' || source || ',') = 0) AND (${f.archived} = 2 OR archived = ${f.archived}) AND (${hidden} = 1 OR hidden = 0) AND count >= ${f.min_messages} ORDER BY active DESC, started DESC LIMIT ${f.limit} OFFSET ${f.offset}".query_as<StoredRow>()?
 }
 
 /// The stored id behind an id or an exact title. "" when there is none.
@@ -217,22 +254,6 @@ priv fn session_config(w: Caller, model: str, provider: str) -> Config needs { S
     let c = w.cfg.reload()
     use_model(mut c, model, provider)
     c
-}
-
-/// Points `c` at another model, and at the endpoint of a provider from `config.yaml` when named.
-pub fn use_model(mut c: Config, model: str, provider: str) {
-    if !model.is_empty() { c.model = model.clone() }
-    if provider.is_empty() || provider == provider_name(c) { return }
-    let name = if provider.starts_with("custom:") { provider[7..].clone() } else { provider.clone() }
-    for group in ["providers", "custom_providers"] {
-        let url = c.at("$group.$name.base_url", c.at("$group.$name.api", ""))
-        if url.is_empty() { continue }
-        c.base_url = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url }
-        let key = c.at("$group.$name.api_key", "")
-        let env = c.at("$group.$name.key_env", "")
-        c.api_key = if key.is_empty() && !env.is_empty() { c.secret(env) } else { key }
-        return
-    }
 }
 
 /// The folder a new session works in, or an error for one that is not there.
@@ -367,6 +388,8 @@ priv fn attach_result(rid: str, rows: Vec<str>, omit: bool) -> str needs { Hub }
 
 priv fn rpc_create(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
     let c = session_config(w, arg_str(p, "model", ""), arg_str(p, "provider", ""))
+    let effort = arg_str(p, "reasoning_effort", "")
+    if !effort.is_empty() { c.put("agent.reasoning_effort", effort) }
     let cwd = session_cwd(w, c, arg_str(p, "cwd", ""))?
     let title = clip(arg_str(p, "title", "").trim(), 200)
     if !title.is_empty() && !find_session(title)?.is_empty() { fail rpc_err(4022, "title already in use: $title") }
@@ -389,7 +412,7 @@ priv fn rpc_create(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db
         if hidden { let _ = sql"UPDATE srv_meta SET hidden = 1 WHERE id = ${key}".exec()? }
         for s in seeds { let _ = add_message(key, s.0, s.1, text_message(s.0, s.1))? }
     }
-    let rid = go_live(w, Live { rid: "", key: key.clone(), cfg: c, cwd, mode, source, title, stored: !seeds.is_empty() || hidden, brief: arg_bool(p, "close_on_disconnect", false), effort: arg_str(p, "reasoning_effort", "") })
+    let rid = go_live(w, Live { rid: "", key: key.clone(), cfg: c, cwd, mode, source, title, stored: !seeds.is_empty() || hidden, brief: arg_bool(p, "close_on_disconnect", false) })
     let rows = transcript(timed_messages(key)?)
     let o = Obj.new()
     o.text("session_id", rid)
@@ -410,7 +433,7 @@ priv fn rpc_resume(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db
     let c = session_config(w, "", "")
     let mode = open_mode(c)
     let cwd = if is_folder(row[0].cwd) { row[0].cwd.clone() } else { w.cwd.clone() }
-    let used = sql"SELECT COALESCE(sum(calls), 0) FROM srv_usage WHERE session = ${key}".scalar<i64>()?
+    let used = sql"SELECT count(*) FROM usage_log WHERE session = ${key}".scalar<i64>()?
     let rid = go_live(w, Live { rid: "", key: key.clone(), cfg: c, cwd, mode, source: row[0].source.clone(), title: row[0].title.clone(), stored: true, brief: arg_bool(p, "close_on_disconnect", false), calls: used, tokens_in: row[0].tokens_in, tokens_out: row[0].tokens_out })
     let now = now_s()
     let _ = sql"UPDATE srv_meta SET read_at = ${now} WHERE id = ${key}".exec()?
@@ -456,10 +479,12 @@ priv fn rpc_active_list(p: std.json.Value) -> str needs { Hub, sql.Db } fails { 
 /// Takes a session off the live list and ends what it runs.
 pub fn close_live(c: Config, rid: str) needs { Hub, Sys } {
     let key = ""
+    let own = c.clone()
     Hub.edit({ mut h =>
         let i = h.at(rid)
         if i < h.live.len() {
             key = h.live[i].key.clone()
+            own = h.live[i].cfg.clone()
             h.live[i].queue = []
             h.live[i].nudges = []
             h.live[i].stop = true
@@ -479,7 +504,7 @@ pub fn close_live(c: Config, rid: str) needs { Hub, Sys } {
         for l in h.live { if l.rid != rid { left.push(l.clone()) } }
         h.live = move left
     })
-    close_shell(c, key)
+    close_shell(own, key)
 }
 
 priv fn rpc_delete(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
@@ -955,7 +980,10 @@ pub fn rpc_call(w: Caller, method: str, p: std.json.Value) -> str
     needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { RpcError } {
     try {
         if session_call(w, method, p)? is .Some(r) { return r }
-        if desk_call(w, method, p)? is .Some(r) { return r }
+        // Another program, or the call before this one, may have changed the settings.
+        let x = Caller { cfg: w.cfg.reload(), slot: w.slot, gen: w.gen, cwd: w.cwd.clone() }
+        if desk_call(x, method, p)? is .Some(r) { return r }
+        if session_more(x, method, p)? is .Some(r) { return r }
         let why = missing_part(method)
         fail rpc_err(-32601, "unknown method: ${clip(method, 80)}${if why.is_empty() { "" } else { " ($why is not available in this build)" }}")
     } catch {

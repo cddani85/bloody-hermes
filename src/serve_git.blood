@@ -1,0 +1,430 @@
+/// Git for the desktop app's changes pane, branch menu and worktree picker. The routes, their shapes
+/// and what each one does to the repository are Hermes Agent's `web_git.py` (MIT, Nous Research).
+///
+/// Every command goes through `safe_git`, so no program that the repository names is run, its
+/// commit hooks neither.
+namespace bhermes
+
+priv struct Change { tag: str, xy: str, path: str }
+pub struct GitFault { pub why: str }
+
+priv fn git_out(cwd: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let r = safe_git(cwd, args)
+    if r.code == 0 { r.out } else { "" }
+}
+
+/// For a command that changes something: what git says when it fails is the answer.
+priv fn git_do(cwd: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { GitFault } {
+    let r = safe_git(cwd, args)
+    if r.code != 0 { fail GitFault { why: if r.out.trim().is_empty() { "git ${args[0]} failed" } else { clip(r.out.trim(), 2000) } } }
+    r.out
+}
+
+/// The text after the `n`th space of a record.
+priv fn after_words(s: str, n: u64) -> str {
+    let (seen, b) = (0u64, std.bytes.of_str(s))
+    for i in 0..s.len() {
+        if b[i] == ' ' { seen += 1; if seen == n { return s[i + 1..].clone() } }
+    }
+    ""
+}
+
+/// The changed files in `git status --porcelain=v2 -z`.
+priv fn changes_in(raw: str) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let skip = false
+    for rec in raw.split("\u{0}") {
+        if skip { skip = false; continue }
+        if rec.starts_with("? ") { out.push(Change { tag: "?", xy: "??", path: rec[2..].clone() }); continue }
+        if rec.len() < 5 { continue }
+        let xy = rec[2..4].clone()
+        if rec.starts_with("u ") { out.push(Change { tag: "u", xy: xy.clone(), path: after_words(rec, 10) }) }
+        if rec.starts_with("1 ") { out.push(Change { tag: "1", xy: xy.clone(), path: after_words(rec, 8) }) }
+        if rec.starts_with("2 ") {
+            // The old name of a renamed file is the next record.
+            skip = true
+            out.push(Change { tag: "2", xy: xy.clone(), path: after_words(rec, 9) })
+        }
+    }
+    out
+}
+
+priv fn Change.staged(x: Change) -> bool { (x.tag == "1" || x.tag == "2") && !x.xy.starts_with(".") }
+priv fn Change.unstaged(x: Change) -> bool { x.tag == "?" || (x.tag == "1" || x.tag == "2") && !x.xy.ends_with(".") }
+
+/// Added and removed lines by file.
+priv fn line_counts(cwd: str, args: Vec<str>) -> Map<str, (i64, i64)> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let all: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z"]
+    for a in args { all.push(a.clone()) }
+    let out: Map<str, (i64, i64)> = Map.new()
+    for rec in git_out(cwd, all).split("\u{0}") {
+        let f = rec.split("\t")
+        if f.len() == 3 { out.insert(f[2].clone(), (parsed_i64(f[0]) ?? 0, parsed_i64(f[1]) ?? 0)) }
+    }
+    out
+}
+
+/// The lines of a file that git does not know yet.
+priv fn new_lines(c: Config, root: str, path: str) -> i64 needs { std.sys.Fs } {
+    let at = "$root/$path"
+    if !read_refusal(c, at).is_empty() { return 0 }
+    let b: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(at, 2_000_000)
+    let .Some(b) = b else { return 0 }
+    let n: i64 = 0
+    for x in b.view_of() { if x == 0 { return 0 }; if x == '\n' { n += 1 } }
+    if b.len() > 0 && b.byte(b.len() - 1) != '\n' { n + 1 } else { n }
+}
+
+/// The name of the main branch: that of the remote, or else main or master. `whole` keeps `origin/`.
+priv fn trunk_of(cwd: str, whole: bool) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let far = git_out(cwd, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]).trim()
+    if !far.is_empty() { return if whole || !far.starts_with("origin/") { far } else { far[7..].clone() } }
+    for r in ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"] {
+        if safe_git(cwd, ["show-ref", "--verify", "-q", r.clone()]).code == 0 { return if r.starts_with("refs/remotes/") && whole { r["refs/remotes/".len()..].clone() } else { r.split("/")[r.split("/").len() - 1].clone() } }
+    }
+    ""
+}
+
+/// Where the branch left the main one.
+priv fn branch_start(cwd: str) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    for r in [trunk_of(cwd, true), "origin/main", "origin/master", "main", "master"] {
+        if r.is_empty() { continue }
+        let at = git_out(cwd, ["merge-base", "HEAD", r.clone()]).trim()
+        if !at.is_empty() { return at }
+    }
+    ""
+}
+
+priv fn status_raw(cwd: str, branch: bool) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let args: Vec<str> = ["--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all"]
+    if branch { args.push("--branch") }
+    let r = safe_git(cwd, args)
+    if r.code == 0 { .Some(r.out) } else { .None }
+}
+
+priv fn null_or(s: str) -> str { if s.is_empty() { "null" } else { js(s) } }
+
+priv fn repo_state(c: Config, cwd: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(raw) = status_raw(cwd, true) else { return "null" }
+    let (branch, detached, ahead, behind) = ("", false, "0", "0")
+    for rec in raw.split("\u{0}") {
+        if path_after(rec, "# branch.head ") is .Some(h) { if h == "(detached)" { detached = true } else { branch = h } }
+        if path_after(rec, "# branch.ab ") is .Some(h) {
+            let f = h.split(" ")
+            if f.len() == 2 { ahead = "${parsed_i64(f[0].replace("+", "")) ?? 0}"; behind = "${parsed_i64(f[1].replace("-", "")) ?? 0}" }
+        }
+    }
+    let list = changes_in(raw)
+    let (added, removed) = (0i64, 0i64)
+    for (_, v) in line_counts(cwd, ["HEAD"]).entries() { added += v.0; removed += v.1 }
+    let root = repo_root(cwd)
+    let (s, u, n, x) = (0u64, 0u64, 0u64, 0u64)
+    let rows: Vec<str> = []
+    for f in list {
+        if f.staged() { s += 1 }
+        if f.unstaged() { u += 1 }
+        if f.tag == "u" { x += 1 }
+        if f.tag == "?" { n += 1; if n <= 200 { added += new_lines(c, root, f.path) } }
+        if rows.len() < 200 { rows.push("{\"path\":${js(f.path)},\"staged\":${f.staged()},\"unstaged\":${f.unstaged()},\"untracked\":${f.tag == "?"},\"conflicted\":${f.tag == "u"}}") }
+    }
+    "{\"branch\":${null_or(branch)},\"defaultBranch\":${null_or(trunk_of(cwd, false))},\"detached\":$detached,\"ahead\":$ahead,\"behind\":$behind,\"staged\":$s,\"unstaged\":$u,\"untracked\":$n,\"conflicted\":$x,\"changed\":${list.len()},\"added\":$added,\"removed\":$removed,\"files\":${json_array(rows)}}"
+}
+
+/// A revision from outside must not be read as an option.
+priv fn plain_ref(s: str) -> str fails { GitFault } { if s.starts_with("-") || s.contains("\n") { fail GitFault { why: "Invalid revision: ${clip(s, 100)}" } } else { s.clone() } }
+
+/// The files of a review: what is not committed, what the branch changed, or what changed since a commit.
+priv fn review_files(c: Config, cwd: str, kind: str, base: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { GitFault } {
+    let root = repo_root(cwd)
+    let rows: Vec<(str, str)> = []
+    let from = ""
+    let list = changes_in(status_raw(cwd, false) ?? "")
+    if kind == "branch" || kind == "lastTurn" {
+        from = if kind == "branch" { branch_start(cwd) } else { plain_ref(base)? }
+        if from.is_empty() { return "{\"files\":[],\"base\":null}" }
+        let counts = line_counts(cwd, ["--end-of-options", if kind == "branch" { "$from...HEAD" } else { from.clone() }, "--"])
+        for (p, n) in counts.entries() { rows.push((p.clone(), "{\"path\":${js(p)},\"added\":${n.0},\"removed\":${n.1},\"status\":\"M\",\"staged\":false}")) }
+        if kind == "lastTurn" { for f in list { if f.tag == "?" && !counts.contains(f.path) { rows.push((f.path.clone(), "{\"path\":${js(f.path)},\"added\":${new_lines(c, root, f.path)},\"removed\":0,\"status\":\"?\",\"staged\":false}")) } } }
+    } else {
+        let (a, b) = (line_counts(cwd, ["--cached"]), line_counts(cwd, []))
+        for f in list {
+            let (x, y) = (a.get(f.path) ?? (0, 0), b.get(f.path) ?? (0, 0))
+            let letter = if f.tag == "?" { "?" } else if f.tag == "u" { "U" } else if f.xy.starts_with(".") { f.xy[1..2].clone() } else { f.xy[0..1].clone() }
+            rows.push((f.path.clone(), "{\"path\":${js(f.path)},\"added\":${x.0 + y.0 + (if f.tag == "?" { new_lines(c, root, f.path) } else { 0 })},\"removed\":${x.1 + y.1},\"status\":\"$letter\",\"staged\":${f.staged()}}"))
+        }
+    }
+    rows.sort_by { x, y => x.0.cmp(y.0) }
+    let out: Vec<str> = []
+    for r in rows { out.push(r.1.clone()) }
+    "{\"files\":${json_array(out)},\"base\":${null_or(from)}}"
+}
+
+/// The path of `file` inside the repository, for git. Files that the agent may not read, and files
+/// outside the repository, are refused, also through a link.
+priv fn file_inside(c: Config, cwd: str, file: str, write: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { GitFault } {
+    let root = std.sys.Fs.resolve(repo_root(cwd)) ?? ""
+    if root.is_empty() { fail GitFault { why: "This folder is not in a git repository." } }
+    let full = full_path(c, root, file)
+    let real = real_target(full)
+    let rel = match path_after(full, "$root/") { .Some(r) => r, .None => path_after(real, "$root/") ?? "" }
+    if rel.is_empty() || !real.starts_with("$root/") || real.starts_with("$root/.git/") { fail GitFault { why: "Path is outside the repository" } }
+    for p in [full.clone(), real.clone()] {
+        let no = if write { write_refusal(c, p) } else { read_refusal(c, p) }
+        if !no.is_empty() { fail GitFault { why: no } }
+    }
+    rel
+}
+
+priv fn one_diff(root: str, args: Vec<str>, rel: str) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let all: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+    for a in args { all.push(a.clone()) }
+    for a in ["--", ":(top,literal)$rel"] { all.push(a.clone()) }
+    git_out(root, all)
+}
+
+/// A new file, shown as added lines.
+priv fn new_diff(root: str, rel: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if git_out(root, ["ls-files", "--others", "-z", "--", ":(top,literal)$rel"]).is_empty() || is_folder("$root/$rel") { return "" }
+    safe_git(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-index", "--", "/dev/null", rel.clone()]).out
+}
+
+priv fn trees_json(cwd: str) -> Vec<(str, str, str)> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<(str, str, str)> = []
+    for part in git_out(cwd, ["worktree", "list", "--porcelain"]).split("\n\n") {
+        let (path, branch, off, lock) = ("", "", false, false)
+        for l in part.lines() {
+            if path_after(l, "worktree ") is .Some(p) { path = p }
+            if path_after(l, "branch refs/heads/") is .Some(b) { branch = b }
+            if l == "detached" { off = true }
+            if l.starts_with("locked") { lock = true }
+        }
+        if !path.is_empty() { out.push((path.clone(), branch.clone(), "{\"path\":${js(path)},\"branch\":${null_or(branch)},\"isMain\":${out.is_empty()},\"detached\":$off,\"locked\":$lock}")) }
+    }
+    out
+}
+
+priv fn ref_names(cwd: str, under_: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for l in git_out(cwd, ["for-each-ref", "--format=%(refname:lstrip=2)", "--sort=-committerdate", under_.clone()]).lines() { if !l.is_empty() && !l.ends_with("/HEAD") { out.push(l.clone()) } }
+    out
+}
+
+priv fn branches_json(cwd: str, bases: bool) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let (near, far) = (ref_names(cwd, "refs/heads"), ref_names(cwd, "refs/remotes"))
+    let trunk = trunk_of(cwd, bases)
+    let trees = trees_json(cwd)
+    let rows: Vec<str> = []
+    for n in near {
+        let at = ""
+        for t in trees { if t.1 == n { at = t.0.clone() } }
+        rows.push(if bases { "{\"name\":${js(n)},\"isRemote\":false,\"isDefault\":${n == trunk}}" } else { "{\"name\":${js(n)},\"checkedOut\":${!at.is_empty()},\"isDefault\":${n == trunk},\"isRemote\":false,\"worktreePath\":${null_or(at)}}" })
+    }
+    for n in far {
+        let bare = after_slash(n)
+        if bases { rows.push("{\"name\":${js(n)},\"isRemote\":true,\"isDefault\":${n == trunk}}") } else if !near.contains(bare) { rows.push("{\"name\":${js(n)},\"checkedOut\":false,\"isDefault\":false,\"isRemote\":true,\"worktreePath\":null}") }
+    }
+    "{\"branches\":${json_array(rows)}}"
+}
+
+priv fn after_slash(s: str) -> str { match try s.find("/") { .Ok(i) => s[i + 1..].clone(), .Err(_) => s.clone() } }
+
+priv fn branch_ok(cwd: str, name: str) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { GitFault } {
+    let n = name.trim()
+    if n.is_empty() || n.starts_with("-") || safe_git(cwd, ["check-ref-format", "--branch", n.clone()]).code != 0 { fail GitFault { why: "'${clip(name, 100)}' cannot be a branch's name." } }
+    n
+}
+
+/// Puts files back to the last commit; new ones go. `rel` is one file, or "" for all.
+priv fn git_revert(root: str, rel: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { GitFault } {
+    let dir = git_out(root, ["rev-parse", "--absolute-git-dir"]).trim()
+    for f in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+        if rel.is_empty() && (std.sys.Fs.exists("$dir/$f") ?? false) { fail GitFault { why: "A merge, rebase or cherry-pick is under way. Finish or abort it first." } }
+    }
+    let at = if rel.is_empty() { ":(top)" } else { ":(top,literal)$rel" }
+    // Out of the index first: a new file that is staged is otherwise neither restored nor cleaned.
+    let born = safe_git(root, ["rev-parse", "-q", "--verify", "HEAD"]).code == 0
+    if born { let _ = git_do(root, ["reset", "-q", "HEAD", "--", at.clone()])? } else { let _ = safe_git(root, ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", at.clone()]) }
+    if !git_out(root, ["ls-files", "-z", "--", at.clone()]).is_empty() { let _ = git_do(root, ["checkout", "-q", "HEAD", "--", at.clone()])? }
+    let _ = git_do(root, ["clean", "-fdq", "--", at])?
+}
+
+priv fn git_push(root: str) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { GitFault } {
+    let branch = git_out(root, ["symbolic-ref", "--short", "-q", "HEAD"]).trim()
+    let known = safe_git(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).code == 0
+    if !known && branch.is_empty() { fail GitFault { why: "No branch is checked out, so there is nothing to push." } }
+    let _ = git_do(root, if known { ["push"] } else { ["push", "-u", "origin", branch] })?
+}
+
+/// GitHub's own program, when it is there and signed in.
+priv fn gh_run(c: Config, cwd: str, args: Vec<str>) -> Option<Ran> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(gh) = find_program_media(c, "gh") else { return .None }
+    let cmd = std.sys.command("env")
+    cmd.args = ["-C", cwd.clone(), "GH_PROMPT_DISABLED=1", "GIT_TERMINAL_PROMPT=0", gh]
+    for a in args { cmd.args.push(a.clone()) }
+    (try run_bounded(cmd, 30_000_000_000)).ok()
+}
+
+priv fn gh_ready(c: Config, cwd: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } { gh_run(c, cwd, ["auth", "status"]) is .Some(r) && r.code == 0 }
+
+priv fn ship_json(c: Config, cwd: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if !gh_ready(c, cwd) { return "{\"ghReady\":false,\"pr\":null}" }
+    let pr = match gh_run(c, cwd, ["pr", "view", "--json", "url,state,number"]) { .Some(r) => last_json(r.out), .None => std.json.Value.Null }
+    "{\"ghReady\":true,\"pr\":${if arg_str(pr, "url", "").is_empty() { "null" } else { "{\"url\":${js(arg_str(pr, "url", ""))},\"state\":${js(arg_str(pr, "state", ""))},\"number\":${arg_i64(pr, "number", 0)}}" }}}"
+}
+
+priv fn commit_context(c: Config, root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let list = changes_in(status_raw(root, false) ?? "")
+    let some = false
+    for f in list { if f.staged() { some = true } }
+    let (diff, fresh) = ("", "")
+    for f in list {
+        if !read_refusal(c, "$root/${f.path}").is_empty() { continue }
+        if f.tag == "?" { if !some && fresh.len() < 8000 { fresh.push("#   ${f.path}\n") } } else if (!some || f.staged()) && diff.len() < 120_000 { diff.push(one_diff(root, [if some { "--cached" } else { "HEAD" }], f.path)) }
+    }
+    if diff.len() > 120_000 { diff = "${clip(diff, 120_000)}\n# diff truncated\n" }
+    if !fresh.is_empty() { diff.push("\n# New (untracked) files:\n$fresh") }
+    "{\"diff\":${js(diff)},\"recent\":${js(git_out(root, ["log", "-n", "10", "--pretty=format:%s"]).trim())}}"
+}
+
+priv fn add_tree(c: Config, root: str, v: std.json.Value) -> str needs { Sys } fails { GitFault } {
+    let was = arg_str(v, "existingBranch", "").trim()
+    let slug = endpoint_id(if was.is_empty() { arg_str(v, "name", "") } else { was })
+    if was.is_empty() && arg_str(v, "branch", "").is_empty() && arg_str(v, "base", "").is_empty() {
+        return match make_worktree(root, clip(slug, 60)) { .Ok(d) => "{\"path\":${js(d)},\"branch\":${js(git_out(d, ["symbolic-ref", "--short", "HEAD"]).trim())},\"repoRoot\":${js(root)}}", .Err(why) => fail GitFault { why } }
+    }
+    if !was.is_empty() { for t in trees_json(root) { if t.1 == was { return "{\"path\":${js(t.0)},\"branch\":${js(was)},\"repoRoot\":${js(root)}}" } } }
+    if slug.is_empty() { slug = clip(new_id(), 8) }
+    let dir = "$root/.worktrees/${clip(slug, 60)}"
+    if std.sys.Fs.exists(dir) ?? true { dir = "$dir-${clip(new_id(), 4)}" }
+    let branch = if !was.is_empty() { branch_ok(root, was)? } else if arg_str(v, "branch", "").is_empty() { "hermes/$slug" } else { branch_ok(root, arg_str(v, "branch", ""))? }
+    let no = write_refusal(c, dir)
+    if !no.is_empty() { fail GitFault { why: no } }
+    if !was.is_empty() {
+        let near = safe_git(root, ["show-ref", "--verify", "-q", "refs/heads/$branch"]).code == 0
+        // A branch that only a remote has gets a local one that follows it.
+        if near { let _ = git_do(root, ["worktree", "add", dir.clone(), branch.clone()])? } else {
+            let far = branch.clone()
+            branch = after_slash(far)
+            let _ = git_do(root, ["worktree", "add", "--track", "-b", branch.clone(), dir.clone(), far])?
+        }
+    } else {
+        let base = plain_ref(arg_str(v, "base", ""))?
+        let _ = git_do(root, ["worktree", "add", "--no-track", "-b", branch.clone(), dir.clone(), if base.is_empty() { "HEAD" } else { base }])?
+    }
+    "{\"path\":${js(dir)},\"branch\":${js(branch)},\"repoRoot\":${js(root)}}"
+}
+
+/// `/api/git/*`. `.None` for a route that is not there.
+pub fn git_rest(c: Config, r: Req) -> Option<Res> needs { Sys } {
+    let .Some(what) = path_after(r.path, "/api/git/") else { return .None }
+    let post = r.method == "POST"
+    let v = if post { r.json() } else { std.json.Value.Null }
+    if what == "gh-auth" { return .Some(Res.ok("{\"available\":${find_program_media(c, "gh") is .Some(_)},\"authenticated\":${gh_ready(c, c.home)}}")) }
+    let given = if post { arg_str(v, "path", "") } else { r.param("path") }
+    if given.trim().is_empty() { return if what == "github-pr" { .None } else { .Some(Res.fail(400, "path required")) } }
+    let cwd = full_path(c, c.home, given)
+    let no = read_refusal(c, cwd)
+    if !no.is_empty() { return .Some(Res.fail(403, no)) }
+    let out: std.Result<Option<str>, GitFault> = try { if post { git_post(c, cwd, what, v)? } else { git_get(c, cwd, what, r)? } }
+    match out {
+        .Ok(.Some(s)) => .Some(Res.ok(s))
+        .Ok(.None) => .None
+        .Err(e) => .Some(Res.fail(if e.why.contains("outside the repository") { 403 } else { 400 }, e.why))
+    }
+}
+
+priv fn git_get(c: Config, cwd: str, what: str, r: Req) -> Option<str> needs { Sys } fails { GitFault } {
+    let kind = r.param("scope")
+    .Some(match what {
+        "status" => repo_state(c, cwd)
+        "worktrees" => {
+            let rows: Vec<str> = []
+            for t in trees_json(cwd) { rows.push(t.2.clone()) }
+            "{\"worktrees\":${json_array(rows)}}"
+        }
+        "branches" => branches_json(cwd, false)
+        "base-branches" => branches_json(cwd, true)
+        "review/list" => review_files(c, cwd, kind, r.param("base"))?
+        "review/diff" => {
+            let rel = file_inside(c, cwd, r.param("file"), false)?
+            let root = repo_root(cwd)
+            let d = match kind {
+                "branch" => one_diff(root, ["--end-of-options", "${branch_start(cwd)}...HEAD"], rel)
+                "lastTurn" => one_diff(root, ["--end-of-options", plain_ref(r.param("base"))?], rel)
+                _ => if is_yes(r.param("staged")) { one_diff(root, ["--cached"], rel) } else { one_diff(root, [], rel) }
+            }
+            "{\"diff\":${js(if d.is_empty() && !is_yes(r.param("staged")) && kind != "branch" { new_diff(root, rel) } else { d })}}"
+        }
+        "file-diff" => {
+            let rel = file_inside(c, cwd, r.param("file"), false)?
+            let root = repo_root(cwd)
+            let d = one_diff(root, ["HEAD"], rel)
+            "{\"diff\":${js(if d.is_empty() { new_diff(root, rel) } else { d })}}"
+        }
+        "review/commit-context" => commit_context(c, repo_root(cwd))
+        "review/rev-parse" => "{\"sha\":${null_or(git_out(cwd, ["rev-parse", "--verify", "-q", "--end-of-options", if r.param("ref").is_empty() { "HEAD" } else { plain_ref(r.param("ref"))? }]).trim())}}"
+        "review/ship-info" => ship_json(c, cwd)
+        _ => return .None
+    })
+}
+
+priv fn git_post(c: Config, cwd: str, what: str, v: std.json.Value) -> Option<str> needs { Sys } fails { GitFault } {
+    let root = repo_root(cwd)
+    if root.is_empty() { fail GitFault { why: "This folder is not in a git repository." } }
+    let file = arg_str(v, "file", "")
+    let pick = what == "review/stage" || what == "review/unstage" || what == "review/revert"
+    let rel = if pick && !file.is_empty() { file_inside(c, cwd, file, what == "review/revert")? } else { "" }
+    let at = if rel.is_empty() { ":(top)" } else { ":(top,literal)$rel" }
+    match what {
+        "review/stage" => { let _ = git_do(root, ["add", "-A", "--", at])? }
+        "review/unstage" => { let _ = git_do(root, ["reset", "-q", "HEAD", "--", at])? }
+        "review/revert" => git_revert(root, rel)?
+        "review/commit" => {
+            let m = arg_str(v, "message", "").trim()
+            if m.is_empty() { fail GitFault { why: "A commit needs a message." } }
+            let some = false
+            for f in changes_in(status_raw(root, false) ?? "") { if f.staged() { some = true } }
+            if !some { let _ = git_do(root, ["add", "-A"])? }
+            let _ = git_do(root, ["commit", "-q", "-m", m])?
+            if arg_bool(v, "push", false) { git_push(root)? }
+        }
+        "review/push" => git_push(root)?
+        "review/create-pr" => {
+            git_push(root)?
+            let .Some(x) = gh_run(c, root, ["pr", "create", "--fill"]) else { fail GitFault { why: "GitHub's program `gh` is not installed." } }
+            if x.code != 0 { fail GitFault { why: clip(x.out.trim(), 2000) } }
+            let url = ""
+            for l in x.out.lines() { if l.starts_with("https://") { url = l.trim() } }
+            return .Some("{\"url\":${js(url)}}")
+        }
+        "worktree/add" | "worktree/create" => return .Some(add_tree(c, trees_root(root), v)?)
+        "worktree/remove" => {
+            let dir = arg_str(v, "worktreePath", "")
+            let (mine, main) = (false, true)
+            for t in trees_json(root) { if !main && t.0 == dir { mine = true }; main = false }
+            if !mine { fail GitFault { why: "That is not a worktree of this repository." } }
+            let _ = git_do(trees_root(root), if arg_bool(v, "force", false) { ["worktree", "remove", "--force", dir.clone()] } else { ["worktree", "remove", dir.clone()] })?
+            return .Some("{\"removed\":${js(dir)}}")
+        }
+        "branch/switch" => {
+            let b = branch_ok(root, arg_str(v, "branch", ""))?
+            let _ = git_do(root, ["switch", "-q", b.clone()])?
+            return .Some("{\"branch\":${js(b)}}")
+        }
+        _ => return .None
+    }
+    .Some("{\"ok\":true}")
+}
+
+/// The main folder of a repository, also when `root` is one of its worktrees.
+priv fn trees_root(root: str) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let t = trees_json(root)
+    if t.is_empty() { root.clone() } else { t[0].0.clone() }
+}
+
+test "git's list of changes is read, renames and spaces too" {
+    let raw = "# branch.head main\u{0}1 .M N... 100644 100644 100644 a b src/a b.txt\u{0}2 R. N... 100644 100644 100644 a b R100 new.txt\u{0}old.txt\u{0}u UU N... 1 2 3 4 a b c both.txt\u{0}? x y\u{0}"
+    let l = changes_in(raw)
+    assert l.len() == 4 && l[0].path == "src/a b.txt" && !l[0].staged() && l[0].unstaged()
+    assert l[1].path == "new.txt" && l[1].staged() && !l[1].unstaged() && l[2].path == "both.txt" && l[3].path == "x y"
+}

@@ -87,7 +87,12 @@ ok('session stream', ev.map(e => e.event).join().startsWith('run.started,message
 ok('session messages', (await js(`/api/sessions/${id}/messages`)).data.length === 6)
 ok('fork', (await js(`/api/sessions/${id}/fork`, {})).session.message_count === 6)
 ok('delete', (await (await call('/api/sessions/' + id, null, {}, 'DELETE')).json()).deleted && (await call('/api/sessions/' + id)).status === 404)
-ok('jobs say so', (await call('/api/jobs')).status === 501)
+{ const go = (input, key) => call('/v1/runs', { input, session_id: 'twice' }, key ? { 'idempotency-key': key } : {}).then(r => r.json())
+await go(plan({ steps: [[['terminal', { command: 'sleep 1' }]]], final: 'ok' }))
+const two = await Promise.all([go('once please', 'key-1'), go('once please', 'key-1')])
+ok('runs: asked twice while the session is busy, done once', two[0].run_id === two[1].run_id && two.filter(x => x.replayed).length === 1, two) }
+const job = (await (await call('/api/jobs', { prompt: 'say hi', schedule: 'every 2h', name: 'hi' })).json()).job
+ok('jobs: made and listed', job?.name === 'hi' && (await (await call('/api/jobs')).json()).jobs.length === 1, job)
 
 // Limits
 const ten = await Promise.all(Array.from({ length: 14 }, () => call('/v1/runs', { input: plan({ final: 'w '.repeat(20), wait: 50 }) })))

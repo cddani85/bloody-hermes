@@ -173,8 +173,12 @@ priv fn start_plan(s: Site, p: Plan) -> std.Result<Run, Res> needs { Hub, Sys, s
     let end = std.sys.Clock.now() + 600 * 1_000_000_000
     loop {
         let (num, full) = (0u64, false)
+        let twin: Option<str> = .None
         // Counted together with the start, so that requests at the same moment cannot pass the limit.
         Hub.edit({ mut h =>
+            // A caller that lost patience while the session was busy asks again with the same key.
+            for r in h.runs { if !p.again.is_empty() && r.again == p.again { twin = .Some(r.id.clone()) } }
+            if twin is .Some(_) { return }
             let busy: u64 = 0
             for r in h.runs { if r.status == "queued" || r.status == "running" { busy += 1 } }
             full = limit > 0 && busy >= limit
@@ -204,6 +208,7 @@ priv fn start_plan(s: Site, p: Plan) -> std.Result<Run, Res> needs { Hub, Sys, s
                 h.runs.push(run.clone())
             }
         })
+        if twin is .Some(id) { return .Err(Res.json(202, "{\"run_id\":\"$id\",\"status\":\"running\",\"replayed\":true}")) }
         if full { return .Err(api_fail(429, "Too many concurrent runs (max $limit)", "rate_limit_exceeded")) }
         if num > 0 {
             Hub.job(num)
@@ -1050,18 +1055,32 @@ priv fn api_route(s: Site, fd: std.os.Fd, r: Req) -> Option<Res> needs { Hub, Sy
             for t in tool_rows(s.cfg) { names.push(js(t.0)) }
             .Some(Res.ok("{\"object\":\"list\",\"platform\":\"api_server\",\"data\":[{\"name\":\"core\",\"label\":\"Built-in tools\",\"enabled\":true,\"configured\":true,\"tools\":${json_array(names)}}]}"))
         }
-        "/v1/capabilities" if get => .Some(Res.ok("{\"object\":\"hermes.api_server.capabilities\",\"platform\":\"hermes-agent\",\"model\":${js(name)},\"auth\":{\"type\":\"bearer\",\"required\":true},\"runtime\":{\"mode\":\"server_agent\",\"tool_execution\":\"server\",\"split_runtime\":false},\"features\":{\"chat_completions\":true,\"chat_completions_streaming\":true,\"responses_api\":true,\"responses_streaming\":true,\"run_submission\":true,\"run_status\":true,\"run_events_sse\":true,\"run_stop\":true,\"run_steer\":true,\"run_approval_response\":true,\"tool_progress_events\":true,\"approval_events\":true,\"session_resources\":true,\"model_options\":true,\"session_chat\":true,\"session_chat_streaming\":true,\"session_fork\":true,\"session_model_lock\":false,\"reasoning_streaming\":true,\"admin_config_rw\":false,\"jobs_admin\":false,\"memory_write_api\":false,\"skills_api\":true,\"audio_api\":false,\"realtime_voice\":false,\"session_continuity_header\":\"X-Hermes-Session-Id\",\"session_key_header\":\"X-Hermes-Session-Key\",\"cors\":${!s.cfg.secret("API_SERVER_CORS_ORIGINS").is_empty()}}}"))
-        "/api/model/options" if get => .Some(Res.ok(model_options(s.cfg.reload())))
+        "/v1/capabilities" if get => .Some(Res.ok("{\"object\":\"hermes.api_server.capabilities\",\"platform\":\"hermes-agent\",\"model\":${js(name)},\"auth\":{\"type\":\"bearer\",\"required\":true},\"runtime\":{\"mode\":\"server_agent\",\"tool_execution\":\"server\",\"split_runtime\":false},\"features\":{\"chat_completions\":true,\"chat_completions_streaming\":true,\"responses_api\":true,\"responses_streaming\":true,\"run_submission\":true,\"run_status\":true,\"run_events_sse\":true,\"run_stop\":true,\"run_steer\":true,\"run_approval_response\":true,\"tool_progress_events\":true,\"approval_events\":true,\"session_resources\":true,\"model_options\":true,\"session_chat\":true,\"session_chat_streaming\":true,\"session_fork\":true,\"session_model_lock\":false,\"reasoning_streaming\":true,\"admin_config_rw\":false,\"jobs_admin\":true,\"memory_write_api\":false,\"skills_api\":true,\"audio_api\":false,\"realtime_voice\":false,\"session_continuity_header\":\"X-Hermes-Session-Id\",\"session_key_header\":\"X-Hermes-Session-Key\",\"cors\":${!s.cfg.secret("API_SERVER_CORS_ORIGINS").is_empty()}}}"))
+        "/api/model/options" if get => .Some(Res.ok(model_options(s.cfg.reload(), false)))
         "/health/detailed" if get => {
             let n: u64 = 0
             Hub.edit({ mut h => for x in h.runs { if x.status == "running" { n += 1 } } })
             .Some(Res.ok("{\"status\":\"ok\",\"platform\":\"hermes-agent\",\"version\":\"$SERVE_VERSION\",\"active_agents\":$n,\"platforms\":{\"api_server\":{\"state\":\"connected\"}}}"))
         }
         _ => {
-            if r.path.starts_with("/api/jobs") { return .Some(api_fail(501, "Scheduled jobs are not available in this build", "not_available")) }
+            if r.path == "/api/jobs" || r.path.starts_with("/api/jobs/") { return .Some(api_jobs(s, r)) }
             .Some(api_fail(404, "Not found", ""))
         }
     }
+}
+
+/// Scheduled jobs: the app's `/api/cron/jobs` under the names of this API.
+priv fn api_jobs(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db } {
+    let q = r.clone()
+    q.path = "/api/cron${r.path["/api".len()..]}"
+    if q.path.ends_with("/run") { q.path = "${q.path[..q.path.len() - 4]}/trigger" }
+    if r.method == "GET" { q.query = "profile=${profile_name(s.cfg)}" }
+    if r.method == "PATCH" { q.body = std.bytes.of_str("{\"updates\":${r.json().encode()}}") }
+    let .Some(a) = cron_rest(s.cfg.reload(), q) else { return api_fail(404, "Not found", "") }
+    let text = std.text.from_utf8_lossy(a.body)
+    if a.status >= 400 { return api_fail(a.status, arg_str(json_of(text), "detail", "The job could not be changed"), "") }
+    if r.method == "DELETE" { return a }
+    Res.ok(if r.path == "/api/jobs" && r.method == "GET" { "{\"jobs\":$text}" } else { "{\"job\":$text}" })
 }
 
 /// Whether a key is long enough and not an example value.
@@ -1074,7 +1093,7 @@ priv fn strong_key(k: str) -> bool {
     !same
 }
 
-pub fn api_command(c: Config, args: Vec<str>, sig: i32) -> u8 needs { Sys, Web, Api, http.Client, sql.Db } {
+pub fn api_command(c: Config, args: Vec<str>, sig: i32) -> u8 needs { Chat, Sys, Web, Api, http.Client, sql.Db } {
     if args.contains("-h") || args.contains("--help") {
         say("usage: bhermes api-server [--host ADDRESS] [--port N]\n\nAn OpenAI-compatible API at http://127.0.0.1:8642/v1, answered by this agent with all its tools.\nEvery request needs the key in API_SERVER_KEY (16 characters or more, for example from\n`openssl rand -hex 32`), set in the environment or in ${c.home}/.env.\n")
         return 0

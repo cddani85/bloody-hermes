@@ -18,7 +18,7 @@ export function model(port) {
     const b = []; q.on('data', d => b.push(d)); q.on('end', async () => {
       const j = JSON.parse(Buffer.concat(b)); seen.push({ auth: q.headers.authorization, body: j, headers: q.headers, url: q.url })
       let at = -1, plan = { final: 'plain answer' }
-      for (let i = j.messages.length - 1; i >= 0; i--) { const m = j.messages[i].role === 'user' && /\{\{(.*)\}\}/s.exec(text(j.messages[i].content)); if (m) { at = i; plan = JSON.parse(`{${m[1]}}`); break } }
+      for (let i = j.messages.length - 1; i >= 0; i--) { const m = j.messages[i].role === 'user' && /^.*\{\{(.*)\}\}/s.exec(text(j.messages[i].content)); if (m) { at = i; plan = JSON.parse(`{${m[1]}}`); break } }
       const step = at < 0 ? 0 : j.messages.slice(at + 1).filter(m => m.role === 'assistant').length
       const calls = plan.steps?.[step]; const id = 'c' + ++n
       if (plan.status) { r.statusCode = plan.status; return r.end('{"error":{"message":"scripted failure"}}') }

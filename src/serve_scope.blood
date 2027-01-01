@@ -1,0 +1,109 @@
+/// Which profile a call from the desktop app is for, commands of the command line run inside the
+/// server, and the long ones that it starts beside itself. Action names and the shape of their
+/// state are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// The settings of the profile `name`: "" and "current" are the one the server runs with.
+/// `.None` when there is no such profile.
+pub fn profile_config(c: Config, name: str) -> Option<Config> needs { std.sys.Fs } {
+    let want = std.text.ascii_lower_str(name.trim())
+    let home = match want {
+        "" | "current" | "all" => c.home.clone()
+        "default" => main_home(c.home)
+        _ => if profile_list(c).contains(want) { "${main_home(c.home)}/profiles/$want" } else { return .None }
+    }
+    if home == c.home { return .Some(c.clone()) }
+    let o = c.clone()
+    o.home = home
+    .Some(o.reload())
+}
+
+/// Every profile with its settings, the default one first.
+pub fn profile_configs(c: Config) -> Vec<Config> needs { std.sys.Fs } {
+    let out: Vec<Config> = []
+    if profile_config(c, "default") is .Some(x) { out.push(x) }
+    for n in profile_list(c) { if profile_config(c, n) is .Some(x) { out.push(x) } }
+    out
+}
+
+/// The profiles that `who` names: one of them, or "all".
+pub fn asked_profiles(c: Config, who: str) -> Vec<Config> needs { std.sys.Fs } {
+    if who == "all" { return profile_configs(c) }
+    match profile_config(c, who) { .Some(x) => [x], .None => [] }
+}
+
+/// What `bhermes NAME WORDS` prints, and its exit code. There is nobody to ask, so a call that the
+/// person has confirmed says `--yes` itself.
+pub fn cli_run(c: Config, name: str, words: Vec<str>) -> (str, u8) needs { Sys, sql.Db, Web, Api, http.Client } {
+    provide { Front.Nobody, Llm.Router(c) } { cli_output(c, name, words) }
+}
+
+/// The same as an answer: `{"ok":true,"output":...}`, or 400 with what it said.
+pub fn cli_res(c: Config, name: str, words: Vec<str>) -> Res needs { Sys, sql.Db, Web, Api, http.Client } {
+    let (out, code) = cli_run(c, name, words)
+    if code == 0 { Res.ok("{\"ok\":true,\"output\":${js(out)}}") } else { Res.fail(400, if out.is_empty() { "It did not work" } else { clip(out, 4000) }) }
+}
+
+// ── Actions: commands that take long ────────────────────────────────────────────────────────────
+
+priv fn action_log(c: Config, name: str) -> str { "${c.home}/logs/action-$name.log" }
+
+priv fn action_pid(c: Config, name: str) -> i64 needs { std.sys.Fs } { parsed_i64((std.sys.Fs.read_text("${action_log(c, name)}.pid") ?? "").trim()) ?? 0 }
+
+priv fn action_runs(c: Config, name: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    !(std.sys.Fs.exists("${action_log(c, name)}.exit") ?? false) && cron_alive(action_pid(c, name))
+}
+
+/// Starts `bhermes ARGS` beside the server. Its output and exit code are kept in `logs/`, where
+/// `/api/actions/NAME/status` finds them.
+pub fn start_action(c: Config, name: str, args: Vec<str>) -> Res needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if action_runs(c, name) { return Res.ok("{\"ok\":true,\"name\":${js(name)},\"pid\":${action_pid(c, name)},\"already_running\":true}") }
+    let log = action_log(c, name)
+    let on: Option<()> = try make_private_dir("${c.home}/logs")
+    if on is .None { return Res.fail(500, "The log folder cannot be used") }
+    for end in [".exit", ".pid"] { let _: Option<()> = try std.sys.Fs.remove("$log$end") }
+    let cmd = std.sys.command("bash")
+    cmd.args = ["--norc", "--noprofile", "-c", "umask 077; export BHERMES_HOME=\"$$1\"; l=$$2; shift 2; setsid bash --norc --noprofile -c 'l=$$1; shift; \"$$@\" > \"$$l\" 2>&1; echo $$? > \"$$l.exit\"' bhermes \"$$l\" \"$$@\" > /dev/null 2>&1 < /dev/null & echo $$! | tee \"$$l.pid\"", "bhermes", c.home.clone(), log, std.sys.Process.self_path() ?? "bhermes"]
+    for a in args { cmd.args.push(a.clone()) }
+    let pid = match try run_bounded(cmd, 10_000_000_000) { .Ok(r) => parsed_u64(r.out.trim()) ?? 0, .Err(_) => 0 }
+    if pid == 0 { Res.fail(500, "It could not be started") } else { Res.ok("{\"ok\":true,\"name\":${js(name)},\"pid\":$pid}") }
+}
+
+/// How an action stands: its last lines, and its exit code once it has one. `.None` for one that
+/// never ran.
+pub fn action_state(c: Config, name: str, most: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    for b in std.bytes.of_str(name) { if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-') { return .None } }
+    let log = action_log(c, name)
+    if !(std.sys.Fs.exists(log) ?? false) && action_pid(c, name) == 0 { return .None }
+    let rows: Vec<str> = []
+    for l in clip_tail(std.text.from_utf8_lossy(std.sys.Fs.read(log) ?? []), 400_000).lines() { rows.push(js(l)) }
+    let from = if rows.len() > most { rows.len() - most } else { 0 }
+    let end = parsed_i64((std.sys.Fs.read_text("$log.exit") ?? "").trim())
+    .Some("{\"name\":${js(name)},\"running\":${action_runs(c, name)},\"exit_code\":${match end { .Some(n) => "$n", .None => "null" }},\"pid\":${action_pid(c, name)},\"lines\":${json_array(rows[from..].to_vec())}}")
+}
+
+pub fn action_status(c: Config, name: str, most: u64) -> Res needs { std.sys.Fs, std.sys.Process } {
+    match action_state(c, name, most) { .Some(s) => Res.ok(s), .None => Res.fail(404, "Unknown action") }
+}
+
+/// Ends an action with everything it started.
+pub fn stop_action(c: Config, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if !action_runs(c, name) { return }
+    let cmd = std.sys.command("kill")
+    cmd.args = ["--", "-${action_pid(c, name)}"]
+    let _: Option<Ran> = try run_bounded(cmd, 5_000_000_000)
+}
+
+test "a call names its profile" {
+    provide { std.sys.Host, Mcp.Off } {
+        let c = test_config("scope")
+        std.sys.Fs.make_dir_all("${c.home}/profiles/work")?
+        std.sys.Fs.write("${c.home}/profiles/work/config.yaml", std.bytes.of_str("model:\n  default: w\n"))?
+        assert profile_config(c, "") is .Some(a) && a.home == c.home
+        let .Some(w) = profile_config(c, "Work") else { assert false; return }
+        assert w.home == "${c.home}/profiles/work" && w.model == "w"
+        assert profile_config(w, "default") is .Some(d) && d.home == c.home
+        assert profile_config(c, "nope") is .None && profile_config(c, "../work") is .None && profile_configs(w).len() == 2
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}

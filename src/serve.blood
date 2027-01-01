@@ -79,7 +79,7 @@ priv fn one_client(s: Site, fds: std.sync.Channel<std.os.Fd>) needs { Hub, Sys, 
         .Ok(fd) => {
             let rx = std.bytes.Bytes.new()
             loop {
-                match next_req(fd, mut rx, if s.kind == "web" { WEB_BODY } else { API_BODY }, 75_000) {
+                match next_req(fd, mut rx, if s.kind == "web" { WEB_BODY } else { API_BODY }, s.token, 75_000) {
                     .Gone => break
                     .One { req } => if !one_request(s, fd, mut rx, req) { break }
                 }
@@ -121,6 +121,10 @@ priv fn web_request(s: Site, fd: std.os.Fd, mut rx: std.bytes.Bytes, r: Req) -> 
         web_socket(s, fd, mut rx, r, fine)
         return false
     }
+    if r.path == "/api/plugins/kanban/events" && r.upgrade {
+        if let_in(s, fd, r, fine) { board_events(s.cfg, fd, mut rx, r) }
+        return false
+    }
     if !fine { return send_res(fd, Res.fail(403, "Origin not allowed"), false) && false }
     let cors = cors_lines(s, r)
     let res = if r.method == "OPTIONS" { Res { status: 204 } } else { web_answer(s, r) }
@@ -155,10 +159,15 @@ priv fn web_answer(s: Site, r: Req) -> Res needs { Hub, Sys, Web, Api, http.Clie
         if r.method != "POST" { return Res.fail(405, "Method Not Allowed") }
         return match new_pass("ws", 30) { .Some(t) => Res.ok("{\"ticket\":${js(t)},\"ttl_seconds\":30}"), .None => Res.fail(500, "No randomness") }
     }
+    // Everything that is not about the profiles themselves is for the one that the request names.
+    let who = if r.path.starts_with("/api/profiles") { "" } else if !r.param("profile").is_empty() || r.method == "GET" || r.body.len() > 1_000_000 { r.param("profile") } else { arg_str(r.json(), "profile", "") }
+    let .Some(cfg) = profile_config(s.cfg, who) else { return Res.fail(404, "Profile '${clip(who, 80)}' does not exist.") }
+    let at = s.clone()
+    at.cfg = cfg.clone()
     try {
-        provide { sql.sqlite.Open(db_path(s.cfg), .{ trusted: true }) } {
+        provide { sql.sqlite.Open(db_path(cfg), .{ trusted: true }) } {
             let ready: Option<()> = try open_serve_store()
-            if ready is .None { Res.fail(500, "Database error") } else { rest_call(s, r) }
+            if ready is .None { Res.fail(500, "Database error") } else { rest_call(at, r) }
         }
     } catch { _ => Res.fail(500, "The session store could not be opened") }
 }
@@ -168,20 +177,23 @@ priv fn web_answer(s: Site, r: Req) -> Res needs { Hub, Sys, Web, Api, http.Clie
 /// Marks a line for the writer that is not text for the client but data for a pong.
 const PONG: str = "\u{1}"
 
-priv fn web_socket(s: Site, fd: std.os.Fd, mut rx: std.bytes.Bytes, r: Req, fine: bool) needs { Hub, Sys, Web, Api, http.Client } {
-    if !ws_accept(fd, r) { return }
+/// Accepts a WebSocket of a client that has the token or a ticket.
+priv fn let_in(s: Site, fd: std.os.Fd, r: Req, fine: bool) -> bool needs { Hub, Sys } {
+    if !ws_accept(fd, r) { return false }
     if !fine {
         ws_close(fd, 4403, "host/origin mismatch")
-        return
+        return false
     }
     let word = r.param("token")
     if word.is_empty() { word = r.header("x-hermes-session-token") }
     if word.is_empty() { word = bearer_of(r) }
     let ok = if r.param("ticket").is_empty() { same_secret(word, s.token) } else { take_pass("ws", r.param("ticket")) }
-    if !ok {
-        ws_close(fd, 4401, "auth: invalid token")
-        return
-    }
+    if !ok { ws_close(fd, 4401, "auth: invalid token") }
+    ok
+}
+
+priv fn web_socket(s: Site, fd: std.os.Fd, mut rx: std.bytes.Bytes, r: Req, fine: bool) needs { Hub, Sys, Web, Api, http.Client } {
+    if !let_in(s, fd, r, fine) { return }
     let .Some(me) = Hub.join() else {
         ws_close(fd, 1013, "too many clients")
         return
@@ -263,14 +275,14 @@ priv fn stdio_writer(slot: u64, gen: u64) needs { Hub, std.sys.Stdio } {
 }
 
 /// JSON-RPC over standard input and output, one message per line, for a terminal UI.
-priv fn stdio_rpc(c: Config, cwd: str, sig: i32) -> u8 needs { Sys, Web, Api, http.Client, sql.Db } {
+priv fn stdio_rpc(c: Config, cwd: str, sig: i32) -> u8 needs { Chat, Sys, Web, Api, http.Client, sql.Db } {
     provide { Hub.Live } {
         if !start_hub() { return 1 }
         let .Some(me) = Hub.join() else { return 1 }
         let w = Caller { cfg: c.clone(), slot: me.0, gen: me.1, cwd: cwd.clone() }
         let later: std.sync.Channel<str> = std.sync.Channel.new(0)
         scope {
-            let jobs = fork { run_jobs(c) }
+            let jobs = fork { run_jobs(c, true) }
             let out = fork { stdio_writer(me.0, me.1) }
             Hub.tell(me.0, ready_line())
             scope {
@@ -339,7 +351,7 @@ pub fn stray_arg(args: Vec<str>, flags: Vec<str>, values: Vec<str>) -> str {
 }
 
 /// Listens and serves until a signal. `ready` lines go to standard output once the port is open.
-pub fn run_site(s: Site, sig: i32) -> u8 needs { Sys, Web, Api, http.Client } {
+pub fn run_site(s: Site, sig: i32) -> u8 needs { Chat, Sys, Web, Api, http.Client } {
     let .Some(addr) = listen_addr(s.bound, s.port) else {
         std.sys.Stdio.eprintln("bhermes: '${s.bound}' is not an IP address of this machine")
         return 2
@@ -357,7 +369,7 @@ pub fn run_site(s: Site, sig: i32) -> u8 needs { Sys, Web, Api, http.Client } {
             provide { Hub.Live } {
                 if start_hub() && announce_site(at) {
                     scope {
-                        let jobs = fork { run_jobs(s.cfg) }
+                        let jobs = fork { run_jobs(s.cfg, s.kind != "proxy") }
                         accept_all(at, listener, sig)
                         jobs.join_ok()
                     }
@@ -416,7 +428,7 @@ priv fn public_name(c: Config) -> str {
     match split_authority(rest.split("/")[0]) { .Some(x) => x.0, .None => "" }
 }
 
-pub fn serve_command(c: Config, name: str, args: Vec<str>, sig: i32) -> u8 needs { Sys, Web, Api, http.Client, sql.Db } {
+pub fn serve_command(c: Config, name: str, args: Vec<str>, sig: i32) -> u8 needs { Chat, Sys, Web, Api, http.Client, sql.Db } {
     if args.contains("-h") || args.contains("--help") {
         say("usage: bhermes $name [--host ADDRESS] [--port N]\n\n${if name == "serve" { "Backend for the desktop app: JSON-RPC on /api/ws and REST under /api, no page." } else { "The dashboard in your browser." }}\n\n  --host ADDRESS   address to listen on (127.0.0.1). Another address needs a token of 16 or\n                   more characters in HERMES_DASHBOARD_SESSION_TOKEN.\n  --port N         port (9119; 0 takes a free one)\n")
         return 0
