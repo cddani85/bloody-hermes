@@ -42,6 +42,10 @@ pub struct Agent {
     /// Wait for background processes that announce their end before the last answer: a run that
     /// gets no later message cannot hear of them otherwise.
     pub last_run: bool = false
+    /// Why nobody can answer questions: "cron", "single_query", "unattended", or "" when someone can.
+    pub alone: str = ""
+    /// Commands in a row that the reviewing model refused.
+    pub denials: i64 = 0
 }
 
 const MAX_CHILDREN: u64 = 10
@@ -204,15 +208,6 @@ priv fn note_read(mut ag: Agent, r: Shown) {
     ag.seen.insert(r.path.clone(), if upto >= r.total && r.from > 0 { r.stamp.clone() } else { "part:$upto:${r.stamp}" })
 }
 
-/// "" when the command may run, or the answer for the model.
-priv fn refusal(ag: Agent, command: str) -> str needs { Front } {
-    if hardline_reason(ag.cfg.user_home, command) is .Some(w) { return tool_error("BLOCKED: $w. This is never allowed. Do not retry or work around it.") }
-    if ag.mode == .Yolo { return "" }
-    let .Some(w) = danger_reason(command) else { return "" }
-    if ag.mode == .Ask && Front.agree(w, command) { return "" }
-    tool_error("BLOCKED: this command needs the user's approval ($w) and did not get it. Do not retry it or work around it; find another way or tell the user.")
-}
-
 priv fn run_todo(mut ag: Agent, a: std.json.Value) -> str {
     if a.get_view("todos") is .Some(list) {
         let next: Vec<Todo> = if arg_bool(a, "merge", false) { ag.todos.clone() } else { [] }
@@ -262,6 +257,7 @@ priv fn child_result(ag: Agent, n: u64, goal: str, context: str) -> str
     let begun = std.sys.Clock.now()
     let kid = Agent.new(ag.cfg, "${ag.sid}-c${new_id()}", ag.cwd, if ag.mode == .Yolo { .Yolo } else { .Deny }, child_prompt(ag.cwd, goal, context))
     kid.parent = ag.sid.clone()
+    kid.alone = ag.alone.clone()
     kid.tools = tool_list(ag.cfg, true)
     kid.start(goal)
     let end = try kid.turn(goal)
@@ -301,6 +297,12 @@ priv fn run_delegate(ag: Agent, a: std.json.Value) -> str
 }
 
 priv fn run_edit(mut ag: Agent, name: str, a: std.json.Value) -> Done needs { Sys, Front } {
+    let whole = arg_str(a, "patch", "")
+    let text = if !whole.is_empty() { whole.clone() } else if name == "patch" { "- ${arg_str(a, "old_string", "")}\n+ ${arg_str(a, "new_string", "")}" } else { arg_str(a, "content", "") }
+    let paths = patch_paths(whole)
+    if has_arg(a, "path") { paths.push(arg_str(a, "path", "")) }
+    let no = instruction_refusal(ag, paths, text)
+    if !no.is_empty() { return Done { text: no } }
     let p = match try open_place(ag.cfg, ag.sid) { .Ok(p) => p, .Err(e) => return Done { text: tool_error(e.why) } }
     let t = if name == "patch" { patch_file(ag.cfg, mut p, ag.cwd, a, ag.seen) } else { write_file(ag.cfg, mut p, ag.cwd, a, ag.seen) }
     if !t.failed.is_empty() {
@@ -324,10 +326,12 @@ priv fn run_tool(mut ag: Agent, call: Call) -> Done
     let parsed: Option<std.json.Value> = try std.json.Value.parse(if call.args.trim().is_empty() { "{}" } else { call.args })
     let .Some(a) = parsed else { return Done { text: tool_error("The arguments are not valid JSON") } }
     let is_child = !ag.parent.is_empty()
+    let forbidden = tool_refusal(ag, call.name, call.args)
+    if !forbidden.is_empty() { return Done { text: forbidden } }
     match call.name {
         "write_file" | "patch" => run_edit(mut ag, call.name, a)
         "terminal" => {
-            let no = refusal(ag, arg_str(a, "command", ""))
+            let no = command_refusal(mut ag, arg_str(a, "command", ""))
             if !no.is_empty() { return Done { text: no } }
             let cwd = ag.cwd.clone()
             let command = arg_str(a, "command", "")
@@ -342,11 +346,21 @@ priv fn run_tool(mut ag: Agent, call: Call) -> Done
             Done { text }
         }
         "session_search" => Done { text: run_session_search(a, ag.sid) }
-        "process_manage" => Done { text: run_process(ag.cfg, ag.sid, ag.parent, a) }
+        "process_manage" => {
+            // What is typed into a shell runs there.
+            let typed = arg_str(a, "data", "")
+            let action = arg_str(a, "action", "")
+            if (action == "write" || action == "submit") && !typed.trim().is_empty() {
+                let no = command_refusal(mut ag, typed)
+                if !no.is_empty() { return Done { text: no } }
+            }
+            Done { text: run_process(ag.cfg, ag.sid, ag.parent, a) }
+        }
         "todo_list" => Done { text: run_todo(mut ag, a) }
         "skill_manage" => Done { text: run_skill_manage(ag.cfg, a) }
         "memory" if !is_child => Done { text: run_memory(ag.cfg, a) }
         "delegate_task" if !is_child => Done { text: run_delegate(ag, a) }
+        _ if is_read_only(call.name) => run_read_only(ag, call)
         _ => Done { text: run_extra_tool(tool_ctx(ag), call.name, a) ?? tool_error("Unknown tool '${call.name}'") }
     }
 }
@@ -378,7 +392,7 @@ priv fn run_calls(mut ag: Agent, calls: Vec<Call>)
     let i: u64 = 0
     while i < calls.len() {
         let end = i
-        while end < calls.len() && is_read_only(calls[end].name) { end += 1 }
+        while end < calls.len() && is_read_only(calls[end].name) && !has_tool_rule(ag.cfg, calls[end].name) { end += 1 }
         if end - i > 1 {
             for j in i..end { announce(ag, calls[j]) }
             let from = i
