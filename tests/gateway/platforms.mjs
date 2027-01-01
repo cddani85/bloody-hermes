@@ -34,6 +34,15 @@ const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=20
   if(g.endsWith('/onlineMeetings'))return J({value:[{id:'M1'}]}); if(/onlineMeetings\/M\d$/.test(g))return J({id:'M',subject:g.endsWith('M1')?'Weekly <sync>':'Talk',startDateTime:'2026-02-01T10:00:00Z'})
   if(g==='v1.0/subscriptions'&&q.method==='GET')return J({value:[{id:'OLD',resource:'r',expirationDateTime:new Date(Date.now()+36e5).toISOString()},{id:'FAR',resource:'r',expirationDateTime:new Date(Date.now()+60*36e5).toISOString()}]})
   if(g.includes('/subscriptions'))return J({id:'NEW',expirationDateTime:a.expirationDateTime}); return J({id:'msg1',webUrl:'https://teams.example/1'},201)}
+ // a server of one's own that makes Telegram bots, and Photon's pages
+ if(p.startsWith('/tgo/')){rec();if(q.method==='POST')return J({pairing_id:'pp/1',poll_token:'polltok',suggested_username:'ann_bot',deep_link:'https://t.me/newbot/mgr/ann_bot?name=x',expires_at:'2099-01-01T00:00:00Z'})
+  if(auth!=='Bearer polltok'||p!=='/tgo/v1/telegram/pairings/pp%2F1')return J({},401);Q.tgo=(Q.tgo||0)+1;return J(Q.tgo<2?{status:'waiting'}:{status:'ready',token:'1:tok',bot_username:'ann_bot',owner_user_id:77})}
+ if(p.startsWith('/pho/')){rec();const k=p.slice(4),w=Q.pho??={poll:0,users:[]}
+  if(k==='/api/auth/device/code')return a.client_id==='cid'?J({device_code:'dev1',user_code:'ABCD-EFGH',verification_uri:'https://app.photon.codes/device',interval:1,expires_in:600}):J({error:'invalid_client'},400)
+  if(k==='/api/auth/device/token'){w.poll++;return w.poll===1?J({error:'authorization_pending'},400):a.device_code==='dev1'?J({access_token:'wrongone',session:{access_token:'phtok'}}):J({error:'expired_token'},400)}
+  if(k.startsWith('/api/')&&auth!=='Bearer phtok')return J({message:'no'},401);if(k.startsWith('/projects/')&&auth!=='Basic '+Buffer.from('proj1:newsec').toString('base64'))return J({error:'bad secret'},401)
+  if(k==='/api/auth/get-session')return J({user:{id:1}});if(k.startsWith('/api/projects')&&k.endsWith('/regenerate-secret'))return J({projectSecret:'newsec'});if(k.startsWith('/api/projects'))return q.method==='POST'?J({succeed:true,data:{id:'proj1'}}):J({data:[{id:'px',name:'Other'}]})
+  if(q.method==='POST'){w.users.push({phoneNumber:a.phoneNumber,assignedPhoneNumber:'+1999',meta:{}});return J({user:{}})};w.seen=(w.seen||0)+1;if(w.seen>3&&w.users[0])w.users[0].meta={opt_in:{at:1}};return J({data:{users:w.users}})}
  // signal-cli
  if(p==='/signal/api/v1/events'){r.writeHead(200,{'content-type':'text/event-stream'});r.write(':\n\n');sse.push(r);q.on('close',()=>{sse=sse.filter(x=>x!==r)});return}
  if(p==='/signal/api/v1/rpc'){const ts=Date.now()*10+(++n%10);log.push({k:a.method,a:a.params,ts});

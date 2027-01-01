@@ -405,6 +405,28 @@ platforms:
     g = go(cidr='52.159.23.209/32', app='managed_identity_client_id: app1,'); check(note('e1', 'M1') == 403 and http(f'http://127.0.0.1:{port}/health')[0] == 403, 'msgraph: other addresses are sent away'); end(g)
     put(home + '/config.yaml', conf(cidr='')); s = subprocess.run([B, 'gateway', 'status'], env=e, capture_output=True, text=True, cwd=W).stdout; check('allowed_source_cidrs' in s + cli('validate'), 'msgraph: open to all only with a list of addresses', s)
 
+def signin():
+    """The messaging page signs in: a server of `bhermes serve` with a home of its own, and the gateway that it starts at the end."""
+    home = TMP + '/sign'; put(home + '/config.yaml', f'model: {{default: mock, base_url: {M}/v1}}\ntelegram: {{base_url: {T}}}\n'); put(home + '/.env', f'OPENAI_API_KEY=k\nPHOTON_CLIENT_ID=cid\nPHOTON_DASHBOARD_HOST={D}/pho\nPHOTON_SPECTRUM_HOST={D}/pho\n'); put(home + '/platforms/fake', D)
+    key = 'test-token-0123456789'; e = {**env, 'BHERMES_HOME': home, 'HERMES_DASHBOARD_SESSION_TOKEN': key}; s = subprocess.Popen([B, 'serve', '--port', str(at(9))], env=e, stdout=open(TMP + '/serve.log', 'w'), stderr=subprocess.STDOUT, cwd=W); procs.insert(0, s); until(lambda: 'READY' in open(TMP + '/serve.log').read(), 'the server', 15)
+    def api(path, data=None, m=None):
+        c, b = http(f'http://127.0.0.1:{at(9)}/api/messaging/{path}', data, {'authorization': 'Bearer ' + key, 'x-hermes-session-token': key}, m or ('GET' if data is None else 'POST')); return c, json.loads(b or b'null')
+    rows = lambda: {x['id']: x for x in api('platforms')[1]['platforms']}
+    check(http(f'http://127.0.0.1:{at(9)}/api/messaging/photon/onboarding/start', {})[0] == 401, 'signin: not without the key of the server'); c = api('telegram/onboarding/start', {}); check(c[0] == 400 and 'BotFather' in c[1]['detail'] and rows()['telegram']['sign_in'] == '', 'signin: Telegram without a server of one\'s own', c)
+    open(home + '/.env', 'a').write(f'TELEGRAM_ONBOARDING_URL={D}/tgo\n'); clear(); c, r = api('telegram/onboarding/start', {'bot_name': 'Ann'}); i = r.get('pairing_id', 'x'); check(c == 200 and r['suggested_username'] == 'ann_bot' and len(r['qr_rows']) >= 21 and 'polltok' not in json.dumps(r), 'signin: a code for Telegram', (c, r))
+    c = [api(f'telegram/onboarding/{i}')[1], api(f'telegram/onboarding/{i}/apply', {'allowed_user_ids': ['77']}), api(f'telegram/onboarding/{i}')[1]]; check(c[0]['status'] == 'waiting' and c[1][0] == 409 and c[2]['status'] == 'ready' and c[2]['owner_user_id'] == '77' and '1:tok' not in json.dumps(c), 'signin: Telegram is ready, its token stays here', c)
+    check(api(f'telegram/onboarding/{i}/apply', {'allowed_user_ids': ['me']})[0] == 400 and api(f'telegram/onboarding/{i}/apply', {'allowed_user_ids': []})[0] == 400 and api('telegram/onboarding/other/apply', {'allowed_user_ids': ['1']})[0] == 404, 'signin: somebody has to be allowed')
+    c = api('whatsapp/onboarding/start', {'mode': 'bot', 'allowed_users': '+49 1'}); w = c[1]; check(c[0] == 200 and w['status'] == 'starting', 'signin: WhatsApp starts', c); look = lambda: api(f"whatsapp/onboarding/{w['pairing_id']}")[1]
+    q = until(lambda: (lambda x: x['status'] == 'waiting' and x)(look()), 'the code of WhatsApp', 15); check(q['qr_payload'].startswith('2@scan') and len(q['qr_rows']) > 21 and api(f"whatsapp/onboarding/{w['pairing_id']}/apply", {})[0] == 409, 'signin: WhatsApp shows a code', q)
+    q = until(lambda: (lambda x: x['status'] == 'connected' and x)(look()), f'the phone; there is {look()}', 15); check(q['account_phone'] == '1555' and not q['qr_payload'], 'signin: the phone is linked', q)
+    c, r = api('photon/onboarding/start', {}); j = r.get('pairing_id'); check(c == 200 and r['user_code'] == 'ABCD-EFGH' and r['verification_uri'].startswith('https://app.photon.codes/') and 'dev1' not in json.dumps(r), 'signin: a code for Photon', r); check(api(f'photon/onboarding/{j}/apply', {'phone': '+15551234567'})[0] == 409, 'signin: Photon waits for the person')
+    r = until(lambda: (lambda x: x['status'] == 'ready' and x)(api(f'photon/onboarding/{j}')[1]), 'Photon to agree', 15); check('phtok' not in json.dumps(r), 'signin: its token stays here'); check(api(f'photon/onboarding/{j}/apply', {'phone': '12'})[0] == 400, 'signin: a phone number is checked')
+    c, r = api(f'photon/onboarding/{j}/apply', {'phone': '+1 555 123 4567'}); check(c == 200 and r['agent_number'] == '+1999' and r['status'] == 'opt_in', 'signin: the phone is registered', r); until(lambda: api(f'photon/onboarding/{j}')[1]['status'] == 'connected', 'the first message to Photon', 15)
+    v = open(home + '/.env').read(); check('PHOTON_PROJECT_ID=proj1' in v and 'PHOTON_PROJECT_SECRET=newsec' in v and 'PHOTON_ALLOWED_USERS=+15551234567' in v and oct(os.stat(home + '/photon.json').st_mode)[-3:] == '600', 'signin: what Photon gave is kept', v)
+    s2 = subprocess.run([B, 'photon', 'status'], env=e, capture_output=True, text=True, cwd=W).stdout; check('delivery          works' in s2 and 'newsec' not in s2, 'signin: photon status', s2); s2 = subprocess.run([B, 'photon', 'setup', '--phone', '+15551234567', '--no-browser'], env=e, capture_output=True, text=True, cwd=W); check(s2.returncode == 0 and 'still holds' in s2.stdout and 'still works' in s2.stdout and 'Photon is ready' in s2.stdout, 'signin: photon setup again changes nothing', s2.stdout + s2.stderr)
+    until(lambda: 'telegram' not in json.dumps(api('platforms/signature')) , 'x'); c = api(f'telegram/onboarding/{i}/apply', {'allowed_user_ids': ['77', 77]}); v = open(home + '/.env').read(); check(c[0] == 200 and 'TELEGRAM_ALLOWED_USERS=77\n' in v and 'TELEGRAM_BOT_TOKEN=1:tok' in v and not os.path.exists(home + '/cache/signin-telegram.json'), 'signin: Telegram is set up', c)
+    time.sleep(.5); until(lambda: all(os.path.exists(home + f'/logs/action-gateway-{k}.log.exit') for k in ('start', 'restart') if os.path.exists(home + f'/logs/action-gateway-{k}.log.pid') or os.path.exists(home + f'/logs/action-gateway-{k}.log')), 'the gateway', 60); subprocess.run([B, 'gateway', 'stop'], env=e, capture_output=True, timeout=60, cwd=W); s.terminate(); s.wait(20); procs.remove(s)
+
 def voice():
     if not shutil.which('ffmpeg'): return print('voice: left out, there is no ffmpeg')
     js(D + '/ctl/dc', {'t': 'GUILD_CREATE', 'd': {'id': 'G1', 'voice_states': [{'user_id': '31', 'channel_id': '80'}, {'user_id': '66', 'channel_id': '80'}], 'members': [{'user': {'id': '31', 'username': 'ann'}}]}})
@@ -481,7 +503,7 @@ def restart():
 node('model.mjs', PORT); node('telegram.mjs', PORT + 1); node('telegram.mjs', at(6), TOKEN='2:tok'); node('platforms.mjs', PORT + 2, CERTS=CERTS); time.sleep(.5)
 began = time.time(); gateway()
 for p in ('telegram', 'discord', 'slack', 'signal', 'mattermost', 'matrix', 'ntfy', 'line', 'google_chat', 'teams', 'whatsapp_cloud', 'whatsapp', 'buzz', 'photon', 'msgraph_webhook'): until(lambda: p + ': connected' in log(), f'{p} to connect; the log says {log()}', 15)
-for f in (telegram, tgapp, picker, typed_answers, signal_, ntfy, files, discord, slack, matrix, whatsapp, line, buzz, photon, msgraph, meetings, voice, extras, profiles, jobs, webhook, kanban, restart):
+for f in (telegram, tgapp, picker, typed_answers, signal_, ntfy, files, discord, slack, matrix, whatsapp, line, buzz, photon, msgraph, meetings, signin, voice, extras, profiles, jobs, webhook, kanban, restart):
     if ONLY and f.__name__.strip('_') != ONLY: continue
     t = time.time()
     try: f()
