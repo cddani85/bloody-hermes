@@ -1,0 +1,140 @@
+/// Programs that outlive what started them, and the processes of this machine by number. Linux does
+/// this with a shell, `setsid` and /proc; macOS has neither of the last two, and on Windows this
+/// program starts its own copies itself, because a shell there counts processes in its own way.
+namespace bhermes
+
+/// Goes before a script that uses `setsid NAME ... &`: a new session where no such program exists.
+pub const SETSID: str = r#"command -v setsid >/dev/null 2>&1 || setsid() { exec perl -MPOSIX -e 'POSIX::setsid(); exec { $ARGV[0] } @ARGV; exit 127' "$@"; }
+"#
+
+/// For a script that keeps a process's number: says when process `$1` started, so that another one
+/// with the same number is noticed.
+pub const BORN: str = r#"born_of() { if [ -d /proc/self ]; then sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; else ps -o lstart= -p "$1" 2>/dev/null; fi; }
+"#
+
+/// `bhermes run-copy FILE ARGS...` runs `bhermes ARGS...` and writes its exit code to FILE.
+pub const RUN_COPY: str = "run-copy"
+
+pub fn run_copy(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } {
+    if a.len() < 2 { return 2 }
+    let argv: Vec<std.bytes.Bytes> = []
+    let words = a[1..].to_vec()
+    for w in joined([std.sys.Process.self_path() ?? "bhermes"], words) {
+        let b = std.bytes.Bytes.new()
+        b.push_str(w)
+        argv.push(move b)
+    }
+    let r: std.Result<std.sys.Exit, std.sys.IoError> = try std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })
+    let code = match r { .Ok(.Code(c)) => c, _ => 1 }
+    let _: Option<()> = try std.sys.Fs.write_atomic(a[0], "$code")
+    code
+}
+
+/// Starts this program again with `args`, apart from this process, on Windows. What it prints is
+/// added to `log`. Answers its number, 0 when it did not start.
+pub fn start_copy(c: Config, vars: Vec<str>, args: Vec<str>, cwd: str, log: str) -> u64 needs { std.sys.Process } {
+    let .Ok(me) = try std.sys.Process.self_path() else { return 0 }
+    let cmd = std.sys.command("env")
+    cmd.args = vars.clone()
+    cmd.args.push(me)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    let out = if log.is_empty() || log == "/dev/null" { std.sys.Stream.Null } else { std.sys.Stream.File { path: log.clone(), append: true } }
+    match try std.sys.spawn_io(hosted(c, cmd), std.sys.SpawnOptions { stdin: .Null, stdout: out, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true }) {
+        .Err(_) => 0
+        .Ok(child) => match child.detach() {
+            .Ok(pid) => pid.to_u64()
+            .Err(e) => {
+                let std.sys.IoDetachError { child, error: _ } = move e
+                child.abort()
+                0
+            }
+        }
+    }
+}
+
+/// Ends process `pid` of this computer and everything it started, on Windows.
+pub fn end_tree(pid: i64) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if pid > 4 { let _: Option<Ran> = try run_bounded(windows_tool("taskkill.exe", ["/PID", "$pid", "/T", "/F"]), 15_000_000_000) }
+}
+
+/// Whether process `pid` is a program whose file is called `name`, on Windows.
+pub fn runs_as(pid: i64, name: str) -> bool needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if pid <= 4 { return false }
+    match try run_bounded(windows_tool("tasklist.exe", ["/FI", "PID eq $pid", "/FO", "CSV", "/NH"]), 15_000_000_000) {
+        .Ok(r) => std.text.ascii_lower_str(r.out).contains("\"${std.text.ascii_lower_str(name)}")
+        .Err(_) => false
+    }
+}
+
+/// The command line of process `pid`, on Windows. "" when it is gone.
+pub fn windows_command_line(pid: u64) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    match try run_bounded(windows_tool("WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_Process -Filter 'ProcessId=$pid').CommandLine"]), 20_000_000_000) {
+        .Ok(r) => r.out.trim()
+        .Err(_) => ""
+    }
+}
+
+/// Whether background processes with a terminal get it from this program, and what is typed there
+/// goes through a file. Linux uses a pipe and Python, as the original does.
+pub fn own_terminals() -> bool { std.os.target() is .Windows || std.os.target() is .MacOs }
+
+/// `bhermes pty-run FOLDER COMMAND` runs the command on a terminal of its own, prints what it
+/// prints, types there what is added to `FOLDER/in`, and leaves the exit code in `FOLDER/exit`.
+pub const PTY_RUN: str = "pty-run"
+
+pub fn type_apart(dir: str, text: str) -> std.Result<Ran, PlaceError> needs { std.sys.Fs } {
+    let done: std.Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open("$dir/in", .Append)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    }
+    match done { .Ok(_) => .Ok(Ran { code: 0, out: "", timed_out: false }), .Err(e) => .Err(PlaceError { why: "$e" }) }
+}
+
+pub fn pty_run(c: Config, a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+    if a.len() != 2 { return 2 }
+    let dir = a[0].clone()
+    let cmd = std.sys.command("bash")
+    cmd.args = ["--norc", "--noprofile", "-c", a[1].clone()]
+    let run = hosted(c, cmd)
+    let set: Vec<(str, str)> = [("TERM", "xterm-256color")]
+    let made = try pty.Pty.spawn(run.program, run.args, pty.SpawnOptions { cwd: "", env: .Overlay { set, unset: [] }, size: pty.WinSize.new(30, 120) })
+    let code: i64 = -1
+    match move made {
+        .Err(e) => std.sys.Stdio.eprintln("$e")
+        .Ok(p) => {
+            let typed: u64 = 0
+            let looked = std.sys.Clock.now()
+            let over = false
+            let how: Option<pty.ExitStatus> = .None
+            while !over {
+                let b = std.bytes.Bytes.new()
+                match try p.read_within(mut b, std.time.millis(50)) {
+                    .Err(e) => if e.kind is .TimedOut {
+                        // Nothing came for a moment after its end: that was all.
+                        over = how is .Some(_)
+                        if !over { how = p.try_wait() }
+                    } else { over = true }
+                    .Ok(0) => over = true
+                    .Ok(_) => over = (try std.sys.Stdio.write_out(b.view_of())) is .Err(_)
+                }
+                if std.sys.Clock.now() - looked < 40_000_000 { continue }
+                looked = std.sys.Clock.now()
+                let all: Option<Vec<u8>> = try std.sys.Fs.read("$dir/in")
+                let .Some(all) = all else { continue }
+                // A program that reads nothing must not stop its own output, so the rest waits.
+                while typed < all.len() {
+                    match try p.write_some(all.view_of()[typed..]) {
+                        .Ok(n) if n > 0 => typed += n
+                        _ => break
+                    }
+                }
+            }
+            let end = p.kill_and_close()
+            code = match how ?? end { .Exited(n) => n.to_i64(), _ => -1 }
+        }
+    }
+    let _: Option<()> = try std.sys.Fs.write_atomic("$dir/exit", "$code")
+    0
+}
