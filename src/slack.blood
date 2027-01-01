@@ -1,0 +1,378 @@
+/// Slack: Socket Mode for what comes in, the Web API for what goes out. Settings, threads and texts
+/// follow Hermes Agent's adapter (MIT, Nous Research).
+namespace bhermes
+
+pub fn sl_caps() -> Caps { Caps { label: "Slack", limit: 39_000, edits: true, buttons: true, typing_ms: 20_000, tier: "medium" } }
+
+priv fn sl_first(s: str) -> str { s.split(",")[0].trim() }
+priv fn sl_token(c: Config) -> str { sl_first(chat_opt(c, "slack", "token", "SLACK_BOT_TOKEN", chat_opt(c, "slack", "bot_token", "", ""))) }
+priv fn sl_app_token(c: Config) -> str { chat_opt(c, "slack", "app_token", "SLACK_APP_TOKEN", "") }
+const SL_API: str = "https://slack.com/api"
+priv fn sl_base(c: Config) -> str { chat_base(c, "slack", "SLACK_BASE_URL", SL_API) }
+
+pub fn sl_problem(c: Config) -> str {
+    if sl_token(c).is_empty() { return "SLACK_BOT_TOKEN is not set" }
+    if sl_app_token(c).is_empty() { "SLACK_APP_TOKEN is not set" } else { "" }
+}
+
+priv fn sl_post(c: Config, method: str, token: str, body: str) -> std.json.Value needs { Api } fails { ChatError } {
+    let call = json_call("POST", "${sl_base(c)}/$method", token, if body.is_empty() { "{}" } else { body.clone() })
+    sl_result(method, call, token)?
+}
+
+priv fn sl_get(c: Config, method: str, query: str) -> std.json.Value needs { Api } fails { ChatError } {
+    let token = sl_token(c)
+    sl_result(method, json_call("GET", "${sl_base(c)}/$method?$query", token, ""), token)?
+}
+
+priv fn sl_result(method: str, call: ApiCall, token: str) -> std.json.Value needs { Api } fails { ChatError } {
+    let v = chat_call(call, [token.clone()])?.json()
+    if arg_bool(v, "ok", false) { return v }
+    let why = json_text(v, "error")
+    let dead = match why { "channel_not_found" | "is_archived" | "not_in_channel" | "user_not_found" | "account_inactive" => true, _ => false }
+    fail ChatError { why: "Slack $method: ${clip(if why.is_empty() { "no answer" } else { why.clone() }, 100)}", retry: why == "ratelimited" || why == "internal_error" || why == "service_unavailable", wait_ms: if why == "ratelimited" { 2000 } else { 0 }, dead }
+}
+
+priv fn sl_to(mut o: Obj, to: Source) {
+    o.text("channel", to.chat_id)
+    if !to.thread_id.is_empty() { o.text("thread_ts", to.thread_id) }
+}
+
+pub fn sl_send(c: Config, to: Source, md: str, buttons: Vec<Button>) -> str needs { Api } fails { ChatError } {
+    let o = Obj.new()
+    sl_to(mut o, to)
+    let text = render_markup(.Slack, md)
+    o.text("text", text)
+    if !buttons.is_empty() {
+        let all: Vec<str> = []
+        for i in 0..buttons.len() {
+            let x = Obj.new()
+            x.text("type", "button")
+            x.raw("text", "{\"type\":\"plain_text\",\"text\":${std.json.encode<str>(clip(buttons[i].label, 75))}}")
+            x.text("action_id", "hermes_$i")
+            x.text("value", clip(buttons[i].value, 1900))
+            all.push(x.done())
+        }
+        let blocks = "[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":${std.json.encode<str>(clip(text, 2900))}}}"
+        let i: u64 = 0
+        while i < all.len() {
+            let end = std.num.min(i + 5, all.len())
+            blocks.push(",{\"type\":\"actions\",\"elements\":${json_array(all.slice(i, end))}}")
+            i = end
+        }
+        o.raw("blocks", "$blocks]")
+    }
+    json_text(sl_post(c, "chat.postMessage", sl_token(c), o.done())?, "ts")
+}
+
+pub fn sl_edit(c: Config, to: Source, id: str, md: str) needs { Api } fails { ChatError } {
+    let o = Obj.new()
+    o.text("channel", to.chat_id)
+    o.text("ts", id)
+    o.text("text", render_markup(.Slack, md))
+    o.raw("blocks", "[]")
+    let _ = sl_post(c, "chat.update", sl_token(c), o.done())?
+}
+
+pub fn sl_delete(c: Config, to: Source, id: str) needs { Api } fails { ChatError } {
+    let o = Obj.new()
+    o.text("channel", to.chat_id)
+    o.text("ts", id)
+    let _ = sl_post(c, "chat.delete", sl_token(c), o.done())?
+}
+
+/// Slack has no typing signal for bots, but a status line under a thread. It goes with the answer.
+pub fn sl_typing(c: Config, to: Source) needs { Api } {
+    if to.thread_id.is_empty() { return }
+    let o = Obj.new()
+    o.text("channel_id", to.chat_id)
+    o.text("thread_ts", to.thread_id)
+    o.text("status", "is thinking...")
+    let _: Option<std.json.Value> = try sl_post(c, "assistant.threads.setStatus", sl_token(c), o.done())
+}
+
+pub fn sl_react(c: Config, to: Source, id: str, emoji: str) needs { Api } fails { ChatError } {
+    let o = Obj.new()
+    o.text("channel", to.chat_id)
+    o.text("timestamp", id)
+    let gone = o.clone()
+    gone.text("name", "eyes")
+    if emoji != "👀" { let _: Option<std.json.Value> = try sl_post(c, "reactions.remove", sl_token(c), gone.done()) }
+    if emoji.is_empty() { return }
+    o.text("name", match emoji { "👀" => "eyes", "👍" => "white_check_mark", "👎" => "x", x => x.replace(":", "") })
+    let _ = sl_post(c, "reactions.add", sl_token(c), o.done())?
+}
+
+pub fn sl_file(c: Config, to: Source, path: str, caption: str) -> str needs { Chat, Api } fails { ChatError } {
+    let p = file_part("file", path)?
+    let v = sl_get(c, "files.getUploadURLExternal", "filename=${chat_url_part(p.name)}&length=${p.bytes.len()}")?
+    let url = json_text(v, "upload_url")
+    if !url_on(url, sl_origin(c), ["slack.com"]) { fail ChatError { why: "Slack named an upload address that is not Slack's" } }
+    let _ = chat_call(ApiCall { method: "POST", url, headers: [("Content-Type", "application/octet-stream")], body: p.bytes.clone(), timeout_ms: 300_000 }, [])?
+    let o = Obj.new()
+    let id = json_text(v, "file_id")
+    o.raw("files", "[{\"id\":${std.json.encode<str>(id)},\"title\":${std.json.encode<str>(p.name)}}]")
+    o.text("channel_id", to.chat_id)
+    if !to.thread_id.is_empty() { o.text("thread_ts", to.thread_id) }
+    if !caption.is_empty() { o.text("initial_comment", render_markup(.Slack, caption)) }
+    let _ = sl_post(c, "files.completeUploadExternal", sl_token(c), o.done())?
+    id
+}
+
+/// The configured server without its path, where files may come from too.
+priv fn sl_origin(c: Config) -> str {
+    let b = sl_base(c)
+    if b == SL_API { "" } else if b.ends_with("/api") { b[..b.len() - 4].clone() } else { b }
+}
+
+// ---- what comes in --------------------------------------------------------------------------
+
+priv struct SlSelf { pub id: str = "", pub bot: str = "", pub names: Map<str, str> = Map.new(), pub rooms: Map<str, str> = Map.new() }
+
+priv fn sl_name(c: Config, mut me: SlSelf, user: str) -> str needs { Api } {
+    if user.is_empty() { return "" }
+    if me.names.lookup(user) is .Some(n) { return n.clone() }
+    let v: Option<std.json.Value> = try sl_get(c, "users.info", "user=${chat_url_part(user)}")
+    let n = if v is .Some(v) { json_text(v, "user.profile.display_name") } else { "" }
+    if n.is_empty() && v is .Some(v) { n = json_text(v, "user.real_name") }
+    if n.is_empty() { n = user.clone() }
+    me.names.insert(user.clone(), n.clone())
+    n
+}
+
+priv fn sl_room(c: Config, mut me: SlSelf, channel: str) -> str needs { Api } {
+    if me.rooms.lookup(channel) is .Some(n) { return n.clone() }
+    let v: Option<std.json.Value> = try sl_get(c, "conversations.info", "channel=${chat_url_part(channel)}")
+    let n = if v is .Some(v) { json_text(v, "channel.name") } else { "" }
+    me.rooms.insert(channel.clone(), n.clone())
+    n
+}
+
+/// Slack's own notation as plain text: `<@U1>`, `<#C1|name>`, `<https://x|label>` and `&lt;`.
+priv fn sl_plain(c: Config, mut me: SlSelf, text: str) -> str needs { Api } {
+    let out = ""
+    let rest = text.clone()
+    while (try std.text.find(rest, "<")).ok() is .Some(i) {
+        let Some_end = (try std.text.find(rest[i..].clone(), ">")).ok()
+        let .Some(n) = Some_end else { break }
+        let inner = rest[i + 1..i + n].clone()
+        out.push(rest[..i])
+        let parts = inner.split("|")
+        let head = parts[0].clone()
+        if head.starts_with("@") {
+            let id = head[1..].clone()
+            if id != me.id { out.push("@${if parts.len() > 1 { parts[1].clone() } else { sl_name(c, mut me, id) }}") }
+        } else if head.starts_with("#") || head.starts_with("!") {
+            out.push(if parts.len() > 1 { if head.starts_with("#") { "#${parts[1]}" } else { parts[1].clone() } } else { "@${head[1..]}" })
+        } else {
+            out.push(if parts.len() > 1 && parts[1] != head && !head.ends_with(parts[1]) { "${parts[1]} ($head)" } else { head })
+        }
+        rest = rest[i + n + 1..].clone()
+    }
+    "$out$rest".replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").trim()
+}
+
+priv fn sl_message(c: Config, mut me: SlSelf, team: str, m: std.json.Value) needs { Chat, Api, GwHub } {
+    let sub = json_text(m, "subtype")
+    if !sub.is_empty() && sub != "file_share" && sub != "thread_broadcast" && sub != "me_message" && sub != "bot_message" { return }
+    let user = json_text(m, "user")
+    let bot = json_text(m, "bot_id")
+    if user == me.id || !bot.is_empty() && bot == me.bot { return }
+    let channel = json_text(m, "channel")
+    let ts = json_text(m, "ts")
+    // A mention comes twice: as a message and as `app_mention`.
+    if channel.is_empty() || ts.is_empty() || !GwHub.claim("seen:sl:$channel:$ts") { return }
+    let raw = json_text(m, "text")
+    let kind = json_text(m, "channel_type")
+    let dm = kind == "im" || kind == "mpim" || kind.is_empty() && channel.starts_with("D")
+    let parent = json_text(m, "thread_ts")
+    let in_thread = !parent.is_empty() && parent != ts
+    let root = if in_thread { parent.clone() } else if dm { if chat_flag(c, "slack", "dm_top_level_threads_as_sessions", "", true) { ts.clone() } else { "" } } else if chat_flag(c, "slack", "reply_in_thread", "", true) { ts.clone() } else { "" }
+    let e = Event {
+        src: Source { platform: "slack", chat_id: channel.clone(), chat_type: if dm { "dm" } else { "group" }, user_id: if user.is_empty() { bot.clone() } else { user.clone() }, thread_id: root.clone(), scope_id: team.clone(), is_bot: !bot.is_empty() || sub == "bot_message" }
+        id: ts.clone()
+        to_me: dm || raw.contains("<@${me.id}>") || in_thread && json_text(m, "parent_user_id") == me.id
+    }
+    if !may_talk(c, e) {
+        e.text = raw
+        GwHub.push(e)
+        return
+    }
+    e.src.user_name = sl_name(c, mut me, user)
+    if !dm { e.src.chat_name = sl_room(c, mut me, channel) }
+    e.text = sl_plain(c, mut me, raw)
+    // Slack keeps "/" for itself inside threads, so "!new" does the same.
+    if e.text.starts_with("!") && !command_name(e.text[1..].clone().split(" ")[0]).is_empty() { e.text = "/${e.text[1..]}" }
+    if in_thread && e.to_me && slash_parts(e.text) is .None && GwHub.claim("context:${session_key(c, e.src)}") { e.before = sl_thread(c, mut me, channel, parent, ts) }
+    for f in json_items(json_member(m, "files")) {
+        let url = json_text(f, "url_private_download")
+        if url.is_empty() { url = json_text(f, "url_private") }
+        let name = json_text(f, "name")
+        let mime = json_text(f, "mimetype")
+        let token = sl_token(c)
+        let got: Option<str> = .None
+        if url_on(url, sl_origin(c), ["slack.com", "slack-files.com"]) { got = sl_fetch(c, url, token, name, mime) }
+        if got is .Some(p) { e.files.push(p.clone()) } else { e.text = "${lost_file(name)}\n${e.text}".trim() }
+    }
+    if !e.text.is_empty() || !e.files.is_empty() { GwHub.push(e) }
+}
+
+/// A token without the right to read files gets a sign-in page instead of the file.
+priv fn sl_fetch(c: Config, url: str, token: str, name: str, mime: str) -> Option<str> needs { Chat, Api } {
+    let r: std.Result<ApiReply, ChatError> = try chat_download(url, [("Authorization", "Bearer $token")], [token.clone()])
+    match r {
+        .Ok(a) => {
+            if a.header("content-type").starts_with("text/html") && !mime.contains("html") {
+                gw_log("slack: a file could not be read. The app needs the scope files:read.")
+                return .None
+            }
+            let kept: Option<str> = try keep_incoming(c, name, mime, a.body)
+            kept
+        }
+        .Err(x) => {
+            gw_log("slack: a file could not be fetched: ${x.why}")
+            .None
+        }
+    }
+}
+
+/// What was said in a thread before the bot was called into it.
+priv fn sl_thread(c: Config, mut me: SlSelf, channel: str, root: str, upto: str) -> str needs { Api } {
+    let v: Option<std.json.Value> = try sl_get(c, "conversations.replies", "channel=${chat_url_part(channel)}&ts=${chat_url_part(root)}&limit=31")
+    let .Some(v) = v else { return "" }
+    let out = ""
+    for m in json_items(json_member(v, "messages")) {
+        let text = json_text(m, "text")
+        if json_text(m, "ts") == upto || text.is_empty() { continue }
+        let who = json_text(m, "user")
+        let name = if who == me.id { "you" } else { sl_name(c, mut me, who) }
+        out.push("$name: ${clip(sl_plain(c, mut me, text), 1000)}\n")
+    }
+    if out.is_empty() { "" } else { "[Thread context — prior messages in this thread (not yet in conversation history):]\n$out[End of thread context]" }
+}
+
+priv fn sl_press(c: Config, mut me: SlSelf, v: std.json.Value) needs { Chat, Api, GwHub } {
+    if json_text(v, "type") != "block_actions" { return }
+    let channel = json_text(v, "channel.id")
+    let user = json_text(v, "user.id")
+    let root = json_text(v, "message.thread_ts")
+    let acts = json_items(json_member(v, "actions"))
+    if acts.is_empty() || channel.is_empty() || !json_text(acts[0], "action_id").starts_with("hermes_") { return }
+    let src = Source { platform: "slack", chat_id: channel.clone(), chat_type: if channel.starts_with("D") { "dm" } else { "group" }, user_id: user.clone(), user_name: sl_name(c, mut me, user), thread_id: root, scope_id: json_text(v, "team.id") }
+    GwHub.push(Event { src, id: "press:${json_text(acts[0], "action_ts")}:$user", press: json_text(acts[0], "value"), press_ref: "done", to_me: true })
+}
+
+/// `/hermes new`, `/hermes some question` or a command of its own like `/new`.
+priv fn sl_command(c: Config, mut me: SlSelf, v: std.json.Value) needs { Chat, Api, GwHub } {
+    let channel = json_text(v, "channel_id")
+    let user = json_text(v, "user_id")
+    let cmd = json_text(v, "command")
+    let args = json_text(v, "text").trim()
+    let text = if cmd == "/hermes" || cmd == "/bhermes" {
+        let first = args.split(" ")[0].clone()
+        if args.is_empty() { "/help" } else if !command_name(first).is_empty() { "/$args" } else { args }
+    } else { "$cmd $args".trim() }
+    let src = Source { platform: "slack", chat_id: channel.clone(), chat_type: if channel.starts_with("D") { "dm" } else { "group" }, user_id: user.clone(), user_name: json_text(v, "user_name"), scope_id: json_text(v, "team_id"), chat_name: if channel.starts_with("D") { "" } else { sl_room(c, mut me, channel) } }
+    GwHub.push(Event { src, text, id: "slash:${json_text(v, "trigger_id")}", to_me: true })
+}
+
+/// Handles envelopes after the socket task has acknowledged them, which Slack wants within 3 seconds.
+priv fn sl_work(c0: Config, id: str, bot: str) needs { Chat, Api, GwHub } {
+    let me = SlSelf { id: id.clone(), bot: bot.clone() }
+    while !std.tasks.scope_cancelled() {
+        let got = GwHub.hook_take("slack", 1000)
+        let .Some(raw) = got else { continue }
+        let c = fresh_config(c0)
+        let v = json_value(raw)
+        let p = json_member(v, "payload")
+        match json_text(v, "type") {
+            "events_api" => {
+                let ev = json_member(p, "event")
+                let kind = json_text(ev, "type")
+                if kind == "message" || kind == "app_mention" { sl_message(c, mut me, json_text(p, "team_id"), ev) }
+            }
+            "interactive" => sl_press(c, mut me, p)
+            "slash_commands" => sl_command(c, mut me, p)
+            _ => {}
+        }
+    }
+}
+
+priv fn sl_session(mut conn: http.WsConn, mut up: bool, who: str) needs { Chat, GwHub } fails { ChatError } {
+    let heard = now_ms()
+    let asked = false
+    while !std.tasks.scope_cancelled() {
+        let got = socket_read(mut conn, 1000)?
+        if got.idle {
+            let quiet = now_ms() - heard
+            if quiet > 75_000 { fail ChatError { why: "Slack has gone silent", retry: true } }
+            if quiet > 30_000 && !asked {
+                socket_ping(mut conn)?
+                asked = true
+            }
+            continue
+        }
+        heard = now_ms()
+        asked = false
+        if got.text.is_empty() { continue }
+        let v = json_value(got.text)
+        let id = json_text(v, "envelope_id")
+        if !id.is_empty() {
+            // Without an acknowledgement Slack sends it again, so a full queue loses nothing.
+            if !GwHub.hook_put("slack", got.text) { continue }
+            socket_send(mut conn, "{\"envelope_id\":${std.json.encode<str>(id)}}")?
+            continue
+        }
+        match json_text(v, "type") {
+            "hello" => {
+                up = true
+                chat_up("slack", who)
+            }
+            "disconnect" => fail ChatError { why: "Slack asked for a new connection (${json_text(v, "reason")})", retry: true }
+            _ => {}
+        }
+    }
+}
+
+pub fn sl_listen(c: Config) needs { Chat, Api, GwHub } {
+    let wait: u64 = 1000
+    let me: std.json.Value = .Null
+    while me.is_null() {
+        match try sl_post(c, "auth.test", sl_token(c), "") {
+            .Ok(v) => me = v.clone()
+            .Err(e) => chat_down("slack", if e.why.contains("invalid_auth") || e.why.contains("revoked") || e.why.contains("account_inactive") { ChatError { why: "Slack does not accept SLACK_BOT_TOKEN", wait_ms: 300_000 } } else { ChatError { why: e.why.clone(), wait_ms: e.wait_ms } }, mut wait)
+        }
+        if std.tasks.scope_cancelled() { return }
+    }
+    let id = json_text(me, "user_id")
+    let bot = json_text(me, "bot_id")
+    let who = "${json_text(me, "user")} in ${json_text(me, "team")}"
+    scope {
+        let work = fork { sl_work(c, id, bot) }
+        while !std.tasks.scope_cancelled() {
+            let up = false
+            let end: std.Result<(), ChatError> = try {
+                let url = json_text(sl_post(c, "apps.connections.open", sl_app_token(c), "")?, "url")
+                let conn = socket_open(url, [], sl_base(c) != SL_API)?
+                let end: std.Result<(), ChatError> = try sl_session(mut conn, mut up, who)
+                http.WsConn.close(move conn, .Status { code: 1000, reason: "" }, 500)
+                if end is .Err(e) { fail ChatError { why: e.why.clone(), retry: e.retry, wait_ms: e.wait_ms } }
+            }
+            if end is .Err(e) {
+                if up { wait = 1000 }
+                chat_down("slack", ChatError { why: e.why.clone(), wait_ms: if e.why.contains("invalid_auth") { 300_000 } else { e.wait_ms } }, mut wait)
+            }
+        }
+        work.join_ok()
+    }
+}
+
+test "Slack's notation becomes plain text" {
+    provide { Api.Off } {
+        let c = test_config("slack")
+        let me = SlSelf { id: "UB" }
+        me.names.insert("U1", "ann")
+        assert sl_plain(c, mut me, "<@UB> hi <@U1> in <#C1|general>, see <https://x.y|docs> and <https://z.w> &lt;b&gt; <!here>") == "hi @ann in #general, see docs (https://x.y) and https://z.w <b> @here"
+        assert sl_plain(c, mut me, "a < b") == "a < b"
+    }
+}
