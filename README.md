@@ -11,9 +11,20 @@
 > Nous Research or the Blood project.
 
 The core of [Hermes Agent](https://github.com/nousresearch/hermes-agent), written in
-[Blood](https://github.com/anomalyco/blood). One 10 MB program called `bhermes`, about 3,200 lines of source.
+[Blood](https://github.com/anomalyco/blood). One 10 MB program called `bhermes`, about 3,500 lines of source.
 
 It covers the agent core, not all of Hermes. See [What is not ported](#what-is-not-ported).
+
+## Credit: Nous Research
+
+All the ideas that make this agent good come from [Nous Research](https://nousresearch.com), and they are
+amazing. They designed and built [Hermes Agent](https://github.com/nousresearch/hermes-agent) and gave it
+away under the MIT licence. The agent loop, the tools and how they are described to the model, the prompts,
+memory, skills, subagents and safety rules here all follow their work. This project only asks what that
+design feels like in Blood.
+
+If you want the full, supported agent, use [theirs](https://github.com/nousresearch/hermes-agent), and give
+it a star.
 
 ## Build and run
 
