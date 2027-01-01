@@ -116,19 +116,28 @@ Versions: bhermes commit 748ebc3, from before secrets were hidden and prompts we
 | Turn messy order exports into monthly revenue | right | right | 5 / 9 | 94k / 251k |
 | Find the commit that changed a price | right | wrong | 17 / 10 | 126k / 124k |
 | Analyse a 6,000-line access log | wrong | right | 14 / 4 | 142k / 47k |
-| Rename a method across a library and its docs | right | not run | 14 / - | 255k / - |
+| Rename a method across a library and its docs | right | stopped to ask permission | 14 / 6 | 255k / 102k |
 | Fix a past bug in sqlparse | right | right | 25 / 22 | 503k / 628k |
 | Fix a past bug in humanize | wrong | out of time | 17 / 11 | 266k / 246k |
-| Fix four past bugs in boltons | fix right, no answer in time | not run | 28 / - | 567k / - |
+| Fix four past bugs in boltons | fix right, no answer in time | out of time | 28 / 23 | 567k / 581k |
 
-**bhermes got 6 of the 8 tasks that both ran right, and Hermes 5. That is a tie.** Each task ran once, with a
-small and heavily compressed model, so a second run could turn out the other way.
+**bhermes got 7 of 10 right in time and Hermes 5. That does not make bhermes the better agent.** Each task ran once,
+with a small and heavily compressed model, so a second run could turn out the other way, and three of Hermes's misses
+had little to do with its answers:
+
+- **Two ran out of time.** Hermes sends the model longer prompts, which are slow to read on 4 CPU cores. A faster
+  model server would have let them finish, though not necessarily with the right fix. bhermes hit the limit once, with
+  its fix already in place.
+- **One stopped by design.** In the rename Hermes had changed the code and wanted to edit `AGENTS.md`, which it protects:
+  a person has to agree, and nobody was there. bhermes does not have that protection and edited the file.
+
+What else the runs show:
 
 - **The wrong answers were the model's.** With bhermes it forgot negative numbers in humanize and read the wrong column
   in the log. With Hermes it saved the date format as a skill and did not open it in the next session, and it found the
   right commit but wrote the short hash where the full one was asked for.
-- **The agent hardly matters for speed here.** Over those 8 tasks bhermes itself took 8 seconds and Hermes
-  53, including the commands they ran. The model took 101 and 119 minutes.
+- **The agent hardly matters for speed here.** Over those 10 tasks bhermes itself took 10 seconds and Hermes
+  66, including the commands they ran. The model took 166 and 174 minutes.
 - **Prompt size matters more on a slow machine.** The first request is about 5,600 tokens with bhermes and 10,500 with
   Hermes, which offers more tools and skills. Reading it took the model about 80 and 165 seconds.
 
@@ -140,7 +149,6 @@ fixed before the runs above:
 3. One large file filled the model's memory, and the summary that followed made up results.
 
 To repeat it, see `bench/real/` (needs root on Linux). The raw numbers are in `bench/results-real.jsonl`.
-
 
 ## Self-critique
 
@@ -175,6 +183,7 @@ The benchmark ran after these were fixed.
   refused in a local test.
 - Blood's HTTP client ignores `HTTPS_PROXY`, so bhermes does not work behind a required proxy.
 - Only Linux was tested.
+- bhermes changes `AGENTS.md` and `CLAUDE.md` like any other file. Hermes asks first, because those files steer the agent.
 - Blood is at version 0.0.30 and calls itself pre-alpha, so expect breaking changes. Two gaps needed
   workarounds: its SQLite has no `snippet()`, and a database connection cannot be shared between tasks.
 - Blood downloads its TLS library from `anoma.ly`. That host was blocked on the build machine, so the
