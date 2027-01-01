@@ -1,4 +1,4 @@
-"""Build src/rules.blood from the scanner rules of a Hermes Agent checkout (MIT, Nous Research).
+"""Build src/scan_rules.blood from the scanner rules of a Hermes Agent checkout (MIT, Nous Research).
 usage: gen_rules.py path/to/hermes-agent out.blood   (run with that checkout's own modules, no network)"""
 import json, re, runpy, sys, types
 root, out = sys.argv[1], sys.argv[2]
