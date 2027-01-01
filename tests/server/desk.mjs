@@ -34,7 +34,9 @@ ok('models: both endpoints', mo.providers?.some(p => p.slug === 'box' && p.model
 await call('config.set', { session_id: sid, key: 'model', value: 'mock-b --provider box' })
 let from = c.events.length, n = seen.length
 await c.call('prompt.submit', { session_id: sid, text: 'on the other endpoint' }); await c.turn(sid, from)
-ok('models: a session moves to another provider with its key', seen[n]?.auth === 'Bearer box-secret-key-1' && seen[n].body.model === 'mock-b', seen[n]?.auth)
+// The title of the first prompt may still be written by the old model.
+const moved = seen.slice(n).filter(x => x.body.model === 'mock-b')
+ok('models: a session moves to another provider with its key', moved.length && moved.every(x => x.auth === 'Bearer box-secret-key-1'), moved.map(x => x.auth))
 ok('models: an auxiliary job', (await post('/api/model/set', { scope: 'auxiliary', task: 'vision', provider: 'box', model: 'mock-b' })).ok && (await get('/api/model/auxiliary')).tasks.find(t => t.task === 'vision').model === 'mock-b')
 const ep = await post('/api/providers/custom-endpoints', { name: 'My Lab', base_url: `http://127.0.0.1:${MP}/v1`, model: 'mock-a', api_key: 'lab-secret-key-9' })
 ok('endpoints: saved, key only in .env', ep.id === 'my-lab' && read('.env').includes('MY_LAB_API_KEY=') && !read('config.yaml').includes('lab-secret') && !JSON.stringify(ep).includes('lab-secret-key-9'), ep)
