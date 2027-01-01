@@ -1,0 +1,254 @@
+/// Diagnostics from a language server after a write, when `lsp.enabled` is set. Each check starts the
+/// server, asks about one file and stops it. The block the model sees is Hermes Agent's (MIT, Nous
+/// Research).
+namespace bhermes
+
+priv struct Server { id: str, run: Vec<str>, ends: Vec<str>, lang: str, roots: Vec<str> }
+
+priv fn servers() -> Vec<Server> {
+    [
+        Server { id: "pyright", run: ["pyright-langserver", "--stdio"], ends: ["py", "pyi"], lang: "python", roots: ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "pyrightconfig.json"] }
+        Server { id: "typescript", run: ["typescript-language-server", "--stdio"], ends: ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"], lang: "typescript", roots: ["tsconfig.json", "jsconfig.json", "package.json"] }
+        Server { id: "gopls", run: ["gopls"], ends: ["go"], lang: "go", roots: ["go.work", "go.mod"] }
+        Server { id: "rust-analyzer", run: ["rust-analyzer"], ends: ["rs"], lang: "rust", roots: ["Cargo.toml"] }
+        Server { id: "clangd", run: ["clangd"], ends: ["c", "h", "cpp", "cc", "cxx", "hpp", "hh"], lang: "cpp", roots: ["compile_commands.json", "compile_flags.txt", ".clangd", "CMakeLists.txt", "Makefile"] }
+        Server { id: "bash", run: ["bash-language-server", "start"], ends: ["sh", "bash"], lang: "shellscript", roots: [] }
+        Server { id: "lua-ls", run: ["lua-language-server"], ends: ["lua"], lang: "lua", roots: [".luarc.json", ".luarc.jsonc"] }
+        Server { id: "zls", run: ["zls"], ends: ["zig"], lang: "zig", roots: ["build.zig"] }
+        Server { id: "ruby-lsp", run: ["ruby-lsp"], ends: ["rb"], lang: "ruby", roots: ["Gemfile"] }
+        Server { id: "php", run: ["intelephense", "--stdio"], ends: ["php"], lang: "php", roots: ["composer.json"] }
+    ]
+}
+
+/// The server for a file, with the changes from `lsp.servers`.
+priv fn server_for(c: Config, path: str) -> Option<Server> {
+    let end = suffix_of(path)
+    let all = servers()
+    for id in c.names("lsp.servers") {
+        let known = false
+        for s in all { known = known || s.id == id }
+        if !known { all.push(Server { id: id.clone(), run: [], ends: [], lang: c.at("lsp.servers.$id.language_id", id), roots: c.names("lsp.servers.$id.root_markers") }) }
+    }
+    for s in move all {
+        let at = "lsp.servers.${s.id}"
+        if c.at("$at.disabled", "false") == "true" { continue }
+        let run = c.names("$at.command")
+        if !run.is_empty() { s.run = run }
+        let ends = c.names("$at.extensions")
+        if !ends.is_empty() { s.ends = ends }
+        for e in s.ends { if (e == end || e == ".$end") && !s.run.is_empty() { return .Some(s.clone()) } }
+    }
+    .None
+}
+
+/// The nearest folder above `path` with one of `marks`, else the one with `.git`, else its own.
+priv fn project_root(path: str, marks: Vec<str>) -> str needs { std.sys.Fs } {
+    let own = (try std.path.parent(path)).ok() ?? "/"
+    let dir = own.clone()
+    let git = ""
+    loop {
+        for m in marks { if std.sys.Fs.exists("$dir/$m") ?? false { return dir } }
+        if git.is_empty() && (std.sys.Fs.exists("$dir/.git") ?? false) { git = dir.clone() }
+        let up = (try std.path.parent(dir)).ok() ?? ""
+        if up == dir || up.is_empty() { return if git.is_empty() { own } else { git } }
+        dir = up
+    }
+}
+
+/// A server may run code of the project it looks at, so the project must be one the person works in.
+priv fn is_trusted(c: Config, root: str) -> bool needs { std.sys.Fs } {
+    let all: Vec<str> = [std.sys.Fs.resolve(".") ?? "/nowhere"]
+    for t in c.names("lsp.trusted_workspaces") { all.push(if t.starts_with("~/") { "${c.user_home}/${t[2..]}" } else { t.clone() }) }
+    let set = c.at("terminal.cwd", "")
+    if set.starts_with("/") { all.push(set) }
+    for t in all { if t.len() > 1 && under(root, t) || under(t, root) && (std.sys.Fs.exists("$root/.git") ?? false) { return true } }
+    false
+}
+
+/// The errors the edit brought in, as a `<diagnostics>` block, or "".
+pub fn lsp_report(c: Config, path: str, before: Option<str>, text: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if c.at("lsp.enabled", "false") != "true" { return "" }
+    let .Some(s) = server_for(c, path) else { return "" }
+    let root = project_root(path, s.roots)
+    for x in c.names("lsp.exclude_roots") { if under(root, x) { return "" } }
+    if !is_trusted(c, root) { return "" }
+    let wait = std.num.parse_f64(c.at("lsp.wait_timeout", "5")) ?? 5.0
+    let found = (try lsp_ask(c, s, root, path, before, text, (std.num.clamp(wait, 0.5, 60.0) * 1e9).to_u64())).ok() ?? []
+    if found.is_empty() { return "" }
+    let rows: Vec<str> = []
+    for i in 0..std.num.min(found.len(), 20) { rows.push(found[i].clone()) }
+    if found.len() > 20 { rows.push("... and ${found.len() - 20} more") }
+    clip("LSP diagnostics introduced by this edit:\n<diagnostics file=\"${html.escape_attr(path)}\">\n${std.text.join(rows, "\n")}\n</diagnostics>", 4000)
+}
+
+priv struct Talk { child: std.sys.IoChild, buf: std.bytes.Bytes, until: u64 }
+
+priv fn Talk.say(mut t: Talk, body: str) fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
+    t.child.write_all(b.view_of())?
+}
+
+/// The next message, `.None` at the deadline. Questions from the server are answered here.
+priv fn Talk.hear(mut t: Talk) -> Option<std.json.Value> needs { std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let d = t.buf.view_of()
+        let at: u64 = 0
+        let ready: Option<(u64, u64)> = .None
+        while at + 3 < d.len() {
+            if d[at] == '\r' && d[at + 2] == '\r' {
+                let n: u64 = 0
+                for l in split_lines(std.text.from_utf8_lossy(d[0..at])) {
+                    let low = std.text.ascii_lower_str(l.trim())
+                    if low.starts_with("content-length:") { n = parsed_u64(low[15..].trim()) ?? 0 }
+                }
+                if d.len() >= at + 4 + n { ready = .Some((at + 4, n)) }
+                break
+            }
+            at += 1
+        }
+        if ready is .Some(r) {
+            let v: Option<std.json.Value> = try std.json.Value.parse_bytes(d[r.0..r.0 + r.1])
+            t.buf.consume(r.0 + r.1)
+            let .Some(v) = v else { continue }
+            if v.get_view("id") is .Some(id) && v.get_view("method") is .Some(_) {
+                let n = if v.get_view("params") is .Some(ps) && ps.get_view("items") is .Some(items) { items.len() } else { 0 }
+                let answer: Vec<str> = []
+                for _i in 0..n { answer.push("null") }
+                t.say("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":${if n > 0 { json_array(answer) } else { "null" }}}")?
+                continue
+            }
+            return .Some(v)
+        }
+        let now = std.sys.Clock.now()
+        if now >= t.until || t.buf.len() > 50_000_000 { return .None }
+        let got: std.Result<u64, std.sys.IoError> = try t.child.read_stdout_within(mut t.buf, std.num.min(t.until - now, 200_000_000))
+        match got {
+            .Ok(0) => return .None
+            .Ok(_) => {}
+            .Err(e) => if !(e.kind is .TimedOut) { return .None }
+        }
+    }
+}
+
+/// Waits for what the server says about `uri` in this version: the errors, as (key, line) pairs.
+priv fn Talk.verdict(mut t: Talk, uri: str, version: i64) -> Option<Vec<(str, str)>> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let last: Option<Vec<(str, str)>> = .None
+    while t.hear()? is .Some(v) {
+        if arg_str(v, "method", "") != "textDocument/publishDiagnostics" { continue }
+        let .Some(ps) = v.get_view("params") else { continue }
+        if arg_str(ps, "uri", "") != uri || arg_i64(ps, "version", version) < version { continue }
+        let out: Vec<(str, str)> = []
+        let .Some(ds) = ps.get_view("diagnostics") else { continue }
+        for i in 0..ds.len() {
+            let .Some(d) = ds.at_view(i) else { continue }
+            if arg_i64(d, "severity", 1) != 1 { continue }
+            let line: i64 = 0
+            let col: i64 = 0
+            if d.get_view("range") is .Some(r) && r.get_view("start") is .Some(s) {
+                line = arg_i64(s, "line", 0)
+                col = arg_i64(s, "character", 0)
+            }
+            let msg = safe_field(arg_str(d, "message", ""), 300)
+            let code = safe_field(arg_str(d, "code", ""), 80)
+            let from = safe_field(arg_str(d, "source", ""), 80)
+            out.push(("$msg|$code", "ERROR [${line + 1}:${col + 1}] $msg${if code.is_empty() { "" } else { " [$code]" }}${if from.is_empty() { "" } else { " ($from)" }}"))
+        }
+        // A server may first say "nothing" and then, after a deeper look, more.
+        if !out.is_empty() { return .Some(out) }
+        last = .Some(out)
+        t.until = std.num.min(t.until, std.sys.Clock.now() + 700_000_000)
+    }
+    last
+}
+
+/// What a server reports quotes the code it read, so it must not pass for markup or instructions.
+priv fn safe_field(s: str, cap: u64) -> str {
+    html.escape_text(clip(std.text.join(std.text.split_whitespace(std.text.escape_term_hazards(s)), " "), cap))
+}
+
+priv fn lsp_ask(c: Config, s: Server, root: str, path: str, before: Option<str>, text: str, wait_ns: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let run = s.run.clone()
+    let exe = run[0].clone()
+    for own in ["${c.home}/lsp/bin/$exe", "${c.home}/lsp/node_modules/.bin/$exe"] { if !exe.contains("/") && (std.sys.Fs.exists(own) ?? false) { run[0] = own.clone() } }
+    let cmd = std.sys.command("bash")
+    cmd.args = ["-c", "for v in $$(compgen -e); do case $$v in $BLOCKED_ENV) unset $$v;; esac; done; cd -- \"$$1\" && shift && exec \"$$@\" 2>/dev/null", "bash", root.clone()]
+    for w in run { cmd.args.push(w.clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    let t = Talk { child, buf: std.bytes.Bytes.new(), until: std.sys.Clock.now() + std.num.max(wait_ns, 10_000_000_000) }
+    let got: std.Result<Vec<str>, std.sys.IoError> = try lsp_talk(mut t, s, root, path, before, text, wait_ns)
+    let Talk { child, .. } = move t
+    child.abort()
+    got?
+}
+
+priv fn lsp_talk(mut t: Talk, s: Server, root: str, path: str, before: Option<str>, text: str, wait_ns: u64) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let uri = "file://${std.enc.percent_encode(std.bytes.of_str(path).view_of(), .Path)}"
+    let folder = "file://${std.enc.percent_encode(std.bytes.of_str(root).view_of(), .Path)}"
+    t.say("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":${std.json.encode<str>(folder)},\"workspaceFolders\":[{\"uri\":${std.json.encode<str>(folder)},\"name\":\"root\"}],\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{\"versionSupport\":true},\"synchronization\":{}},\"workspace\":{\"configuration\":true,\"workspaceFolders\":true}}}}")?
+    loop {
+        let .Some(v) = t.hear()? else { return [] }
+        if arg_i64(v, "id", 0) == 1 { break }
+    }
+    t.say("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")?
+    t.say("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${std.json.encode<str>(uri)},\"languageId\":\"${s.lang}\",\"version\":1,\"text\":${std.json.encode<str>(text)}}}}")?
+    t.until = std.sys.Clock.now() + wait_ns
+    let now = t.verdict(uri, 1)? ?? []
+    if now.is_empty() { return [] }
+    let old: Vec<(str, str)> = []
+    if before is .Some(b) {
+        t.say("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":${std.json.encode<str>(uri)},\"version\":2},\"contentChanges\":[{\"text\":${std.json.encode<str>(b)}}]}}")?
+        t.until = std.sys.Clock.now() + wait_ns
+        old = t.verdict(uri, 2)? ?? []
+    }
+    let out: Vec<str> = []
+    for d in now {
+        let known = false
+        for i in 0..old.len() {
+            if old[i].0 == d.0 {
+                known = true
+                old[i] = ("", "")
+                break
+            }
+        }
+        if !known { out.push(d.1.clone()) }
+    }
+    out
+}
+
+const FAKE_SERVER: str = r#"import sys, json
+def rd():
+    n = 0
+    while True:
+        l = sys.stdin.buffer.readline()
+        if not l: sys.exit()
+        if l == b"\r\n": break
+        if l.lower().startswith(b"content-length:"): n = int(l.split(b":")[1])
+    return json.loads(sys.stdin.buffer.read(n))
+def wr(o):
+    b = json.dumps(dict(o, jsonrpc="2.0")).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(b) + b); sys.stdout.buffer.flush()
+def pub(uri, v, text):
+    ds = [{"range": {"start": {"line": i, "character": 0}}, "severity": 1, "message": l, "code": "E1", "source": "fake"} for i, l in enumerate(text.split("\n")) if "bad" in l]
+    wr({"method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": v, "diagnostics": ds}})
+while True:
+    m = rd(); m.setdefault("method", "")
+    if m["method"] == "initialize": wr({"id": 9, "method": "workspace/configuration", "params": {"items": [{}]}}); wr({"id": m["id"], "result": {"capabilities": {}}})
+    elif m["method"].endswith("didOpen"): d = m["params"]["textDocument"]; pub(d["uri"], d["version"], d["text"])
+    elif m["method"].endswith("didChange"): d = m["params"]; pub(d["textDocument"]["uri"], d["textDocument"]["version"], d["contentChanges"][0]["text"])
+"#
+
+test "a language server reports only what the edit broke" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = "/tmp/bhermes-test-lsp"
+        std.sys.Fs.make_dir_all(d)?
+        std.sys.Fs.write_atomic("$d/server.py", FAKE_SERVER)?
+        let c = test_config("lsp")
+        c.yaml_text = "lsp:\n  enabled: true\n  wait_timeout: 3\n  trusted_workspaces: ['$d']\n  servers:\n    fake:\n      command: ['python3', '$d/server.py']\n      extensions: ['.zz']\n"
+        let r = lsp_report(c, "$d/a.zz", .Some("bad one\n"), "x\nbad one\nbad <two>\n")
+        assert r.contains("ERROR [3:1] bad &lt;two&gt; [E1] (fake)") && !r.contains("bad one")
+        assert lsp_report(c, "$d/a.zz", .None, "fine") == ""
+        c.yaml_text = c.yaml_text.replace("trusted_workspaces", "other")
+        assert lsp_report(c, "$d/a.zz", .None, "bad") == ""
+    }
+}

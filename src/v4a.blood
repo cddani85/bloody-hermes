@@ -1,0 +1,315 @@
+/// Patches over several files in the V4A format ("*** Begin Patch"). Everything is tried out first;
+/// files change only when every part fits. The rules and messages follow Hermes Agent's
+/// `tools/builtin/files/v4a.py` (MIT, Nous Research).
+namespace bhermes
+
+priv struct Hunk { hint: str = "", lines: Vec<(u8, str)> = [] }
+/// `kind` is "update", "add", "delete" or "move".
+priv struct FileOp { kind: str, path: str, to: str = "", hunks: Vec<Hunk> = [] }
+
+priv fn op_line(l: str) -> Option<FileOp> {
+    if !l.starts_with("***") { return .None }
+    let rest = l[3..].trim()
+    for k in [("update", "Update File:"), ("add", "Add File:"), ("delete", "Delete File:"), ("move", "Move File:")] {
+        if !rest.starts_with(k.1) { continue }
+        let path = rest[k.1.len()..].trim()
+        if k.0 != "move" { return .Some(FileOp { kind: k.0.clone(), path }) }
+        let .Some(i) = (try path.find("->")).ok() else { return .Some(FileOp { kind: "move", path }) }
+        return .Some(FileOp { kind: "move", path: path[0..i].trim(), to: path[i + 2..].trim() })
+    }
+    .None
+}
+
+priv fn parse_patch(text: str) -> Vec<FileOp> fails { NoPatch } {
+    let lines: Vec<str> = []
+    for l in split_lines(text) { lines.push(if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() }) }
+    let from: u64 = 0
+    let to = lines.len()
+    for i in 0..lines.len() {
+        let bare = std.text.join(std.text.split_whitespace(lines[i]), " ")
+        if bare == "*** Begin Patch" { from = i + 1 }
+        if bare == "*** End Patch" && lines[i].starts_with("***") {
+            to = i
+            break
+        }
+    }
+    let out: Vec<FileOp> = []
+    for i in from..std.num.max(from, to) {
+        let l = lines[i].clone()
+        if op_line(l) is .Some(op) {
+            out.push(op)
+            continue
+        }
+        if out.is_empty() { continue }
+        let n = out.len() - 1
+        if out[n].kind == "delete" || out[n].kind == "move" { continue }
+        if l.starts_with("@@") {
+            let hint = l[2..].trim()
+            if hint.ends_with("@@") { hint = hint[0..hint.len() - 2].trim() }
+            out[n].hunks.push(Hunk { hint })
+            continue
+        }
+        if l.is_empty() { continue }
+        if out[n].hunks.is_empty() { out[n].hunks.push(Hunk {}) }
+        let h = out[n].hunks.len() - 1
+        match l.byte(0) {
+            '+' | '-' | ' ' => out[n].hunks[h].lines.push((l.byte(0), l[1..].clone()))
+            '\\' => {}
+            _ => out[n].hunks[h].lines.push((' ', l))
+        }
+    }
+    let bad: Vec<str> = []
+    let good: Vec<FileOp> = []
+    for op in move out {
+        let kept: Vec<Hunk> = []
+        for h in op.hunks { if !h.lines.is_empty() { kept.push(h.clone()) } }
+        op.hunks = move kept
+        if op.path.is_empty() { bad.push("Operation with empty file path") }
+        if op.kind == "update" && op.hunks.is_empty() { bad.push("UPDATE '${op.path}': no hunks found") }
+        if op.kind == "move" && op.to.is_empty() { bad.push("MOVE '${op.path}': missing destination path (expected 'src -> dst')") }
+        for path in [op.path.clone(), op.to.clone()] {
+            for part in path.split("/") { if part == ".." { bad.push("V4A patch header contains '..' traversal: '$path'. Use the agent's cwd-relative path (no '..') or an absolute path") } }
+        }
+        good.push(move op)
+    }
+    if !bad.is_empty() { fail NoPatch { why: "Failed to parse patch: Parse error: ${std.text.join(bad, "; ")}" } }
+    if good.is_empty() { fail NoPatch { why: "Patch contains no operations. Name each file with '*** Update File: path', '*** Add File: path', '*** Delete File: path' or '*** Move File: a -> b'." } }
+    good
+}
+
+/// The files a patch names, for the checks that come before it.
+pub fn patch_paths(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in (try parse_patch(text)).ok() ?? [] {
+        out.push(op.path.clone())
+        if !op.to.is_empty() { out.push(op.to.clone()) }
+    }
+    out
+}
+
+/// A file as it will be after the operations so far. `text` is `.None` when it is gone.
+priv struct Draft { path: str, shown: str, before: Option<str>, text: Option<str>, st: DiskStat, moved_from: str = "" }
+
+priv fn hunk_side(h: Hunk, skip: u8) -> str {
+    let out: Vec<str> = []
+    for l in h.lines { if l.0 != skip { out.push(l.1.clone()) } }
+    std.text.join(out, "\n")
+}
+
+priv fn apply_hunk(text: str, h: Hunk, mut notes: Vec<str>) -> str fails { NoPatch } {
+    let old = hunk_side(h, '+')
+    let new = hunk_side(h, '-')
+    let adds_only = true
+    for l in h.lines { adds_only = adds_only && l.0 == '+' }
+    if adds_only {
+        let end = if text.contains("\r\n") { "\r\n" } else { "\n" }
+        let put = new.replace("\n", end)
+        if h.hint.is_empty() { return "$text${if text.is_empty() || text.ends_with("\n") { "" } else { end }}$put$end" }
+        let n = count_of(text, h.hint)
+        if n == 0 { fail NoPatch { why: "addition-only hunk context hint '${h.hint}' not found" } }
+        if n > 1 { fail NoPatch { why: "addition-only hunk context hint '${h.hint}' is ambiguous ($n occurrences)" } }
+        let at = (try text.find(h.hint)).ok() ?? 0
+        return match (try text.find_from("\n", at)).ok() {
+            .Some(i) => "${text[0..i + 1]}$put$end${text[i + 1..]}"
+            .None => "$text$end$put"
+        }
+    }
+    if old == new { return text.clone() }
+    let first = try edit_text(text, old, new, false)
+    match first {
+        .Ok(e) => {
+            if !e.note.is_empty() { notes.push(e.note) }
+            e.text
+        }
+        .Err(e) => {
+            // The same lines may be there several times; the hint says which.
+            let .Some(at) = (if h.hint.is_empty() { std.Option<u64>.None } else { (try text.find(h.hint)).ok() }) else { fail e }
+            let lo = if at > 500 { at - 500 } else { 0 }
+            while lo > 0 && text.byte(lo - 1) != '\n' { lo -= 1 }
+            let hi = std.num.min(at + 2000, text.len())
+            while hi < text.len() && text.byte(hi - 1) != '\n' { hi += 1 }
+            match try edit_text(text[lo..hi].clone(), old, new, false) {
+                .Ok(w) => "${text[0..lo]}${w.text}${text[hi..]}"
+                .Err(_) => {
+                    // Several places near the hint: the first one after it.
+                    match try edit_text(text[at..hi].clone(), old, new, false) { .Ok(w) => "${text[0..at]}${w.text}${text[hi..]}", .Err(_) => fail e }
+                }
+            }
+        }
+    }
+}
+
+pub fn patch_many(c: Config, mut p: Place, cwd: str, body: str, seen: Map<str, str>) -> Touched needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let ops = match try parse_patch(body) { .Ok(o) => o, .Err(e) => return Touched { text: tool_error(e.why) } }
+    let drafts: Vec<Draft> = []
+    let bad: Vec<str> = []
+    let notes: Vec<str> = []
+    let changes: u64 = 0
+    for op in ops {
+        let at = draft_of(c, mut p, cwd, mut drafts, op.path)
+        let no = target_refusal(c, p, drafts[at].path, drafts[at].st)
+        if no.is_empty() && op.kind != "add" && drafts[at].st.kind == "file" && drafts[at].before is .None { no = "Refusing to change '${drafts[at].path}': it is a binary file or not UTF-8 text." }
+        if !no.is_empty() {
+            bad.push("${op.path}: $no")
+            continue
+        }
+        match op.kind {
+            "add" => {
+                changes += 1
+                if drafts[at].text is .Some(_) { bad.push("${op.path}: file already exists — use Update File, not Add File") } else {
+                    let all: Vec<str> = []
+                    for h in op.hunks { for l in h.lines { if l.0 == '+' { all.push(l.1.clone()) } } }
+                    drafts[at].text = .Some("${std.text.join(all, "\n")}\n")
+                }
+            }
+            "delete" => {
+                changes += 1
+                if drafts[at].text is .None { bad.push("${op.path}: file not found for deletion") } else { drafts[at].text = .None }
+            }
+            "move" => {
+                changes += 1
+                let .Some(text) = drafts[at].text.clone() else {
+                    bad.push("${op.path}: source file not found for move")
+                    continue
+                }
+                let to = draft_of(c, mut p, cwd, mut drafts, op.to)
+                let no = target_refusal(c, p, drafts[to].path, drafts[to].st)
+                if !no.is_empty() { bad.push("${op.to}: $no") } else if drafts[to].text is .Some(_) { bad.push("${op.to}: destination already exists — move would overwrite") } else {
+                    drafts[to].text = .Some(text)
+                    drafts[to].moved_from = if drafts[at].moved_from.is_empty() && drafts[at].before is .Some(_) { drafts[at].path.clone() } else { drafts[at].moved_from.clone() }
+                    drafts[at].text = .None
+                }
+            }
+            _ => {
+                let .Some(text) = drafts[at].text.clone() else {
+                    bad.push("${op.path}: file not found")
+                    continue
+                }
+                for i in 0..op.hunks.len() {
+                    let h = op.hunks[i].clone()
+                    for l in h.lines { if l.0 != ' ' { changes += 1 } }
+                    match try apply_hunk(text, h, mut notes) {
+                        .Ok(t) => text = t
+                        .Err(e) => bad.push("${op.path}: hunk ${i + 1} ${if h.hint.is_empty() { "(no hint)" } else { "'${h.hint}'" }} not found — ${e.why}")
+                    }
+                }
+                drafts[at].text = .Some(text)
+            }
+        }
+    }
+    for d in drafts {
+        if d.text is .Some(t) {
+            let no = data_refusal(d.path, d.before, t)
+            if !no.is_empty() { bad.push("${d.shown}: $no") }
+        }
+    }
+    if bad.is_empty() && changes == 0 { bad.push("Patch contains no changes (only context lines were provided)") }
+    if !bad.is_empty() { return Touched { text: tool_error("Patch validation failed (no files were modified):\n  • ${std.text.join(bad, "\n  • ")}") } }
+    commit_drafts(c, mut p, drafts, notes, seen)
+}
+
+/// The draft for a path, read from disk when it is named for the first time.
+priv fn draft_of(c: Config, mut p: Place, cwd: str, mut drafts: Vec<Draft>, shown: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let path = place_path(c, p, cwd, shown)
+    for i in 0..drafts.len() { if drafts[i].path == path { return i } }
+    let st = disk_stat(c, mut p, path)
+    let before: Option<str> = if target_refusal(c, p, path, st).is_empty() { (try old_text(c, mut p, path, st)).ok() ?? .None } else { .None }
+    drafts.push(Draft { path, shown: shown.clone(), before: before.clone(), text: before, st })
+    drafts.len() - 1
+}
+
+priv fn commit_drafts(c: Config, mut p: Place, drafts: Vec<Draft>, notes: Vec<str>, seen: Map<str, str>) -> Touched needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let diffs: Vec<str> = []
+    let bad: Vec<str> = []
+    let changed: Vec<str> = []
+    let made: Vec<str> = []
+    let gone: Vec<str> = []
+    let lints: Vec<str> = []
+    let seen_by_server: Vec<str> = []
+    let files: Vec<(str, str)> = []
+    let moved: Vec<str> = []
+    for d in drafts { if !d.moved_from.is_empty() { moved.push(d.moved_from.clone()) } }
+    // First moves, so that a file keeps its mode; then new text; then what has to go.
+    for d in drafts {
+        if d.moved_from.is_empty() { continue }
+        let r: std.Result<Ran, PlaceError> = try in_place(c, mut p, "mkdir -p -- \"$$(dirname -- \"$$2\")\" && [ ! -e \"$$2\" ] && mv -- \"$$1\" \"$$2\"", [d.moved_from.clone(), d.path.clone()], .None, 60_000_000_000)
+        match r {
+            .Ok(r) if r.code == 0 => {
+                diffs.push("# Moved: ${d.moved_from} -> ${d.path}")
+                changed.push("${d.moved_from} -> ${d.path}")
+            }
+            .Ok(r) => bad.push("Failed to move ${d.moved_from}: ${clip(r.out.trim(), 300)}")
+            .Err(e) => bad.push("Failed to move ${d.moved_from}: ${e.why}")
+        }
+    }
+    for d in drafts {
+        let .Some(text) = d.text.clone() else { continue }
+        let was = d.before.clone()
+        if !d.moved_from.is_empty() { for o in drafts { if o.path == d.moved_from { was = o.before.clone() } } }
+        if was is .Some(w) && w == text {
+            if !d.moved_from.is_empty() { files.push((d.path.clone(), "part:0:${disk_stat(c, mut p, d.path).stamp}")) }
+            continue
+        }
+        let w = match try save_text(c, mut p, d.path, was, text) {
+            .Ok(w) => w
+            .Err(e) => {
+                bad.push("Failed to ${if was is .None { "add" } else { "update" }} ${d.shown}: ${e.why}")
+                continue
+            }
+        }
+        if was is .None {
+            made.push(d.path.clone())
+            diffs.push("--- /dev/null\n+++ b/${d.path}\n+${text.trim_end().replace("\n", "\n+")}")
+        } else {
+            if d.moved_from.is_empty() { changed.push(d.path.clone()) }
+            diffs.push(unified_diff(d.path, was ?? "", text))
+        }
+        lints.push("${std.json.encode<str>(d.path)}:${w.lint}")
+        if !w.diagnostics.is_empty() { seen_by_server.push(w.diagnostics.clone()) }
+        files.push((d.path.clone(), stamp_after(seen, d.path, if was is .None { "" } else { d.st.stamp.clone() }, w.stamp)))
+    }
+    for d in drafts {
+        if d.text is .Some(_) || d.before is .None || moved.contains(d.path) { continue }
+        let r: std.Result<Ran, PlaceError> = try in_place(c, mut p, "rm -- \"$$1\"", [d.path.clone()], .None, 60_000_000_000)
+        match r {
+            .Ok(r) if r.code == 0 => {
+                gone.push(d.path.clone())
+                diffs.push("--- a/${d.path}\n+++ /dev/null\n-${(d.before ?? "").trim_end().replace("\n", "\n-")}")
+            }
+            .Ok(r) => bad.push("Failed to delete ${d.shown}: ${clip(r.out.trim(), 300)}")
+            .Err(e) => bad.push("Failed to delete ${d.shown}: ${e.why}")
+        }
+    }
+    let o = Obj.new()
+    if bad.is_empty() { o.flag("success", true) } else { o.text("error", "Apply phase failed (state may be inconsistent — run `git diff` to assess):\n  • ${std.text.join(bad, "\n  • ")}") }
+    o.text("diff", clip(std.text.join(diffs, "\n"), 40_000))
+    if !changed.is_empty() { o.raw("files_modified", std.json.encode<Vec<str>>(changed)) }
+    if !made.is_empty() { o.raw("files_created", std.json.encode<Vec<str>>(made)) }
+    if !gone.is_empty() { o.raw("files_deleted", std.json.encode<Vec<str>>(gone)) }
+    if !notes.is_empty() { o.text("note", std.text.join(notes, "\n")) }
+    if !lints.is_empty() { o.raw("lint", "{${std.text.join(lints, ",")}}") }
+    if !seen_by_server.is_empty() { o.text("lsp_diagnostics", std.text.join(seen_by_server, "\n\n")) }
+    Touched { text: o.done(), files }
+}
+
+test "a patch over several files changes all or none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = test_config("v4a")
+        let d = "/tmp/bhermes-test-v4a/w"
+        let _: Option<()> = try std.sys.Fs.remove_tree(d)
+        std.sys.Fs.make_dir_all(d)?
+        std.sys.Fs.write_atomic("$d/a.txt", "one\ntwo\nthree\n")?
+        std.sys.Fs.write_atomic("$d/b.txt", "bee\n")?
+        std.sys.Fs.write_atomic("$d/old.txt", "old\n")?
+        let p = open_place(c, "v4a")?
+        let bad = patch_many(c, mut p, d, "*** Begin Patch\n*** Update File: a.txt\n@@\n-two\n+TWO\n*** Update File: b.txt\n@@\n-nope\n+x\n*** End Patch", Map.new())
+        assert bad.text.contains("no files were modified") && std.sys.Fs.read_text("$d/a.txt")? == "one\ntwo\nthree\n"
+        let good = patch_many(c, mut p, d, "*** Begin Patch\n*** Update File: a.txt\n@@ one @@\n one\n-two\n+TWO\n@@ three @@\n+four\n*** Add File: sub/n.txt\n+new\n+file\n*** Move File: b.txt -> c.txt\n*** Update File: c.txt\n-bee\n+BEE\n*** Delete File: old.txt\n*** End Patch", Map.new())
+        assert good.text.starts_with("{\"success\":true")
+        assert std.sys.Fs.read_text("$d/a.txt")? == "one\nTWO\nthree\nfour\n" && std.sys.Fs.read_text("$d/sub/n.txt")? == "new\nfile\n" && std.sys.Fs.read_text("$d/c.txt")? == "BEE\n"
+        assert !std.sys.Fs.exists("$d/b.txt")? && !std.sys.Fs.exists("$d/old.txt")?
+        assert patch_many(c, mut p, d, "*** Add File: a.txt\n+x", Map.new()).text.contains("use Update File")
+        assert patch_many(c, mut p, d, "*** Update File: ../w/a.txt\n-x\n+y", Map.new()).text.contains("traversal")
+        assert patch_many(c, mut p, d, "*** Update File: a.txt\n one", Map.new()).text.contains("no changes")
+    }
+}
