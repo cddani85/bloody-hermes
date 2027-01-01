@@ -13,7 +13,7 @@ pub fn note_usage(session: str, model: str, r: Reply) needs { sql.Db, std.sys.Cl
     let now = std.sys.Clock.wall().ns / 1_000_000_000
     let _: std.Result<(), sql.Error> = try {
         open_usage()?
-        let _ = sql"INSERT INTO usage_log(session, at, model, tokens_in, tokens_out) VALUES(${session}, ${now}, ${model}, ${r.tokens_in}, ${r.tokens_out})".exec()?
+        let _ = sql"INSERT INTO usage_log(session, at, model, tokens_in, tokens_out, cached, cost) VALUES(${session}, ${now}, ${model}, ${r.tokens_in}, ${r.tokens_out}, ${r.cached}, ${r.cost})".exec()?
     }
 }
 
@@ -25,23 +25,38 @@ pub fn session_usage(sid: str) -> Vec<UsageSum> needs { sql.Db } fails { sql.Err
     sql"SELECT model AS name, count(*) AS calls, sum(tokens_in) AS tokens_in, sum(tokens_out) AS tokens_out, total(max(cost, 0)) AS cost FROM usage_log WHERE session = ${sid} GROUP BY model ORDER BY 3 DESC".query_as<UsageSum>()?
 }
 
-@derive(sql.Row) pub struct SessionInfo { pub id: str, pub started: i64, pub cwd: str, pub title: str, pub model: str, pub parent: str, pub messages: i64, pub last: i64, pub preview: str }
+@derive(sql.Row) pub struct SessionInfo { pub id: str, pub started: i64, pub cwd: str, pub title: str, pub model: str, pub parent: str, pub messages: i64, pub last: i64, pub preview: str, pub archived: i64, pub pinned: i64 }
 
-/// Sessions with their message counts, the most recently used first. Subagents are left out.
-/// `text` keeps those whose title or id contains it.
+/// Sessions with their message counts, the most recently used first. Subagents and archived sessions
+/// are left out. `text` keeps those whose title or id contains it.
 pub fn list_sessions(limit: i64, text: str) -> Vec<SessionInfo> needs { sql.Db } fails { sql.Error } {
+    sessions_like(limit, text, 0)?
+}
+
+/// The same with the archived sessions.
+pub fn all_sessions(limit: i64, text: str) -> Vec<SessionInfo> needs { sql.Db } fails { sql.Error } {
+    sessions_like(limit, text, 1)?
+}
+
+/// Picks the sessions first and reads their counts and first words after that: with a long history,
+/// looking at every message to find the last session takes longer than everything else at the start.
+priv fn sessions_like(limit: i64, text: str, archived: i64) -> Vec<SessionInfo> needs { sql.Db } fails { sql.Error } {
     let like = "%${text.replace("%", "")}%"
-    sql"SELECT s.id AS id, s.started AS started, s.cwd AS cwd, s.title AS title, s.model AS model, s.parent AS parent, count(m.id) AS messages, coalesce(max(m.at), s.started) AS last, coalesce((SELECT substr(content, 1, 120) FROM messages WHERE session = s.id AND role = 'user' AND content <> '' ORDER BY id LIMIT 1), '') AS preview FROM sessions s LEFT JOIN messages m ON m.session = s.id WHERE s.parent = '' AND (s.title LIKE ${like} OR s.id LIKE ${like}) GROUP BY s.id ORDER BY last DESC, s.rowid DESC LIMIT ${limit}".query_as<SessionInfo>()?
+    sql"SELECT p.id AS id, p.started AS started, p.cwd AS cwd, p.title AS title, p.model AS model, '' AS parent, (SELECT count(*) FROM messages WHERE session = p.id) AS messages, p.last AS last, coalesce((SELECT substr(content, 1, 120) FROM messages WHERE session = p.id AND role = 'user' AND content <> '' ORDER BY id LIMIT 1), '') AS preview, p.archived AS archived, p.pinned AS pinned FROM (SELECT s.rowid AS n, s.id AS id, s.started AS started, s.cwd AS cwd, s.title AS title, s.model AS model, coalesce(m.archived, 0) AS archived, coalesce(m.pinned, 0) AS pinned, coalesce((SELECT at FROM messages WHERE session = s.id ORDER BY id DESC LIMIT 1), s.started) AS last FROM sessions s LEFT JOIN srv_meta m ON m.id = s.id WHERE s.parent = '' AND coalesce(m.archived, 0) <= ${archived} AND (s.title LIKE ${like} OR s.id LIKE ${like}) ORDER BY last DESC, s.rowid DESC LIMIT ${limit}) p ORDER BY p.last DESC, p.n DESC".query_as<SessionInfo>()?
 }
 
 /// The session a person means: a number from the list, an id, the start of one, or a title.
 pub fn session_named(who: str) -> std.Result<SessionInfo, str> needs { sql.Db } {
     let w = who.trim()
     if w.is_empty() { return .Err("Say which session: its number, id or title.") }
-    let got: std.Result<Vec<SessionInfo>, sql.Error> = try list_sessions(100_000, "")
+    // A number counts in the list that people see, which has no archived sessions.
+    if w.len() < 5 && parsed_i64(w) is .Some(n) && n >= 1 {
+        let shown: Option<Vec<SessionInfo>> = try list_sessions(n, "")
+        if shown is .Some(l) && l.len().to_i64() == n { return .Ok(l[l.len() - 1].clone()) }
+    }
+    let got: std.Result<Vec<SessionInfo>, sql.Error> = try all_sessions(100_000, w)
     let all = match got { .Ok(r) => r, .Err(e) => return .Err("$e") }
     for s in all { if s.id == w { return .Ok(s.clone()) } }
-    if w.len() < 5 && parsed_u64(w) is .Some(n) && n >= 1 && n <= all.len() { return .Ok(all[n - 1].clone()) }
     let low = std.text.ascii_lower_str(w)
     for s in all { if std.text.ascii_lower_str(s.title) == low { return .Ok(s.clone()) } }
     let near: Vec<SessionInfo> = []
@@ -124,15 +139,31 @@ pub fn next_title(title: str) -> str needs { sql.Db } {
 
 /// Removes a session, its subagents' sessions and their shell state.
 pub fn drop_session(c: Config, sid: str) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    open_usage()?
-    let kids = sql"SELECT id, started, cwd, title FROM sessions WHERE parent = ${sid}".query_as<SessionRow>()?
-    for k in kids { if k.id != sid { drop_session(c, k.id)? } }
-    for _once in 0..1 {
-        let _ = sql"DELETE FROM messages WHERE session = ${sid}".exec()?
-        let _ = sql"DELETE FROM compactions WHERE session = ${sid}".exec()?
-        let _ = sql"DELETE FROM sessions WHERE id = ${sid}".exec()?
+    for id in drop_rows(sid)? { if skin_name_ok(id) { let _: Option<()> = try std.sys.Fs.remove_tree(shell_dir(c, id)) } }
+}
+
+/// Removes everything the database holds of a session and its subagents' sessions, whose ids it
+/// answers. Only the count of used tokens stays, for the statistics.
+pub fn drop_rows(sid: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = [sid.clone()]
+    let at: u64 = 0
+    while at < ids.len() {
+        for k in sql"SELECT id, started, cwd, title FROM sessions WHERE parent = ${ids[at]}".query_as<SessionRow>()? { if !ids.contains(k.id) { ids.push(k.id.clone()) } }
+        at += 1
     }
-    if skin_name_ok(sid) { let _: Option<()> = try std.sys.Fs.remove_tree(shell_dir(c, sid)) }
+    for id in ids {
+        let _ = sql"DELETE FROM messages WHERE session = ${id}".exec()?
+        let _ = sql"DELETE FROM compactions WHERE session = ${id}".exec()?
+        let _ = sql"DELETE FROM srv_meta WHERE id = ${id}".exec()?
+        // These exist only after their feature was used.
+        let _: Option<i64> = try sql"DELETE FROM delegations WHERE session = ${id}".exec()
+        let _: Option<i64> = try sql"DELETE FROM inbox WHERE session = ${id}".exec()
+        let _: Option<i64> = try sql"DELETE FROM reviews WHERE session = ${id}".exec()
+        let _: Option<i64> = try sql"DELETE FROM notices WHERE session = ${id}".exec()
+        let _: Option<i64> = try sql"DELETE FROM approvals WHERE session = ${id}".exec()
+        let _ = sql"DELETE FROM sessions WHERE id = ${id}".exec()?
+    }
+    ids
 }
 
 // ---- Export ------------------------------------------------------------------------------------
