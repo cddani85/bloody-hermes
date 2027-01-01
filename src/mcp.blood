@@ -1,0 +1,358 @@
+/// The process-wide home of MCP connections.
+///
+/// `Mcp` only stores things: child processes, open HTTP streams, what each server offers, and the
+/// messages that arrived. The protocol lives in `mcp_client.blood`, in plain functions, so that a
+/// call uses the front end and the model of whoever makes it. `main` provides `Mcp.Live` and runs
+/// `mcp_worker` beside the command, which connects, reconnects and listens. Where nothing is
+/// provided, such as in tests of other features, `Mcp.Off` says that there are no servers.
+namespace bhermes
+
+/// One tool of a server, ready for the model.
+pub struct McpTool {
+    pub server: str
+    /// The name on the server. Empty for the resource and prompt helpers, which set `helper`.
+    pub raw: str = ""
+    pub helper: str = ""
+    /// The name the model sees.
+    pub name: str
+    pub description: str
+    /// A JSON schema object.
+    pub params: str
+    pub read_only: bool = false
+    /// What the scan for planted instructions found.
+    pub warnings: Vec<str> = []
+}
+
+@derive(Copy, std.Eq)
+pub enum McpPhase { Connecting, Ready, Failed, NeedsLogin }
+
+pub struct McpState {
+    pub name: str
+    pub phase: McpPhase = McpPhase.Connecting
+    /// Why it is not ready.
+    pub why: str = ""
+    pub tools: Vec<McpTool> = []
+    pub skipped: Vec<str> = []
+    /// The server's capabilities and its name, as JSON.
+    pub caps: str = "{}"
+    pub info: str = "{}"
+    pub instructions: str = ""
+    pub version: str = ""
+    /// The session id of a streamable HTTP server.
+    pub session: str = ""
+    /// Where messages for a server with the older SSE transport are posted.
+    pub endpoint: str = ""
+    /// Goes up with every new connection.
+    pub life: i64 = 0
+}
+
+/// What came from a child process.
+pub enum McpGot { Line { text: str }, Quiet, Busy, Gone { why: str } }
+
+pub struct McpRequest { pub method: str, pub url: str, pub headers: Vec<(str, str)> = [], pub body: str = "", pub wait_ms: u64 = 60_000, pub idle_ms: u64 = 60_000 }
+pub struct McpHead { pub status: u16, pub headers: Vec<(str, str)>, pub stream: u64 }
+
+pub fn McpHead.header(h: McpHead, name: str) -> str {
+    for x in h.headers { if std.text.ascii_lower_str(x.0) == name { return x.1.clone() } }
+    ""
+}
+
+pub shareable service Mcp {
+    /// False where MCP does not exist.
+    fn on() -> bool;
+    /// Asks the worker to connect to the servers of `c`.
+    fn want(c: Config);
+    fn wanted() -> Option<Config>;
+    /// Makes the worker drop everything and read the configuration again.
+    fn reload();
+    /// How often `reload` was called.
+    fn round() -> i64;
+    fn states() -> Vec<McpState>;
+    fn state(name: str) -> Option<McpState>;
+    fn set_state(s: McpState);
+    fn forget(name: str);
+    /// Goes up when any state changes.
+    fn change() -> i64;
+    /// Counters under free names: failures, rate limits, approvals.
+    fn count(key: str) -> i64;
+    fn set_count(key: str, n: i64);
+
+    /// Starts a local server. Answers why it did not start, or "".
+    fn start(name: str, cmd: std.sys.Command) -> str;
+    /// Writes one line to it. Answers why that failed, "busy" while another task reads, or "".
+    fn send(name: str, line: str) -> str;
+    /// The next line, waiting at most `wait_ms`. `Busy` while another task reads.
+    fn recv(name: str, wait_ms: u64) -> McpGot;
+    fn stop(name: str);
+
+    /// Messages waiting for whoever asked. `id` 0 is for requests from the server.
+    fn push(name: str, id: u64, text: str);
+    fn pull(name: str, id: u64) -> Option<str>;
+
+    fn open(r: McpRequest) -> McpHead fails { ApiError };
+    /// The next bytes of the stream, or `.None` at its end.
+    fn read(stream: u64) -> Option<Vec<u8>> fails { ApiError };
+    fn close(stream: u64);
+}
+
+pub layer Mcp.Off: Mcp {
+    fn on() -> bool { false }
+    fn want(_c: Config) {}
+    fn wanted() -> Option<Config> { .None }
+    fn reload() {}
+    fn round() -> i64 { 0 }
+    fn states() -> Vec<McpState> { [] }
+    fn state(_name: str) -> Option<McpState> { .None }
+    fn set_state(_s: McpState) {}
+    fn forget(_name: str) {}
+    fn change() -> i64 { 0 }
+    fn count(_key: str) -> i64 { 0 }
+    fn set_count(_key: str, _n: i64) {}
+    fn start(_name: str, _cmd: std.sys.Command) -> str { "MCP is off" }
+    fn send(_name: str, _line: str) -> str { "MCP is off" }
+    fn recv(_name: str, _wait_ms: u64) -> McpGot { .Gone { why: "MCP is off" } }
+    fn stop(_name: str) {}
+    fn push(_name: str, _id: u64, _text: str) {}
+    fn pull(_name: str, _id: u64) -> Option<str> { .None }
+    fn open(_r: McpRequest) -> McpHead fails { ApiError } { fail ApiError { why: "MCP is off" } }
+    fn read(_stream: u64) -> Option<Vec<u8>> fails { ApiError } { .None }
+    fn close(_stream: u64) {}
+}
+
+/// A message longer than this ends the connection.
+const MCP_LINE_CAP: u64 = 64_000_000
+
+priv struct McpProc { child: std.sys.IoChild, left: std.bytes.Bytes }
+priv struct McpProcSlot { name: str, proc: Option<McpProc> }
+priv struct McpStreamSlot { id: u64, body: Option<http.BodyHandle> }
+priv struct McpStore {
+    wanted: Option<Config>
+    round: i64
+    change: i64
+    states: Vec<McpState>
+    counts: Map<str, i64>
+    procs: Vec<McpProcSlot>
+    streams: Vec<McpStreamSlot>
+    inbox: Vec<(str, u64, str)>
+}
+
+priv fn mcp_take_proc(store: std.sync.Mutex<McpStore>, name: str) -> Option<Option<McpProc>> {
+    store.with { mut s =>
+        for p in mut s.procs { if p.name == name { return .Some(p.proc.take()) } }
+        .None
+    }
+}
+
+/// Gives a process back to its slot. When `stop` removed the slot meanwhile, the process ends here.
+priv fn mcp_give_proc(store: std.sync.Mutex<McpStore>, name: str, move proc: McpProc) needs { std.sys.Process } {
+    let left: Option<McpProc> = .Some(move proc)
+    store.with { mut s =>
+        for p in mut s.procs {
+            if p.name == name && p.proc is .None {
+                std.mem.swap(mut p.proc, mut left)
+                return
+            }
+        }
+    }
+    if move left is .Some(p) { mcp_end_proc(move p) }
+}
+
+priv fn mcp_end_proc(move p: McpProc) needs { std.sys.Process } {
+    let McpProc { child, left: _ } = move p
+    child.close_stdin()
+    // A server that ends by itself when its input closes gets a moment to do so.
+    let _: Option<Option<std.sys.Exit>> = try child.wait_within(300_000_000)
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn mcp_end_all(move store: std.sync.Mutex<McpStore>) needs { http.Client, std.sys.Process } {
+    let McpStore { wanted: _, round: _, change: _, states: _, counts: _, procs, streams, inbox: _ } = std.sync.Mutex.into_inner(move store)
+    for p in move procs {
+        let McpProcSlot { name: _, proc } = move p
+        if move proc is .Some(x) { mcp_end_proc(move x) }
+    }
+    for t in move streams {
+        let McpStreamSlot { id: _, body } = move t
+        if move body is .Some(b) { http.Client.close_body_quiet(move b) }
+    }
+}
+
+priv fn mcp_first_line(mut b: std.bytes.Bytes) -> Option<str> {
+    let n = std.bytes.find_byte(b.view_of(), 0, b.len(), '\n')
+    if n >= b.len() { return .None }
+    let line = std.text.from_utf8_lossy(b.view_of()[0..n])
+    b.consume(n + 1)
+    .Some(line)
+}
+
+priv fn mcp_read_proc(mut p: McpProc, wait_ms: u64) -> McpGot {
+    if mcp_first_line(mut p.left) is .Some(t) { return .Line { text: t } }
+    let wait = wait_ms * 1_000_000
+    loop {
+        if p.left.len() > MCP_LINE_CAP { return .Gone { why: "it sent a message that is too long" } }
+        let got = try p.child.read_stdout_within(mut p.left, wait)
+        match got {
+            .Ok(0) => return .Gone { why: "it closed its output" }
+            .Ok(_) => if mcp_first_line(mut p.left) is .Some(t) { return .Line { text: t } }
+            .Err(_) => {
+                let over: Option<Option<std.sys.Exit>> = try p.child.try_wait()
+                return if over is .Some(.Some(_)) { .Gone { why: "its process ended" } } else { .Quiet }
+            }
+        }
+    }
+}
+
+pub layer Mcp.Live: Mcp needs { http.Client, std.sys.Process } {
+    let store: std.sync.Mutex<McpStore> = std.sync.Mutex.new(McpStore { wanted: .None, round: 0, change: 0, states: [], counts: Map.new(), procs: [], streams: [], inbox: [] })
+    defer mcp_end_all(move store)
+
+    fn on() -> bool { true }
+    fn want(c: Config) { store.with { mut s => if s.wanted is .None { s.wanted = .Some(c.clone()) } } }
+    fn wanted() -> Option<Config> { store.with { mut s => s.wanted.clone() } }
+    fn reload() {
+        store.with { mut s =>
+            s.round += 1
+            s.change += 1
+            s.wanted = .None
+        }
+    }
+    fn round() -> i64 { store.with { mut s => s.round } }
+    fn states() -> Vec<McpState> { store.with { mut s => s.states.clone() } }
+    fn state(name: str) -> Option<McpState> { store.with { mut s => s.states.find({ x => x.name == name }) } }
+    fn set_state(x: McpState) {
+        store.with { mut s =>
+            s.change += 1
+            match s.states.find_index({ o => o.name == x.name }) {
+                .Some(i) => s.states[i] = x.clone()
+                .None => s.states.push(x.clone())
+            }
+        }
+    }
+    fn forget(name: str) {
+        store.with { mut s =>
+            s.change += 1
+            s.states.retain({ x => x.name != name })
+            s.inbox.retain({ m => m.0 != name })
+        }
+    }
+    fn change() -> i64 { store.with { mut s => s.change } }
+    fn count(key: str) -> i64 { store.with { mut s => s.counts.get_cloned(key) ?? 0 } }
+    fn set_count(key: str, n: i64) { store.with { mut s => s.counts.insert(key.clone(), n) } }
+
+    fn start(name: str, cmd: std.sys.Command) -> str {
+        match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) {
+            .Err(e) => "$e"
+            .Ok(child) => {
+                store.with { mut s => s.procs.push(McpProcSlot { name: name.clone(), proc: .Some(McpProc { child: move child, left: std.bytes.Bytes.new() }) }) }
+                ""
+            }
+        }
+    }
+    fn send(name: str, line: str) -> str {
+        match mcp_take_proc(store, name) {
+            .None => "it is not running"
+            .Some(.None) => "busy"
+            .Some(.Some(p)) => {
+                let r: std.Result<(), std.sys.IoError> = try p.child.write_all(std.bytes.of_str("$line\n").view_of())
+                mcp_give_proc(store, name, move p)
+                match r { .Ok(_) => "", .Err(e) => "$e" }
+            }
+        }
+    }
+    fn recv(name: str, wait_ms: u64) -> McpGot {
+        match mcp_take_proc(store, name) {
+            .None => .Gone { why: "it is not running" }
+            .Some(.None) => .Busy
+            .Some(.Some(p)) => {
+                let got = mcp_read_proc(mut p, wait_ms)
+                mcp_give_proc(store, name, move p)
+                got
+            }
+        }
+    }
+    fn stop(name: str) {
+        let old: Vec<McpProcSlot> = store.with { mut s =>
+            let out: Vec<McpProcSlot> = []
+            let i: u64 = 0
+            while i < s.procs.len() {
+                if s.procs[i].name != name { i += 1 } else if s.procs.try_remove(i) is .Some(x) { out.push(move x) }
+            }
+            out
+        }
+        for p in move old {
+            let McpProcSlot { name: _, proc } = move p
+            if move proc is .Some(x) { mcp_end_proc(move x) }
+        }
+    }
+
+    fn push(name: str, id: u64, text: str) { store.with { mut s => s.inbox.push((name.clone(), id, text.clone())) } }
+    fn pull(name: str, id: u64) -> Option<str> {
+        store.with { mut s =>
+            let .Some(i) = s.inbox.find_index({ m => m.1 == id && m.0 == name }) else { return .None }
+            let got = s.inbox.try_remove(i)
+            if got is .Some(m) { .Some(m.2.clone()) } else { .None }
+        }
+    }
+
+    fn open(r: McpRequest) -> McpHead fails { ApiError } {
+        let req = match r.method {
+            "GET" => http.ClientRequest.get(r.url)
+            "DELETE" => http.ClientRequest.delete(r.url)
+            _ => http.ClientRequest.post(r.url)
+        }
+        if !r.body.is_empty() { req = http.ClientRequest.with_bytes_body(move req, std.bytes.of_str(r.body)) }
+        for h in r.headers {
+            req = match try http.ClientRequest.with_header(move req, h.0, h.1) {
+                .Ok(x) => x
+                .Err(_) => fail ApiError { why: "The header ${h.0} has characters that cannot be sent" }
+            }
+        }
+        req = req.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: r.wait_ms, total_ms: r.wait_ms, idle_ms: r.idle_ms }).with_max_response_bytes(MCP_LINE_CAP)
+        match try http.Client.open(req) {
+            .Err(e) => fail ApiError { why: "$e" }
+            .Ok(o) => {
+                let (status, headers, body) = http.OpenedResponse.into_parts(move o)
+                let hs: Vec<(str, str)> = []
+                for h in headers.entries() { hs.push((h.name.clone(), std.text.from_utf8_lossy(h.value))) }
+                let id = std.sync.next_unique_id()
+                store.with { mut s => s.streams.push(McpStreamSlot { id, body: .Some(move body) }) }
+                McpHead { status, headers: hs, stream: id }
+            }
+        }
+    }
+    fn read(stream: u64) -> Option<Vec<u8>> fails { ApiError } {
+        let body: Option<http.BodyHandle> = store.with { mut s =>
+            for t in mut s.streams { if t.id == stream { return t.body.take() } }
+            .None
+        }
+        match move body {
+            .None => .None
+            .Some(b) => {
+                let got = try http.Client.read_body(mut b, 65_536)
+                let back: Option<http.BodyHandle> = .Some(move b)
+                store.with { mut s =>
+                    for t in mut s.streams { if t.id == stream { std.mem.swap(mut t.body, mut back) } }
+                }
+                if move back is .Some(x) { http.Client.close_body_quiet(move x) }
+                match got {
+                    .Ok(k) => if k.done && k.data.is_empty() { .None } else { .Some(k.data.clone()) }
+                    .Err(e) => fail ApiError { why: "$e" }
+                }
+            }
+        }
+    }
+    fn close(stream: u64) {
+        let old: Vec<McpStreamSlot> = store.with { mut s =>
+            let out: Vec<McpStreamSlot> = []
+            let i: u64 = 0
+            while i < s.streams.len() {
+                if s.streams[i].id != stream { i += 1 } else if s.streams.try_remove(i) is .Some(x) { out.push(move x) }
+            }
+            out
+        }
+        for t in move old {
+            let McpStreamSlot { id: _, body } = move t
+            if move body is .Some(b) { http.Client.close_body_quiet(move b) }
+        }
+    }
+}
