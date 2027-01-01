@@ -1,0 +1,253 @@
+/// Chat completions: the agent's own format, adapted to what each server accepts. The rules for
+/// thinking that goes back and for cache marks are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// Folds one streamed chunk in and answers the text to show.
+pub fn chat_event(mut f: Fold, v: std.json.Value) -> str {
+    let before = f.r.content.len()
+    let text = take_chunk(mut f.r, v)
+    let d = at_path(v, "choices")
+    if d.at_view(0) is .Some(c) && c.get_view("delta") is .Some(x) { chat_thinking(mut f, x.to_owned()) }
+    if f.kind == "open" || text.is_empty() { return text }
+    f.r.content = f.r.content[0..before].clone()
+    let shown = without_think(mut f, text)
+    f.r.content.push(shown)
+    shown
+}
+
+/// Local models put their thinking in the text, between `<think>` and `</think>`, at the start.
+priv fn without_think(mut f: Fold, text: str) -> str {
+    if f.kind == "after" {
+        let rest = text.trim_start()
+        if !rest.is_empty() { f.kind = "open" }
+        return rest
+    }
+    f.hold.push(text)
+    if f.kind.is_empty() {
+        let t = f.hold.trim_start()
+        if t.len() < 7 && "<think>".starts_with(t) { return "" }
+        if !t.starts_with("<think>") {
+            f.kind = "open"
+            let all = f.hold.clone()
+            f.hold = ""
+            return all
+        }
+        f.kind = "think"
+        f.hold = t[7..].clone()
+    }
+    if (try f.hold.find("</think>")).ok() is .Some(i) {
+        f.r.reasoning.push(f.hold[0..i])
+        let rest = f.hold[i + 8..].clone().trim_start()
+        // White space may still follow in the next chunk.
+        f.kind = if rest.is_empty() { "after" } else { "open" }
+        f.hold = ""
+        return rest
+    }
+    let keep = f.hold.floor_char_boundary(if f.hold.len() > 8 { f.hold.len() - 8 } else { 0 })
+    f.r.reasoning.push(f.hold[0..keep])
+    f.hold = f.hold[keep..].clone()
+    ""
+}
+
+/// Ends the thinking and the text that were held back.
+pub fn chat_finish(mut f: Fold) {
+    if f.kind == "think" { f.r.reasoning.push(f.hold) } else { f.r.content.push(f.hold) }
+    f.hold = ""
+    chat_flush(mut f)
+}
+
+/// The thinking in a message or delta. OpenRouter also sends signed blocks in pieces.
+priv fn chat_thinking(mut f: Fold, d: std.json.Value) {
+    let plain_text = arg_str(d, "reasoning_content", arg_str(d, "reasoning", ""))
+    f.r.reasoning.push(plain_text)
+    for b in json_items(at_path(d, "reasoning_details")) {
+        let kind = arg_str(b, "type", "")
+        let field = if kind == "reasoning.summary" { "summary" } else { "text" }
+        if kind != "reasoning.text" && kind != "reasoning.summary" {
+            chat_flush(mut f)
+            f.deep = true
+            f.r.blocks.push(std.json.encode<std.json.Value>(b))
+            continue
+        }
+        let tag = "$kind|${arg_i64(b, "index", 0)}"
+        if f.tag != tag {
+            chat_flush(mut f)
+            f.tag = tag
+            f.part = b.clone()
+        }
+        f.think.push(arg_str(b, field, ""))
+        f.sig.push(arg_str(b, "signature", ""))
+        for k in ["id", "format"] { if !arg_str(b, k, "").is_empty() { f.part = with_field(f.part, k, quoted(arg_str(b, k, ""))) } }
+    }
+}
+
+priv fn chat_flush(mut f: Fold) {
+    if f.tag.is_empty() { return }
+    let field = if f.tag.starts_with("reasoning.summary") { "summary" } else { "text" }
+    let b = with_field(f.part, field, quoted(f.think))
+    if !f.sig.is_empty() { b = with_field(b, "signature", quoted(f.sig)) }
+    f.r.blocks.push(std.json.encode<std.json.Value>(b))
+    f.deep = true
+    f.tag = ""
+    f.think = ""
+    f.sig = ""
+}
+
+pub fn chat_whole(mut f: Fold, v: std.json.Value) {
+    take_whole(mut f.r, v)
+    let text = f.r.content.clone()
+    if text.trim_start().starts_with("<think>") {
+        f.r.content = ""
+        let shown = without_think(mut f, text)
+        f.r.content = shown
+    }
+    if at_path(v, "choices").at_view(0) is .Some(c) && c.get_view("message") is .Some(m) { chat_thinking(mut f, m.to_owned()) }
+}
+
+/// Body fields beside the messages and tools.
+pub fn chat_fields(a: Ask) -> Fields {
+    let f = Fields.new()
+    let m = bare_model(a.route.model)
+    for p in chat_reasoning(a.route, a.effort) { f.set(p.0, p.1) }
+    if a.max_tokens > 0 { f.set(if host_is(a.route.base, "openai.com") || host_is(a.route.base, "azure.com") { "max_completion_tokens" } else { "max_tokens" }, "${a.max_tokens}") }
+    if !a.temperature.is_empty() && !a.route.id.starts_with("kimi") && !starts_any(m, ["gpt-5", "gpt-6", "o1", "o3", "o4"]) { f.set("temperature", a.temperature) }
+    if !a.tier.is_empty() && (host_is(a.route.base, "openrouter.ai") || host_is(a.route.base, "openai.com") || a.route.id == "nous") { f.set("service_tier", quoted(if a.tier == "fast" { "priority" } else { a.tier })) }
+    f.merge(a.extra)
+    f
+}
+
+/// True when this server wants Anthropic's cache marks inside chat completions.
+priv fn chat_marks(a: Ask) -> bool {
+    !a.cache.is_empty() && a.route.model.contains("claude") && (host_is(a.route.base, "openrouter.ai") || is_one(a.route.id, ["nous", "ai-gateway", "kilocode"])) && worth_caching(a)
+}
+
+/// True when the messages cannot go out as they are.
+pub fn chat_needs_work(a: Ask, body: str) -> bool {
+    body.contains("\"reasoning_route\"") || body.contains("\"type\":\"image_url\"") || a.route.id == "nvidia" || a.route.model.contains("claude") && !a.cache.is_empty() || needs_echo(a.route)
+}
+
+/// These refuse a tool call that comes back without its thinking.
+priv fn needs_echo(r: Route) -> bool { r.id == "deepseek" || r.id.starts_with("kimi") || r.id == "xiaomi" }
+
+/// The whole body, message by message.
+pub fn chat_body(a: Ask) -> str {
+    let f = Fields.new()
+    f.set("model", quoted(a.route.model))
+    let stamp = a.route.stamp()
+    let rows: Vec<str> = []
+    let marks = chat_marks(a)
+    let first_marked = if a.msgs.len() > 3 { a.msgs.len() - 3 } else { 0 }
+    if !a.system.is_empty() {
+        let o = Obj.new()
+        o.text("role", "system")
+        if marks { o.raw("content", "[${marked(text_block(a.system), a.cache)}]") } else { o.text("content", a.system) }
+        rows.push(o.done())
+    }
+    let pics: Vec<Bit> = []
+    for i in 0..a.msgs.len() {
+        let m = a.msgs[i].clone()
+        let role = arg_str(m, "role", "")
+        // Pictures from tools follow in a user message, once all answers are in: most servers
+        // take only text in a tool message.
+        if role != "tool" && !pics.is_empty() {
+            rows.push("{\"role\":\"user\",\"content\":${bits_to_chat([Bit.Words { s: "[The images from the tool results above]" }], pics)}}")
+            pics = []
+        }
+        let o = Obj.new()
+        o.text("role", role)
+        let bits = content_bits(m, a.sees)
+        let text = ""
+        let only_text = true
+        for b in bits { match b { .Words { s } => text.push("${if text.is_empty() { "" } else { "\n" }}$s"), .Pic { .. } => only_text = false } }
+        if role == "tool" {
+            for b in bits { if b is .Pic { .. } { pics.push(b.clone()) } }
+            only_text = true
+        }
+        if marks && i >= first_marked && !text.is_empty() {
+            let list = bits_to_chat([], if role == "tool" { [Bit.Words { s: text }] } else { bits })
+            // The mark goes on the last part.
+            o.raw("content", "${list[0..list.len() - 2]},\"cache_control\":${cache_mark(a.cache)}}]")
+        } else if role == "assistant" && text.is_empty() && has_arg(m, "tool_calls") { o.raw("content", "null") } else if only_text { o.text("content", text) } else { o.raw("content", bits_to_chat([], bits)) }
+        for k in json_keys(m) {
+            if is_one(k, ["role", "content", "reasoning_content", "reasoning_details", "reasoning_route"]) || k == "name" && a.route.id == "nvidia" { continue }
+            o.raw(quoted_key(k), std.json.encode<std.json.Value>(m.get(k) ?? std.json.Value.Null))
+        }
+        if role == "assistant" {
+            let same = a.replay && arg_str(m, "reasoning_route", "") == stamp
+            let words = if same { arg_str(m, "reasoning_content", "") } else { "" }
+            if host_is(a.route.base, "openrouter.ai") || a.route.id == "nous" {
+                if same && has_arg(m, "reasoning_details") { o.raw("reasoning_details", std.json.encode<std.json.Value>(at_path(m, "reasoning_details"))) } else if !words.is_empty() { o.text("reasoning", words) }
+            } else if needs_echo(a.route) {
+                if !words.is_empty() || has_arg(m, "tool_calls") && a.effort != "none" { o.text("reasoning_content", if words.is_empty() { " " } else { words }) }
+            } else if !words.is_empty() && !host_is(a.route.base, "openai.com") && !host_is(a.route.base, "mistral.ai") && !host_is(a.route.base, "groq.com") { o.text("reasoning_content", words) }
+        }
+        rows.push(o.done())
+    }
+    if !pics.is_empty() { rows.push("{\"role\":\"user\",\"content\":${bits_to_chat([Bit.Words { s: "[The images from the tool results above]" }], pics)}}") }
+    f.set("messages", json_array(rows))
+    if !a.tools.is_empty() {
+        let tools: Vec<str> = []
+        for t in a.tools { tools.push("{\"type\":\"function\",\"function\":${std.json.encode<std.json.Value>(t)}}") }
+        f.set("tools", json_array(tools))
+    }
+    let more = chat_fields(a)
+    for i in 0..more.keys.len() { f.set(more.keys[i], more.vals[i]) }
+    f.set("stream", "true")
+    f.set("stream_options", "{\"include_usage\":true}")
+    f.done()
+}
+
+priv fn bits_to_chat(lead: Vec<Bit>, bits: Vec<Bit>) -> str {
+    let out: Vec<str> = []
+    for list in [lead.clone(), bits.clone()] {
+        for b in list {
+            match b {
+                .Words { s } => out.push(text_block(s))
+                .Pic { mime, data, url } => out.push("{\"type\":\"image_url\",\"image_url\":{\"url\":${quoted(if url.is_empty() { "data:$mime;base64,$data" } else { url })}}}")
+            }
+        }
+    }
+    json_array(out)
+}
+
+test "thinking inside the text is taken out, also when its tags are split" {
+    let f = Fold.new()
+    let shown = ""
+    for s in ["<th", "ink>plan", " it</thi", "nk>", "\n\nHello", " there <think>x"] { shown.push(chat_event(mut f, json_of("{\"choices\":[{\"delta\":{\"content\":${quoted(s)}}}]}"))) }
+    chat_finish(mut f)
+    assert shown == "Hello there <think>x" && f.r.content == shown && f.r.reasoning == "plan it"
+    let f = Fold.new()
+    assert chat_event(mut f, json_of(r#"{"choices":[{"delta":{"content":"<"}}]}"#)) == ""
+    chat_finish(mut f)
+    assert f.r.content == "<"
+}
+
+test "signed blocks arrive in pieces and go back whole, and only to their own route" {
+    let f = Fold.new()
+    for e in [
+        r#"{"choices":[{"delta":{"reasoning":"a","reasoning_details":[{"type":"reasoning.text","text":"a","index":0,"format":"anthropic-claude-v1"}]}}]}"#,
+        r#"{"choices":[{"delta":{"reasoning":"b","reasoning_details":[{"type":"reasoning.text","text":"b","signature":"S","index":0}]}}]}"#,
+        r#"{"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#,
+    ] { let _ = chat_event(mut f, json_of(e)) }
+    chat_finish(mut f)
+    let a = Ask { route: Route { id: "openrouter", base: "https://openrouter.ai/api/v1", api: "chat", model: "anthropic/claude-opus-4.6" }, system: "S", cache: "5m" }
+    let r = f.r.clone()
+    assert r.reasoning == "ab" && r.blocks.len() == 1
+    r.route = a.route.stamp()
+    a.msgs = [json_of(r#"{"role":"user","content":"u"}"#), json_of(assistant_message(r)), json_of(r#"{"role":"user","content":"v"}"#)]
+    let s = chat_body(a)
+    assert s.contains(r#""text":"ab""#) && s.contains(r#""signature":"S""#) && !s.contains("reasoning_route") && s.split("cache_control").len() == 5
+    a.route.model = "other/model"
+    let s = chat_body(a)
+    assert !s.contains("reasoning") && !s.contains("cache_control") && s.contains(r#"{"role":"assistant","content":"Hi"}"#)
+}
+
+test "pictures from tools move to a user message, and go when the model is blind" {
+    let a = Ask { route: Route { id: "custom", base: "http://localhost/v1", api: "chat", model: "m" } }
+    a.msgs = json_items(json_of(r#"[{"role":"assistant","content":null,"tool_calls":[{"id":"1"},{"id":"2"}]},{"role":"tool","tool_call_id":"1","content":[{"type":"text","text":"see"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]},{"role":"tool","tool_call_id":"2","content":"x"}]"#))
+    let m = json_items(at_path(json_of(chat_body(a)), "messages"))
+    assert m.len() == 4 && arg_str(m[1], "content", "") == "see" && arg_str(m[3], "role", "") == "user" && std.json.encode<std.json.Value>(m[3]).contains("AA==")
+    a.sees = false
+    let s = chat_body(a)
+    assert !s.contains("AA==") && s.contains("cannot see images")
+}
