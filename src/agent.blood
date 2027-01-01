@@ -40,6 +40,9 @@ pub struct Agent {
     /// What `tool_search` showed in this turn, and its searches in a row that showed nothing new.
     pub search_shown: Vec<str> = []
     pub search_misses: i64 = 0
+    /// The hooks of this session, and the files this turn wrote.
+    pub hooks: Vec<Hook> = []
+    pub edited: Vec<str> = []
 }
 
 const MAX_CHILDREN: u64 = 10
@@ -140,7 +143,7 @@ priv fn ask(mut ag: Agent, with_tools: bool) -> Reply needs { Llm, std.sys.Clock
 }
 
 /// What a tool did. `path` and `stamp` name the file version the session has now seen.
-priv struct Done { text: str, path: str = "", stamp: str = "" }
+priv struct Done { text: str, path: str = "", stamp: str = "", ms: i64 = 0 }
 
 priv fn is_read_only(name: str) -> bool {
     match name {
@@ -228,7 +231,25 @@ priv fn child_result(ag: Agent, n: u64, goal: str, context: str) -> str
     kid.parent = ag.sid.clone()
     kid.tools = tool_list(ag.cfg, true)
     kid.start(goal)
+    if has_hook(ag, "subagent_start") {
+        let o = Obj.new()
+        o.text("parent_session_id", ag.sid)
+        o.text("child_session_id", kid.sid)
+        o.raw("child_role", "null")
+        o.text("child_goal", goal)
+        let _ = fire_hooks(ag.cfg, ag.hooks, "subagent_start", o.done(), ag.cwd)
+    }
     let end = try kid.turn(goal)
+    if has_hook(ag, "subagent_stop") {
+        let o = Obj.new()
+        o.text("parent_session_id", ag.sid)
+        o.text("child_session_id", kid.sid)
+        o.raw("child_role", "null")
+        o.text("child_summary", match end { .Ok(t) => clip_middle(t, 24_000, ""), .Err(e) => e.why.clone() })
+        o.text("child_status", if end is .Ok(_) { "completed" } else { "failed" })
+        o.num("duration_ms", ((std.sys.Clock.now() - begun) / 1_000_000).to_i64())
+        let _ = fire_hooks(ag.cfg, ag.hooks, "subagent_stop", o.done(), ag.cwd)
+    }
     close_shell(kid.cfg, kid.sid)
     let o = Obj.new()
     o.num("task_index", n.to_i64())
@@ -312,6 +333,7 @@ priv fn announce(ag: Agent, k: Call) needs { Front } {
 
 /// `k` is the call as the model wrote it, `name` the tool that ran.
 priv fn finish_call(mut ag: Agent, k: Call, name: str, d: Done) needs { sql.Db, std.sys.Clock, Front } {
+    if !d.path.is_empty() && (name == "write_file" || name == "patch") && !ag.edited.contains(d.path) { ag.edited.push(d.path.clone()) }
     if !d.path.is_empty() && !d.stamp.is_empty() { ag.seen.insert(d.path.clone(), d.stamp.clone()) }
     ag.tools_used.push(name.clone())
     add(mut ag, "tool", d.text, tool_message(k.id, k.name, d.text))
@@ -332,6 +354,7 @@ priv fn refresh_tools(mut ag: Agent) needs { Sys, Front } {
         if st.phase == .NeedsLogin { Front.note("[MCP server '${visible_text(st.name)}' needs a sign-in: bhermes mcp login ${visible_text(st.name)}]") } else if !st.why.is_empty() { Front.note("[MCP server '${visible_text(st.name)}' is not available: ${clip(visible_text(st.why), 300)}]") }
     } }
     ag.set = session_tools(ag.cfg, ag.base_tools)
+    ag.hooks = session_hooks(ag.cfg)
     ag.tools = ag.set.json.clone()
     ag.search_shown = []
     ag.search_misses = 0
@@ -352,7 +375,68 @@ priv fn may_overlap(ag: Agent, p: Planned) -> bool needs { Mcp } {
 
 priv fn run_overlapping(ag: Agent, p: Planned) -> Done needs { Sys, Web, Llm, Api, Front } {
     if !p.answer.is_empty() { return Done { text: p.answer.clone() } }
-    run_read_only(ag, p.call)
+    let begun = std.sys.Clock.now()
+    let d = run_read_only(ag, p.call)
+    d.ms = ((std.sys.Clock.now() - begun) / 1_000_000).to_i64()
+    d
+}
+
+priv fn has_hook(ag: Agent, event: str) -> bool { ag.hooks.any({ h => h.event == event }) }
+
+/// What every event of a conversation tells its hooks.
+priv fn event_base(ag: Agent) -> Obj {
+    let o = Obj.new()
+    o.text("session_id", ag.sid)
+    o.text("task_id", ag.sid)
+    o.text("model", ag.cfg.model)
+    o.text("platform", ag.cfg.platform)
+    o
+}
+
+priv fn tool_event(ag: Agent, k: Call) -> Obj {
+    let o = Obj.new()
+    o.text("tool_name", k.name)
+    o.raw("args", if k.args.trim().is_empty() { "{}" } else { json_value(k.args).encode() })
+    o.text("session_id", ag.sid)
+    o.text("task_id", ag.sid)
+    o.text("tool_call_id", k.id)
+    o
+}
+
+/// Lets the hooks look at a call before it runs. They can refuse it, change its arguments or ask for
+/// the user's approval.
+priv fn before_call(ag: Agent, mut p: Planned) needs { Sys, Front } {
+    if !p.answer.is_empty() || !(has_hook(ag, "pre_tool_call") || has_hook(ag, "on_tool_start")) { return }
+    let says = fire_hooks(ag.cfg, ag.hooks, "pre_tool_call", tool_event(ag, p.call).done(), ag.cwd)
+    for s in says { if s.action == "block" {
+        p.answer = tool_error(s.message)
+        return
+    } }
+    for s in says { if s.action == "modify" { for k in json_keys(s.args) { p.call.args = json_with(json_value(if p.call.args.trim().is_empty() { "{}" } else { p.call.args }), [k.clone()], .Some(json_member(s.args, k).encode())) } } }
+    for s in says { if s.action == "approve" && !Front.agree("a hook asks for approval${if s.message.is_empty() { "" } else { ": ${s.message}" }}", "${p.call.name} ${masked_args(json_value(p.call.args))}") {
+        p.answer = tool_error("BLOCKED: this tool call needs the user's approval and did not get it${if s.message.is_empty() { "" } else { " (${s.message})" }}. Do not retry it or work around it; find another way or tell the user.")
+        return
+    } }
+    if std.tasks.scope_cancelled() {
+        p.answer = tool_error("Interrupted before it finished")
+        return
+    }
+    let _ = fire_hooks(ag.cfg, ag.hooks, "on_tool_start", tool_event(ag, p.call).done(), ag.cwd)
+}
+
+/// Tells the hooks what a call did, and lets `transform_tool_result` rewrite it.
+priv fn after_call(ag: Agent, p: Planned, mut d: Done) needs { Sys } {
+    if !(has_hook(ag, "post_tool_call") || has_hook(ag, "transform_tool_result")) { return }
+    let o = tool_event(ag, p.call)
+    o.text("result", d.text)
+    o.num("duration_ms", d.ms)
+    o.text("status", if !p.answer.is_empty() { "blocked" } else if has_arg(json_value(d.text), "error") { "error" } else { "ok" })
+    let kw = o.done()
+    let _ = fire_hooks(ag.cfg, ag.hooks, "post_tool_call", kw, ag.cwd)
+    for s in fire_hooks(ag.cfg, ag.hooks, "transform_tool_result", kw, ag.cwd) { if s.action == "text" {
+        d.text = s.message.clone()
+        break
+    } }
 }
 
 /// Runs the calls in order. A run of read-only calls goes out in parallel.
@@ -365,15 +449,23 @@ priv fn run_calls(mut ag: Agent, calls: Vec<Call>)
         let end = i
         while end < plan.len() && may_overlap(ag, plan[end]) { end += 1 }
         if end - i > 1 {
+            for j in i..end { before_call(ag, mut plan[j]) }
             for j in i..end { announce(ag, plan[j].call) }
             let from = i
             let all_done = std.tasks.for_n_bounded<Done>(end - i, 8, { n => run_overlapping(ag, plan[from + n]) })
-            for n in 0..all_done.len() { finish_call(mut ag, plan[from + n].shown, plan[from + n].call.name, all_done[n]) }
+            for n in 0..all_done.len() {
+                after_call(ag, plan[from + n], mut all_done[n])
+                finish_call(mut ag, plan[from + n].shown, plan[from + n].call.name, all_done[n])
+            }
             i = end
             continue
         }
+        before_call(ag, mut plan[i])
         announce(ag, plan[i].call)
-        let d = if end > i { run_overlapping(ag, plan[i]) } else { run_tool(mut ag, plan[i].call) }
+        let begun = std.sys.Clock.now()
+        let d = if end > i || !plan[i].answer.is_empty() { run_overlapping(ag, plan[i]) } else { run_tool(mut ag, plan[i].call) }
+        d.ms = ((std.sys.Clock.now() - begun) / 1_000_000).to_i64()
+        after_call(ag, plan[i], mut d)
         finish_call(mut ag, plan[i].shown, plan[i].call.name, d)
         i += 1
     }
@@ -519,8 +611,72 @@ priv fn ask_fitting(mut ag: Agent) -> Reply needs { Llm, sql.Db, std.sys.Clock, 
 pub fn Agent.turn(mut ag: Agent, text: str) -> str
     needs { Sys, sql.Db, Llm, Web, Api, Front } fails { LlmError } {
     ag.request = text.clone()
+    ag.edited = []
+    let fresh = ag.msgs.is_empty()
     refresh_tools(mut ag)
-    add(mut ag, "user", text, text_message("user", text))
+    if ag.hooks.is_empty() {
+        add(mut ag, "user", text, text_message("user", text))
+        return steps(mut ag)?
+    }
+    if fresh { let _ = fire_hooks(ag.cfg, ag.hooks, "on_session_start", event_base(ag).done(), ag.cwd) }
+    let sent = text.clone()
+    if has_hook(ag, "pre_llm_call") {
+        let o = event_base(ag)
+        o.text("user_message", text)
+        let past: Vec<str> = []
+        for m in ag.msgs { past.push(m.json.clone()) }
+        o.raw("conversation_history", json_array(past))
+        o.flag("is_first_turn", fresh)
+        let says = fire_hooks(ag.cfg, ag.hooks, "pre_llm_call", o.done(), ag.cwd)
+        for s in says { if s.action == "block" {
+            add(mut ag, "user", text, text_message("user", text))
+            add(mut ag, "assistant", s.message, text_message("assistant", s.message))
+            if ag.live { Front.text(s.message) }
+            return s.message.clone()
+        } }
+        for s in says { if s.action == "context" { sent.push("\n\n${s.message}") } }
+    }
+    add(mut ag, "user", text, text_message("user", sent))
+    let end = try steps(mut ag)
+    if end is .Ok(said) {
+        let o = event_base(ag)
+        o.text("user_message", text)
+        o.text("assistant_response", said)
+        o.text("response_text", said)
+        let kw = o.done()
+        let _ = fire_hooks(ag.cfg, ag.hooks, "post_llm_call", kw, ag.cwd)
+        for s in fire_hooks(ag.cfg, ag.hooks, "transform_llm_output", kw, ag.cwd) { if s.action == "text" && !s.message.is_empty() {
+            end = .Ok(s.message.clone())
+            break
+        } }
+    }
+    let stopped = std.tasks.scope_cancelled()
+    let o = event_base(ag)
+    o.flag("completed", end is .Ok(_))
+    o.flag("failed", end is .Err(_) && !stopped)
+    o.flag("interrupted", stopped)
+    o.text("turn_exit_reason", if end is .Ok(_) { "text_response(stop)" } else if stopped { "interrupted" } else { "exception" })
+    o.text("conversation_id", ag.sid)
+    let _ = fire_hooks(ag.cfg, ag.hooks, "on_session_end", o.done(), ag.cwd)
+    end?
+}
+
+/// What a `pre_verify` hook still wants done before this answer counts, or "".
+priv fn unfinished(ag: Agent, said: str, attempt: u64) -> str needs { Sys } {
+    if ag.edited.is_empty() || attempt >= 3 || !has_hook(ag, "pre_verify") { return "" }
+    let o = event_base(ag)
+    o.flag("coding", true)
+    o.num("attempt", attempt.to_i64())
+    o.text("final_response", said)
+    o.raw("changed_paths", std.json.encode<Vec<str>>(ag.edited))
+    for s in fire_hooks(ag.cfg, ag.hooks, "pre_verify", o.done(), ag.cwd) { if s.action == "continue" { return s.message.clone() } }
+    ""
+}
+
+/// Asks the model and runs its tools until it answers the last message in text.
+priv fn steps(mut ag: Agent) -> str
+    needs { Sys, sql.Db, Llm, Web, Api, Front } fails { LlmError } {
+    let checks: u64 = 0
     let blanks: u64 = 0
     let cuts: u64 = 0
     let said = ""
@@ -541,7 +697,12 @@ pub fn Agent.turn(mut ag: Agent, text: str) -> str
                 add(mut ag, "user", "", text_message("user", "[System: your answer was cut off by the output limit. Go on exactly where you stopped, without repeating anything.]"))
                 continue
             }
-            return said
+            let more = unfinished(ag, said, checks)
+            if more.is_empty() { return said }
+            checks += 1
+            said = ""
+            add(mut ag, "user", "", text_message("user", more))
+            continue
         }
         said = ""
         if ag.live && !r.content.is_empty() { Front.text("\n") }

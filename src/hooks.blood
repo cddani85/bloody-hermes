@@ -1,0 +1,609 @@
+/// Shell hooks: programs from `hooks:` in config.yaml that run at fixed points, get a JSON object on
+/// standard input and may answer with one. Events, payloads, answers, consent and wording are Hermes
+/// Agent's (MIT, Nous Research). Plugins bring hooks too, see `plugins.blood`.
+///
+/// A hook runs with the user's full rights, so a new one needs a yes at the terminal (or
+/// `--accept-hooks`, `HERMES_ACCEPT_HOOKS`, `hooks_auto_accept`), and the yes is for the script as it
+/// was: a changed script does not run until it is approved again.
+namespace bhermes
+
+/// One program for one event.
+pub struct Hook {
+    pub event: str
+    pub command: str
+    pub matcher: str = ""
+    pub timeout_s: u64 = 60
+    pub fail_closed: bool = false
+    /// The folder of the plugin that brought it, and its name. Empty for a hook from `hooks:`.
+    pub dir: str = ""
+    pub plugin: str = ""
+    /// The variables a plugin may see.
+    pub env: Vec<(str, str)> = []
+}
+
+/// The events that happen here.
+const HOOKS_FIRED: str = "pre_tool_call on_tool_start post_tool_call transform_tool_result transform_llm_output pre_llm_call post_llm_call pre_verify on_session_start on_session_end subagent_start subagent_stop"
+/// The events Hermes has beyond that.
+const HOOKS_OTHER: str = "transform_terminal_output on_stream_start on_stream_delta on_stream_end on_interim_message on_steer_drained pre_api_request post_api_request api_request_error llm_http_response pre_auxiliary_call post_auxiliary_call transform_api_error_classification on_session_finalize on_session_reset on_session_delete on_session_open on_skill_lifecycle pre_gateway_dispatch post_gateway_admission agent_loop_stopped pre_approval_request post_approval_response on_human_input_request on_human_input_resolved on_session_prompt on_session_prompt_settled on_room_member_activity pre_transcription kanban_task_claimed kanban_task_completed kanban_task_blocked on_kanban_worker_spawned on_kanban_worker_exited on_kanban_worker_stale_claim on_kanban_task_updated on_kanban_dispatch_tick gateway_platform_event pre_command post_compaction post_curator_run pre_background_review"
+
+priv fn is_tool_event(e: str) -> bool { e == "pre_tool_call" || e == "on_tool_start" || e == "post_tool_call" || e == "transform_tool_result" }
+
+/// What the hooks in `hooks:` are. `problems` gets what will not run, or not as written.
+pub fn configured_hooks(c: Config, mut problems: Vec<str>) -> Vec<Hook> { hooks_in(c.section(["hooks"]), mut problems) }
+
+pub fn hooks_in(all: std.json.Value, mut problems: Vec<str>) -> Vec<Hook> {
+    let out: Vec<Hook> = []
+    if all.is_null() { return out }
+    if !all.is_object() {
+        problems.push("hooks: must map event names to lists of hooks")
+        return out
+    }
+    let strict = false
+    match json_member(all, "fail_closed_default") {
+        .Null => {}
+        .Bool { value } => strict = value
+        _ => problems.push("hooks.fail_closed_default must be a boolean; using false (fail open)")
+    }
+    for event in json_keys(all) {
+        if event == "output_spill" || event == "outbound" || event == "fail_closed_default" {
+            if event == "outbound" { problems.push("hooks.outbound: outbound webhooks are not part of this port") }
+            continue
+        }
+        if !ts_words(HOOKS_FIRED).contains(event) {
+            problems.push(if ts_words(HOOKS_OTHER).contains(event) { "hook event '$event' does not happen in this port, so its hooks never run" } else { "unknown hook event '$event' in hooks: config (valid: ${HOOKS_FIRED.replace(" ", ", ")})" })
+            continue
+        }
+        let list = json_member(all, event)
+        if list.is_null() { continue }
+        if !(list is .List { .. }) {
+            problems.push("hooks.$event must be a list of hook definitions")
+            continue
+        }
+        let n: u64 = 0
+        for raw in json_items(list) {
+            let at = "hooks.$event[$n]"
+            n += 1
+            if !raw.is_object() {
+                problems.push("$at must be a mapping with a 'command' key")
+                continue
+            }
+            let command = arg_str(raw, "command", "").trim()
+            if command.is_empty() {
+                problems.push("$at is missing a non-empty 'command' field")
+                continue
+            }
+            if flag_of(json_member(raw, "async_rewake"), false) || flag_of(json_member(raw, "asyncRewake"), false) {
+                problems.push("$at is refused: async_rewake is not part of this port")
+                continue
+            }
+            let h = Hook { event: event.clone(), command, matcher: arg_str(raw, "matcher", "").trim(), fail_closed: strict }
+            if !h.matcher.is_empty() && !is_tool_event(event) {
+                problems.push("$at.matcher will be ignored: it only works for pre_tool_call, on_tool_start and post_tool_call")
+                h.matcher = ""
+            }
+            if has_arg(raw, "timeout") {
+                let t = parsed_i64(json_plain(json_member(raw, "timeout"))) ?? 0
+                if t < 1 { problems.push("$at.timeout must be >=1; using default 60s") } else { h.timeout_s = std.num.min(t, 300).to_u64() }
+                if t > 300 { problems.push("$at.timeout=${t}s exceeds max 300s; clamping") }
+            }
+            for k in ["failClosed", "fail_closed"] {
+                match json_member(raw, k) {
+                    .Null => {}
+                    .Bool { value } => h.fail_closed = value
+                    // A guard with a typo must still guard.
+                    _ => {
+                        problems.push("$at.$k must be a boolean; using true")
+                        h.fail_closed = true
+                    }
+                }
+            }
+            if event != "pre_tool_call" { h.fail_closed = false }
+            out.push(h)
+        }
+    }
+    out
+}
+
+priv fn hook_matches(h: Hook, tool: str) -> bool {
+    if h.matcher.is_empty() { return true }
+    let m: Option<regex.Matcher> = try regex.Matcher.compile("^(?:${h.matcher})$$", regex.CompileOptions { budget: .Runtime })
+    match m { .Some(r) => r.find_bytes_at(std.bytes.of_str(tool).view_of(), 0) is .Some(_), .None => h.matcher == tool }
+}
+
+/// A command line cut into words the way a POSIX shell does, without running anything. `.None` for an
+/// open quote.
+pub fn command_words(s: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if quote == '\'' {
+            if b == '\'' { quote = 0 } else { word.push_byte(b) }
+        } else if b == '\\' {
+            if i >= s.len() { return .None }
+            let n = s.byte(i)
+            i += 1
+            if quote == '"' && n != '"' && n != '\\' { word.push_byte(b) }
+            word.push_byte(n)
+            open = true
+        } else if quote == '"' {
+            if b == '"' { quote = 0 } else { word.push_byte(b) }
+        } else if b == '\'' || b == '"' {
+            quote = b
+            open = true
+        } else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if open { out.push(std.text.from_utf8_lossy(word.view_of())) }
+            word.clear()
+            open = false
+        } else {
+            word.push_byte(b)
+            open = true
+        }
+    }
+    if quote != 0 { return .None }
+    if open { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    .Some(out)
+}
+
+/// What one run of a program did.
+pub struct HookRun { pub code: i64 = 0, pub out: str = "", pub err: str = "", pub failed: str = "", pub timed_out: bool = false, pub ms: u64 = 0 }
+
+priv fn home_path(c: Config, w: str) -> str { if w == "~" || w.starts_with("~/") { "${c.user_home}${w[1..]}" } else { w.clone() } }
+
+/// The words of a hook's command, with the program's full path. `.Err` says why it cannot run.
+priv fn hook_argv(c: Config, h: Hook) -> std.Result<Vec<str>, str> needs { std.sys.Fs } {
+    let .Some(words) = command_words(h.command) else { return .Err("command '${h.command}' cannot be parsed") }
+    if words.is_empty() { return .Err("empty command") }
+    let out: Vec<str> = []
+    for w in words { out.push(home_path(c, w)) }
+    // A plugin names its programs from its own folder.
+    if !h.dir.is_empty() && !out[0].starts_with("/") && (out[0].contains("/") || (std.sys.Fs.exists("${h.dir}/${out[0]}") ?? false)) { out[0] = "${h.dir}/${out[0]}" }
+    let .Some(p) = find_program(c, out[0], mcp_child_env(c, [])) else { return .Err("command not found") }
+    let st: Option<std.sys.Stat> = real_stat(p)
+    let .Some(x) = st else { return .Err("command not found") }
+    if (x.mode & 0o111) == 0 || x.kind == .Dir { return .Err("command not executable") }
+    out[0] = p
+    .Ok(out)
+}
+
+/// Runs a hook's program with `input` on standard input. The input and what it prints to standard
+/// error go through private files, so that no side waits for a full pipe.
+pub fn run_hook_program(c: Config, h: Hook, cwd: str, input: str) -> HookRun needs { Sys } {
+    let argv = match hook_argv(c, h) { .Ok(a) => a, .Err(e) => return HookRun { failed: e } }
+    let dir = "${c.home}/cache/hooks"
+    let file = "$dir/${new_id()}"
+    let ready: Option<()> = try {
+        make_private_dir(dir)?
+        std.sys.Fs.write(file, std.bytes.of_str(input))?
+        std.sys.Fs.write("$file.err", std.bytes.of_str(""))?
+    }
+    if ready is .None { return HookRun { failed: "its input could not be written to $dir" } }
+    defer { for f in [file.clone(), "$file.err"] { let _: Option<()> = try std.sys.Fs.remove(f) } }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", r#"exec 0<"$0" 2>>"$0.err"; export HERMES_HOME="$1" HERMES_PLUGIN_DIR="$2"; shift 2; exec "$@""#, file.clone(), c.home.clone(), h.dir.clone()]
+    for a in argv { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    // What the user wrote into `hooks:` runs as the user. A plugin is somebody else's.
+    if !h.plugin.is_empty() {
+        let vars: Vec<str> = []
+        for e in mcp_child_env(c, h.env) { vars.push("${e.0}=${e.1}") }
+        cmd.env = .Some(vars)
+    }
+    let begun = std.sys.Clock.now()
+    let r = match try run_bounded(cmd, h.timeout_s * 1_000_000_000) { .Ok(r) => r, .Err(e) => return HookRun { failed: "$e" } }
+    HookRun { code: r.code, out: r.out.trim(), err: clip_middle((std.sys.Fs.read_text("$file.err") ?? "").trim(), 20_000, ""), timed_out: r.timed_out, ms: (std.sys.Clock.now() - begun) / 1_000_000 }
+}
+
+/// What a hook wants: "block", "modify", "approve", "context", "continue", "text", or "" for nothing.
+pub struct HookSays { pub action: str = "", pub message: str = "", pub args: std.json.Value = std.json.Value.Null, pub raw: str = "" }
+
+priv fn said_text(v: std.json.Value, first: str, second: str, fallback: str) -> str {
+    for k in [first.clone(), second.clone()] {
+        let x = json_member(v, k)
+        if x is .Str { value } { if !value.is_empty() { return value.clone() } }
+        if !x.is_null() && x.encode() != "false" && !(x is .Str { .. }) { return fallback.clone() }
+    }
+    fallback.clone()
+}
+
+/// Reads a hook's answer for `event`.
+priv fn hook_answer(event: str, text: str) -> HookSays {
+    let none = HookSays {}
+    let v = json_value(text)
+    if !v.is_object() { return none }
+    if event == "pre_tool_call" || event == "pre_llm_call" {
+        if arg_str(v, "action", "") == "block" { return HookSays { action: "block", message: said_text(v, "message", "reason", "Blocked by shell hook.") } }
+        if arg_str(v, "decision", "") == "block" { return HookSays { action: "block", message: said_text(v, "reason", "message", "Blocked by shell hook.") } }
+    }
+    if event == "pre_tool_call" {
+        if arg_str(v, "action", "") == "modify" && json_member(v, "args").is_object() { return HookSays { action: "modify", args: json_member(v, "args") } }
+        if arg_str(v, "decision", "") == "modify" && json_member(v, "tool_input").is_object() { return HookSays { action: "modify", args: json_member(v, "tool_input") } }
+        if arg_str(v, "action", "") == "approve" { return HookSays { action: "approve", message: arg_str(v, "message", "").trim() } }
+        return none
+    }
+    if event == "pre_verify" {
+        let word = std.text.ascii_lower_str(arg_str(v, "action", arg_str(v, "decision", "")).trim())
+        let why = arg_str(v, "message", arg_str(v, "reason", "")).trim()
+        return if (word == "continue" || word == "block") && !why.is_empty() { HookSays { action: "continue", message: why } } else { none }
+    }
+    if event.starts_with("transform_") {
+        for k in ["result", "text", "output"] { if json_member(v, k) is .Str { value } { return HookSays { action: "text", message: value.clone() } } }
+        return none
+    }
+    let context = arg_str(v, "context", "")
+    if context.trim().is_empty() { none } else { HookSays { action: "context", message: context } }
+}
+
+priv fn hook_closed(h: Hook, why: str) -> HookSays { HookSays { action: "block", message: "hook ${h.command} failed closed: $why" } }
+
+/// Turns a run into what the hook says. A hook that fails says nothing, unless it must fail closed.
+priv fn hook_verdict(h: Hook, r: HookRun) -> HookSays {
+    let strict = h.fail_closed && h.event == "pre_tool_call"
+    if !r.failed.is_empty() || r.timed_out { return if strict { hook_closed(h, if r.timed_out { "timed out after ${h.timeout_s}s" } else { r.failed }) } else { HookSays {} } }
+    let said = hook_answer(h.event, r.out)
+    said.raw = r.out.clone()
+    if r.code == 2 && h.event == "pre_tool_call" {
+        if said.action == "block" { return said }
+        return HookSays { action: "block", message: if r.err.is_empty() { "Blocked by shell hook." } else { r.err.clone() } }
+    }
+    // A veto that is too long to read must not pass as silence.
+    if (h.event == "pre_tool_call" || h.event == "pre_llm_call") && r.out.len() >= HEAD_KEEP && r.out.starts_with("{") && json_value(r.out).is_null() { return HookSays { action: "block", message: "hook ${h.command} answered with more JSON than Hermes keeps" } }
+    if said.action.is_empty() && strict {
+        if r.code != 0 { return hook_closed(h, "hook exited ${r.code} with no directive") }
+        if !r.out.is_empty() && !json_value(r.out).is_object() { return hook_closed(h, "unparseable stdout (expected a JSON object)") }
+    }
+    said
+}
+
+/// The JSON a hook reads. `kw` holds what the event tells; the well-known parts move to the top.
+priv fn hook_payload(c: Config, event: str, kw: std.json.Value, cwd: str) -> str needs { std.sys.Fs } {
+    let o = Obj.new()
+    o.text("hook_event_name", event)
+    let tool = json_member(kw, "tool_name")
+    o.raw("tool_name", tool.encode())
+    let args = json_member(kw, "args")
+    o.raw("tool_input", if args.is_object() { args.encode() } else { "null" })
+    let sid = arg_str(kw, "session_id", "")
+    o.text("session_id", if sid.is_empty() { arg_str(kw, "parent_session_id", "") } else { sid })
+    o.text("cwd", std.sys.Fs.resolve(".") ?? "")
+    o.text("profile", if c.home.contains("/profiles/") { last_part(c.home) } else { "default" })
+    let x = Obj.new()
+    for k in json_keys(kw) { if !one_of(["tool_name", "args", "session_id", "parent_session_id"], k) { x.raw(json_key(k), json_member(kw, k).encode()) } }
+    let task = c.secret("HERMES_KANBAN_TASK")
+    x.raw("kanban_task_id", if task.is_empty() { "null" } else { std.json.encode<str>(task) })
+    x.raw("terminal_cwd", if cwd.is_empty() { "null" } else { std.json.encode<str>(cwd) })
+    o.raw("extra", x.done())
+    o.done()
+}
+
+/// Runs the hooks of `event` one after the other. `kw` is a JSON object. Answers what each one wants.
+pub fn fire_hooks(c: Config, hooks: Vec<Hook>, event: str, kw: str, cwd: str) -> Vec<HookSays> needs { Sys } {
+    let out: Vec<HookSays> = []
+    let v = std.json.Value.Null
+    for h in hooks {
+        if h.event != event { continue }
+        if v.is_null() { v = json_value(kw) }
+        if is_tool_event(event) && !hook_matches(h, arg_str(v, "tool_name", "")) { continue }
+        if h.plugin.is_empty() {
+            let changed = hook_change(c, h)
+            if !changed.is_empty() {
+                if h.fail_closed { out.push(hook_closed(h, changed)) }
+                continue
+            }
+        }
+        let says = hook_verdict(h, run_hook_program(c, h, if h.dir.is_empty() { "" } else { cwd }, hook_payload(c, event, v, cwd)))
+        if !says.action.is_empty() { out.push(says) }
+    }
+    out
+}
+
+// ---- Consent ----
+
+priv fn hook_list_path(c: Config) -> str { "${c.home}/shell-hooks-allowlist.json" }
+
+priv fn hook_approvals(c: Config) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    json_items(json_member(json_value(std.sys.Fs.read_text(hook_list_path(c)) ?? "{}"), "approvals"))
+}
+
+priv fn hook_entry(c: Config, h: Hook) -> std.json.Value needs { std.sys.Fs } {
+    for e in hook_approvals(c) { if arg_str(e, "event", "") == h.event && arg_str(e, "command", "") == h.command { return e.clone() } }
+    std.json.Value.Null
+}
+
+/// The file whose bytes the command runs: the program, or the script when the program is an
+/// interpreter. That is what an approval covers.
+priv fn hook_script(c: Config, command: str) -> str needs { std.sys.Fs } {
+    let words = command_words(command) ?? []
+    let start: u64 = 0
+    while start + 1 < words.len() && one_of(["env", "nohup", "nice", "timeout", "time", "sudo", "uv"], program_name(words[start])) {
+        start += 1
+        while start + 1 < words.len() && rx_hit(r#"^(-|\w+=|[\d.]+[smhd]?$|run$)"#, words[start]) { start += 1 }
+    }
+    if start >= words.len() { return command.clone() }
+    let bare = program_name(words[start])
+    while !bare.is_empty() && (bare.byte(bare.len() - 1) >= '0' && bare.byte(bare.len() - 1) <= '9' || bare.ends_with(".")) { bare = bare[0..bare.len() - 1].clone() }
+    if one_of(["sh", "bash", "zsh", "dash", "ksh", "fish", "python", "pypy", "node", "deno", "bun", "tsx", "ts-node", "ruby", "perl", "lua", "php"], bare) {
+        for w in words[start + 1..] {
+            if w.starts_with("-") { continue }
+            let p = home_path(c, w)
+            let st: Option<std.sys.Stat> = real_stat(p)
+            if st is .Some(x) && x.kind == .File { return p }
+            break
+        }
+    }
+    find_program(c, home_path(c, words[start]), mcp_child_env(c, [])) ?? home_path(c, words[start])
+}
+
+priv fn hex_of(b: Vec<u8>) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    for x in b { out.push("${digits[(x / 16).to_u64()..(x / 16).to_u64() + 1]}${digits[(x % 16).to_u64()..(x % 16).to_u64() + 1]}") }
+    out
+}
+
+priv fn hook_hash(c: Config, command: str) -> str needs { std.sys.Fs } {
+    let b: Option<Vec<u8>> = try std.sys.Fs.read(hook_script(c, command))
+    match b { .Some(x) => hex_of(std.crypto.sha256(x.view_of()).to_vec()), .None => "" }
+}
+
+/// Why this hook must not run now, or "".
+priv fn hook_change(c: Config, h: Hook) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let e = hook_entry(c, h)
+    let why = ""
+    if e.is_null() { why = "not approved" } else {
+        let now = hook_hash(c, h.command)
+        if arg_str(e, "script_hash_at_approval", "") != now { why = if now.is_empty() { "script unreadable since approval" } else { "script content changed since approval" } }
+    }
+    if !why.is_empty() && hooks_opted_in(c) {
+        let _: Option<()> = try hook_approve(c, h)
+        return ""
+    }
+    why
+}
+
+priv fn hooks_opted_in(c: Config) -> bool {
+    one_of(["1", "true", "yes", "on"], std.text.ascii_lower_str(c.secret("HERMES_ACCEPT_HOOKS").trim())) || flag_of(c.section(["hooks_auto_accept"]), false)
+}
+
+/// Changes the list of approvals under a lock. `keep` says which entries stay.
+priv fn hook_save(c: Config, event: str, command: str, entry: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.lock_path(hook_list_path(c))?
+    defer std.sys.Fs.Lock.release(move lock)
+    let rows: Vec<str> = []
+    let gone: u64 = 0
+    for e in hook_approvals(c) {
+        if arg_str(e, "command", "") == command && (event.is_empty() || arg_str(e, "event", "") == event) { gone += 1 } else { rows.push(e.encode()) }
+    }
+    if !entry.is_empty() { rows.push(entry.clone()) }
+    std.sys.Fs.write(hook_list_path(c), std.bytes.of_str("{\"approvals\":${json_array(rows)}}\n"))?
+    gone
+}
+
+priv fn hook_approve(c: Config, h: Hook) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let o = Obj.new()
+    o.text("event", h.event)
+    o.text("command", h.command)
+    o.text("approved_at", std.time.format_rfc3339(std.sys.Clock.wall()))
+    let st: Option<std.sys.Stat> = real_stat(hook_script(c, h.command))
+    o.raw("script_mtime_at_approval", match st { .Some(x) => std.json.encode<str>(std.time.format_rfc3339(x.modified)), .None => "null" })
+    let hash = hook_hash(c, h.command)
+    o.raw("script_hash_at_approval", if hash.is_empty() { "null" } else { std.json.encode<str>(hash) })
+    let _ = hook_save(c, h.event, h.command, o.done())?
+}
+
+/// Asks about every hook that has no approval yet, or whose script changed. For the start of a
+/// session. When nobody can answer, it says which hooks do not run.
+pub fn ask_about_hooks(c: Config, can_ask: bool) needs { Sys, Front } {
+    let bad: Vec<str> = []
+    for h in configured_hooks(c, mut bad) {
+        let why = hook_change(c, h)
+        if why.is_empty() { continue }
+        if !can_ask {
+            Front.note("[shell hook for ${h.event} does not run: ${visible_text(h.command)}: $why. Approve it with --accept-hooks or in a terminal session]")
+            continue
+        }
+        let head = if why == "not approved" { "⚠ Hermes is about to register a shell hook that will run a\n  command on your behalf." } else { "⚠ A shell hook you approved earlier changed ($why)." }
+        Front.note("$head\n\n    Event:   ${h.event}\n    Command: ${std.text.escape_term_hazards(h.command)}\n\n  Commands run with your full user credentials.  Only approve\n  commands you trust.")
+        let said = std.text.ascii_lower_str(Front.ask("Allow this hook to run? [y/N]", []) ?? "")
+        if said == "y" || said == "yes" {
+            if (try hook_approve(c, h)) is .Err(e) { Front.note("[the approval was not saved: $e]") }
+        }
+    }
+    for p in bad { Front.note("[${visible_text(p)}]") }
+}
+
+// ---- `bhermes hooks` ----
+
+priv fn sample_payload(event: str) -> str {
+    match event {
+        "pre_tool_call" | "on_tool_start" => r#"{"tool_name":"terminal","args":{"command":"echo hello"},"session_id":"test-session","task_id":"test-task","tool_call_id":"test-call"}"#
+        "post_tool_call" | "transform_tool_result" => r#"{"tool_name":"terminal","args":{"command":"echo hello"},"session_id":"test-session","task_id":"test-task","tool_call_id":"test-call","result":"{\"output\": \"hello\"}","duration_ms":42}"#
+        "pre_llm_call" => r#"{"session_id":"test-session","user_message":"What is the weather?","conversation_history":[],"is_first_turn":true,"model":"gpt-4","platform":"cli"}"#
+        "post_llm_call" => r#"{"session_id":"test-session","model":"gpt-4","platform":"cli"}"#
+        "pre_verify" => r#"{"session_id":"test-session","platform":"cli","model":"gpt-4","coding":true,"attempt":0,"final_response":"All done — the change is applied.","changed_paths":["src/app.tsx"]}"#
+        "on_session_end" => r#"{"session_id":"test-session","task_id":"test-task","turn_id":"test-turn","completed":true,"failed":false,"interrupted":false,"turn_exit_reason":"text_response(stop)","model":"gpt-4","platform":"cli","conversation_id":"test-session"}"#
+        "subagent_stop" => r#"{"parent_session_id":"parent-sess","child_role":null,"child_summary":"Synthetic summary for hooks test","child_status":"completed","duration_ms":1234}"#
+        _ => r#"{"session_id":"test-session"}"#
+    }
+}
+
+priv fn hook_about(h: Hook) -> str {
+    let m = if h.matcher.is_empty() { "" } else { " matcher='${h.matcher}'" }
+    mcp_clean_error(visible_text("${h.command}$m"))
+}
+
+const HOOKS_USAGE: str = "usage: bhermes hooks list\n       bhermes hooks test EVENT [--for-tool NAME] [--payload-file FILE]\n       bhermes hooks revoke COMMAND\n       bhermes hooks doctor"
+
+pub fn hooks_command(c: Config, args: Vec<str>) -> u8 needs { Sys } {
+    let problems: Vec<str> = []
+    let all = configured_hooks(c, mut problems)
+    if !c.yaml_text.trim().is_empty() && yaml_to_json(c.yaml_text) is .None { problems.push("config.yaml cannot be read as YAML") }
+    let verb = if args.is_empty() { "" } else { args[0].clone() }
+    if verb == "list" || verb == "ls" || verb == "doctor" {
+        if !problems.is_empty() { put_line("Problems in the hooks: section of config.yaml:\n") }
+        for p in problems { put_line("  ✗ ${visible_text(p)}") }
+        for p in active_plugins(c) { for h in p.hooks { put_line("  [${h.event}] plugin ${visible_text(p.name)}: ${hook_about(h)}") } }
+    }
+    match verb {
+        "list" | "ls" => {
+            if all.is_empty() {
+                put_line("No shell hooks configured in ${c.home}/config.yaml.")
+                return 0
+            }
+            put_line("Configured shell hooks (${all.len()} total):\n")
+            let events: Vec<str> = []
+            for h in all { if !events.contains(h.event) { events.push(h.event.clone()) } }
+            events.sort()
+            for e in events {
+                put_line("  [$e]")
+                for h in all {
+                    if h.event != e { continue }
+                    let entry = hook_entry(c, h)
+                    put_line("    - ${hook_about(h)} (timeout=${h.timeout_s}s, ${if entry.is_null() { "✗ not allowlisted" } else { "✓ allowed" }})")
+                    if !entry.is_null() {
+                        put_line("      approved_at: ${visible_text(arg_str(entry, "approved_at", "?"))}")
+                        if arg_str(entry, "script_hash_at_approval", "") != hook_hash(c, h.command) { put_line("      ⚠ script content changed since approval — it does not run until approved again (at the start of a terminal session, or with --accept-hooks)") }
+                    }
+                }
+            }
+            0
+        }
+        "test" if args.len() > 1 => {
+            let event = args[1].clone()
+            if !ts_words(HOOKS_FIRED).contains(event) {
+                put_line("Unknown event: '${visible_text(event)}'\nValid events: ${HOOKS_FIRED.replace(" ", ", ")}")
+                return 1
+            }
+            let kw = sample_payload(event)
+            let tool = ""
+            let i: u64 = 2
+            while i + 1 < args.len() {
+                if args[i] == "--for-tool" {
+                    tool = args[i + 1].clone()
+                    kw = json_with(json_value(kw), ["tool_name"], .Some(std.json.encode<str>(tool)))
+                } else if args[i] == "--payload-file" {
+                    let more = json_value(std.sys.Fs.read_text(args[i + 1]) ?? "")
+                    if !more.is_object() {
+                        put_line("Error reading payload file: it is not a JSON object")
+                        return 1
+                    }
+                    for k in json_keys(more) { kw = json_with(json_value(kw), [k.clone()], .Some(json_member(more, k).encode())) }
+                }
+                i += 2
+            }
+            let picked = all.filter({ h => h.event == event && (tool.is_empty() || !is_tool_event(event) || hook_matches(h, tool)) })
+            if picked.is_empty() {
+                put_line("No shell hooks configured for event: $event")
+                return 0
+            }
+            put_line("Firing ${picked.len()} hook(s) for event '$event':\n")
+            for h in picked {
+                put_line("  → ${hook_about(h)}")
+                let r = run_hook_program(c, h, "", hook_payload(c, event, json_value(kw), ""))
+                hook_report(h, r)
+            }
+            0
+        }
+        "revoke" | "remove" | "rm" if args.len() > 1 => {
+            let command = std.text.join(args[1..].to_vec(), " ")
+            match try hook_save(c, "", command, "") {
+                .Ok(0) => put_line("No allowlist entry found for command: ${visible_text(command)}")
+                .Ok(n) => put_line("Removed $n allowlist entry/entries for: ${visible_text(command)}")
+                .Err(e) => {
+                    put_line("✗ $e")
+                    return 1
+                }
+            }
+            0
+        }
+        "doctor" => {
+            if all.is_empty() && problems.is_empty() {
+                put_line("No shell hooks configured — nothing to check.")
+                return 0
+            }
+            put_line("Checking ${all.len()} configured shell hook(s)...\n")
+            let bad = problems.len()
+            for h in all { bad += hook_checkup(c, h) }
+            put_line(if bad > 0 { "$bad issue(s) found.  Fix before relying on these hooks." } else { "All shell hooks look healthy." })
+            if bad > 0 { 1 } else { 0 }
+        }
+        _ => {
+            put_line(HOOKS_USAGE)
+            if verb.is_empty() || verb == "-h" || verb == "--help" { 0 } else { 2 }
+        }
+    }
+}
+
+priv fn hook_report(h: Hook, r: HookRun) needs { std.sys.Stdio } {
+    if !r.failed.is_empty() { put_line("      ✗ error: ${visible_text(r.failed)}") } else if r.timed_out { put_line("      ✗ timed out after ${h.timeout_s}s") } else {
+        put_line("      exit=${r.code}  elapsed=${std.text.fmt_f64_fixed(r.ms.to_f64() / 1000.0, 3)}s")
+        if !r.out.is_empty() { put_line("      stdout: ${clip(mcp_clean_error(visible_text(r.out)), 400)}") }
+        if !r.err.is_empty() { put_line("      stderr: ${clip(mcp_clean_error(visible_text(r.err)), 400)}") }
+    }
+    let s = hook_verdict(h, r)
+    let o = Obj.new()
+    if s.action == "context" { o.text("context", s.message) } else if !s.action.is_empty() {
+        o.text("action", s.action)
+        if !s.message.is_empty() { o.text("message", s.message) }
+        if s.args.is_object() { o.raw("args", s.args.encode()) }
+    }
+    put_line(if s.action.is_empty() { "      parsed: <none — hook contributed nothing to the dispatcher>\n" } else { "      parsed (Hermes wire shape): ${visible_text(o.done())}\n" })
+}
+
+priv fn hook_checkup(c: Config, h: Hook) -> u64 needs { Sys } {
+    put_line("  [${h.event}] ${hook_about(h)}")
+    let bad: u64 = 0
+    match hook_argv(c, h) {
+        .Ok(_) => put_line("      ✓ script exists and is executable")
+        .Err(_) => {
+            bad += 1
+            put_line("      ✗ script missing or not executable (chmod +x the file, or fix the path)")
+        }
+    }
+    let entry = hook_entry(c, h)
+    if entry.is_null() {
+        put_line("      ✗ not allowlisted — hook will NOT fire at runtime (run with --accept-hooks once, or confirm at the TTY prompt)")
+        // Nothing runs before somebody looked at it.
+        put_line("      ℹ skipped JSON smoke test — not allowlisted yet.\n")
+        return bad + 1
+    }
+    put_line("      ✓ allowlisted (approved ${visible_text(arg_str(entry, "approved_at", "?"))})")
+    if arg_str(entry, "script_hash_at_approval", "") != hook_hash(c, h.command) {
+        put_line("      ✗ script content changed since approval: it does not run (a fail_closed hook blocks) until approved again\n")
+        return bad + 1
+    }
+    put_line("      ✓ script unchanged since approval")
+    if bad > 0 { return bad }
+    let r = run_hook_program(c, h, "", hook_payload(c, h.event, json_value(sample_payload(h.event)), ""))
+    let took = "exit=${r.code}, ${std.text.fmt_f64_fixed(r.ms.to_f64() / 1000.0, 3)}s"
+    if r.timed_out || !r.failed.is_empty() {
+        bad += 1
+        put_line("      ✗ ${if r.timed_out { "timed out on synthetic payload (timeout=${h.timeout_s}s)" } else { "execution error: ${visible_text(r.failed)}" }}")
+    } else if r.out.is_empty() {
+        if r.code != 0 && !(r.code == 2 && h.event == "pre_tool_call") {
+            bad += 1
+            put_line("      ✗ the hook exited with code ${r.code} on synthetic payload: ${clip(visible_text(r.err), 200)}")
+        } else { put_line("      ✓ ran clean with empty stdout ($took) — hook is observer-only") }
+    } else if json_value(r.out).is_null() {
+        bad += 1
+        put_line("      ✗ stdout was not valid JSON ($took): ${clip(mcp_clean_error(visible_text(r.out)), 120)}")
+    } else { put_line("      ✓ produced valid JSON on synthetic payload ($took)") }
+    put_line("")
+    bad
+}
+
+test "hook entries, words and answers" {
+    let bad: Vec<str> = []
+    let h = hooks_in(json_value(r#"{"fail_closed_default":true,"pre_tool_call":[{"command":"a b","matcher":"terminal|patch","timeout":900},{"command":"x","fail_closed":false},{"cmd":"y"}],"post_tool_call":[{"command":"z"}],"pre_tool_cal":[],"on_session_reset":[{"command":"q"}]}"#), mut bad)
+    assert h.len() == 3 && h[0].fail_closed && h[0].timeout_s == 300 && !h[1].fail_closed && !h[2].fail_closed && bad.len() == 4
+    assert hook_matches(h[0], "patch") && !hook_matches(h[0], "xpatch") && hook_matches(h[1], "any")
+    assert command_words(r#"a 'b c' "d \"e\" \n" f\ g "" "#) == .Some(["a", "b c", "d \"e\" \\n", "f g", ""]) && command_words("a 'b") is .None
+    assert hook_answer("pre_tool_call", r#"{"decision":"block","reason":"no"}"#).message == "no" && hook_answer("pre_tool_call", r#"{"action":"block"}"#).message == "Blocked by shell hook."
+    assert hook_answer("pre_tool_call", r#"{"decision":"modify","tool_input":{"a":1}}"#).args.encode() == r#"{"a":1}"# && hook_answer("post_tool_call", r#"{"context":"c"}"#).action == "context"
+    assert hook_verdict(h[0], HookRun { code: 2, err: "stop it" }).message == "stop it" && hook_verdict(h[0], HookRun { code: 1 }).message.contains("failed closed: hook exited 1")
+    assert hook_verdict(h[1], HookRun { code: 1 }).action.is_empty() && hook_verdict(h[0], HookRun { out: "oops" }).message.contains("unparseable")
+}
