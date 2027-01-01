@@ -1,0 +1,554 @@
+/// The text of a PDF: page by page, with the fonts' own character maps. Blood's `pdf` package reads
+/// the file; its own text reader stops at embedded fonts, which most documents use.
+namespace bhermes
+
+/// How the codes of one font become text.
+priv struct PdfFont { wide: bool = false, map: Map<u32, str> = Map.new(), width: Map<u32, f64> = Map.new(), usual: f64 = 500.0 }
+
+priv enum PdfTok { End, Num(f64), Str(Vec<u8>), Name(str), Word(str), Open, Close }
+
+const PDF_MOST_PAGES: u64 = 2000
+const PDF_MOST_TEXT: u64 = 8_000_000
+const PDF_MOST_STREAM: u64 = 50_000_000
+
+priv fn pdf_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0 || b == 12 }
+priv fn pdf_delim(b: u8) -> bool { b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%' }
+
+priv fn pdf_hex(s: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half: Option<u8> = .None
+    for i in from..to {
+        let .Some(d) = hex_digit(s[i]) else { continue }
+        match half {
+            .Some(h) => {
+                out.push(h * 16 + d)
+                half = .None
+            }
+            .None => half = .Some(d)
+        }
+    }
+    if half is .Some(h) { out.push(h * 16) }
+    out
+}
+
+/// A string in parentheses, whose first byte is at `at`. Moves `at` past its end.
+priv fn pdf_string(s: [u8], mut at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let depth: u64 = 1
+    while at < s.len() {
+        let b = s[at]
+        at += 1
+        if b == '(' { depth += 1 } else if b == ')' {
+            depth -= 1
+            if depth == 0 { break }
+        } else if b == '\\' && at < s.len() {
+            let e = s[at]
+            at += 1
+            match e {
+                'n' => out.push('\n')
+                'r' => out.push('\r')
+                't' => out.push('\t')
+                'b' | 'f' => {}
+                '\r' => if at < s.len() && s[at] == '\n' { at += 1 }
+                '\n' => {}
+                _ => if e >= '0' && e <= '7' {
+                    let v = (e - '0').to_u32()
+                    let n: u64 = 1
+                    while n < 3 && at < s.len() && s[at] >= '0' && s[at] <= '7' {
+                        v = v * 8 + (s[at] - '0').to_u32()
+                        at += 1
+                        n += 1
+                    }
+                    out.push((v & 0xff).to_u8())
+                } else { out.push(e) }
+            }
+            continue
+        }
+        out.push(b)
+    }
+    out
+}
+
+priv fn pdf_token(s: [u8], mut at: u64) -> PdfTok {
+    while at < s.len() {
+        if pdf_space(s[at]) { at += 1 } else if s[at] == '%' { while at < s.len() && s[at] != '\n' && s[at] != '\r' { at += 1 } } else { break }
+    }
+    if at >= s.len() { return .End }
+    let b = s[at]
+    at += 1
+    match b {
+        '(' => return .Str(pdf_string(s, mut at))
+        '[' => return .Open
+        ']' => return .Close
+        '<' if at < s.len() && s[at] == '<' => {
+            at += 1
+            return .Word("<<")
+        }
+        '<' => {
+            let from = at
+            while at < s.len() && s[at] != '>' { at += 1 }
+            let v = pdf_hex(s, from, at)
+            if at < s.len() { at += 1 }
+            return .Str(v)
+        }
+        '>' | ')' | '{' | '}' => return .Word(">")
+        _ => {}
+    }
+    let from = if b == '/' { at } else { at - 1 }
+    while at < s.len() && !pdf_space(s[at]) && !pdf_delim(s[at]) { at += 1 }
+    let word = std.text.from_utf8_lossy(s[from..at])
+    if b == '/' { return .Name(word) }
+    if b >= '0' && b <= '9' || b == '-' || b == '+' || b == '.' {
+        let n: Option<f64> = try std.num.parse_f64(word)
+        return .Num(n ?? 0.0)
+    }
+    .Word(word)
+}
+
+priv fn code_of(b: [u8]) -> u32 {
+    let v: u32 = 0
+    for i in 0..std.num.min(b.len(), 4) { v = v * 256 + b[i].to_u32() }
+    v
+}
+
+priv fn utf16_text(b: [u8]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let u = b[i].to_u32() * 256 + b[i + 1].to_u32()
+        i += 2
+        if u >= 0xd800 && u < 0xdc00 && i + 1 < b.len() {
+            let lo = b[i].to_u32() * 256 + b[i + 1].to_u32()
+            i += 2
+            u = 0x10000 + (u - 0xd800) * 1024 + (if lo >= 0xdc00 && lo < 0xe000 { lo - 0xdc00 } else { 0 })
+        }
+        push_code_browser(mut out, u)
+    }
+    out
+}
+
+priv fn push_code_browser(mut out: str, u: u32) {
+    if u == 0 || u >= 0xd800 && u < 0xe000 || u > 0x10ffff { return }
+    let b: Vec<u8> = []
+    if u < 0x80 { b.push(u.to_u8()) } else if u < 0x800 {
+        b.push((0xc0 | u >> 6).to_u8())
+        b.push((0x80 | u & 63).to_u8())
+    } else if u < 0x10000 {
+        b.push((0xe0 | u >> 12).to_u8())
+        b.push((0x80 | u >> 6 & 63).to_u8())
+        b.push((0x80 | u & 63).to_u8())
+    } else {
+        b.push((0xf0 | u >> 18).to_u8())
+        b.push((0x80 | u >> 12 & 63).to_u8())
+        b.push((0x80 | u >> 6 & 63).to_u8())
+        b.push((0x80 | u & 63).to_u8())
+    }
+    out.push(std.text.from_utf8_lossy(b.view_of()))
+}
+
+/// Reads the `bfchar` and `bfrange` tables of a ToUnicode map.
+priv fn read_cmap(s: [u8], mut f: PdfFont) {
+    let at: u64 = 0
+    let strs: Vec<Vec<u8>> = []
+    let kind: u8 = 0
+    loop {
+        match pdf_token(s, mut at) {
+            .End => break
+            .Word(w) => {
+                strs.clear()
+                kind = if w == "beginbfchar" { 1 } else if w == "beginbfrange" { 2 } else { 0 }
+            }
+            .Str(v) => {
+                if kind == 0 { continue }
+                strs.push(v)
+                if kind == 1 && strs.len() == 2 {
+                    f.map.insert(code_of(strs[0].view_of()), utf16_text(strs[1].view_of()))
+                    strs.clear()
+                } else if kind == 2 && strs.len() == 3 {
+                    let lo = code_of(strs[0].view_of())
+                    let hi = code_of(strs[1].view_of())
+                    let to = strs[2].clone()
+                    let n: u32 = 0
+                    while lo + n <= hi && n < 65536 {
+                        f.map.insert(lo + n, utf16_text(to.view_of()))
+                        n += 1
+                        let k = to.len()
+                        while k > 0 {
+                            k -= 1
+                            if to[k] < 255 {
+                                to[k] = to[k] + 1
+                                break
+                            }
+                            to[k] = 0
+                        }
+                    }
+                    strs.clear()
+                }
+            }
+            .Open => if kind == 2 && strs.len() == 2 {
+                let lo = code_of(strs[0].view_of())
+                while pdf_token(s, mut at) is .Str(v) {
+                    f.map.insert(lo, utf16_text(v.view_of()))
+                    lo += 1
+                }
+                strs.clear()
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Text for the glyph names that stand for more than their own letter.
+priv fn glyph_text(name: str) -> str {
+    match name {
+        "space" => " ", "ff" => "ff", "fi" => "fi", "fl" => "fl", "ffi" => "ffi", "ffl" => "ffl"
+        "quoteright" => "’", "quoteleft" => "‘", "quotedblleft" => "“", "quotedblright" => "”", "quotesingle" => "'", "quotedbl" => "\""
+        "endash" => "–", "emdash" => "—", "hyphen" => "-", "minus" => "-", "bullet" => "•", "period" => ".", "comma" => ",", "colon" => ":", "semicolon" => ";"
+        "parenleft" => "(", "parenright" => ")", "bracketleft" => "[", "bracketright" => "]", "slash" => "/", "plus" => "+", "equal" => "=", "percent" => "%", "at" => "@", "ampersand" => "&"
+        "exclam" => "!", "question" => "?", "underscore" => "_", "asterisk" => "*", "numbersign" => "#", "dollar" => "$$", "less" => "<", "greater" => ">", "bar" => "|", "braceleft" => "{", "braceright" => "}", "asciitilde" => "~", "dagger" => "†", "section" => "§", "copyright" => "©", "degree" => "°", "multiply" => "×"
+        "zero" => "0", "one" => "1", "two" => "2", "three" => "3", "four" => "4", "five" => "5", "six" => "6", "seven" => "7", "eight" => "8", "nine" => "9"
+        _ => {
+            if name.len() == 1 { return name.clone() }
+            if name.len() == 7 && name.starts_with("uni") { return utf16_text(pdf_hex(std.bytes.of_str(name).view_of(), 3, 7).view_of()) }
+            ""
+        }
+    }
+}
+
+/// Bytes 128 to 159 in the Windows code page that plain PDF fonts use.
+const CP1252: [u32; 32] = [0x20ac, 0, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0, 0x17d, 0, 0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0, 0x17e, 0x178]
+
+/// The parsed file with its bytes.
+priv struct PdfFile { data: Vec<u8>, doc: pdf.Doc }
+
+/// The object behind `key` of the dictionary (or stream) `of`, with references followed.
+priv fn pdf_at(mut p: PdfFile, of: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
+    let dict = match pdf.arena_get(p.doc.arena, of) { .Stream { dict, .. } => dict, .Dict { .. } => of, _ => return .None }
+    let .Some(x) = pdf.dict_get(p.data.view_of(), p.doc.arena, p.doc.objstm_pool.view_of(), dict, std.bytes.of_str(key).view_of()) else { return .None }
+    (try pdf.resolve_obj(p.data.view_of(), mut p.doc, x)).ok()
+}
+
+priv fn pdf_num(mut p: PdfFile, x: pdf.ObjId) -> f64 {
+    let at = (try pdf.resolve_obj(p.data.view_of(), mut p.doc, x)).ok() ?? x
+    match pdf.arena_get(p.doc.arena, at) {
+        .Int(n) => n.to_f64()
+        .Real(sp) => {
+            let n: Option<f64> = try std.num.parse_f64(pdf_span(p, sp))
+            n ?? 0.0
+        }
+        _ => 0.0
+    }
+}
+
+priv fn pdf_span(p: PdfFile, s: pdf.ByteSpan) -> str { pdf.span_to_str_lossy(p.data.view_of(), p.doc.arena.pool(), p.doc.objstm_pool.view_of(), s) }
+
+priv fn pdf_name(p: PdfFile, x: Option<pdf.ObjId>) -> str {
+    let .Some(x) = x else { return "" }
+    match pdf.arena_get(p.doc.arena, x) { .Name(s) => pdf_span(p, s), _ => "" }
+}
+
+priv fn pdf_items(p: PdfFile, x: Option<pdf.ObjId>) -> Vec<pdf.ObjId> {
+    let out: Vec<pdf.ObjId> = []
+    let .Some(x) = x else { return out }
+    if pdf.arena_get(p.doc.arena, x) is .Array { start, len } {
+        for i in 0..len.to_u64() { out.push(p.doc.arena.items()[start.to_u64() + i]) }
+    }
+    out
+}
+
+priv fn ascii85(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let v: u64 = 0
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        if b == '~' { break }
+        if b == 'z' && n == 0 { for _ in 0..4 { out.push(0) } }
+        if b < '!' || b > 'u' { continue }
+        v = v * 85 + (b - '!').to_u64()
+        n += 1
+        if n == 5 {
+            for k in 0..4 { out.push((v >> (24 - 8 * k.to_u32()) & 0xff).to_u8()) }
+            v = 0
+            n = 0
+        }
+    }
+    if n > 1 {
+        for _ in n..5 { v = v * 85 + 84 }
+        for k in 0..n - 1 { out.push((v >> (24 - 8 * k.to_u32()) & 0xff).to_u8()) }
+    }
+    out
+}
+
+/// The decoded bytes of a stream. Empty when its compression is not supported.
+priv fn pdf_stream(mut p: PdfFile, x: pdf.ObjId) -> Vec<u8> {
+    let at = (try pdf.resolve_obj(p.data.view_of(), mut p.doc, x)).ok() ?? x
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(p.doc.arena, at) else { return [] }
+    if !(data_src is .Main) || data_start + data_len > p.data.len() { return [] }
+    let filters = pdf_at(mut p, at, "Filter")
+    let names = pdf_items(p, filters)
+    if !names.is_empty() && pdf_name(p, .Some(names[0])) == "ASCII85Decode" {
+        let raw = ascii85(p.data.view_of()[data_start..data_start + data_len])
+        if names.len() == 1 { return raw }
+        if names.len() > 2 || pdf_name(p, .Some(names[1])) != "FlateDecode" || pdf_at(mut p, at, "DecodeParms") is .Some(_) { return [] }
+        let plain = try std.compress.deflate.inflate_zlib(raw.view_of(), .{ max_out: PDF_MOST_STREAM })
+        return match plain { .Ok(v) => v, .Err(_) => [] }
+    }
+    let got = try pdf.decode_stream_with_dict(p.data.view_of(), p.doc.arena, p.doc.objstm_pool.view_of(), dict, p.data.view_of()[data_start..data_start + data_len], PDF_MOST_STREAM)
+    match got { .Ok(v) => v, .Err(_) => [] }
+}
+
+priv fn read_font(mut p: PdfFile, font: pdf.ObjId) -> PdfFont {
+    let f = PdfFont {}
+    let kind = pdf_at(mut p, font, "Subtype")
+    f.wide = pdf_name(p, kind) == "Type0"
+    if !f.wide {
+        for i in 128u32..256u32 {
+            let t = ""
+            push_code_browser(mut t, if i < 160 { CP1252[(i - 128).to_u64()] } else { i })
+            f.map.insert(i, t)
+        }
+        if pdf_at(mut p, font, "Encoding") is .Some(enc) {
+            let at: u32 = 0
+            let list = pdf_at(mut p, enc, "Differences")
+            for x in pdf_items(p, list) {
+                match pdf.arena_get(p.doc.arena, x) {
+                    .Int(n) => at = std.num.clamp(n, 0, 255).to_u32()
+                    .Name(s) => {
+                        f.map.insert(at, glyph_text(pdf_span(p, s)))
+                        at += 1
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let first: u32 = match pdf_at(mut p, font, "FirstChar") { .Some(x) => pdf_num(mut p, x).to_u32(), .None => 0 }
+        let widths = pdf_at(mut p, font, "Widths")
+        for x in pdf_items(p, widths) {
+            f.width.insert(first, pdf_num(mut p, x))
+            first += 1
+        }
+    } else {
+        let kids = pdf_at(mut p, font, "DescendantFonts")
+        let kid = pdf_items(p, kids)
+        if !kid.is_empty() && (try pdf.resolve_obj(p.data.view_of(), mut p.doc, kid[0])).ok() is .Some(k) {
+            f.usual = match pdf_at(mut p, k, "DW") { .Some(x) => pdf_num(mut p, x), .None => 1000.0 }
+            let w = pdf_at(mut p, k, "W")
+            let row = pdf_items(p, w)
+            let i: u64 = 0
+            while i + 1 < row.len() {
+                let from = pdf_num(mut p, row[i]).to_u32()
+                let list = (try pdf.resolve_obj(p.data.view_of(), mut p.doc, row[i + 1])).ok()
+                if list is .Some(l) && pdf.arena_get(p.doc.arena, l) is .Array { .. } {
+                    for x in pdf_items(p, .Some(l)) {
+                        f.width.insert(from, pdf_num(mut p, x))
+                        from += 1
+                    }
+                    i += 2
+                } else if i + 2 < row.len() {
+                    let to = pdf_num(mut p, row[i + 1]).to_u32()
+                    let n = pdf_num(mut p, row[i + 2])
+                    while from <= to && from < 65536 {
+                        f.width.insert(from, n)
+                        from += 1
+                    }
+                    i += 3
+                } else { break }
+            }
+        }
+    }
+    if pdf_at(mut p, font, "ToUnicode") is .Some(u) { read_cmap(pdf_stream(mut p, u).view_of(), mut f) }
+    f
+}
+
+/// Where the pen is: the line's start, the place after the last text, and the font size.
+@derive(Copy)
+priv struct Pen { x: f64 = 0.0, y: f64 = 0.0, lx: f64 = 0.0, ly: f64 = 0.0, size: f64 = 1.0, a: f64 = 1.0, d: f64 = 1.0, lead: f64 = 0.0, ey: f64 = -1.0e9, ex: f64 = -1.0e9 }
+
+/// Adds the break that the jump from the last text to here stands for.
+priv fn pen_gap(p: Pen, mut out: Vec<u8>) {
+    if out.is_empty() { return }
+    let em = std.num.max((p.size * p.a).abs(), 1.0)
+    let high = std.num.max((p.size * p.d).abs(), 1.0)
+    let last = out[out.len() - 1]
+    let dy = (p.y - p.ey).abs()
+    if dy > high * 0.5 {
+        if last != '\n' { out.push_str(if dy > high * 1.9 { "\n\n" } else { "\n" }) }
+    } else if (p.x > p.ex + em * 0.18 || p.x < p.ex - em) && last != ' ' && last != '\n' { out.push(' ') }
+}
+
+priv fn show_text(s: [u8], f: PdfFont, mut p: Pen, mut out: Vec<u8>) {
+    pen_gap(p, mut out)
+    let i: u64 = 0
+    let step: u64 = if f.wide { 2 } else { 1 }
+    let wide: f64 = 0.0
+    while i + step <= s.len() {
+        let code = code_of(s[i..i + step])
+        i += step
+        wide += f.width.get_cloned(code) ?? f.usual
+        match f.map.get_view(code) {
+            .Some(t) => out.push_str(t)
+            .None => if !f.wide && code >= 32 && code < 127 { out.push(code.to_u8()) } else if !f.wide && code >= 11 && code <= 15 { out.push_str(match code { 11 => "ff", 12 => "fi", 13 => "fl", 14 => "ffi", _ => "ffl" }) }
+        }
+    }
+    p.x += wide / 1000.0 * p.size * p.a
+    p.ex = p.x
+    p.ey = p.y
+}
+
+priv fn pdf_content(mut p: PdfFile, res: Option<pdf.ObjId>, s: [u8], mut fonts: Map<str, PdfFont>, deep: u64, mut out: Vec<u8>) {
+    let at: u64 = 0
+    let args: Vec<PdfTok> = []
+    let pen = Pen {}
+    let font = PdfFont {}
+    let prefix = "$deep-${out.len()}/"
+    loop {
+        let t = pdf_token(s, mut at)
+        let word = match t {
+            .End => break
+            .Word(w) => w.clone()
+            _ => {
+                if args.len() > 100_000 { args.clear() }
+                args.push(t)
+                continue
+            }
+        }
+        match word {
+            "BT" => {
+                pen.x = 0.0
+                pen.y = 0.0
+                pen.lx = 0.0
+                pen.ly = 0.0
+                pen.a = 1.0
+                pen.d = 1.0
+            }
+            "Tf" if args.len() >= 2 => {
+                pen.size = pdf_arg(args, 0)
+                if args[args.len() - 2] is .Name(name) {
+                    let key = "$prefix$name"
+                    if !fonts.contains(key) {
+                        let made = PdfFont {}
+                        if res is .Some(r) && pdf_at(mut p, r, "Font") is .Some(d) && pdf_at(mut p, d, name) is .Some(x) { made = read_font(mut p, x) }
+                        fonts.insert(key.clone(), made)
+                    }
+                    font = fonts.get_cloned(key) ?? PdfFont {}
+                }
+            }
+            "TL" => pen.lead = pdf_arg(args, 0)
+            "Tm" if args.len() >= 6 => {
+                pen.a = (pdf_arg(args, 5) * pdf_arg(args, 5) + pdf_arg(args, 4) * pdf_arg(args, 4)).sqrt()
+                pen.d = (pdf_arg(args, 3) * pdf_arg(args, 3) + pdf_arg(args, 2) * pdf_arg(args, 2)).sqrt()
+                pen.lx = pdf_arg(args, 1)
+                pen.ly = pdf_arg(args, 0)
+                pen.x = pen.lx
+                pen.y = pen.ly
+            }
+            "Td" | "TD" if args.len() >= 2 => {
+                if word == "TD" { pen.lead = -pdf_arg(args, 0) }
+                pen.lx += pdf_arg(args, 1) * pen.a
+                pen.ly += pdf_arg(args, 0) * pen.d
+                pen.x = pen.lx
+                pen.y = pen.ly
+            }
+            "T*" | "'" | "\"" | "Tj" => {
+                if word != "Tj" {
+                    pen.ly -= pen.lead * pen.d
+                    pen.x = pen.lx
+                    pen.y = pen.ly
+                }
+                if !args.is_empty() && args[args.len() - 1] is .Str(v) && word != "T*" { show_text(v.view_of(), font, mut pen, mut out) }
+            }
+            "TJ" => for x in args {
+                match x {
+                    .Str(v) => show_text(v.view_of(), font, mut pen, mut out)
+                    .Num(k) => pen.x -= k / 1000.0 * pen.size * pen.a
+                    _ => {}
+                }
+            }
+            "Do" if deep < 4 => if !args.is_empty() && args[args.len() - 1] is .Name(name) && res is .Some(r) && pdf_at(mut p, r, "XObject") is .Some(d) && pdf_at(mut p, d, name) is .Some(x) {
+                let kind = pdf_at(mut p, x, "Subtype")
+                if pdf_name(p, kind) == "Form" {
+                    let own = pdf_at(mut p, x, "Resources")
+                    let body = pdf_stream(mut p, x)
+                    pdf_content(mut p, if own is .Some(_) { own } else { res }, body.view_of(), mut fonts, deep + 1, mut out)
+                }
+            }
+            // An inline image: its bytes are not text.
+            "ID" => while at + 2 < s.len() {
+                if s[at] == 'E' && s[at + 1] == 'I' && pdf_space(s[at - 1]) && pdf_space(s[at + 2]) {
+                    at += 2
+                    break
+                }
+                at += 1
+            }
+            _ => {}
+        }
+        args.clear()
+        if out.len() > PDF_MOST_TEXT { break }
+    }
+}
+
+/// The number that is `back` places from the end of the operands.
+priv fn pdf_arg(args: Vec<PdfTok>, back: u64) -> f64 {
+    if back >= args.len() { return 0.0 }
+    match args[args.len() - 1 - back] { .Num(n) => n, _ => 0.0 }
+}
+
+/// The document's title and its text with a blank line between pages, or why it cannot be read.
+pub fn pdf_to_text(data: Vec<u8>) -> std.Result<(str, str), str> {
+    let doc = match try pdf.parse_doc(data.view_of()) {
+        .Ok(d) => d
+        .Err(e) => return .Err("This PDF cannot be read: ${pdf.format_pdf_error(e)}")
+    }
+    let p = PdfFile { data: data.clone(), doc: move doc }
+    let title = ""
+    if p.doc.info_ref is .Some(_) {
+        let info = try pdf.read_info(p.data.view_of(), mut p.doc)
+        if info is .Ok(i) { title = i.title ?? "" }
+    }
+    let pages = match try pdf.collect_pages(p.data.view_of(), mut p.doc) {
+        .Ok(v) => v
+        .Err(e) => return .Err("This PDF cannot be read: ${pdf.format_pdf_error(e)}")
+    }
+    let out: Vec<u8> = []
+    for i in 0..std.num.min(pages.len(), PDF_MOST_PAGES) {
+        let page = match try pdf.get_obj(p.data.view_of(), mut p.doc, pages[i].obj_num) { .Ok(x) => x, .Err(_) => continue }
+        let own = pdf_at(mut p, page, "Resources")
+        let res = own
+        if own is .None && pages[i].inh_resources is .Some(r) { res = (try pdf.resolve_obj(p.data.view_of(), mut p.doc, r)).ok() }
+        let body: Vec<u8> = []
+        if pdf_at(mut p, page, "Contents") is .Some(c) {
+            let parts = pdf_items(p, .Some(c))
+            if parts.is_empty() { parts.push(c) }
+            for x in parts {
+                body.append_move(pdf_stream(mut p, x))
+                body.push('\n')
+            }
+        }
+        let fonts: Map<str, PdfFont> = Map.new()
+        let text: Vec<u8> = []
+        pdf_content(mut p, res, body.view_of(), mut fonts, 0, mut text)
+        if !out.is_empty() { out.push_str("\n\n") }
+        out.push_str(std.text.from_utf8_lossy(text.view_of()).trim())
+        if out.len() > PDF_MOST_TEXT { break }
+    }
+    .Ok((title, std.text.from_utf8_lossy(out.view_of()).trim()))
+}
+
+test "the strings and numbers of a page are read" {
+    let at: u64 = 0
+    let s = std.bytes.of_str("(a\\(b\\051 \\101) <48 69> -1.5 /Nm [")
+    let words: Vec<str> = []
+    loop {
+        match pdf_token(s.view_of(), mut at) {
+            .Str(v) => words.push(std.text.from_utf8_lossy(v.view_of()))
+            .Num(n) => words.push("$n")
+            .Name(n) => words.push("/$n")
+            .Open => words.push("[")
+            .End => break
+            _ => words.push("?")
+        }
+    }
+    assert words == ["a(b) A", "Hi", "-1.5", "/Nm", "["]
+    assert std.text.from_utf8_lossy(ascii85(std.bytes.of_str("87cURD]i,\"Ebo7~>").view_of()).view_of()).starts_with("Hello")
+}

@@ -1,0 +1,422 @@
+/// `web_extract`: reads pages and PDFs, here or through a search service, and keeps what it read.
+///
+/// The lists of challenge pages and the notices are Hermes Agent's (MIT, Nous
+/// Research).
+namespace bhermes
+
+const EMPTY_PAGE: str = "No content was extracted from this URL: the backend returned an empty page body without reporting an error (the page may be JS-rendered, blocked, paywalled, or genuinely empty). Treat the page as NOT retrieved — do not infer or describe its contents; try browser tools or another source."
+const CHALLENGE_PAGE: str = "Blocked by anti-bot verification: the site answered with a challenge page instead of its content, so nothing was read. Extracting this URL again will likely meet the same page; use another source."
+const CHALLENGE_TITLES: [str; 7] = ["just a moment...", "just a moment…", "请稍候…", "attention required! | cloudflare", "access to this page has been denied", "pardon our interruption", "pardon our interruption..."]
+const CHALLENGE_WORDS: [str; 12] = ["performing security verification", "verifying you are human", "verify you are human", "checking your browser before accessing", "checking if the site connection is secure", "enable javascript and cookies to continue", "needs to review the security of your connection", "sorry, you have been blocked", "made us think you were a bot", "unusual traffic from your computer network", "unusual activity from your computer network", "let us know you're not a robot"]
+const MOST_HOPS: u64 = 5
+const MOST_KEPT: u64 = 2_000_000
+
+/// The result for one address. `why` is empty when the page was read.
+pub struct PageText { pub url: str, pub title: str = "", pub text: str = "", pub why: str = "", pub block: Option<SiteBlock> = .None, pub retry: bool = false }
+
+priv fn page_error(url: str, why: str) -> PageText { PageText { url: url.clone(), why: why.clone() } }
+
+/// Names the kind of file when the first bytes are not text.
+pub fn binary_kind(b: [u8]) -> str {
+    if b.len() < 4 { return "" }
+    let x = b[0].to_u32() << 24 | b[1].to_u32() << 16 | b[2].to_u32() << 8 | b[3].to_u32()
+    match x {
+        0x89504e47 => "PNG image", 0x47494638 => "GIF image", 0x504b0304 => "ZIP archive or Office document", 0x7f454c46 => "ELF program"
+        0x377abcaf => "7-Zip archive", 0xfd377a58 => "xz archive", 0x53514c69 => "SQLite database", 0x4f676753 => "Ogg media", 0x664c6143 => "FLAC audio", 0x52494646 => "RIFF media", 0x25504446 => "PDF"
+        0xcafebabe | 0xcffaedfe | 0xcefaedfe => "Mach-O program"
+        _ => if x >> 8 == 0xffd8ff { "JPEG image" } else if x >> 16 == 0x1f8b { "gzip archive" } else if x >> 8 == 0x425a68 { "bzip2 archive" } else if x == 0x49492a00 || x == 0x4d4d002a { "TIFF image" } else { "" }
+    }
+}
+
+/// Text in the character set the server named; UTF-8 when it named none or one we do not know.
+priv fn decoded_text(b: Vec<u8>, kind: str) -> str {
+    let low = std.text.ascii_lower_str(kind)
+    if low.contains("iso-8859-1") || low.contains("windows-1252") || low.contains("latin1") {
+        if (try std.text.from_utf8_slice(b.view_of())).ok() is .Some(t) { return t }
+        let out = ""
+        let from: u64 = 0
+        for i in 0..b.len() {
+            if b[i] < 128 { continue }
+            out.push(std.text.from_utf8_lossy(b.view_of()[from..i]))
+            let c = b[i].to_u32()
+            push_code_browser(mut out, if c < 160 { CP1252[(c - 128).to_u64()] } else { c })
+            from = i + 1
+        }
+        out.push(std.text.from_utf8_lossy(b.view_of()[from..]))
+        return out
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Reads one page from this machine. Every redirect is checked like the address itself.
+priv fn read_here(c: Config, url: str) -> PageText needs { Web, std.sys.Fs } {
+    let private_ok = allow_private(c)
+    let at = url.clone()
+    let hops: u64 = 0
+    loop {
+        if hops > 0 && url_refusal(c, at, private_ok) is .Some(no) { return PageText { url: url.clone(), why: no.why, block: no.block } }
+        let p = match try Web.raw(at) {
+            .Ok(p) => p
+            .Err(e) => return page_error(url, mask_keys(e.why))
+        }
+        if !p.next.is_empty() {
+            hops += 1
+            if hops > MOST_HOPS { return page_error(url, "Too many redirects") }
+            at = joined_url(at, p.next)
+            continue
+        }
+        if p.status >= 400 {
+            let hint = clip(std.text.join(std.text.split_whitespace(html_text(decoded_text(p.body, p.kind))), " "), 200)
+            let r = page_error(url, "HTTP ${p.status} from origin${if hint.is_empty() { "" } else { ": $hint" }}")
+            r.retry = p.status == 403 || p.status == 429 || p.status >= 500
+            return r
+        }
+        let bytes = binary_kind(p.body.view_of())
+        if bytes == "PDF" {
+            return match pdf_to_text(p.body) {
+                .Ok(t) => PageText { url: url.clone(), title: t.0, text: t.1, retry: t.1.is_empty() }
+                .Err(why) => PageText { url: url.clone(), why, retry: true }
+            }
+        }
+        if !bytes.is_empty() { return page_error(url, "This URL is a file ($bytes), not a page with text. Download it with the terminal tool if you need it.") }
+        let body = decoded_text(p.body, p.kind)
+        let is_html = p.kind.contains("html") || p.kind.is_empty() && body.trim_start().starts_with("<")
+        return PageText { url: url.clone(), title: if is_html { page_title(body) } else { "" }, text: if is_html { html_text(body) } else { body } }
+    }
+}
+
+priv fn exa_why(v: std.json.Value) -> str {
+    let tag = jtext(v, "error.tag")
+    let code = jget(v, "error.httpStatusCode").as_i64() ?? 0
+    if code > 0 { "HTTP $code from origin ($tag)" } else if tag.is_empty() { "The page could not be crawled" } else { tag }
+}
+
+priv fn rows_into(mut out: Vec<PageText>, rows: Vec<std.json.Value>, texts: Vec<str>) {
+    for r in rows {
+        let url = jtext(r, "url")
+        for i in 0..out.len() {
+            if out[i].url != url && jtext(r, "id") != out[i].url || !out[i].why.is_empty() && !out[i].retry { continue }
+            let text = ""
+            for k in texts {
+                if text.is_empty() { text = jtext(r, k) }
+                if text.is_empty() {
+                    let parts: Vec<str> = []
+                    for x in jlist(r, k) { parts.push(x.as_str() ?? "") }
+                    text = std.text.join(parts, "\n\n")
+                }
+            }
+            out[i] = PageText { url: out[i].url.clone(), title: jtext(r, "title"), text }
+        }
+    }
+}
+
+priv fn mark_failed(mut out: Vec<PageText>, url: str, why: str) {
+    for i in 0..out.len() { if out[i].url == url { out[i] = page_error(url, mask_keys(why)) } }
+}
+
+/// Reads pages through a service, in the order asked for.
+pub fn vendor_extract(c: Config, name: str, urls: Vec<str>) -> Vec<PageText> needs { Api, Web, std.sys.Fs, std.tasks.Tasks } fails { SearchFail } {
+    if name == "direct" { return std.tasks.par_map_dynamic<str, PageText>(urls.view_of(), 1, { u => read_here(c, u) }) }
+    let .Some(v) = vendor(name) else { fail SearchFail { why: "web.extract_backend is '$name', but no web extract provider has that name. Use one of: direct, firecrawl, tavily, keenable, exa, parallel, perplexity." } }
+    if !can_extract(name) { fail SearchFail { why: "${v.label} is a search-only backend and cannot extract URL content. Set web.extract_backend to direct, firecrawl, tavily, keenable, exa, or parallel." } }
+    let base = vendor_base(c, name, v)
+    let key = c.secret(v.key)
+    let list = std.json.encode<Vec<str>>(urls)
+    let out: Vec<PageText> = []
+    for u in urls { out.push(PageText { url: u.clone(), why: "The service did not answer for this URL", retry: true }) }
+    match name {
+        "tavily" => {
+            let call = json_call("POST", "$base/extract", key, "{\"urls\":$list,\"include_images\":false}")
+            if key.is_empty() { call.headers.push(("X-Tavily-Access-Mode", "keyless")) }
+            let got = vendor_json(v.label, call)?
+            rows_into(mut out, jlist(got, "results"), ["raw_content", "content"])
+            for f in jlist(got, "failed_results") { mark_failed(mut out, jtext(f, "url"), jtext(f, "error")) }
+        }
+        "exa" if key.is_empty() => for i in 0..urls.len() {
+            let text = mcp_text(v.label, c.at("web.base_url.exa_mcp", "https://mcp.exa.ai/mcp"), "web_fetch_exa", "{\"urls\":[${std.json.encode<str>(urls[i])}]}")?
+            let title = ""
+            for line in text.lines() { if line.starts_with("# ") && title.is_empty() { title = line[2..].trim() } }
+            out[i] = PageText { url: urls[i].clone(), title, text }
+        }
+        "exa" => {
+            let call = json_call("POST", "$base/contents", "", "{\"urls\":$list,\"text\":true}")
+            call.headers.push(("x-api-key", key))
+            let got = vendor_json(v.label, call)?
+            rows_into(mut out, jlist(got, "results"), ["text"])
+            for s in jlist(got, "statuses") { if jtext(s, "status") == "error" { mark_failed(mut out, jtext(s, "id"), exa_why(s)) } }
+        }
+        "parallel" if key.is_empty() => {
+            let text = mcp_text(v.label, c.at("web.base_url.parallel_mcp", "https://search.parallel.ai/mcp"), "web_fetch", "{\"urls\":$list,\"objective\":\"Full page content\",\"session_id\":\"bhermes\"}")?
+            rows_into(mut out, jlist(std.json.Value.parse(text) ?? .Null, "results"), ["full_content", "excerpts"])
+        }
+        "parallel" => {
+            let call = json_call("POST", "$base/v1beta/extract", "", "{\"urls\":$list,\"full_content\":true}")
+            call.headers.push(("x-api-key", key))
+            let got = vendor_json(v.label, call)?
+            rows_into(mut out, jlist(got, "results"), ["full_content", "excerpts"])
+            for e in jlist(got, "errors") {
+                let code = jget(e, "http_status_code").as_i64() ?? 0
+                mark_failed(mut out, jtext(e, "url"), if code > 0 { "HTTP $code from origin: ${jtext(e, "error_type")}" } else { jtext(e, "error_type") })
+            }
+        }
+        "perplexity" => {
+            let words: Vec<str> = []
+            for u in urls { if url_parts(u) is .Some(p) { words.push("${p.host} ${std.text.join(std.text.split_whitespace(p.path.replace("/", " ").replace("-", " ").replace("_", " ")), " ")}") } }
+            let got = vendor_json(v.label, json_call("POST", "$base/sdk/content/snippets", key, "{\"query\":${std.json.encode<str>(clip(std.text.join(words, " "), 400))},\"urls\":$list,\"max_tokens\":16384,\"max_tokens_per_page\":4096}"))?
+            let rows = jlist(got, "results")
+            rows_into(mut out, if rows.is_empty() { jlist(got, "snippets") } else { rows }, ["snippet", "content", "text"])
+        }
+        "keenable" | "firecrawl" => out = std.tasks.par_map_dynamic<str, PageText>(urls.view_of(), 1, { u => one_by_one(name, v, base, key, u) })
+        _ => fail SearchFail { why: "Unknown service" }
+    }
+    out
+}
+
+/// For services that read one address per call.
+priv fn one_by_one(name: str, v: Vendor, base: str, key: str, url: str) -> PageText needs { Api } {
+    let call = if name == "keenable" {
+        ApiCall { url: "$base/v1/fetch${if key.is_empty() { "/public" } else { "" }}?url=${percent_encoded(url)}", headers: [if key.is_empty() { ("X-Keenable-Title", "bhermes") } else { ("X-API-Key", key.clone()) }] }
+    } else { json_call("POST", "$base/v2/scrape", key, "{\"url\":${std.json.encode<str>(url)},\"formats\":[\"markdown\"],\"timeout\":60000}") }
+    let got = match try vendor_json(v.label, call) {
+        .Ok(x) => x
+        .Err(e) => return PageText { url: url.clone(), why: e.why, retry: true }
+    }
+    if name == "keenable" {
+        let text = jtext(got, "content")
+        return PageText { url: url.clone(), title: jtext(got, "title"), text: if text.is_empty() { jtext(got, "markdown") } else { text } }
+    }
+    let code = jget(got, "data.metadata.statusCode").as_i64() ?? 200
+    if code >= 400 { return page_error(url, "HTTP $code from origin") }
+    PageText { url: url.clone(), title: jtext(got, "data.metadata.title"), text: jtext(got, "data.markdown") }
+}
+
+/// A page that only says "prove you are human", which services report as a success.
+priv fn is_challenge(title: str, text: str) -> bool {
+    if text.len() > 2000 { return false }
+    let t = std.text.ascii_lower_str(std.text.join(std.text.split_whitespace(title), " "))
+    for x in CHALLENGE_TITLES { if t == x || t == "$x." { return true } }
+    if text.len() > 600 { return false }
+    let low = std.text.ascii_lower_str(text)
+    let n: u64 = 0
+    for w in CHALLENGE_WORDS { if low.contains(w) { n += 1 } }
+    n >= 2
+}
+
+/// Pictures inside the text as data become a note.
+priv fn without_data_images(s: str) -> str {
+    if !s.contains("](data:image") { return s.clone() }
+    let out = ""
+    let at: u64 = 0
+    while (try s.find_from("](data:image", at)).ok() is .Some(i) {
+        let open = i
+        while open > at && s.byte(open) != '[' { open -= 1 }
+        let end = (try s.find_from(")", i)).ok() ?? s.len() - 1
+        let from = if open > at && s.byte(open - 1) == '!' { open - 1 } else { open }
+        out.push(s[at..from])
+        out.push("[IMAGE: ${s[std.num.min(open + 1, i)..i]}]")
+        at = end + 1
+    }
+    out.push(s[std.num.min(at, s.len())..])
+    out
+}
+
+priv fn commas(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+priv fn page_slug(url: str) -> str {
+    let host = match url_parts(url) { .Some(u) => u.host, .None => "page" }
+    let out = ""
+    for i in 0..std.num.min(host.len(), 60) { out.push(if std.text.is_ascii_alnum(host.byte(i)) { host[i..i + 1] } else { "-" }) }
+    out
+}
+
+/// The head and tail of a page that is over its budget, with a footer that says where the rest is.
+priv fn page_window(c: Config, url: str, text: str, cap: u64) -> str needs { std.sys.Fs } {
+    if text.len() <= cap { return text.clone() }
+    let head_cap = cap * 3 / 4
+    let cut = text.floor_char_boundary(head_cap)
+    let nl = cut
+    while nl > head_cap / 2 && text.byte(nl) != '\n' { nl -= 1 }
+    if nl > head_cap / 2 { cut = nl }
+    let head = text[..cut].clone()
+    let from = text.floor_char_boundary(text.len() - (cap - head_cap))
+    let to = from
+    while to < text.len() && text.byte(to) != '\n' { to += 1 }
+    if to - from < (cap - head_cap) / 2 && to < text.len() { from = to + 1 }
+    let tail = text[from..].clone()
+    let dir = "${c.home}/cache/web"
+    let path = "$dir/${page_slug(url)}-${short_hash_browser(url, 10)}.md"
+    let _: Option<()> = try std.sys.Fs.make_dir_all(dir)
+    let kept: Option<()> = try std.sys.Fs.write_atomic(path, clip(text, MOST_KEPT))
+    let bar = std.text.repeat("─", 8)
+    let foot = "\n$bar [TRUNCATED] $bar\nShowing ${commas(head.len())} chars (head) + ${commas(tail.len())} chars (tail) of ${commas(text.len())} total clean characters.\n"
+    if kept is .Some(_) {
+        let line = head.lines().len() + 1
+        foot.push("Full text saved to: $path\nTo read the omitted middle: read_file path=\"$path\" offset=$line limit=200  (the file is the complete page; raise/lower offset to page through it).\n")
+    } else { foot.push("Full text could not be stored; re-run web_extract on a more specific URL or open it in the browser for the complete page.\n") }
+    "$head\n\n[... middle omitted — see footer ...]\n\n$tail\n$foot${std.text.repeat("─", 29)}"
+}
+
+priv fn page_json(c: Config, p: PageText, cap: u64) -> str needs { std.sys.Fs } {
+    let o = Obj.new()
+    o.text("url", p.url)
+    o.text("title", p.title)
+    o.text("content", if p.why.is_empty() { page_window(c, p.url, p.text, cap) } else { "" })
+    if p.why.is_empty() { o.raw("error", "null") } else { o.text("error", p.why) }
+    if p.block is .Some(b) {
+        let x = Obj.new()
+        x.text("host", b.host)
+        x.text("rule", b.rule)
+        x.text("source", b.source)
+        o.raw("blocked_by_policy", x.done())
+    }
+    o.done()
+}
+
+priv fn page_cache(c: Config, url: str, by: str) -> str { "${c.home}/cache/web/${page_slug(url)}-${short_hash_browser("$url\nmarkdown\n$by", 16)}.cache.json" }
+
+/// Marks pages that came back empty or as a bot check, which are failures whatever the service says.
+priv fn checked(mut p: PageText) -> PageText {
+    if !p.why.is_empty() { return p.clone() }
+    if is_challenge(p.title, p.text) { return PageText { url: p.url.clone(), why: CHALLENGE_PAGE.clone(), retry: true } }
+    if p.text.trim().is_empty() { return PageText { url: p.url.clone(), title: p.title.clone(), why: EMPTY_PAGE.clone(), retry: true } }
+    p.text = without_data_images(p.text)
+    p.clone()
+}
+
+/// Reads `urls`. A page this machine could not read is tried once through a service without a key.
+priv fn read_pages(c: Config, by: str, urls: Vec<str>) -> Vec<PageText> needs { Api, Web, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let got: Vec<PageText> = []
+    match try vendor_extract(c, by, urls) {
+        .Ok(v) => got = v
+        .Err(e) => for u in urls { got.push(PageText { url: u.clone(), why: e.why.clone(), retry: vendor(by).is_some() && can_extract(by) }) }
+    }
+    for i in 0..got.len() { got[i] = checked(mut got[i]) }
+    if c.at("web.keyless_rescue", "true") == "false" { return got }
+    let again: Vec<str> = []
+    for p in got {
+        if p.retry && url_parts(p.url) is .Some(u) && host_class(u.host) is .Some(.Public) { again.push(p.url.clone()) }
+    }
+    if again.is_empty() { return got }
+    let ring = keyless_ring(c, by)
+    for name in ring {
+        let more: Vec<PageText> = []
+        if (try vendor_extract(without_keys(c), name, again)).ok() is .Some(v) { more = v }
+        let any = false
+        for m in more {
+            let m = m.clone()
+            let p = checked(mut m)
+            if !p.why.is_empty() { continue }
+            any = true
+            for i in 0..got.len() { if got[i].url == p.url { got[i] = p.clone() } }
+        }
+        if any || std.tasks.scope_cancelled() { break }
+    }
+    got
+}
+
+pub fn run_web_extract(c: Config, a: std.json.Value) -> str needs { Api, Web, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let urls: Vec<str> = []
+    let given = jlist(a, "urls")
+    for i in 0..std.num.min(given.len(), 5) {
+        let u = given[i].as_str() ?? jtext(given[i], "url")
+        if u.is_empty() { u = jtext(given[i], "href") }
+        urls.push(u.trim())
+    }
+    if urls.is_empty() { return tool_error("web_extract needs urls") }
+    for u in urls { if url_has_secret(u) { return failed_json(SECRET_IN_URL) } }
+    let cap = std.num.clamp(arg_i64(a, "char_limit", parsed_i64(c.at("web.extract_char_limit", "15000")) ?? 15000), 2000, 500_000).to_u64()
+    cap = std.num.min(cap, std.num.max(result_cap(c, 500_000) / urls.len(), 2000))
+    let set = web_backend(c, "extract")
+    let by = if set.is_empty() { "direct" } else { set }
+    let private_ok = allow_private(c)
+    let out: Vec<PageText> = []
+    let ask: Vec<str> = []
+    let near: Vec<str> = []
+    for i in 0..urls.len() {
+        let u = urls[i].clone()
+        out.push(PageText { url: u.clone() })
+        if u.is_empty() {
+            out[i].why = "Invalid URL item at index $i: expected a URL string or an object with a string 'url' or 'href' field"
+            continue
+        }
+        if url_refusal(c, u, private_ok) is .Some(no) {
+            out[i].why = no.why
+            out[i].block = no.block
+            continue
+        }
+        let public = url_parts(u) is .Some(p) && host_class(p.host) is .Some(.Public)
+        // A service cannot reach the user's own network.
+        if !public {
+            near.push(u)
+            continue
+        }
+        if cached_value(c, page_cache(c, u, by)) is .Some(v) {
+            out[i].title = jtext(v, "title")
+            out[i].text = jtext(v, "text")
+            continue
+        }
+        ask.push(u)
+    }
+    let got: Vec<PageText> = []
+    let wait = std.num.clamp(parsed_u64(c.at("web.extract_timeout", "120")) ?? 120, 5, 1800)
+    let done: std.Result<Vec<PageText>, std.tasks.Timeout> = try { with_timeout(std.time.seconds(wait.to_i64())) {
+        let all: Vec<PageText> = if ask.is_empty() { [] } else { read_pages(c, by, ask) }
+        if !near.is_empty() { for p in std.tasks.par_map_dynamic<str, PageText>(near.view_of(), 1, { u => read_here(c, u) }) { all.push(checked(mut p.clone())) } }
+        all
+    } }
+    match done {
+        .Ok(v) => got = v
+        .Err(_) => for u in urls { got.push(page_error(u, "Timed out after ${wait}s")) }
+    }
+    for p in got {
+        for i in 0..out.len() {
+            if out[i].url != p.url || !out[i].why.is_empty() || !out[i].text.is_empty() { continue }
+            out[i] = p.clone()
+            if p.why.is_empty() && ask.contains(p.url) {
+                let o = Obj.new()
+                o.text("url", p.url)
+                o.text("title", p.title)
+                o.text("text", clip(p.text, MOST_KEPT))
+                keep_cached(c, page_cache(c, p.url, by), mut o)
+            }
+        }
+    }
+    let rows: Vec<str> = []
+    for p in out { rows.push(page_json(c, p, cap)) }
+    "{\"results\":${json_array(rows)}}"
+}
+
+test "html becomes readable text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Web.Fake, Api.Off } {
+        let c = test_config("web")
+        c.yaml_text = "web:\n  cache_enabled: false\n"
+        let r = run_web_extract(c, cmd_arg(r#"{"urls":["https://a.test/","https://bad.test/","file:///etc/passwd",{"href":"https://b.test/move"},7]}"#))
+        assert r.contains(r#""title":"T & U""#)
+        assert r.contains(r#"# Big\n\nHello [link](/x) there\n- one\n- two"#)
+        assert r.contains("no route") && r.contains("only plain http and https") && !r.contains("var a")
+        assert r.contains("private or internal network") && r.contains("Invalid URL item at index 4")
+        assert run_web_extract(c, cmd_arg(r#"{"urls":["https://a.test/?k=ghp_0123456789abcdef"]}"#)).contains("API key or token")
+    }
+}
+
+test "a long page keeps its ends and says where the middle is" {
+    provide { std.sys.Host } {
+        let c = test_config("window")
+        let s = page_window(c, "https://a.test/x", std.text.repeat("a line of text\n", 1000), 3000)
+        assert s.len() < 3800 && s.contains("[TRUNCATED]") && s.contains("of 15,000 total") && s.contains("offset=151 limit=200")
+    }
+}
+
+test "bot checks are not pages" {
+    assert is_challenge("Just a moment...", "x") && is_challenge("", "Verifying you are human. Enable JavaScript and cookies to continue")
+    assert !is_challenge("News", "We explain how verify you are human works")
+    assert without_data_images("a ![cat](data:image/png;base64,AAAA) b") == "a [IMAGE: cat] b"
+}

@@ -1,0 +1,902 @@
+/// The process that owns one browser: it starts or connects to it, talks the DevTools protocol over
+/// one websocket, watches tabs, dialogs and downloads, and serves tools and helper scripts on a
+/// local socket, one JSON object per line. It ends with its owner, when idle, or when asked to, and
+/// takes the browser it started and its profile with it.
+namespace bhermes
+
+const CDP_WAIT: u64 = 20_000_000_000
+const MOST_EVENTS: u64 = 2000
+/// Addresses a page must never reach, whatever loads them.
+const NEVER_LOAD: str = r#"["*://169.254.169.254/*","*://169.254.170.2/*","*://100.100.100.200/*","*://metadata.google.internal/*","*://metadata.goog/*","*://[fd00:ec2::254]/*"]"#
+/// The same for a browser that is not on this machine's network or must keep off it.
+const NEVER_LOAD_NEAR: str = r#"["*://localhost/*","*://localhost:*/*","*://127.*","*://0.0.0.0*","*://[::1]*","*://10.*","*://192.168.*","*://169.254.*","*://172.16.*","*://172.17.*","*://172.18.*","*://172.19.*","*://172.20.*","*://172.21.*","*://172.22.*","*://172.23.*","*://172.24.*","*://172.25.*","*://172.26.*","*://172.27.*","*://172.28.*","*://172.29.*","*://172.30.*","*://172.31.*","*://[fc*","*://[fd*","*://[fe80*","*://100.100.100.200/*","*://metadata.google.internal/*","*://metadata.goog/*"]"#
+
+/// What the tool that starts the process wants. It arrives on standard input, since an address can
+/// hold a token.
+pub struct BrowserJob { pub key: str, pub sid: str, pub session: str, pub from: str, pub owner: u64, pub workspace: str, pub backend: str, pub cdp: str }
+
+priv struct BrowserTab { target: str, session: str, url: str, title: str, ours: bool, parent: str = "" }
+pub struct BrowserDialog { pub id: str, pub session: str, pub kind: str, pub message: str, pub prompt: str, pub url: str, pub at: u64, pub opened: f64 }
+/// A command whose answer belongs to a client. `client` 0 is this process itself.
+priv struct Waiting { client: u64, rid: i64, session: str, method: str, until: u64 }
+priv struct Download { guid: str, url: str, file: str, state: str, bytes: i64 }
+
+priv struct Cdp {
+    ws: http.WsConn
+    raw: i32
+    seq: u64 = 0
+    gone: bool = false
+    waiting: Map<u64, Waiting> = Map.new()
+    /// The answer to the command this process itself waits for.
+    answer: Option<std.json.Value> = .None
+    tabs: Vec<BrowserTab> = []
+    current: str = ""
+    dialogs: Vec<BrowserDialog> = []
+    dialog_count: u64 = 0
+    events: std.VecDeque<str> = std.VecDeque.new()
+    running: Map<str, bool> = Map.new()
+    net_at: u64 = 0
+    downloads: Vec<Download> = []
+    /// Lines to send, with the client they go to.
+    out: Vec<(u64, str)> = []
+    /// Why the last page was taken away.
+    blocked: str = ""
+    policy: str
+    dialog_ns: u64
+    workspace: str
+    /// Whether pages may be on the user's own networks.
+    near: bool
+    launched: bool
+    cfg: Config
+}
+
+pub fn browser_dir(c: Config) -> str { "${c.home}/browser" }
+/// The socket of the process for `key`. Socket paths are short, so a long home folder moves it.
+pub fn browser_socket(c: Config, key: str) -> str {
+    let p = "${browser_dir(c)}/$key.sock"
+    if p.len() < 100 { p } else { "/tmp/bhermes-${short_hash_browser(c.home, 12)}/$key.sock" }
+}
+
+priv fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+/// The websocket address behind a DevTools address, which may also be the plain http one.
+pub fn cdp_ws_url(given: str) -> std.Result<str, str> needs { Api } {
+    let u = given.trim()
+    if u.starts_with("ws://") || u.starts_with("wss://") {
+        if url_parts(u) is .Some(p) && p.path.len() > 1 { return .Ok(u) }
+    }
+    let .Some(p) = url_parts(if u.contains("://") { u } else { "http://$u" }) else { return .Err("The browser address is not a valid http or ws URL") }
+    let web = if p.scheme == "https" || p.scheme == "wss" { "https" } else { "http" }
+    let host = if p.host.contains(":") { "[${p.host}]" } else { p.host.clone() }
+    let query = (try p.path.find("?")).ok()
+    let tail = match query { .Some(i) => p.path[i..].clone(), .None => "" }
+    let r = match try Api.call(ApiCall { url: "$web://$host:${p.port}/json/version$tail", timeout_ms: 10_000 }) {
+        .Ok(r) => r
+        .Err(e) => return .Err(mask_keys("No browser answers at $host:${p.port}: $e"))
+    }
+    let ws = jtext(r.json(), "webSocketDebuggerUrl")
+    if ws.is_empty() { return .Err("$host:${p.port} answered, but not as a browser with remote debugging (HTTP ${r.status})") }
+    // The browser names the address it listens on, which can differ from the one that reached it.
+    let .Some(w) = url_parts(ws) else { return .Err("The browser gave a bad websocket address") }
+    .Ok("${if web == "https" { "wss" } else { "ws" }}://$host:${p.port}${w.path}")
+}
+
+priv fn random_16() -> [u8; 16] needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(16)?
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = b[i] }
+    out
+}
+
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(32)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = b[i] }
+    out
+}
+
+priv struct Dialed { ws: http.WsConn, raw: i32 }
+
+/// Opens the websocket and keeps the number of its descriptor, so that one wait can cover it and the
+/// clients.
+priv fn dial_cdp(url: str) -> std.Result<Dialed, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let .Some(u) = url_parts(url) else { return .Err("bad websocket address") }
+    let ips: Vec<str> = (try http.HostLookup.resolve(u.host)).ok() ?? []
+    if ips.is_empty() { return .Err("${u.host} has no address") }
+    let at = match (try std.sys.IpAddr.parse(ips[0])).ok() {
+        .Some(.V4(ip)) => std.sys.SocketAddr.V4 { ip, port: u.port.to_u16() }
+        .Some(.V6(ip)) => std.sys.SocketAddr.V6 { ip, port: u.port.to_u16() }
+        .None => return .Err("bad address")
+    }
+    let until = now_ns() + CDP_WAIT
+    let host = "${if u.host.contains(":") { "[${u.host}]" } else { u.host.clone() }}:${u.port}"
+    let secure = u.scheme == "wss"
+    let limits = http.WsClientConfig { max_frame_bytes: 300_000_000, max_message_bytes: 300_000_000 }
+    try {
+        let nonce = random_16()?
+        let client = http.WsClient.connect(if secure && u.port == 443 || !secure && u.port == 80 { u.host } else { host }, u.path, nonce, [], .None, limits)?
+        let fd = std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 15, nsec: 0 }))?
+        let raw = fd.borrow().raw_fd()
+        let sock = if secure {
+            let roots = match try tls.TrustStore.system() { .Ok(r) => r, .Err(e) => { std.sys.Net.close_quiet(move fd); return .Err("no trusted certificates: $e") } }
+            let name = match try tls.ServerName.parse(u.host) { .Ok(n) => n, .Err(_) => { std.sys.Net.close_quiet(move fd); return .Err("bad host name") } }
+            let hs = tls.io.Handshake.client(tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] }, move fd, random_32()?, std.sys.Clock.wall(), now_ns() / 1_000_000, 15_000)?
+            http.Socket.handshake(move hs, until)?
+        } else { http.Socket.from_fd(move fd)? }
+        .Ok(Dialed { ws: http.WsConn.from_socket(move sock, move client, until)?, raw })
+    } catch {
+        std.sys.IoError { kind, path } => .Err("${std.sys.IoError { kind, path }}")
+        http.WsConnError.Protocol(e) => .Err("$e")
+        http.WsConnError.Transport(e) => .Err("$e")
+        _ => .Err("the connection could not be set up")
+    }
+}
+
+/// Sends a command and remembers who waits for its answer. `session` "" means the browser itself.
+priv fn cdp_send(mut b: Cdp, w: Waiting, params: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    b.seq += 1
+    let m = Obj.new()
+    m.num("id", b.seq.to_i64())
+    m.text("method", w.method)
+    m.raw("params", params)
+    if !w.session.is_empty() { m.text("sessionId", w.session) }
+    b.waiting.insert(b.seq, w.clone())
+    if (try b.ws.send_text(m.done(), now_ns() + 60_000_000_000)) is .Err(_) { b.gone = true }
+}
+
+/// A command of this process itself. `.Err` holds what the browser said.
+priv fn cdp_call(mut b: Cdp, session: str, method: str, params: str) -> std.Result<std.json.Value, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Web, std.sys.Fs } {
+    let until = now_ns() + CDP_WAIT
+    b.answer = .None
+    cdp_send(mut b, Waiting { client: 0, rid: 0, session: session.clone(), method: method.clone(), until }, params)
+    let mine = b.seq
+    while !b.gone && now_ns() < until {
+        let _ = cdp_pump(mut b, until)
+        if b.answer is .Some(v) && arg_i64(v, "id", 0) == mine.to_i64() {
+            let v = v.clone()
+            b.answer = .None
+            if has_arg(v, "error") { return .Err("${jtext(v, "error.message")} ${jtext(v, "error.data")}".trim()) }
+            return .Ok(jget(v, "result"))
+        }
+    }
+    b.waiting.remove(mine)
+    .Err(if b.gone { "the browser was closed" } else { "$method got no answer" })
+}
+
+/// Handles the next message. False when none came before `until`.
+priv fn cdp_pump(mut b: Cdp, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Web, std.sys.Fs } {
+    match try b.ws.next_event(until) {
+        .Ok(.Some(.Message(.Text(s)))) => on_message(mut b, s)
+        .Ok(.Some(.Closed(_))) | .Ok(.None) => b.gone = true
+        .Ok(_) => {}
+        .Err(.Transport(.Timeout {})) => return false
+        .Err(_) => b.gone = true
+    }
+    !b.gone
+}
+
+priv fn reply(mut b: Cdp, client: u64, rid: i64, result: str) { b.out.push((client, "{\"id\":$rid,\"result\":$result}\n")) }
+priv fn reply_error(mut b: Cdp, client: u64, rid: i64, why: str) { b.out.push((client, "{\"id\":$rid,\"error\":${std.json.encode<str>(why)}}\n")) }
+
+priv fn tab_of(b: Cdp, target: str) -> Option<u64> {
+    for i in 0..b.tabs.len() { if b.tabs[i].target == target { return .Some(i) } }
+    .None
+}
+
+priv fn session_tab(b: Cdp, session: str) -> Option<u64> {
+    for i in 0..b.tabs.len() { if b.tabs[i].session == session { return .Some(i) } }
+    .None
+}
+
+priv fn current_session(b: Cdp) -> str { match tab_of(b, b.current) { .Some(i) => b.tabs[i].session.clone(), .None => "" } }
+
+priv fn dialog_note(d: BrowserDialog) -> str { "a JavaScript ${d.kind} dialog is open and blocks the page: \"${clip(d.message, 300)}\". Answer it with handle_dialog(accept=True) in browser_exec or with browser_dialog, then go on." }
+
+pub fn dialog_json(d: BrowserDialog) -> str {
+    let o = Obj.new()
+    o.text("id", d.id)
+    o.text("type", d.kind)
+    o.text("message", d.message)
+    o.text("default_prompt", d.prompt)
+    o.text("url", d.url)
+    o.raw("opened_at", std.text.fmt_f64_fixed(d.opened, 3))
+    o.done()
+}
+
+priv fn on_message(mut b: Cdp, s: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Web, std.sys.Fs } {
+    let v = std.json.Value.parse(s) ?? .Null
+    if has_arg(v, "id") {
+        let id = arg_i64(v, "id", 0).to_u64()
+        let .Some(w) = b.waiting.remove(id) else { return }
+        if w.client == 0 { b.answer = .Some(v) } else if has_arg(v, "error") { reply_error(mut b, w.client, w.rid, "${w.method}: ${jtext(v, "error.message")} ${jtext(v, "error.data")}".trim()) } else { reply(mut b, w.client, w.rid, std.json.encode<std.json.Value>(jget(v, "result"))) }
+        return
+    }
+    let method = jtext(v, "method")
+    let session = jtext(v, "sessionId")
+    let p = jget(v, "params")
+    on_event(mut b, method, session, p)
+    if method.starts_with("Target.") && session.is_empty() { return }
+    if s.len() > 100_000 { return }
+    b.events.push_back(s.clone())
+    if b.events.len() > MOST_EVENTS { let _ = b.events.pop_front() }
+}
+
+priv fn on_event(mut b: Cdp, method: str, session: str, p: std.json.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Web, std.sys.Fs } {
+    match method {
+        "Target.targetCreated" | "Target.targetInfoChanged" => {
+            let t = jget(p, "targetInfo")
+            let kind = jtext(t, "type")
+            let id = jtext(t, "targetId")
+            match tab_of(b, id) {
+                .Some(i) => {
+                    b.tabs[i].url = jtext(t, "url")
+                    b.tabs[i].title = jtext(t, "title")
+                }
+                .None => if kind == "page" && method == "Target.targetCreated" {
+                    let opener = jtext(t, "openerId")
+                    let mine = tab_of(b, opener) is .Some(o) && b.tabs[o].ours
+                    b.tabs.push(BrowserTab { target: id.clone(), session: "", url: jtext(t, "url"), title: jtext(t, "title"), ours: mine })
+                    // A window our page opened is watched too, without waiting for the answer here.
+                    if mine { cdp_send(mut b, Waiting { client: 0, rid: 0, session: "", method: "Target.attachToTarget", until: now_ns() + CDP_WAIT }, "{\"targetId\":${std.json.encode<str>(id)},\"flatten\":true}") }
+                }
+            }
+        }
+        "Target.attachedToTarget" => {
+            let t = jget(p, "targetInfo")
+            let id = jtext(t, "targetId")
+            let sid = jtext(p, "sessionId")
+            match tab_of(b, id) {
+                .Some(i) => {
+                    if !b.tabs[i].session.is_empty() { return }
+                    b.tabs[i].session = sid.clone()
+                }
+                .None => {
+                    if jtext(t, "type") != "iframe" && jtext(t, "type") != "page" { return }
+                    let up = match session_tab(b, session) { .Some(i) => b.tabs[i].target.clone(), .None => "" }
+                    b.tabs.push(BrowserTab { target: id, session: sid.clone(), url: jtext(t, "url"), title: jtext(t, "title"), ours: true, parent: up })
+                }
+            }
+            for c in [("Page.enable", "{}"), ("Network.enable", "{}"), ("Network.setBlockedURLs", "{\"urls\":${if b.near { NEVER_LOAD } else { NEVER_LOAD_NEAR }}}"), ("Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}")] {
+                cdp_send(mut b, Waiting { client: 0, rid: 0, session: sid.clone(), method: c.0.clone(), until: now_ns() + CDP_WAIT }, c.1)
+            }
+        }
+        "Target.detachedFromTarget" => {
+            let sid = jtext(p, "sessionId")
+            b.dialogs.retain({ d => d.session != sid })
+            if session_tab(b, sid) is .Some(i) { if b.tabs[i].parent.is_empty() { b.tabs[i].session = "" } else { let _: Option<BrowserTab> = try b.tabs.remove(i) } }
+            fail_waiting(mut b, sid, "the tab was closed")
+        }
+        "Target.targetDestroyed" => if tab_of(b, jtext(p, "targetId")) is .Some(i) {
+            let sid = b.tabs[i].session.clone()
+            if b.current == b.tabs[i].target { b.current = "" }
+            let _: Option<BrowserTab> = try b.tabs.remove(i)
+            b.dialogs.retain({ d => d.session != sid })
+            if !sid.is_empty() { fail_waiting(mut b, sid, "the tab was closed") }
+        }
+        "Page.javascriptDialogOpening" => {
+            b.dialog_count += 1
+            let d = BrowserDialog { id: "d-${b.dialog_count}", session: session.clone(), kind: jtext(p, "type"), message: jtext(p, "message"), prompt: jtext(p, "defaultPrompt"), url: jtext(p, "url"), at: now_ns(), opened: std.sys.Clock.wall().ns.to_f64() / 1e9 }
+            let auto = b.policy == "auto_dismiss" || b.policy == "auto_accept"
+            if auto { answer_dialog(mut b, session, b.policy == "auto_accept", d.prompt) } else {
+                // The page stands still, so whatever waits for it would wait for ever.
+                let held: Vec<u64> = []
+                b.waiting.for_each({ k, w => if w.client != 0 && w.session == session { held.push(k) } })
+                for k in held {
+                    let .Some(w) = b.waiting.remove(k) else { continue }
+                    if w.method.starts_with("Input.") { reply(mut b, w.client, w.rid, "{}") } else { reply_error(mut b, w.client, w.rid, dialog_note(d)) }
+                }
+            }
+            b.dialogs.push(d)
+        }
+        "Page.javascriptDialogClosed" => b.dialogs.retain({ d => d.session != session })
+        "Page.frameNavigated" => {
+            if !jtext(p, "frame.parentId").is_empty() { return }
+            b.running.clear()
+            b.net_at = now_ns()
+            let url = jtext(p, "frame.url")
+            if url != "about:blank" { b.blocked = "" }
+            if url.starts_with("http") && page_refusal(b, url) is .Some(why) {
+                b.blocked = why.clone()
+                // A redirect or a script went where the address itself could not have.
+                cdp_send(mut b, Waiting { client: 0, rid: 0, session: session.clone(), method: "Page.navigate", until: now_ns() + CDP_WAIT }, "{\"url\":\"about:blank\"}")
+                fail_waiting(mut b, session, why)
+            }
+        }
+        "Network.requestWillBeSent" => {
+            b.net_at = now_ns()
+            let kind = jtext(p, "type")
+            if kind != "EventSource" && kind != "WebSocket" && kind != "Ping" { b.running.insert(jtext(p, "requestId"), true) }
+        }
+        "Network.loadingFinished" | "Network.loadingFailed" => {
+            b.net_at = now_ns()
+            let _ = b.running.remove(jtext(p, "requestId"))
+        }
+        "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
+            let g = jtext(p, "guid")
+            if !b.downloads.any({ d => d.guid == g }) { b.downloads.push(Download { guid: g, url: jtext(p, "url"), file: "${b.workspace}/downloads/${safe_name(jtext(p, "suggestedFilename"))}", state: "inProgress", bytes: 0 }) }
+        }
+        "Browser.downloadProgress" | "Page.downloadProgress" => {
+            let g = jtext(p, "guid")
+            for i in 0..b.downloads.len() {
+                if b.downloads[i].guid != g { continue }
+                b.downloads[i].bytes = (jget(p, "receivedBytes").as_f64() ?? 0.0).to_i64()
+                let now = jtext(p, "state")
+                let was = b.downloads[i].state.clone()
+                b.downloads[i].state = now
+                // Files arrive under their id, so that a page cannot overwrite another file here.
+                if b.downloads[i].state == "completed" && was == "inProgress" {
+                    let to = free_path(b.downloads[i].file)
+                    if (try std.sys.Fs.rename("${b.workspace}/downloads/$g", to)) is .Ok(_) { b.downloads[i].file = to }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn safe_name(s: str) -> str {
+    let out = ""
+    for part in s.replace("\\", "/").split("/") { if !part.is_empty() { out = part.replace("\n", " ") } }
+    while out.starts_with(".") { out = out[1..].clone() }
+    if out.is_empty() { "download" } else { clip(out, 180) }
+}
+
+priv fn free_path(p: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(p) ?? false) { return p.clone() }
+    let dir = (try std.path.parent(p)).ok() ?? "."
+    let name = p[dir.len() + 1..].clone()
+    for i in 1..1000u64 { if !(std.sys.Fs.exists("$dir/$i-$name") ?? false) { return "$dir/$i-$name" } }
+    p.clone()
+}
+
+/// Why the browser must not open `url`. Files and pages without an address are fine.
+priv fn page_refusal(b: Cdp, url: str) -> Option<str> needs { Web, std.sys.Fs } {
+    let low = std.text.ascii_lower_str(url)
+    for ok in ["about:", "data:", "blob:", "chrome:", "chrome-error:"] { if low.starts_with(ok) { return .None } }
+    if low.starts_with("file:") { return if b.launched { .None } else { .Some("Blocked: this browser may not open local files") } }
+    match url_refusal(b.cfg, url, b.near) { .Some(no) => .Some(no.why), .None => .None }
+}
+
+priv fn fail_waiting(mut b: Cdp, session: str, why: str) {
+    let held: Vec<u64> = []
+    b.waiting.for_each({ k, w => if w.client != 0 && w.session == session { held.push(k) } })
+    for k in held { if b.waiting.remove(k) is .Some(w) { reply_error(mut b, w.client, w.rid, why) } }
+}
+
+priv fn answer_dialog(mut b: Cdp, session: str, accept: bool, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let o = Obj.new()
+    o.flag("accept", accept)
+    if accept { o.text("promptText", text) }
+    cdp_send(mut b, Waiting { client: 0, rid: 0, session: session.clone(), method: "Page.handleJavaScriptDialog", until: now_ns() + CDP_WAIT }, o.done())
+}
+
+/// Connects to a tab and waits until its events arrive here. Answers its session.
+priv fn attach_tab(mut b: Cdp, target: str) -> std.Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Web, std.sys.Fs } {
+    if tab_of(b, target) is .Some(i) && !b.tabs[i].session.is_empty() { return .Ok(b.tabs[i].session.clone()) }
+    let r = cdp_call(mut b, "", "Target.attachToTarget", "{\"targetId\":${std.json.encode<str>(target)},\"flatten\":true}")
+    let sid = match r { .Ok(v) => jtext(v, "sessionId"), .Err(e) => return .Err(e) }
+    // Its answer comes after those of the commands that switch the events on.
+    let _ = cdp_call(mut b, sid, "Page.getFrameTree", "{}")
+    .Ok(sid)
+}
+
+priv fn open_tab(mut b: Cdp, reuse: bool) -> std.Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Web, std.sys.Fs } {
+    if reuse && tab_of(b, b.current) is .Some(i) && b.tabs[i].ours && (b.tabs[i].url == "about:blank" || b.tabs[i].url.is_empty()) { return .Ok(b.current.clone()) }
+    let r = cdp_call(mut b, "", "Target.createTarget", if b.launched { "{\"url\":\"about:blank\"}" } else { "{\"url\":\"about:blank\",\"background\":true}" })
+    let id = match r { .Ok(v) => jtext(v, "targetId"), .Err(e) => return .Err(e) }
+    match attach_tab(mut b, id) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    if tab_of(b, id) is .Some(i) { b.tabs[i].ours = true }
+    b.current = id.clone()
+    .Ok(id)
+}
+
+/// The tab that commands go to. A browser we started begins with its own first tab; in the user's
+/// browser a new one is opened, so that theirs stay as they are.
+priv fn need_tab(mut b: Cdp) -> std.Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Web, std.sys.Fs } {
+    let now = current_session(b)
+    if !now.is_empty() { return .Ok(now) }
+    if b.current.is_empty() && b.launched {
+        for i in 0..b.tabs.len() {
+            if !b.tabs[i].parent.is_empty() || b.tabs[i].url.starts_with("devtools:") || b.tabs[i].url.starts_with("chrome") { continue }
+            let id = b.tabs[i].target.clone()
+            b.tabs[i].ours = true
+            if attach_tab(mut b, id) is .Ok(s) {
+                b.current = id
+                return .Ok(s)
+            }
+        }
+    }
+    match open_tab(mut b, false) { .Ok(_) => .Ok(current_session(b)), .Err(e) => .Err(e) }
+}
+
+priv fn tab_json(t: BrowserTab, current: str) -> str {
+    let o = Obj.new()
+    o.text("targetId", t.target)
+    o.text("target_id", t.target)
+    o.text("title", t.title)
+    o.text("url", t.url)
+    if t.ours { o.text("owner", "you") } else { o.raw("owner", "null") }
+    o.flag("current", t.target == current)
+    o.done()
+}
+
+/// Whether a command's parameters hold the address of a cloud machine's own data service.
+priv fn names_metadata(s: str) -> bool {
+    for h in ["//169.254.169.254", "//169.254.170.2", "//100.100.100.200", "//metadata.google.internal", "//metadata.goog", "//[fd00:ec2::254]"] { if s.contains(h) { return true } }
+    false
+}
+
+priv struct Asked { stop: bool = false }
+
+/// Answers one request line of a client.
+priv fn serve_line(mut b: Cdp, client: u64, line: str) -> Asked needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Web, std.sys.Fs } {
+    let a = std.json.Value.parse(line) ?? .Null
+    let rid = arg_i64(a, "id", 0)
+    let op = arg_str(a, "op", "")
+    match op {
+        "cdp" => {
+            let method = arg_str(a, "method", "")
+            let params = jget(a, "params")
+            let top = method.starts_with("Browser.") || method.starts_with("Target.") || method.starts_with("Storage.") || method.starts_with("SystemInfo.")
+            let session = arg_str(a, "session_id", "")
+            if session.is_empty() && !top {
+                session = match need_tab(mut b) {
+                    .Ok(s) => s
+                    .Err(e) => { reply_error(mut b, client, rid, e); return Asked {} }
+                }
+            }
+            if (method == "Page.navigate" || method == "Target.createTarget") && page_refusal(b, arg_str(params, "url", "about:blank")) is .Some(why) {
+                reply_error(mut b, client, rid, why)
+                return Asked {}
+            }
+            if !method.starts_with("Input.") && names_metadata(std.json.encode<std.json.Value>(params)) {
+                reply_error(mut b, client, rid, "Blocked: CDP $method targets a cloud metadata endpoint")
+                return Asked {}
+            }
+            let stuck: Option<str> = .None
+            for d in b.dialogs { if d.session == session && (method.starts_with("Runtime.") || method.starts_with("Input.") || method == "Page.navigate" || method == "Page.captureScreenshot") { stuck = .Some(dialog_note(d)) } }
+            if stuck is .Some(why) {
+                reply_error(mut b, client, rid, why)
+                return Asked {}
+            }
+            let secs = std.num.clamp(jget(a, "timeout").as_f64() ?? 60.0, 0.1, 1800.0)
+            cdp_send(mut b, Waiting { client, rid, session, method, until: now_ns() + (secs * 1e9).to_u64() }, if params is .Null { "{}" } else { std.json.encode<std.json.Value>(params) })
+        }
+        "tabs" => {
+            // Titles change without an event.
+            if cdp_call(mut b, "", "Target.getTargets", "{}") is .Ok(v) {
+                for t in jlist(v, "targetInfos") {
+                    if tab_of(b, jtext(t, "targetId")) is .Some(i) {
+                        b.tabs[i].title = jtext(t, "title")
+                        b.tabs[i].url = jtext(t, "url")
+                    }
+                }
+            }
+            let rows: Vec<str> = []
+            for t in b.tabs { if t.parent.is_empty() { rows.push(tab_json(t, b.current)) } }
+            reply(mut b, client, rid, json_array(rows))
+        }
+        "current_tab" => match need_tab(mut b) {
+            .Ok(_) => if tab_of(b, b.current) is .Some(i) { reply(mut b, client, rid, tab_json(b.tabs[i], b.current)) } else { reply_error(mut b, client, rid, "the tab was closed") }
+            .Err(e) => reply_error(mut b, client, rid, e)
+        }
+        "new_tab" => {
+            let first = b.current.is_empty() && b.launched
+            if first { let _ = need_tab(mut b) }
+            match open_tab(mut b, arg_bool(a, "reuse", false)) {
+                .Ok(id) => reply(mut b, client, rid, "{\"targetId\":${std.json.encode<str>(id)}}")
+                .Err(e) => reply_error(mut b, client, rid, e)
+            }
+        }
+        "switch_tab" | "attach" => {
+            let id = arg_str(a, "target_id", "")
+            if tab_of(b, id) is .None { reply_error(mut b, client, rid, "there is no tab $id") } else {
+                match attach_tab(mut b, id) {
+                    .Ok(s) => {
+                        if op == "switch_tab" { b.current = id.clone() }
+                        if arg_bool(a, "activate", false) { let _ = cdp_call(mut b, "", "Target.activateTarget", "{\"targetId\":${std.json.encode<str>(id)}}") }
+                        reply(mut b, client, rid, "{\"session_id\":${std.json.encode<str>(s)}}")
+                    }
+                    .Err(e) => reply_error(mut b, client, rid, e)
+                }
+            }
+        }
+        "close_tab" => {
+            let id = arg_str(a, "target_id", b.current)
+            if id.is_empty() { id = b.current.clone() }
+            match tab_of(b, id) {
+                .Some(i) if b.tabs[i].ours => match cdp_call(mut b, "", "Target.closeTarget", "{\"targetId\":${std.json.encode<str>(id)}}") {
+                    .Ok(_) => {
+                        if b.current == id { b.current = "" }
+                        reply(mut b, client, rid, "{\"closed\":${std.json.encode<str>(id)}}")
+                    }
+                    .Err(e) => reply_error(mut b, client, rid, e)
+                }
+                .Some(_) => reply_error(mut b, client, rid, "this tab is the user's own; only tabs you opened can be closed")
+                .None => reply_error(mut b, client, rid, "there is no such tab")
+            }
+        }
+        "iframe_target" => {
+            let want = arg_str(a, "url", "")
+            let up = b.current.clone()
+            match b.tabs.find_index({ t => !t.parent.is_empty() && t.parent == up && t.url.contains(want) }) {
+                .Some(i) => reply(mut b, client, rid, "{\"targetId\":${std.json.encode<str>(b.tabs[i].target)}}")
+                .None => reply_error(mut b, client, rid, "no cross-origin iframe of this tab has '$want' in its address")
+            }
+        }
+        "drain_events" => {
+            let rows: Vec<str> = []
+            while b.events.pop_front() is .Some(e) { rows.push(e) }
+            reply(mut b, client, rid, json_array(rows))
+        }
+        "network" => {
+            let quiet: u64 = if b.running.len() > 0 { 0 } else { (now_ns() - std.num.min(b.net_at, now_ns())) / 1_000_000 }
+            reply(mut b, client, rid, "{\"idle_ms\":$quiet,\"running\":${b.running.len()}}")
+        }
+        "pending_dialog" => {
+            let s = current_session(b)
+            let found = "null"
+            for d in b.dialogs { if d.session == s || session_tab(b, d.session) is .Some(i) && b.tabs[i].parent == b.current { found = dialog_json(d) } }
+            reply(mut b, client, rid, found)
+        }
+        "dialogs" => {
+            let rows: Vec<str> = []
+            for d in b.dialogs { rows.push(dialog_json(d)) }
+            reply(mut b, client, rid, json_array(rows))
+        }
+        "dialog" => {
+            let want = arg_str(a, "dialog_id", "")
+            let at: Option<u64> = .None
+            for i in 0..b.dialogs.len() { if want.is_empty() || b.dialogs[i].id == want { at = .Some(i) } }
+            if want.is_empty() && b.dialogs.len() > 1 { reply_error(mut b, client, rid, "${b.dialogs.len()} dialogs are open; name one with dialog_id") } else if at is .Some(i) {
+                let d = b.dialogs[i].clone()
+                let o = Obj.new()
+                let accept = arg_bool(a, "accept", true)
+                o.flag("accept", accept)
+                if accept { o.text("promptText", arg_str(a, "prompt_text", d.prompt)) }
+                match cdp_call(mut b, d.session, "Page.handleJavaScriptDialog", o.done()) {
+                    .Ok(_) => {
+                        b.dialogs.retain({ x => x.id != d.id })
+                        reply(mut b, client, rid, dialog_json(d))
+                    }
+                    .Err(e) => reply_error(mut b, client, rid, e)
+                }
+            } else { reply_error(mut b, client, rid, if want.is_empty() { "No dialog is currently open" } else { "No open dialog has the id $want" }) }
+        }
+        "downloads" => {
+            let rows: Vec<str> = []
+            for d in b.downloads {
+                let o = Obj.new()
+                o.text("file", d.file)
+                o.text("url", d.url)
+                o.text("state", d.state)
+                o.num("bytes", d.bytes)
+                rows.push(o.done())
+            }
+            reply(mut b, client, rid, json_array(rows))
+        }
+        "blocked" => reply(mut b, client, rid, std.json.encode<str>(b.blocked))
+        "check_url" => match page_refusal(b, arg_str(a, "url", "")) {
+            .Some(why) => reply_error(mut b, client, rid, why)
+            .None => reply(mut b, client, rid, "true")
+        }
+        "stop" => {
+            reply(mut b, client, rid, "true")
+            return Asked { stop: true }
+        }
+        _ => reply_error(mut b, client, rid, "unknown request '$op'")
+    }
+    Asked {}
+}
+
+/// Where Chromium and its relatives are usually installed.
+priv const BROWSER_NAMES: [str; 8] = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome", "brave-browser", "microsoft-edge", "microsoft-edge-stable"]
+priv const BROWSER_APPS: [str; 4] = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
+
+/// The browser to start: the configured one, one on PATH, an installed app, or Playwright's.
+pub fn find_browser(c: Config) -> Option<str> needs { std.sys.Fs } {
+    for set in [c.at("browser.executable_path", ""), c.secret("AGENT_BROWSER_EXECUTABLE_PATH")] {
+        if !set.is_empty() { return if std.sys.Fs.exists(full_path(c, c.user_home, set)) ?? false { .Some(full_path(c, c.user_home, set)) } else { .None } }
+    }
+    for dir in c.secret("PATH").split(":") {
+        if dir.is_empty() { continue }
+        for n in BROWSER_NAMES { if std.sys.Fs.exists("$dir/$n") ?? false { return .Some("$dir/$n") } }
+    }
+    for p in BROWSER_APPS { if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) } }
+    let root = c.secret("PLAYWRIGHT_BROWSERS_PATH")
+    for r in [root, "${c.user_home}/.cache/ms-playwright", "${c.user_home}/Library/Caches/ms-playwright"] {
+        if r.is_empty() { continue }
+        let best = ""
+        for e in std.sys.Fs.list(r) ?? [] {
+            if !e.name.starts_with("chromium-") { continue }
+            for tail in ["chrome-linux64/chrome", "chrome-linux/chrome", "chrome-mac/Chromium.app/Contents/MacOS/Chromium"] { if std.sys.Fs.exists("$r/${e.name}/$tail") ?? false { best = "$r/${e.name}/$tail" } }
+        }
+        if !best.is_empty() { return .Some(best) }
+    }
+    .None
+}
+
+/// A browser that runs for this process, and how it ends.
+priv struct Started { child: Option<std.sys.IoChild>, profile: str = "", url: str = "", cloud: str = "", cloud_id: str = "", near: bool = false }
+
+priv fn start_local(c: Config, key: str) -> std.Result<Started, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(exe) = find_browser(c) else { return .Err("No Chromium-based browser was found. Install Chrome or Chromium, or set browser.executable_path in config.yaml.") }
+    let set = c.at("browser.user_data_dir", "")
+    let profile = if set.is_empty() { "${browser_dir(c)}/$key.profile" } else { full_path(c, c.user_home, set) }
+    if set.is_empty() { let _: Option<()> = try std.sys.Fs.remove_tree(profile) }
+    match try make_private_dir(profile) { .Ok(_) => {}, .Err(e) => return .Err("$e") }
+    let _: Option<()> = try std.sys.Fs.remove("$profile/DevToolsActivePort")
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--remote-debugging-port=0", "--user-data-dir=$profile", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-sync", "--disable-features=Translate,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,AutofillServerCommunication,CertificateTransparencyComponentUpdater", "--disable-component-extensions-with-background-pages", "--disable-domain-reliability", "--no-pings", "--password-store=basic"]
+    if c.at("browser.headed", "false") != "true" {
+        cmd.args.push("--headless=new")
+        cmd.args.push("--mute-audio")
+    }
+    // Chromium's sandbox needs rights that root and most containers do not have.
+    let boxed = std.sys.Fs.exists("/.dockerenv") ?? false
+    let root = (std.sys.Fs.read_text("/proc/self/status") ?? "").contains("\nUid:\t0\t")
+    if boxed || root {
+        cmd.args.push("--no-sandbox")
+        cmd.args.push("--disable-dev-shm-usage")
+    }
+    let more = c.names("browser.chromium_args")
+    for x in if more.is_empty() { std.text.split_whitespace(c.at("browser.chromium_args", "")) } else { more } { cmd.args.push(x.clone()) }
+    cmd.args.push("about:blank")
+    cmd.env = .Some(plain_env(c))
+    let log = std.sys.Stream.File { path: "${browser_dir(c)}/$key.chrome.log" }
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: log, own_group: true, reset_sigpipe: true }) {
+        .Ok(x) => x
+        .Err(e) => return .Err("The browser could not be started: $e")
+    }
+    for _ in 0..300u64 {
+        let port = std.sys.Fs.read_text("$profile/DevToolsActivePort") ?? ""
+        let ls = port.lines()
+        if ls.len() >= 2 && port.contains("\n") { return .Ok(Started { child: .Some(child), profile: if set.is_empty() { profile } else { "" }, url: "ws://127.0.0.1:${ls[0]}${ls[1]}", near: true }) }
+        let over = match try child.wait_within(100_000_000) { .Ok(.Some(_)) => true, .Ok(.None) => false, .Err(_) => true }
+        if over { break }
+    }
+    child.abort()
+    let said = std.sys.Fs.read_text("${browser_dir(c)}/$key.chrome.log") ?? ""
+    .Err("The browser did not start: ${clip(said.trim(), 400)}")
+}
+
+/// The environment for a browser or a helper: what programs need, without any key.
+pub fn plain_env(c: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "FONTCONFIG_PATH", "FONTCONFIG_FILE", "VIRTUAL_ENV", "PYTHONPATH"] {
+        let v = c.secret(k)
+        if !v.is_empty() { out.push("$k=$v") }
+    }
+    out
+}
+
+/// Ends the browser: politely first, so that it writes its files, then the whole process group.
+priv fn end_browser(c: Config, move s: Started) needs { std.sys.Fs, std.sys.Process, Api } {
+    let Started { child, profile, url: _, cloud, cloud_id, near: _ } = move s
+    match move child {
+        .Some(k) => {
+            let _ = try k.wait_within(3_000_000_000)
+            k.abort()
+        }
+        .None => {}
+    }
+    if !profile.is_empty() {
+        for _ in 0..5u64 {
+            let gone: Option<()> = try std.sys.Fs.remove_tree(profile)
+            if gone is .Some(_) { break }
+        }
+    }
+    if !cloud_id.is_empty() { cloud_release(c, cloud, cloud_id) }
+}
+
+pub fn read_browser_job(s: str) -> BrowserJob {
+    let v = std.json.Value.parse(s) ?? .Null
+    BrowserJob { key: jtext(v, "key"), sid: jtext(v, "sid"), session: jtext(v, "session"), from: jtext(v, "from"), owner: arg_i64(v, "owner", 0).to_u64(), workspace: jtext(v, "workspace"), backend: jtext(v, "backend"), cdp: jtext(v, "cdp") }
+}
+
+/// `bhermes browser-daemon`: reads its job, prints one line once it is ready, and serves until the end.
+pub fn run_browser_daemon(c: Config, sig: i32) -> u8
+    needs { Sys, std.sys.TlsRoots, http.HostLookup, tls.Tls, Web, Api } {
+    let input = std.bytes.Bytes.new()
+    loop {
+        let n: Option<u64> = try std.sys.Stdio.read_in(mut input)
+        if (n ?? 0) == 0 || input.len() > 1_000_000 { break }
+    }
+    let job = read_browser_job(std.text.from_utf8_lossy(input.view_of()))
+    if job.key.is_empty() || job.key.contains("/") { return 2 }
+    let note = ""
+    let began: std.Result<Started, str> = if job.backend == "cdp" {
+        match cdp_ws_url(job.cdp) { .Ok(u) => .Ok(Started { child: .None, url: u }), .Err(e) => .Err(e) }
+    } else if job.backend == "local" { start_local(c, job.key) } else {
+        match cloud_start(c, job.backend) {
+            .Ok(x) => .Ok(Started { child: .None, url: x.1, cloud: job.backend.clone(), cloud_id: x.0 })
+            .Err(e) => {
+                note = "The cloud browser (${job.backend}) could not be started, so this ran in a local browser on this machine's own network instead. Tell the user. Reason: ${mask_keys(e)}"
+                start_local(c, job.key)
+            }
+        }
+    }
+    let s = match move began {
+        .Ok(s) => s
+        .Err(e) => {
+            daemon_says("{\"error\":${std.json.encode<str>(e)}}")
+            return 1
+        }
+    }
+    let code = serve_browser(c, job, s, note, sig)
+    end_browser(c, move s)
+    // Last, because it tells others that the browser is gone.
+    for x in [".log", ".chrome.log", ".json"] { if code != 0 && x == ".log" { continue }; let _: Option<()> = try std.sys.Fs.remove("${browser_dir(c)}/${job.key}$x") }
+    code
+}
+
+priv fn daemon_says(line: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of()) }
+
+priv fn serve_browser(c: Config, job: BrowserJob, s: Started, note: str, sig: i32) -> u8
+    needs { Sys, std.sys.TlsRoots, http.HostLookup, tls.Tls, Web, Api } {
+    match dial_cdp(s.url) {
+        .Ok(d) => serve_dialed(c, job, s, note, sig, move d)
+        .Err(e) => {
+            daemon_says("{\"error\":${std.json.encode<str>(mask_keys("Could not connect to the browser: $e"))}}")
+            1
+        }
+    }
+}
+
+priv fn serve_dialed(c: Config, job: BrowserJob, s: Started, note: str, sig: i32, move d: Dialed) -> u8
+    needs { Sys, std.sys.TlsRoots, http.HostLookup, tls.Tls, Web, Api } {
+    let Dialed { ws, raw } = move d
+    let policy = c.at("browser.dialog_policy", "must_respond")
+    let b = Cdp { ws: move ws, raw, policy, dialog_ns: std.num.clamp(parsed_u64(c.at("browser.dialog_timeout_s", "300")) ?? 300, 1, 86_400) * 1_000_000_000, workspace: job.workspace.clone(), near: s.near || allow_private(c), launched: s.near, cfg: c.clone() }
+    let path = browser_socket(c, job.key)
+    if (try std.path.parent(path)).ok() is .Some(dir) { let _: Option<()> = try make_private_dir(dir) }
+    let _: Option<()> = try std.sys.Fs.remove(path)
+    let _ = cdp_call(mut b, "", "Target.setDiscoverTargets", "{\"discover\":true}")
+    if b.launched {
+        let dir = "${job.workspace}/downloads"
+        let _: Option<()> = try std.sys.Fs.make_dir_all(dir)
+        let _ = cdp_call(mut b, "", "Browser.setDownloadBehavior", "{\"behavior\":\"allowAndName\",\"downloadPath\":${std.json.encode<str>(dir)},\"eventsEnabled\":true}")
+    }
+    let o = Obj.new()
+    o.num("pid", std.sys.Process.pid().to_i64())
+    o.text("sid", job.sid)
+    o.text("session", job.session)
+    o.text("from", job.from)
+    o.text("socket", path)
+    o.num("owner", job.owner.to_i64())
+    o.text("backend", if note.is_empty() { job.backend } else { "local" })
+    o.text("profile", s.profile)
+    if s.child is .Some(k) { o.num("browser_pid", k.pid().to_i64()) }
+    o.text("note", note)
+    let info = "${browser_dir(c)}/${job.key}.json"
+    let _: Option<()> = try std.sys.Fs.write_atomic(info, o.done())
+    let code: u8 = 0
+    provide { std.sys.Unix.Live } {
+        match try std.sys.Unix.listen_with_mode(path, 16, 0o600) {
+            .Ok(fd) => {
+                daemon_says("{\"ready\":true,\"note\":${std.json.encode<str>(note)}}")
+                serve_clients(mut b, fd, job.owner, sig)
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(e) => {
+                daemon_says("{\"error\":${std.json.encode<str>("$e")}}")
+                code = 1
+            }
+        }
+    }
+    let _: Option<()> = try std.sys.Fs.remove(path)
+    if !b.gone {
+        if s.child is .Some(_) { let _ = cdp_call(mut b, "", "Browser.close", "{}") } else if s.cloud_id.is_empty() {
+            // The user's browser stays; only the tabs opened here go.
+            let ours: Vec<str> = []
+            for t in b.tabs { if t.ours && t.parent.is_empty() { ours.push(t.target.clone()) } }
+            for t in ours { let _ = cdp_call(mut b, "", "Target.closeTarget", "{\"targetId\":${std.json.encode<str>(t)}}") }
+        }
+    }
+    let Cdp { ws, .. } = move b
+    ws.abort()
+    code
+}
+
+priv struct ClientBuf { id: u64, rx: std.bytes.Bytes }
+
+priv fn serve_clients(mut b: Cdp, listener: std.os.Fd, owner: u64, sig: i32) needs { Sys, std.sys.Unix, tls.Tls, Web } {
+    let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let bufs: Vec<ClientBuf> = []
+    let next: u64 = 1
+    let idle = std.num.max(parsed_u64(b.cfg.secret("BROWSER_INACTIVITY_TIMEOUT")) ?? (parsed_u64(b.cfg.at("browser.inactivity_timeout", "120")) ?? 120), 30) * 1_000_000_000
+    let used = now_ns()
+    let stop = false
+    while !stop && !b.gone {
+        let watch: Vec<i32> = [b.raw, listener.borrow().raw_fd()]
+        if sig >= 0 { watch.push(sig) }
+        let first = watch.len()
+        for f in fds.view_linear() { watch.push(f.borrow().raw_fd()) }
+        let ready = ready_fds(watch)
+        let now = now_ns()
+        for i in ready {
+            if i == 2 && sig >= 0 { stop = true }
+            if i == 1 {
+                if (try std.sys.Unix.accept(listener)).ok() is .Some(fd) {
+                    fds.push_linear(move fd)
+                    bufs.push(ClientBuf { id: next, rx: std.bytes.Bytes.new() })
+                    next += 1
+                }
+            }
+        }
+        // Whatever came over the websocket, without waiting for more.
+        while cdp_pump(mut b, now_ns() + 500_000) {}
+        let closed: Vec<u64> = []
+        for i in ready {
+            if i < first { continue }
+            let k = i - first
+            let got: Option<u64> = try std.sys.Net.recv(fds.view_linear()[k], mut bufs[k].rx)
+            if (got ?? 0) == 0 {
+                closed.push(bufs[k].id)
+                continue
+            }
+            used = now
+            loop {
+                let end = std.bytes.find_byte(bufs[k].rx.view_of(), 0, bufs[k].rx.len(), '\n')
+                if end >= bufs[k].rx.len() { break }
+                let line = std.text.from_utf8_lossy(bufs[k].rx.view_of()[0..end])
+                bufs[k].rx.consume(end + 1)
+                if serve_line(mut b, bufs[k].id, line).stop { stop = true }
+            }
+        }
+        // Commands that got no answer in time, and dialogs nobody answered.
+        let late: Vec<u64> = []
+        b.waiting.for_each({ k, w => if w.until < now { late.push(k) } })
+        for k in late { if b.waiting.remove(k) is .Some(w) && w.client != 0 { reply_error(mut b, w.client, w.rid, "${w.method} timed out") } }
+        if b.waiting.len() > 0 { used = now }
+        let old: Vec<str> = []
+        for d in b.dialogs { if now > d.at && now - d.at > b.dialog_ns { old.push(d.session.clone()) } }
+        for s in old { answer_dialog(mut b, s, false, "") }
+        for m in b.out {
+            for k in 0..bufs.len() {
+                if bufs[k].id == m.0 && !closed.contains(m.0) && (try std.sys.Net.send(fds.view_linear()[k], std.bytes.of_str(m.1).view_of())) is .Err(_) { closed.push(m.0) }
+            }
+        }
+        b.out.clear()
+        if !closed.is_empty() {
+            let keep: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+            let kept: Vec<ClientBuf> = []
+            while !bufs.is_empty() {
+                let Ok(fd) = try fds.pop_linear() else { break }
+                let Ok(x) = try bufs.pop() else { std.sys.Net.close_quiet(move fd); break }
+                if closed.contains(x.id) { std.sys.Net.close_quiet(move fd) } else {
+                    keep.push_linear(move fd)
+                    kept.push(x)
+                }
+            }
+            let rest = std.mem.replace(mut fds, move keep)
+            rest.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+            bufs = kept
+        }
+        if now > used && now - used > idle { stop = true }
+        if owner > 0 && (try std.sys.Process.kill(owner, 0)) is .Err(_) { stop = true }
+    }
+    fds.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+}
+
+/// The positions in `fds` that can be read, after at most a second.
+priv fn ready_fds(fds: Vec<i32>) -> Vec<u64> needs { std.sys.Poll } {
+    let out: Vec<u64> = []
+    let p = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return out }
+    defer { let _: Option<()> = try std.sys.Poll.close(mut p) }
+    for i in 0..fds.len() { let _: Option<()> = try std.sys.Poll.register(mut p, fds[i], std.sys.Token { raw: i }, std.sys.Interest.of(.Readable)) }
+    let got: Vec<std.sys.PollEvent> = []
+    let _: Option<u64> = try std.sys.Poll.wait(mut p, mut got, .Some(1_000_000_000))
+    for e in got { out.push(e.token.raw) }
+    out
+}
+
+test "a download keeps to its folder" {
+    assert safe_name("../../etc/passwd") == "passwd" && safe_name("a\\b.txt") == "b.txt" && safe_name("..") == "download" && safe_name("") == "download"
+}
+
+test "no command may name a cloud metadata address" {
+    assert names_metadata("{\"expression\":\"fetch('http://169.254.169.254/x')\"}") && !names_metadata("{\"url\":\"http://example.com\"}")
+}

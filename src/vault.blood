@@ -1,0 +1,473 @@
+/// The vault for logins, cards and addresses that the browser fills in and the model never sees.
+/// File formats and field names are those of Hermes Agent's `agent/vault_store.py` (MIT, Nous
+/// Research; the idea of opaque handles comes from Merit-Systems/OpenInstinct, MIT): `vault.key`
+/// holds a Fernet key and `vault.json.enc` a Fernet token of the items.
+namespace bhermes
+
+const SBOX_HEX: str = "637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b27509832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cfd0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdbe0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9ee1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16"
+
+priv fn unhexed(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+priv fn vault_sbox() -> Vec<u8> { unhexed(SBOX_HEX) }
+
+priv fn gf2(x: u8) -> u8 { let d = (x.to_u32() * 2) & 255; (if x >= 128 { d ^ 27 } else { d }).to_u8() }
+
+priv fn gf_mul(x: u8, by: u8) -> u8 {
+    let out: u8 = 0
+    let a = x
+    let n = by
+    while n > 0 {
+        if n % 2 == 1 { out = out ^ a }
+        a = gf2(a)
+        n = n / 2
+    }
+    out
+}
+
+/// The eleven round keys of AES-128, one after another.
+priv fn aes_keys(s: Vec<u8>, key: [u8]) -> Vec<u8> {
+    let w: Vec<u8> = key.to_vec()
+    let rc: u8 = 1
+    while w.len() < 176 {
+        let n = w.len()
+        let t: Vec<u8> = [w[n - 4], w[n - 3], w[n - 2], w[n - 1]]
+        if n % 16 == 0 {
+            t = [s[t[1].to_u64()] ^ rc, s[t[2].to_u64()], s[t[3].to_u64()], s[t[0].to_u64()]]
+            rc = gf2(rc)
+        }
+        for i in 0..4u64 { w.push(w[n - 16 + i] ^ t[i]) }
+    }
+    w
+}
+
+priv fn aes_add(mut b: Vec<u8>, w: Vec<u8>, round: u64) { for i in 0..16u64 { b[i] = b[i] ^ w[round * 16 + i] } }
+
+priv fn aes_mix(mut b: Vec<u8>, m: [u8; 4]) {
+    for c in 0..4u64 {
+        let old: Vec<u8> = [b[c * 4], b[c * 4 + 1], b[c * 4 + 2], b[c * 4 + 3]]
+        for r in 0..4u64 {
+            let x: u8 = 0
+            for k in 0..4u64 { x = x ^ gf_mul(old[k], m[(k + 4 - r) % 4]) }
+            b[c * 4 + r] = x
+        }
+    }
+}
+
+priv fn aes_encrypt(s: Vec<u8>, w: Vec<u8>, mut b: Vec<u8>) {
+    aes_add(mut b, w, 0)
+    for round in 1..11u64 {
+        let t: Vec<u8> = []
+        for i in 0..16u64 { t.push(s[b[(i + (i % 4) * 4) % 16].to_u64()]) }
+        b = t
+        if round < 10 { aes_mix(mut b, [2, 3, 1, 1]) }
+        aes_add(mut b, w, round)
+    }
+}
+
+priv fn aes_decrypt(inv: Vec<u8>, w: Vec<u8>, mut b: Vec<u8>) {
+    aes_add(mut b, w, 10)
+    for k in 0..10u64 {
+        let round = 9 - k
+        let t: Vec<u8> = []
+        for i in 0..16u64 { t.push(inv[b[(i + 16 - (i % 4) * 4) % 16].to_u64()]) }
+        b = t
+        aes_add(mut b, w, round)
+        if round > 0 { aes_mix(mut b, [14, 11, 13, 9]) }
+    }
+}
+
+priv fn cbc_encrypt(key: [u8], iv: [u8], text: [u8]) -> Vec<u8> {
+    let s = vault_sbox()
+    let w = aes_keys(s, key)
+    let data = text.to_vec()
+    let pad = 16 - data.len() % 16
+    for _ in 0..pad { data.push(pad.to_u8()) }
+    let last = iv.to_vec()
+    let out: Vec<u8> = []
+    for at in 0..data.len() / 16 {
+        for i in 0..16u64 { last[i] = last[i] ^ data[at * 16 + i] }
+        aes_encrypt(s, w, mut last)
+        for x in last { out.push(x) }
+    }
+    out
+}
+
+priv fn cbc_decrypt(key: [u8], iv: [u8], data: [u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 || data.len() % 16 != 0 { return .None }
+    let s = vault_sbox()
+    let inv: Vec<u8> = s.clone()
+    for i in 0..256u64 { inv[s[i].to_u64()] = i.to_u8() }
+    let w = aes_keys(s, key)
+    let last = iv.to_vec()
+    let out: Vec<u8> = []
+    for at in 0..data.len() / 16 {
+        let b = data[at * 16..at * 16 + 16].to_vec()
+        aes_decrypt(inv, w, mut b)
+        for i in 0..16u64 {
+            out.push(b[i] ^ last[i])
+            last[i] = data[at * 16 + i]
+        }
+    }
+    let pad = out[out.len() - 1].to_u64()
+    if pad == 0 || pad > 16 { return .None }
+    for i in 0..pad { if out[out.len() - 1 - i].to_u64() != pad { return .None } }
+    out.truncate(out.len() - pad)
+    .Some(out)
+}
+
+priv fn fernet_key(text: str) -> Option<Vec<u8>> {
+    let k: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(text.trim()).view_of(), .Url)
+    match k { .Some(v) if v.len() == 32 => .Some(v), _ => .None }
+}
+
+priv fn fernet_seal(key: Vec<u8>, seconds: u64, iv: [u8], text: [u8]) -> str {
+    let out: Vec<u8> = [128]
+    for i in 0..8u64 { out.push((seconds >> ((7 - i) * 8) & 255).to_u8()) }
+    for x in iv { out.push(x) }
+    for x in cbc_encrypt(key.view_of()[16..32], iv, text) { out.push(x) }
+    let tag = std.crypto.hmac_sha256(key.view_of()[0..16], out.view_of())
+    for x in tag { out.push(x) }
+    std.enc.base64_str(out.view_of(), .Url)
+}
+
+priv fn fernet_open(key: Vec<u8>, token: str) -> Option<Vec<u8>> {
+    let d: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(token.trim()).view_of(), .Url)
+    let .Some(raw) = d else { return .None }
+    let n = raw.len()
+    if n < 73 || raw[0] != 128 { return .None }
+    let v = raw.view_of()
+    if !std.crypto.hmac_sha256_verify(key.view_of()[0..16], v[0..n - 32], v[n - 32..n]) { return .None }
+    cbc_decrypt(key.view_of()[16..32], v[9..25], v[25..n - 32])
+}
+
+pub struct VaultError { pub why: str }
+
+pub const PAYMENT_FIELDS: [(str, str); 6] = [("card_number", "cc-number"), ("cardholder_name", "cc-name"), ("exp_month", "cc-exp-month"), ("exp_year", "cc-exp-year"), ("cvc", "cc-csc"), ("billing_postal_code", "postal-code")]
+pub const ADDRESS_FIELDS: [(str, str); 6] = [("address_line1", "address-line1"), ("address_line2", "address-line2"), ("city", "address-level2"), ("state", "address-level1"), ("postal_code", "postal-code"), ("country", "country-name")]
+priv const MUST_HAVE: str = " card_number exp_month exp_year cvc address_line1 city postal_code country "
+
+pub fn vault_dir(c: Config) -> str { "${c.home}/vault" }
+
+/// Writes a file only its owner can read, also when it is copied out of its private folder.
+priv fn write_own(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, text)?
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o600)?
+}
+
+/// The key, which is made with the first item. A lost key is never replaced while there are items:
+/// that would lose them for good.
+priv fn vault_key(c: Config) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let path = "${vault_dir(c)}/vault.key"
+    if std.sys.Fs.exists(path) ?? false {
+        let .Some(k) = fernet_key(std.sys.Fs.read_text(path) ?? "") else { fail VaultError { why: "$path is not a vault key" } }
+        return k
+    }
+    if std.sys.Fs.exists("${vault_dir(c)}/vault.keyref") ?? false { fail VaultError { why: "this vault keeps its key in the system's keychain, which bhermes cannot read; run `hermes vault key migrate --to file` first" } }
+    if std.sys.Fs.exists("${vault_dir(c)}/vault.json.enc") ?? false { fail VaultError { why: "the vault key $path is missing; put it back, or delete vault.json.enc to start over (its items are lost)" } }
+    let made: Option<Vec<u8>> = try std.sys.Random.bytes(32)
+    let .Some(k) = made else { fail VaultError { why: "no random numbers" } }
+    let wrote: std.Result<(), std.sys.IoError> = try write_own(path, std.enc.base64_str(k.view_of(), .Url))
+    if wrote is .Err(e) { fail VaultError { why: "$e" } }
+    k
+}
+
+/// The stored items as they are, secrets included.
+pub fn vault_items(c: Config) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let path = "${vault_dir(c)}/vault.json.enc"
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.trim().is_empty() {
+        // Unreadable is not empty: a new item must not replace what is there.
+        let size: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        if size is .Some(x) && x.len > 0 || size is .None && (std.sys.Fs.exists(path) ?? true) { fail VaultError { why: "$path cannot be read" } }
+        return []
+    }
+    let .Some(raw) = fernet_open(vault_key(c)?, text) else { fail VaultError { why: "the vault could not be decrypted (wrong key or damaged file)" } }
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(raw.view_of())) ?? .Null
+    if !(v is .Object { .. }) { fail VaultError { why: "the vault is damaged (not a JSON object)" } }
+    jlist(v, "items")
+}
+
+priv fn vault_store(c: Config, items: Vec<str>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
+    let key = vault_key(c)?
+    let iv: Option<Vec<u8>> = try std.sys.Random.bytes(16)
+    let .Some(iv) = iv else { fail VaultError { why: "no random numbers" } }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let token = fernet_seal(key, now.to_u64(), iv.view_of(), std.bytes.of_str("{\"version\": 1, \"items\": ${json_array(items)}}").view_of())
+    let wrote: std.Result<(), std.sys.IoError> = try write_own("${vault_dir(c)}/vault.json.enc", token)
+    if wrote is .Err(e) { fail VaultError { why: "$e" } }
+}
+
+/// Changes the items while no other process does. `keep` answers what stays; `more` is added.
+priv fn vault_change(c: Config, drop: str, more: str) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
+    let made: std.Result<(), std.sys.IoError> = try make_private_dir(vault_dir(c))
+    if made is .Err(e) { fail VaultError { why: "$e" } }
+    try { std.sys.Fs.with_lock("${vault_dir(c)}/.vault.lock", .Exclusive) { vault_rewrite(c, drop, more)? }? } catch {
+        VaultError { why } => fail VaultError { why }
+        e => fail VaultError { why: "$e" }
+    }
+}
+
+priv fn vault_rewrite(c: Config, drop: str, more: str) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
+    let rows: Vec<str> = []
+    let found = false
+    for v in vault_items(c)? { if jtext(v, "id") == drop { found = true } else { rows.push(std.json.encode<std.json.Value>(v)) } }
+    if !more.is_empty() { rows.push(more.clone()) }
+    if found || !more.is_empty() { vault_store(c, rows)? }
+    found
+}
+
+pub fn vault_remove(c: Config, id: str) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } { if id.is_empty() { false } else { vault_change(c, id, "")? } }
+
+/// A URL as `scheme://host[:port]`, the way a page states its own origin.
+pub fn origin_of(url: str) -> Option<str> {
+    let .Some(u) = url_parts(url.trim()) else { return .None }
+    if u.scheme != "http" && u.scheme != "https" { return .None }
+    let host = if u.host.contains(":") {
+        let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(u.host)
+        match ip { .Some(a) => "[$a]", .None => "[${u.host}]" }
+    } else { std.text.ascii_lower_str(u.host) }
+    let usual: u64 = if u.scheme == "https" { 443 } else { 80 }
+    .Some(if u.port == usual { "${u.scheme}://$host" } else { "${u.scheme}://$host:${u.port}" })
+}
+
+/// Adds an item and answers its handle. `fields` are (name, value) pairs; for a login these are
+/// identifier, password and maybe otp_secret.
+pub fn vault_add(c: Config, kind: str, label: str, origin: str, fields: Vec<(str, str)>) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
+    if label.trim().is_empty() { fail VaultError { why: "label is required" } }
+    let o = Obj.new()
+    let id = "vault_${new_id()}"
+    o.text("id", id)
+    o.text("kind", kind)
+    o.text("label", label.trim())
+    let at = match origin_of(origin) { .Some(x) => x, .None => fail VaultError { why: "'$origin' is not the address of a website (https://...)" } }
+    o.text("origin", at)
+    let secret = Obj.new()
+    if kind == "login" {
+        let who = ""
+        let password = ""
+        for f in fields {
+            match f.0 {
+                "identifier" => who = f.1.trim()
+                "password" => {
+                    password = f.1.clone()
+                    secret.text("password", f.1)
+                }
+                "otp_secret" => if !f.1.trim().is_empty() { secret.text("otp_secret", otp_seed(f.1)?) }
+                _ => {}
+            }
+        }
+        if who.is_empty() || password.is_empty() { fail VaultError { why: "login items require identifier and password" } }
+        o.text("identifier_type", if who.contains("@") { "email" } else if looks_like_phone(who) { "phone" } else { "username" })
+        o.text("identifier", who)
+    } else {
+        o.raw("identifier_type", "null")
+        o.raw("identifier", "null")
+        let known = if kind == "payment" { PAYMENT_FIELDS } else if kind == "address" { ADDRESS_FIELDS } else { fail VaultError { why: "unknown kind '$kind' (login, payment or address)" } }
+        for k in known {
+            let v = ""
+            for f in fields { if f.0 == k.0 { v = f.1.trim() } }
+            if !v.is_empty() { secret.text(k.0, v) } else if MUST_HAVE.contains(" ${k.0} ") { fail VaultError { why: "$kind items require ${k.0}" } }
+        }
+    }
+    o.raw("secret", secret.done())
+    o.text("created_at", std.time.format_rfc3339(std.sys.Clock.wall()))
+    let _ = vault_change(c, "", o.done())?
+    id
+}
+
+priv fn looks_like_phone(s: str) -> bool {
+    let digits: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { digits += 1 } else if !"+ ().-".contains(s[i..i + 1]) { return false }
+    }
+    digits >= 7
+}
+
+/// The authenticator key in its stored form: a base32 seed, then `|digits|period|algorithm` when
+/// these are not the usual 6, 30 and SHA1. Takes a seed, an `otpauth://` link or that form.
+pub fn otp_seed(given: str) -> str fails { VaultError } {
+    let bad = VaultError { why: "the authenticator key must be a base32 secret or an otpauth://totp link" }
+    let v = given.trim()
+    let digits = "6"
+    let period = "30"
+    let algo = "SHA1"
+    if std.text.ascii_lower_str(v).starts_with("otpauth://") {
+        if !std.text.ascii_lower_str(v).starts_with("otpauth://totp/") { fail VaultError { why: "only otpauth://totp links are supported" } }
+        let .Some(q) = (try v.find("?")).ok() else { fail bad }
+        let seed = ""
+        for part in v[q + 1..].clone().split("&") {
+            let .Some(i) = (try part.find("=")).ok() else { continue }
+            let x = percent_decoded(part[i + 1..].clone())
+            match std.text.ascii_lower_str(part[..i].clone()) {
+                "secret" => seed = x
+                "digits" => digits = x
+                "period" => period = x
+                "algorithm" => algo = std.text.ascii_upper_str(x).replace("-", "")
+                _ => {}
+            }
+        }
+        v = seed
+    } else if v.contains("|") {
+        let p = v.split("|")
+        if p.len() != 4 { fail bad }
+        digits = p[1].clone()
+        period = p[2].clone()
+        algo = std.text.ascii_upper_str(p[3])
+        v = p[0].clone()
+    }
+    let d = parsed_u64(digits) ?? 0
+    let n = parsed_u64(period) ?? 0
+    if d < 6 || d > 8 || n == 0 || algo != "SHA1" && algo != "SHA256" && algo != "SHA512" { fail VaultError { why: "unsupported authenticator settings (6 to 8 digits, SHA1, SHA256 or SHA512)" } }
+    let seed = std.text.ascii_upper_str(v.replace(" ", "").replace("-", "").replace("=", ""))
+    if seed.is_empty() { fail bad }
+    for i in 0..seed.len() { let b = seed.byte(i); if !(b >= 'A' && b <= 'Z' || b >= '2' && b <= '7') { fail bad } }
+    if d == 6 && n == 30 && algo == "SHA1" { seed } else { "$seed|$d|$n|$algo" }
+}
+
+/// The code that an authenticator app shows for `seed` at a time in seconds.
+pub fn totp(seed: str, at: u64) -> str fails { VaultError } {
+    let p = otp_seed(seed)?.split("|")
+    let key = p[0].clone()
+    while key.len() % 8 != 0 { key.push("=") }
+    let k: Option<Vec<u8>> = try std.enc.base32_decode_vec(std.bytes.of_str(key).view_of(), .Standard)
+    let .Some(k) = k else { fail VaultError { why: "the authenticator key is not valid base32" } }
+    let digits = if p.len() > 1 { parsed_u64(p[1]) ?? 6 } else { 6 }
+    let period = if p.len() > 2 { parsed_u64(p[2]) ?? 30 } else { 30 }
+    let n = at / period
+    let msg: Vec<u8> = []
+    for i in 0..8u64 { msg.push((n >> ((7 - i) * 8) & 255).to_u8()) }
+    let h: Vec<u8> = match if p.len() > 3 { p[3].clone() } else { "SHA1" } {
+        "SHA256" => std.crypto.hmac_sha256(k.view_of(), msg.view_of()).to_vec()
+        "SHA512" => std.crypto.hmac_sha512(k.view_of(), msg.view_of()).to_vec()
+        _ => std.crypto.hmac_sha1(k.view_of(), msg.view_of()).to_vec()
+    }
+    let o = (h[h.len() - 1] & 15).to_u64()
+    let x = ((h[o] & 127).to_u64() << 24) + (h[o + 1].to_u64() << 16) + (h[o + 2].to_u64() << 8) + h[o + 3].to_u64()
+    let m: u64 = 1
+    for _ in 0..digits { m *= 10 }
+    let s = "${x % m}"
+    while s.len() < digits { s = "0$s" }
+    s
+}
+
+/// `text` without any password or card number of the vault, for results the model sees.
+pub fn vault_mask(c: Config, text: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    if !(std.sys.Fs.exists("${vault_dir(c)}/vault.json.enc") ?? false) { return text.clone() }
+    let items: Option<Vec<std.json.Value>> = try vault_items(c)
+    let out = text.clone()
+    for v in items ?? [] {
+        // Three digits alone stand everywhere; beside their card they are its code.
+        let card = jtext(v, "secret.card_number")
+        let code = jtext(v, "secret.cvc")
+        if card.len() >= 4 && code.len() >= 3 && out.contains(card) { out = out.replace(code, "[vault value hidden]").replace(card.replace(code, "[vault value hidden]"), card) }
+        for k in ["secret.password", "secret.otp_secret", "secret.card_number"] {
+            let x = jtext(v, k)
+            if x.len() < 4 { continue }
+            out = out.replace(x, "[vault value hidden]")
+            // Also as it stands inside a JSON string.
+            let quoted = std.json.encode<str>(x)
+            out = out.replace(quoted[1..quoted.len() - 1], "[vault value hidden]")
+        }
+    }
+    out
+}
+
+const VAULT_USAGE: str = """
+bhermes vault list                    what is saved (never the secrets)
+bhermes vault add [login|payment|address]   asks for each field; secrets are read hidden
+bhermes vault rm HANDLE               delete an item
+bhermes vault key                     where the key is
+"""
+
+/// `bhermes vault ...`
+pub fn run_vault_command(c: Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, Front } {
+    let what = if args.is_empty() { "list" } else { args[0].clone() }
+    let end: std.Result<u8, VaultError> = try { match what {
+        "list" | "ls" => {
+            let items = vault_items(c)?
+            if items.is_empty() { say("The vault is empty. Add an item with `bhermes vault add`.\n") }
+            for v in items { say("${jtext(v, "id")}  ${jtext(v, "kind")}  ${std.text.escape_term_hazards(jtext(v, "label"))}  ${jtext(v, "origin")}  ${std.text.escape_term_hazards(jtext(v, "identifier"))}${if jtext(v, "secret.otp_secret").is_empty() { "" } else { "  +2FA" }}\n") }
+            0
+        }
+        "add" => {
+            let kind = if args.len() > 1 { args[1].clone() } else { "login" }
+            let names: Vec<(str, str)> = match kind {
+                "login" => [("identifier", "Email or user name"), ("password", "Password"), ("otp_secret", "Authenticator key for 2FA codes (empty for none)")]
+                "payment" => [("card_number", "Card number"), ("cardholder_name", "Name on card"), ("exp_month", "Expiry month (MM)"), ("exp_year", "Expiry year (YYYY)"), ("cvc", "Security code"), ("billing_postal_code", "Billing postal code (may be empty)")]
+                "address" => [("address_line1", "Address line 1"), ("address_line2", "Address line 2 (may be empty)"), ("city", "City"), ("state", "State or region (may be empty)"), ("postal_code", "Postal code"), ("country", "Country")]
+                _ => fail VaultError { why: "unknown kind '$kind' (login, payment or address)" }
+            }
+            let origin = Front.ask("Address of the website (https://...)", []) ?? ""
+            if origin_of(origin) is .None { fail VaultError { why: "a website address such as https://example.com is needed; nothing was stored" } }
+            let label = Front.ask("Name for this entry (empty for the site's name)", []) ?? ""
+            let fields: Vec<(str, str)> = []
+            for n in names {
+                let hidden = n.0 == "password" || n.0 == "otp_secret" || n.0 == "card_number" || n.0 == "cvc"
+                let said: Option<str> = if hidden { Front.secret(n.1) } else { .Some(Front.ask(n.1, []) ?? "") }
+                let .Some(v) = said else { fail VaultError { why: "a secret can only be typed at a terminal; nothing was stored" } }
+                fields.push((n.0.clone(), v))
+            }
+            let id = vault_add(c, kind, if label.trim().is_empty() { (origin_of(origin) ?? "").replace("https://", "").replace("http://", "") } else { label }, origin, fields)?
+            say("Stored as $id.\n")
+            0
+        }
+        "rm" | "remove" if args.len() > 1 => if vault_remove(c, args[1])? { say("Removed ${args[1]}.\n"); 0 } else { fail VaultError { why: "there is no item ${args[1]}" } }
+        "key" => {
+            let p = "${vault_dir(c)}/vault.key"
+            say(if std.sys.Fs.exists(p) ?? false { "The vault key is the file $p.\n" } else { "There is no vault key yet; the first item makes one.\n" })
+            0
+        }
+        _ => {
+            std.sys.Stdio.eprintln(VAULT_USAGE)
+            2
+        }
+    } }
+    match end {
+        .Ok(n) => n
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bhermes: ${e.why}")
+            1
+        }
+    }
+}
+
+test "AES, Fernet and authenticator codes match their published examples" {
+    // FIPS 197, appendix C.1.
+    let key = unhexed("000102030405060708090a0b0c0d0e0f")
+    let b = unhexed("00112233445566778899aabbccddeeff")
+    let s = vault_sbox()
+    aes_encrypt(s, aes_keys(s, key.view_of()), mut b)
+    assert std.enc.hex_str(b.view_of()) == "69c4e0d86a7b0430d8cdb78070b4c55a"
+    // The Fernet specification's example.
+    let .Some(k) = fernet_key("cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4=") else { assert false; return }
+    let token = "gAAAAAAdwJ6wAAECAwQFBgcICQoLDA0ODy021cpGVWKZ_eEwCGM4BLLF_5CV9dOPmrhuVUPgJobwOz7JcbmrR64jVmpU4IwqDA=="
+    let iv: Vec<u8> = []
+    for i in 0..16u64 { iv.push(i.to_u8()) }
+    assert fernet_seal(k, 499_162_800, iv.view_of(), std.bytes.of_str("hello").view_of()) == token
+    let .Some(open) = fernet_open(k, token) else { assert false; return }
+    assert std.text.from_utf8_lossy(open.view_of()) == "hello"
+    assert fernet_open(k, token.replace("gAAAAAAd", "gAAAAAAe")) is .None
+    // RFC 6238, appendix B.
+    assert totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ|8|30|SHA1", 59)? == "94287082"
+    assert totp("otpauth://totp/a?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA&digits=8&algorithm=SHA256", 1_111_111_109)? == "68084774"
+}
+
+test "the vault keeps, finds and forgets" {
+    provide { std.sys.Host } {
+        let c = test_config("vault")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        let id = vault_add(c, "login", "Shop", "https://Shop.example:443/login", [("identifier", "a@b.c"), ("password", "p\"w-1234"), ("otp_secret", "JBSW Y3DP")])?
+        let v = vault_items(c)?
+        assert v.len() == 1 && jtext(v[0], "origin") == "https://shop.example" && jtext(v[0], "identifier_type") == "email" && jtext(v[0], "secret.otp_secret") == "JBSWY3DP"
+        assert !std.sys.Fs.read_text("${c.home}/vault/vault.json.enc")?.contains("Shop")
+        assert vault_mask(c, "got p\"w-1234 and {\"x\":\"p\\\"w-1234\"}") == "got [vault value hidden] and {\"x\":\"[vault value hidden]\"}"
+        assert (try vault_add(c, "payment", "Card", "https://a.b", [("card_number", "4111")])) is .Err(_)
+        assert (try vault_add(c, "login", "x", "ftp://a.b", [])) is .Err(_)
+        assert vault_remove(c, id)? && vault_items(c)?.is_empty()
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+    }
+}

@@ -1,0 +1,162 @@
+/// `x_search`: posts on X, through the search tool inside xAI's Responses API.
+///
+/// The tool description is Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const X_ABOUT: str = "Search X (Twitter) posts, profiles and threads via xAI's built-in X Search. Read-only discovery only: use this for current discussion, reactions, or claims on public X rather than general web pages. Do not use it to post, reply, like, DM, upload media, delete, or inspect the user's authenticated X account — those require a separate authenticated X API surface outside this tool."
+const X_PARAMS: str = r#"{"type":"object","properties":{"query":{"type":"string","description":"What to look up on X."},"allowed_x_handles":{"type":"array","items":{"type":"string"},"description":"Optional list of X handles to include exclusively (max 10)."},"excluded_x_handles":{"type":"array","items":{"type":"string"},"description":"Optional list of X handles to exclude (max 10)."},"from_date":{"type":"string","description":"Optional start date in YYYY-MM-DD format."},"to_date":{"type":"string","description":"Optional end date in YYYY-MM-DD format."},"enable_image_understanding":{"type":"boolean","description":"Whether xAI should analyze images attached to matching X posts.","default":false},"enable_video_understanding":{"type":"boolean","description":"Whether xAI should analyze videos attached to matching X posts.","default":false}},"required":["query"]}"#
+
+pub fn x_search_schema() -> str { tool_schema("x_search", X_ABOUT, X_PARAMS) }
+
+priv fn x_handles(a: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in jlist(a, name) {
+        let s = (h.as_str() ?? "").trim()
+        while s.starts_with("@") { s = s[1..].clone() }
+        if !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+/// Whether `s` is a real day written as YYYY-MM-DD.
+priv fn is_day(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    let t: Option<std.time.Timestamp> = try std.time.parse_rfc3339("${s}T00:00:00Z")
+    t.is_some()
+}
+
+/// The tool entry of the request and the filters in it, or what is wrong with them.
+priv fn x_filter(a: std.json.Value, today: str) -> std.Result<(str, Vec<str>), str> {
+    let used: Vec<str> = []
+    let o = Obj.new()
+    o.text("type", "x_search")
+    for k in ["allowed_x_handles", "excluded_x_handles"] {
+        let h = x_handles(a, k)
+        if h.len() > 10 { return .Err("$k supports at most 10 handles") }
+        if h.is_empty() { continue }
+        o.raw(k, std.json.encode<Vec<str>>(h))
+        used.push(k.clone())
+    }
+    if used.len() == 2 { return .Err("allowed_x_handles and excluded_x_handles cannot be used together") }
+    let from = arg_str(a, "from_date", "").trim()
+    let to = arg_str(a, "to_date", "").trim()
+    if !from.is_empty() && !is_day(from) { return .Err("from_date must be YYYY-MM-DD (got '$from')") }
+    if !to.is_empty() && !is_day(to) { return .Err("to_date must be YYYY-MM-DD (got '$to')") }
+    if !from.is_empty() && !to.is_empty() && from > to { return .Err("from_date ($from) must be on or before to_date ($to)") }
+    if from > today { return .Err("from_date ($from) is in the future; X Search only indexes past posts (today UTC is $today)") }
+    if !from.is_empty() {
+        o.text("from_date", from)
+        used.push("from_date")
+    }
+    if !to.is_empty() {
+        o.text("to_date", to)
+        used.push("to_date")
+    }
+    for k in ["enable_image_understanding", "enable_video_understanding"] { if arg_bool(a, k, false) { o.flag(k, true) } }
+    .Ok((o.done(), used))
+}
+
+priv fn x_failed(why: str) -> str {
+    let o = Obj.new()
+    o.flag("success", false)
+    o.text("provider", "xai")
+    o.text("tool", "x_search")
+    o.text("error", mask_keys(why))
+    o.done()
+}
+
+pub fn run_x_search(c: Config, a: std.json.Value) -> str needs { Api, std.sys.Clock, std.tasks.Tasks } {
+    let q = arg_str(a, "query", "").trim()
+    if q.is_empty() { return tool_error("query is required for x_search") }
+    let key = c.secret("XAI_API_KEY")
+    if key.is_empty() { return tool_error("No xAI credentials available. Set XAI_API_KEY.") }
+    let (tool, used) = match x_filter(a, std.time.format_rfc3339(std.sys.Clock.wall())[..10]) { .Ok(x) => x, .Err(e) => return tool_error(e) }
+    let model = c.at("x_search.model", "grok-4.5")
+    let effort = std.text.ascii_lower_str(c.at("x_search.reasoning_effort", "").trim())
+    if !effort.is_empty() && effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" { return tool_error("x_search.reasoning_effort must be one of: low, medium, high, xhigh (got '$effort')") }
+    let b = Obj.new()
+    b.text("model", model)
+    b.raw("input", "[{\"role\":\"user\",\"content\":${std.json.encode<str>(q)}}]")
+    b.raw("tools", "[$tool]")
+    b.flag("store", false)
+    if !effort.is_empty() { b.raw("reasoning", "{\"effort\":\"$effort\"}") }
+    let .Some(v) = vendor("xai") else { return x_failed("no xAI") }
+    let call = json_call("POST", "${vendor_base(c, "xai", v)}/responses", key, b.done())
+    let secs = std.num.max(parsed_u64(c.at("x_search.timeout_seconds", "180")) ?? 180, 30)
+    call.timeout_ms = secs * 1000
+    let tries = parsed_u64(c.at("x_search.retries", "2")) ?? 2
+    let n: u64 = 0
+    let got: std.json.Value = .Null
+    loop {
+        let why = match try Api.call(call) {
+            .Ok(r) => {
+                if r.status < 400 {
+                    got = r.json()
+                    break
+                }
+                let e = r.json()
+                let m = jtext(e, "error")
+                if m.is_empty() { m = jtext(e, "error.message") }
+                if m.is_empty() { m = clip(r.text().trim(), 500) }
+                let code = jtext(e, "code")
+                if !code.is_empty() && !m.contains(code) { m = "$code: $m" }
+                if r.status < 500 { return x_failed(if m.is_empty() { "HTTP ${r.status}" } else { m }) }
+                m
+            }
+            .Err(e) => "$e"
+        }
+        if n >= tries || std.tasks.scope_cancelled() { return x_failed(why) }
+        n += 1
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(std.num.min(5000, 1500 * n.to_i64())))
+    }
+    if got is .Null { return x_failed("Could not parse the answer of xAI as JSON") }
+    let said = response_text(got)
+    let cites: Vec<str> = []
+    for u in jlist(got, "citations") { if u.as_str() is .Some(s) { cites.push(s) } }
+    let inline: Vec<str> = []
+    for m in jlist(got, "output") { for p in jlist(m, "content") { for x in jlist(p, "annotations") {
+        if jtext(x, "type") != "url_citation" { continue }
+        let o = Obj.new()
+        o.text("url", jtext(x, "url"))
+        o.text("title", jtext(x, "title"))
+        o.num("start_index", arg_i64(x, "start_index", 0))
+        o.num("end_index", arg_i64(x, "end_index", 0))
+        inline.push(o.done())
+    } } }
+    let thin = !used.is_empty() && cites.is_empty() && inline.is_empty()
+    let o = Obj.new()
+    o.flag("success", true)
+    o.text("provider", "xai")
+    o.text("credential_source", "xai")
+    o.text("tool", "x_search")
+    o.text("model", model)
+    o.text("query", q)
+    o.text("answer", if said.0.is_empty() { jtext(got, "output_text") } else { said.0 })
+    o.raw("citations", std.json.encode<Vec<str>>(cites))
+    o.raw("inline_citations", json_array(inline))
+    o.flag("degraded", thin)
+    if thin { o.text("degraded_reason", "no citations returned despite filters: ${std.text.join(used, ", ")}") } else { o.raw("degraded_reason", "null") }
+    o.done()
+}
+
+layer Api.FakeX: Api {
+    fn call(c: ApiCall) -> ApiReply fails { ApiError } {
+        let body = std.text.from_utf8_lossy(c.body.view_of())
+        if body.contains("limit") { return ApiReply { status: 403, headers: [], body: std.bytes.of_str(r#"{"code":"no_credit","error":"out of credit"}"#) } }
+        ApiReply { status: 200, headers: [], body: std.bytes.of_str(r#"{"output":[{"type":"message","phase":"commentary","content":[{"type":"output_text","text":"I will search"}]},{"type":"message","content":[{"type":"output_text","text":"People like it","annotations":[]}]}]}"#) }
+    }
+}
+
+test "X is searched with checked filters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Api.FakeX } {
+        let c = test_config("x")
+        assert run_x_search(c, cmd_arg(r#"{"query":"a"}"#)).contains("No xAI credentials")
+        c.env_text = "XAI_API_KEY=k\n"
+        let r = run_x_search(c, cmd_arg(r#"{"query":"a","allowed_x_handles":["@me"]}"#))
+        assert r.contains(r#""answer":"People like it""#) && r.contains(r#""degraded":true"#) && r.contains("filters: allowed_x_handles")
+        assert run_x_search(c, cmd_arg(r#"{"query":"limit"}"#)).contains("no_credit: out of credit")
+        assert run_x_search(c, cmd_arg(r#"{"query":"a","from_date":"2024-02-31"}"#)).contains("must be YYYY-MM-DD")
+        assert run_x_search(c, cmd_arg(r#"{"query":"a","from_date":"2200-01-01"}"#)).contains("in the future")
+        assert run_x_search(c, cmd_arg(r#"{"query":"a","allowed_x_handles":["a"],"excluded_x_handles":["b"]}"#)).contains("cannot be used together")
+    }
+}
