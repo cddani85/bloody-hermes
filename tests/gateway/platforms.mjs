@@ -1,0 +1,54 @@
+// Fake endpoints of every platform but Telegram, all on one port, told apart by path prefix.
+// `/ctl/...` is how the test makes messages arrive and reads what the gateway sent.
+import http from 'node:http'; import {accept,body,parse} from './ws.mjs'
+const PORT=+(process.env.PORT||18450); let log=[],n=100,mm=[],sse=[],nt=[],mxq=[],mxw=[],since=0,fail=[]
+const mxev=[]
+const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=200,h={})=>{r.writeHead(s,{'content-type':'application/json',...h});r.end(JSON.stringify(o))}
+ const u=new URL(q.url,'http://x'),p=u.pathname,auth=q.headers.authorization||''
+ if(p==='/ctl/log')return J(log); if(p==='/ctl/clear'){log=[];return J({})}
+ if(p==='/ctl/fail'){fail.push(JSON.parse(raw));return J({})}
+ if(p==='/ctl/mm'){mm.forEach(c=>c.send(raw.toString()));return J({n:mm.length})}
+ if(p==='/ctl/sse'){sse.forEach(x=>x.write('event:receive\ndata:'+raw.toString()+'\n\n'));return J({n:sse.length})}
+ if(p==='/ctl/nt'){const at=+(u.searchParams.get('cut')||0),b=Buffer.concat([raw,Buffer.from('\n')]);for(const x of nt){if(at){x.write(b.subarray(0,at));await new Promise(r=>setTimeout(r,120));x.write(b.subarray(at))}else x.write(b)}return J({n:nt.length})}
+ if(p==='/ctl/dropsse'){sse.forEach(x=>x.destroy());nt.forEach(x=>x.destroy());sse=[];nt=[];return J({})}
+ if(p==='/ctl/mx'){mxev.push(JSON.parse(raw));mxw.splice(0).forEach(f=>f());return J({})}
+ const a=parse(q,raw); const rec=()=>log.push({m:q.method,p,q:Object.fromEntries(u.searchParams),a,auth,h:q.headers})
+ const f=fail.findIndex(x=>p.match(x.p)&&q.method==x.m);if(f>=0){const x=fail.splice(f,1)[0];return J(x.b,x.s,x.h||{})}
+ // signal-cli
+ if(p==='/signal/api/v1/events'){r.writeHead(200,{'content-type':'text/event-stream'});r.write(':\n\n');sse.push(r);q.on('close',()=>{sse=sse.filter(x=>x!==r)});return}
+ if(p==='/signal/api/v1/rpc'){const ts=Date.now()*10+(++n%10);log.push({k:a.method,a:a.params,ts});
+  // signal-cli tells every linked device what the account sent, its own program too
+  if(a.method==='send'&&(a.params.recipient||[])[0]===a.params.account)sse.forEach(x=>x.write('event:receive\ndata:'+JSON.stringify({envelope:{sourceNumber:a.params.account,timestamp:ts,syncMessage:{sentMessage:{destinationNumber:a.params.account,timestamp:ts,message:a.params.message}}}})+'\n\n'))
+  return J({jsonrpc:'2.0',id:a.id,result:a.method==='send'?{timestamp:ts}:a.method==='getAttachment'?{data:Buffer.from('signal file').toString('base64')}:{}})}
+ // ntfy
+ if(p.startsWith('/ntfy/')&&p.endsWith('/json')){log.push({nt:p,auth});r.writeHead(200,{'content-type':'application/x-ndjson'});r.write('{"event":"open"}\n');nt.push(r);return}
+ if(p.startsWith('/ntfy')){log.push({m:q.method,p,a:raw.toString(),h:q.headers});return J({id:'n'+(++n)})}
+ // mattermost
+ if(p.startsWith('/mm/api/v4/')){ if(auth!=='Bearer mtok')return J({message:'no'},401); rec(); const k=p.slice(11)
+  if(k==='users/me')return J({id:'m'.repeat(26),username:'hermes'}); if(k==='posts')return J({id:'p'+(++n)},201); if(k==='files')return J({file_infos:[{id:'f'.repeat(26)}]},201)
+  if(k.endsWith('/info'))return J({name:'m.txt',mime_type:'text/plain'}); if(k.startsWith('files/'))return r.end('mm file'); return J({})}
+ // matrix
+ if(p.startsWith('/mx/_matrix/')){const k=decodeURIComponent(p.slice(12)); if(k.endsWith('/login')){rec();return J({access_token:'mxtok',user_id:'@bot:hs'})}
+  if(auth!=='Bearer mxtok')return J({errcode:'M_UNKNOWN_TOKEN'},401); if(!k.includes('/sync'))rec()
+  if(k.endsWith('whoami'))return J({user_id:'@bot:hs'})
+  if(k.includes('/sync')){const s=+(u.searchParams.get('since')||-1);const give=()=>{const from=s<0?mxev.length:s;const join={},invite={};for(const e of mxev.slice(from)){if(e.invite)invite[e.room]={invite_state:{events:[{type:'m.room.member',state_key:'@bot:hs',sender:e.sender,content:{membership:'invite'}}]}};else (join[e.room]??={timeline:{events:[]}}).timeline.events.push(e)}J({next_batch:String(mxev.length),rooms:{join,invite}})}; if(s<0||mxev.length>s)return give(); const t=setTimeout(()=>{mxw=mxw.filter(x=>x!==g);give()},5000);const g=()=>{clearTimeout(t);give()};mxw.push(g);return}
+  if(k.endsWith('joined_members'))return J({joined:k.includes('!dm:')?{'@bot:hs':{display_name:'Hermes'},'@ann:hs':{display_name:'Ann'}}:{'@bot:hs':{display_name:'Hermes'},'@ann:hs':{display_name:'Ann'},'@b:hs':{}}})
+  if(k.endsWith('m.room.name'))return J({name:'The Room'}); if(k.includes('media/v3/upload'))return J({content_uri:'mxc://hs/abc'}); if(k.includes('/media/download/'))return r.end('matrix file'); return J({event_id:'$e'+(++n)})}
+ // whatsapp cloud
+ if(p.startsWith('/graph/')){if(auth!=='Bearer wtok')return J({error:{message:'bad token',code:190}},401);rec();if(p.endsWith('/media'))return J({id:'MED1'});if(p.endsWith('/messages'))return J({messages:[{id:'wamid.'+(++n)}]});if(p.endsWith('/MEDIN'))return J({url:`http://127.0.0.1:${PORT}/graph/dl`,mime_type:'text/plain'});if(p.endsWith('/dl'))return r.end('wa file');return J({})}
+ // line
+ if(p.startsWith('/line/')){if(auth!=='Bearer ltok')return J({message:'no'},401);rec();if(p.includes('/content'))return r.end('line file');if(p.endsWith('/bot/info'))return J({userId:'UBOT',displayName:'Hermes'});if(p.includes('/profile'))return J({displayName:'Ann'});return J({sentMessages:[{id:'L'+(++n)}]})}
+ // google
+ if(p==='/goog/token'){rec();return J(a.grant_type==='authorization_code'?{access_token:'x',refresh_token:'rtok'}:a.grant_type==='refresh_token'?{access_token:'utok',expires_in:3600}:{access_token:'gtok',expires_in:3600})}
+ if(p==='/goog/certs')return r.end(process.env.CERTS||'{}')
+ if(p.startsWith('/gchat/')){if(auth!=='Bearer gtok'&&auth!=='Bearer utok')return J({error:{message:'no'}},401);rec();if(p.startsWith('/gchat/upload/'))return auth==='Bearer utok'?J({attachmentDataRef:{resourceName:'up1'}}):J({error:{message:'service accounts cannot upload'}},403);return J({name:p.slice(10)+'/M'+(++n),acknowledgeable:1})}
+ if(p.startsWith('/pubsub/')){rec();if(p.endsWith(':pull')){const m=mxq.splice(0);if(m.length)return J({receivedMessages:m});await new Promise(r=>setTimeout(r,500));return J({})}return J({})}
+ if(p==='/ctl/pub'){mxq.push({ackId:'a'+(++n),message:{data:Buffer.from(raw).toString('base64')}});return J({})}
+ // teams
+ if(p==='/teams/token'){rec();return J({access_token:'ttok',expires_in:3600})}
+ if(p.startsWith('/teams/')){if(auth!=='Bearer ttok')return J({},401);rec();return J({id:'T'+(++n)})}
+ // bluebubbles
+ if(p.startsWith('/bb/')){if(u.searchParams.get('password')!=='bpw'&&u.searchParams.get('guid')!=='bpw')return J({status:401},401);rec();if(p.includes('/attachment/')&&p.endsWith('/download'))return r.end('bb file');if(p.endsWith('/webhook')&&q.method==='GET')return J({status:200,data:[]});return J({status:200,data:{guid:'B'+(++n)}})}
+ rec();J({},404)})
+srv.on('upgrade',(q,s)=>{const c=accept(q,s,{text:t=>{const m=JSON.parse(t);log.push({ws:m});if(m.action==='authentication_challenge'){c.send({status:m.data.token==='mtok'?'OK':'FAIL',seq_reply:m.seq});c.send({event:'hello'})}},close:()=>{mm=mm.filter(x=>x!==c)}});mm.push(c)})
+srv.listen(PORT,'127.0.0.1')

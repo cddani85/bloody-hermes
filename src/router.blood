@@ -39,7 +39,7 @@ pub layer Llm.Router(c: Config): Llm needs { http.Client, Front, Api, std.sys.Fs
 priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
 /// The model, the side job and where the rest of the body starts.
-priv struct Head { model: str, task: str, effort: str = "", tier: str = "", rest: u64 }
+priv struct Head { model: str, task: str, effort: str = "", tier: str = "", base: str = "", rest: u64 }
 
 priv fn read_head(body: str) -> Option<Head> {
     if !body.starts_with("{\"model\":\"") { return .None }
@@ -52,13 +52,13 @@ priv fn read_head(body: str) -> Option<Head> {
         h.task = json_of(body[end + 16..to].clone()).as_str() ?? ""
         h.rest = to
     }
-    for key in ["effort", "tier"] {
+    for key in ["effort", "tier", "base"] {
         let mark = ",\"bhermes_$key\":\""
         if !body[h.rest..].starts_with(mark) { continue }
         let from = h.rest + mark.len() - 1
         let to = string_end(body, from)
         let v = json_of(body[from..to].clone()).as_str() ?? ""
-        if key == "effort" { h.effort = v } else { h.tier = v }
+        match key { "effort" => h.effort = v, "tier" => h.tier = v, _ => h.base = v }
         h.rest = to
     }
     .Some(h)
@@ -84,6 +84,7 @@ priv fn route_send(c: Config, conf: std.json.Value, state: RouterMemo, body: str
     if !h.task.is_empty() && task_route(c, conf, h.task, h.model) is .Some(r) { routes.push(r) }
     routes.push(resolve_route(c, conf, h.model))
     if routes.len() == 1 { routes[0].task = h.task.clone() }
+    if h.task.is_empty() && !h.base.is_empty() { routes[0] = route_at(c, conf, routes[0], h.base) }
     if !h.task.is_empty() { routes[0].task_conf = at_path(conf, "auxiliary.${h.task}") }
     for r in fallback_routes(c, conf) {
         let known = false
@@ -129,6 +130,61 @@ priv fn route_send(c: Config, conf: std.json.Value, state: RouterMemo, body: str
         }
     }
     fail last
+}
+
+/// `r` at the address `base`, which a scheduled job names. Keys go along only when it is the same
+/// server; any other one is asked without a key.
+priv fn route_at(c: Config, conf: std.json.Value, r: Route, base: str) -> Route {
+    if origin_of(r.base) is .Some(a) && origin_of(base) is .Some(b) && a == b {
+        let same = r.clone()
+        same.base = no_slash(base)
+        return same
+    }
+    let o = Obj.new()
+    o.text("base_url", base)
+    let free = provider_route(c, conf, "custom", r.model, json_of(o.done()))
+    free.id = "job"
+    free.key = ""
+    free.key_cmd = ""
+    free.vars = []
+    free.main = false
+    free
+}
+
+/// What to write into `Config.model` so that `model` runs at `provider`, or why that cannot be.
+/// "" stands for the configured one. The rules for `base` are Hermes's.
+pub fn pinned_model(c: Config, provider: str, model: str, base: str) -> std.Result<str, str> {
+    let p = provider.trim()
+    if p.is_empty() { return if base.is_empty() { .Ok(model.clone()) } else { .Err("base_url override requires an explicit provider. Set provider to a configured custom provider to use a custom endpoint.") } }
+    let conf = conf_value(c)
+    let m = if model.is_empty() { resolve_route(c, conf, c.model).model } else { model.clone() }
+    if p == "custom" && custom_block(conf, p) is .None {
+        if base.is_empty() && first_of(at_path(conf, "model"), KEYS_BLOCK_URL).is_empty() { return .Err("provider 'custom' needs a base_url.") }
+        return .Ok(m)
+    }
+    let want = provider_route(c, conf, p, m, std.json.Value.Null)
+    if !want.problem.is_empty() { return .Err(want.problem) }
+    if m.is_empty() { m = want.model.clone() }
+    if m.is_empty() { return .Err("Name a model for provider '$p'.") }
+    let got = resolve_route(c, conf, "$p:$m")
+    if got.id != want.id { return .Err("Provider '$p' cannot be used beside the configured one. Give it a name of its own under providers: in config.yaml.") }
+    if !base.is_empty() && !(origin_of(got.base) is .Some(a) && origin_of(base) is .Some(b) && a == b) { return .Err("base_url '$base' is not allowed for provider '$p'. A named provider's stored credential may only be sent to its own endpoint (same scheme, host and port); use a configured custom provider (provider=\"custom\") for a custom base_url.") }
+    .Ok("$p:$m")
+}
+
+test "a job's address gets a key only when it is the provider's own" {
+    let c = test_config("pins")
+    c.model = "big"
+    c.yaml_text = "model:\n  default: big\nproviders:\n  other:\n    base_url: http://a.example/v1\n    api_key: k1\n"
+    c.env_text = "OPENROUTER_API_KEY=or\nOPENAI_API_KEY=oa\n"
+    let conf = conf_value(c)
+    assert pinned_model(c, "", "m", "") == .Ok("m") && pinned_model(c, "", "m", "http://a") is .Err(_) && pinned_model(c, "nobody", "m", "") is .Err(_)
+    assert pinned_model(c, "other", "m", "http://a.example/v2") == .Ok("other:m") && pinned_model(c, "other", "", "") == .Ok("other:big")
+    for bad in ["https://a.example/v1", "http://a.example:81/v1", "http://a.example@evil.example/", "evil"] { assert pinned_model(c, "other", "m", bad) is .Err(_) }
+    let same = route_at(c, conf, resolve_route(c, conf, "other:m"), "http://a.example/v2/")
+    assert same.base == "http://a.example/v2" && same.key == "k1" && same.model == "m"
+    let free = route_at(c, conf, resolve_route(c, conf, "m"), "http://b.example/v1")
+    assert free.base == "http://b.example/v1" && route_key(c, free) == "" && free.id == "job" && free.problem == ""
 }
 
 /// Ends the message of an error that came after text was shown.
