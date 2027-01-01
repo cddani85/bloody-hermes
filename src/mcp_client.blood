@@ -194,11 +194,11 @@ pub fn mcp_rpc(c: Config, s: McpServer, st: McpState, method: str, params: str, 
         let now = std.sys.Clock.now()
         let over = std.tasks.scope_cancelled()
         if over || now >= until {
-            let _: Option<()> = try mcp_tell(c, s, rpc_line("", "notifications/cancelled", "{\"requestId\":$id,\"reason\":\"${if over { "cancelled" } else { "timeout" }}\"}"))
+            mcp_cancelled(s, id, if over { "cancelled" } else { "timeout" })
             fail if over { RpcFail { kind: .Cancelled, why: "cancelled" } } else { RpcFail { kind: .Timeout, why: "MCP call timed out after ${std.text.fmt_f64_fixed(wait_ms.to_f64() / 1000.0, 1)}s" } }
         }
         if s.sse {
-            if (Mcp.state(s.name) ?? McpState { name: "" }).endpoint.is_empty() { fail RpcFail { kind: .Lost, why: "the event stream ended" } }
+            if Mcp.count("ended:${s.name}") > 0 { fail RpcFail { kind: .Lost, why: "the event stream ended" } }
             mcp_pause(quiet)
             quiet = std.num.min(quiet * 2, 20)
             continue
@@ -218,7 +218,7 @@ priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, 
     let left = std.num.max(until - std.num.min(begun, until), 1_000_000) / 1_000_000
     let h = match try mcp_post(c, s, st, line, left) {
         .Ok(h) => h
-        .Err(e) => fail mcp_late(c, s, id, e, left)
+        .Err(e) => fail mcp_late(s, id, e, left)
     }
     // The server hands out its session with the answer to `initialize`.
     let session = h.header("mcp-session-id")
@@ -232,7 +232,7 @@ priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, 
             let v = json_value(text)
             if v.is_array() { for x in json_items(v) { if (json_member(x, "id").as_u64() ?? 0) == id { return rpc_result(x)? } } }
             if (json_member(v, "id").as_u64() ?? 0) != id && !has_arg(v, "error") {
-                fail if std.tasks.scope_cancelled() { RpcFail { kind: .Cancelled, why: "cancelled" } } else { mcp_late(c, s, id, RpcFail { kind: .Lost, why: "the answer was not a JSON-RPC message" }, left) }
+                fail if std.tasks.scope_cancelled() { RpcFail { kind: .Cancelled, why: "cancelled" } } else { mcp_late(s, id, RpcFail { kind: .Lost, why: "the answer was not a JSON-RPC message" }, left) }
             }
             return rpc_result(v)?
         }
@@ -271,7 +271,7 @@ priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, 
         Mcp.close(h.stream)
         let now = std.sys.Clock.now()
         // A server that numbers its events lets us pick up a broken stream.
-        if std.tasks.scope_cancelled() || last.is_empty() || now >= until || tries >= 3 { fail mcp_late(c, s, id, RpcFail { kind: if slow { .Timeout } else { .Lost }, why: broke }, left) }
+        if std.tasks.scope_cancelled() || last.is_empty() || now >= until || tries >= 3 { fail mcp_late(s, id, RpcFail { kind: if slow { .Timeout } else { .Lost }, why: broke }, left) }
         tries += 1
         mcp_pause(1000)
         let wait = std.num.max(until - std.num.min(now, until), 1_000_000) / 1_000_000
@@ -282,12 +282,18 @@ priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, 
     }
 }
 
+/// Leaves word for the server that nobody waits for `id` any more. Its own task sends it, because a
+/// task that was stopped cannot.
+priv fn mcp_cancelled(s: McpServer, id: u64, why: str) needs { Mcp } {
+    Mcp.push(s.name, 3, rpc_line("", "notifications/cancelled", "{\"requestId\":$id,\"reason\":\"$why\"}"))
+}
+
 /// Says what a failed HTTP call really was, and tells the server to stop when we stopped waiting.
-priv fn mcp_late(c: Config, s: McpServer, id: u64, e: RpcFail, wait_ms: u64) -> RpcFail needs { Sys, Api } {
+priv fn mcp_late(s: McpServer, id: u64, e: RpcFail, wait_ms: u64) -> RpcFail needs { Mcp, std.tasks.Tasks } {
     let over = std.tasks.scope_cancelled()
     let slow = e.kind == .Timeout
     if !over && !slow { return e.clone() }
-    if !over { let _: Option<()> = try mcp_tell(c, s, rpc_line("", "notifications/cancelled", "{\"requestId\":$id,\"reason\":\"timeout\"}")) }
+    mcp_cancelled(s, id, if over { "cancelled" } else { "timeout" })
     if over { RpcFail { kind: .Cancelled, why: "cancelled" } } else { RpcFail { kind: .Timeout, why: "MCP call timed out after ${std.text.fmt_f64_fixed(wait_ms.to_f64() / 1000.0, 1)}s" } }
 }
 
@@ -366,6 +372,7 @@ priv fn mcp_read_sse(c: Config, s: McpServer, round: i64) needs { Sys, Api } {
         }
     }
     defer Mcp.close(h.stream)
+    defer if s.sse { Mcp.set_count("ended:${s.name}", 1) }
     if !h.header("content-type").contains("event-stream") {
         if s.sse { Mcp.push(s.name, 2, "the server did not open an event stream") }
         return
@@ -449,6 +456,8 @@ priv fn mcp_keep(c: Config, s: McpServer, round: i64) needs { Sys, Front, Llm, A
 /// One connection from start to end. Answers why it ended.
 priv fn mcp_live_once(c: Config, s: McpServer, round: i64, life: i64) -> RpcFail needs { Sys, Front, Llm, Api } {
     let end = RpcFail { kind: .Lost, why: "the connection ended" }
+    Mcp.set_count("ended:${s.name}", 0)
+    while Mcp.pull(s.name, 3) is .Some(_) {}
     scope {
         let scope_end = std.tasks.scope_token()
         let reader = fork { if s.sse { mcp_read_sse(c, s, round) } }
@@ -498,7 +507,8 @@ priv fn mcp_watch(c: Config, s: McpServer, mut st: McpState, round: i64) -> RpcF
                 }
             }
         }
-        if s.sse && (Mcp.state(s.name) ?? McpState { name: "" }).endpoint.is_empty() { return RpcFail { kind: .Lost, why: "the event stream ended" } }
+        while Mcp.pull(s.name, 3) is .Some(line) { let _: Option<()> = try mcp_tell(c, s, line) }
+        if s.sse && Mcp.count("ended:${s.name}") > 0 { return RpcFail { kind: .Lost, why: "the event stream ended" } }
         if Mcp.count("reset:${s.name}") > 0 {
             Mcp.set_count("reset:${s.name}", 0)
             return RpcFail { kind: .Expired, why: "the session ended" }
