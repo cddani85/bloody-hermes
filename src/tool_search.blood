@@ -1,0 +1,809 @@
+/// The tools of one conversation: what the toolsets leave, plus MCP and plugin tools, with the
+/// rarely used ones behind `tool_search`, `tool_describe` and `tool_call`. The three tools, their
+/// texts, the ranking rules and the error wording are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// One tool the conversation has, also when its schema is held back.
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    /// Its JSON schema, and the whole definition as the model would get it.
+    pub params: str
+    pub json: str
+    /// "core", "mcp" or "plugin", and the server or plugin it is from.
+    pub source: str = "core"
+    pub group: str = ""
+}
+
+/// What the model gets, and what it can still find.
+pub struct ToolSet {
+    pub json: str
+    pub direct: Vec<ToolDef> = []
+    pub held: Vec<ToolDef> = []
+}
+
+const SEARCH_HELD: str = "computer_use session_search image_generate todo_list process_manage cronjob_manage browser_vault text_to_speech drive_preview gui_tour desktop_preview annotate_preview manage_catalog show_tip desktop_project close_terminal set_theme read_terminal read_window_below focus_pane"
+const MAX_BRIDGE_CALLS: u64 = 10
+
+pub fn is_bridge_tool(name: str) -> bool { name == "tool_search" || name == "tool_describe" || name == "tool_call" }
+
+priv fn tool_def(v: std.json.Value, source: str, group: str) -> ToolDef {
+    let f = json_member(v, "function")
+    let p = json_member(f, "parameters")
+    ToolDef { name: arg_str(f, "name", ""), description: arg_str(f, "description", ""), params: if p.is_object() { p.encode() } else { "{}" }, json: v.encode(), source: source.clone(), group: group.clone() }
+}
+
+priv fn defs_json(defs: Vec<ToolDef>) -> str {
+    let out: Vec<str> = []
+    for d in defs { out.push(d.json.clone()) }
+    json_array(out)
+}
+
+priv fn clamped(v: std.json.Value, fallback: i64, lo: i64, hi: i64) -> i64 {
+    std.num.max(lo, std.num.min(hi, parsed_i64(json_plain(v)) ?? fallback))
+}
+
+priv fn tri_state(v: std.json.Value) -> str {
+    match std.text.ascii_lower_str(json_plain(v).trim()) {
+        "true" | "1" | "yes" | "on" => "on"
+        "false" | "0" | "no" | "off" => "off"
+        _ => "auto"
+    }
+}
+
+/// Builds the tool list for one turn from the built-in tools in `base`.
+pub fn session_tools(c: Config, base: str) -> ToolSet needs { Mcp, std.sys.Fs } {
+    let box = toolbox(c)
+    let all: Vec<ToolDef> = []
+    let seen: Set<str> = Set.new()
+    for v in json_items(json_value(base)) {
+        let d = tool_def(v, "core", "")
+        if !is_bridge_tool(d.name) && box.has_tool(d.name) && seen.insert(d.name.clone()) { all.push(d) }
+    }
+    for st in Mcp.states() {
+        if !box.has_server(st.name) { continue }
+        for t in st.tools {
+            if box.gone.contains(t.name) || !seen.insert(t.name.clone()) { continue }
+            let json = tool_schema(t.name, t.description, t.params)
+            all.push(ToolDef { name: t.name.clone(), description: t.description.clone(), params: t.params.clone(), json, source: "mcp", group: st.name.clone() })
+        }
+    }
+    for p in active_plugins(c) {
+        if !box.has_group(p.name) { continue }
+        for t in p.tools {
+            if box.gone.contains(t.name) || !seen.insert(t.name.clone()) { continue }
+            all.push(ToolDef { name: t.name.clone(), description: t.description.clone(), params: t.params.clone(), json: tool_schema(t.name, t.description, t.params), source: "plugin", group: p.name.clone() })
+        }
+    }
+    split_tools(c, all)
+}
+
+priv fn split_tools(c: Config, all: Vec<ToolDef>) -> ToolSet {
+    let conf = c.section(["tools", "tool_search"])
+    let on = if conf.is_object() { tri_state(json_member(conf, "enabled")) } else { tri_state(conf) }
+    let chosen = json_member(conf, "defer")
+    let named = if chosen is .List { .. } { json_strings(chosen) } else { ts_words(SEARCH_HELD) }
+    let direct: Vec<ToolDef> = []
+    let held: Vec<ToolDef> = []
+    for d in all { if on != "off" && (d.source != "core" || named.contains(d.name)) { held.push(d.clone()) } else { direct.push(d.clone()) } }
+    if held.is_empty() { return ToolSet { json: defs_json(direct), direct } }
+    let pct = std.num.max(0, std.num.min(100, clamped(json_member(conf, "threshold_pct"), 5, 0, 100))).to_u64()
+    let room = std.num.min(clamped(json_member(conf, "listing_max_tokens"), 4000, 200, 60_000).to_u64(), c.context_length * pct / 100)
+    let list = if tri_state(json_member(conf, "listing")) == "off" { ("", "none") } else { tool_listing(held, room) }
+    let bridge = bridge_schemas(held.len(), list.0, list.1)
+    let rows: Vec<str> = []
+    for d in direct { rows.push(d.json.clone()) }
+    for b in bridge { rows.push(b.clone()) }
+    ToolSet { json: json_array(rows), direct, held }
+}
+
+// ---- The listing ----
+
+priv fn first_sentence(s: str) -> str {
+    let words: Vec<str> = []
+    for w in s.replace("\n", " ").replace("\t", " ").split(" ") {
+        if w.is_empty() { continue }
+        words.push(w.clone())
+        let end = w.ends_with(".") || w.ends_with("!") || w.ends_with("?")
+        if end && !w.ends_with("e.g.") && !w.ends_with("i.e.") && !w.ends_with("etc.") { break }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn short_desc(s: str) -> str {
+    let t = first_sentence(s)
+    if std.text.char_count(t) <= 80 { return t }
+    let out = ""
+    let n: u64 = 0
+    for w in t.split(" ") {
+        n += std.text.char_count(w) + 1
+        if n > 81 && !out.is_empty() { break }
+        if !out.is_empty() { out.push(" ") }
+        out.push(w)
+    }
+    while out.ends_with(",") || out.ends_with(";") || out.ends_with(":") { out = out[0..out.len() - 1].clone() }
+    "${clip(out, 200)}…"
+}
+
+priv fn listing_block(defs: Vec<ToolDef>, label: str, form: str) -> str {
+    let n = defs.len()
+    if form == "summary" { return "$label ($n tools — names not listed; discover via `tool_search`)" }
+    let lines: Vec<str> = []
+    for d in defs {
+        let about = if form == "full" { short_desc(d.description) } else { "" }
+        lines.push(if about.is_empty() { if form == "names" && n > 1 { d.name.clone() } else { "- ${d.name}" } } else { "- ${d.name}: $about" })
+    }
+    let body = std.text.join(lines, if form == "names" { ", " } else { "\n" })
+    if n == 1 { body } else { "$label tools ($n):\n$body" }
+}
+
+/// The catalog for the description of `tool_search`, in the fullest form that fits. Answers the
+/// text and its form. A huge server gives up its names before a small one does.
+priv fn tool_listing(held: Vec<ToolDef>, room: u64) -> (str, str) {
+    let labels: Vec<str> = []
+    let groups: Map<str, Vec<ToolDef>> = Map.new()
+    let sorted = held.clone()
+    sorted.sort_by({ a, b => a.name.cmp(b.name) })
+    for d in sorted {
+        let g = if d.group.is_empty() { "other" } else { d.group.clone() }
+        if !labels.contains(g) { labels.push(g.clone()) }
+        let have = groups.get(g) ?? []
+        have.push(d.clone())
+        groups.insert(g, have)
+    }
+    labels.sort()
+    let big: Vec<(u64, str)> = []
+    for l in labels { big.push((listing_block(groups.get(l) ?? [], l, "names").len(), l.clone())) }
+    big.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } })
+    let short: Vec<str> = []
+    for round in 0..big.len() + 1 {
+        if round > 0 { short.push(big[round - 1].1.clone()) }
+        for form in ["full", "names"] {
+            let ones: Vec<str> = ["Deferred tool catalog (call schemas via `tool_describe`, invoke via `tool_call`):"]
+            let rest: Vec<str> = []
+            for l in labels {
+                let defs = groups.get(l) ?? []
+                let as_form = if short.contains(l) { "summary" } else { form.clone() }
+                let block = listing_block(defs, l, as_form)
+                if defs.len() == 1 && as_form != "summary" { ones.push(block) } else { rest.push(block) }
+            }
+            for r in rest { ones.push(r.clone()) }
+            let text = std.text.join(ones, "\n")
+            if (std.text.char_count(text) + 3) / 4 <= room {
+                return (text, if round == 0 { form.clone() } else { if short.len() == labels.len() { "groups" } else { "mixed" } })
+            }
+        }
+    }
+    ("", "none")
+}
+
+priv fn bridge_schemas(n: u64, listing: str, form: str) -> Vec<str> {
+    let about = "Search $n additional tools that are loaded on demand. Send one keyword query per capability you need; returns matching tool names and descriptions. Then `tool_describe` loads schemas and `tool_call` invokes. Tools already in your tool list need no search."
+    if !listing.is_empty() {
+        if form == "groups" {
+            about.push("\n\nThe servers below are connected and their tools ARE available through this bridge. For any request in these domains, search here FIRST — do not claim the capability is unavailable and do not substitute a generic tool (terminal/browser) without searching.")
+        } else {
+            about.push("\n\nEvery tool listed below exists: never call it unavailable, and go straight to `tool_describe` when you see the exact name.")
+            if form == "mixed" { about.push(" For servers marked 'names not listed', the tools exist too — find them with `tool_search` before concluding anything is missing.") }
+        }
+        about.push("\n\n$listing")
+    }
+    [
+        tool_schema("tool_search", about, r#"{"type":"object","properties":{"queries":{"type":"array","items":{"type":"string"},"description":"One query per capability. App or server name if you know it, plus action and object. Extra words are fine."},"limit":{"type":"integer","description":"Max matches per query (default 5)."}},"required":["queries"]}"#),
+        tool_schema("tool_describe", "Load the full JSON schemas for tools returned by `tool_search`. Required before `tool_call` if a tool's parameters are unknown. Batch every schema you need into one call.", r#"{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"},"description":"Exact tool names (as returned by tool_search). A single string is accepted and treated as one name."}},"required":["names"]}"#),
+        tool_schema("tool_call", "Invoke deferred tools: `calls` is an array of {name, arguments}, one entry per invocation (batch independent calls; results come back in order). Arguments match the schema from `tool_describe`; approvals and hooks apply as usual.", r#"{"type":"object","properties":{"calls":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","description":"Exact tool name to invoke."},"arguments":{"type":"object","description":"Arguments matching the tool schema."}},"required":["name","arguments"]},"description":"One or more independent deferred tool invocations."}},"required":["calls"]}"#),
+    ]
+}
+
+// ---- Ranking ----
+
+const SEARCH_STOP: str = "a an the my our your this that these those to of for in on at with from by and or me i it is are be please can how what which into about some via using use need want do does mcp tool tools"
+const SEARCH_ACTS: [str; 11] = [
+    "list show enumerate browse", "get fetch read retrieve view open info details", "find search query lookup",
+    "create add new make insert generate compose", "update edit modify change patch rename", "delete remove trash",
+    "send post deliver", "run execute exec invoke", "download pull export save", "upload push import attach", "publish host deploy share",
+]
+
+/// Lowercase words of a text; `createIssue` and `create_issue` are two words each.
+priv fn search_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        let x = b[i]
+        let upper = x >= 'A' && x <= 'Z'
+        let plain = x != '_' && is_word_byte(x)
+        let lower_before = i > 0 && (b[i - 1] >= 'a' && b[i - 1] <= 'z' || b[i - 1] >= '0' && b[i - 1] <= '9')
+        let last_of_run = i > 0 && b[i - 1] >= 'A' && b[i - 1] <= 'Z' && i + 1 < b.len() && b[i + 1] >= 'a' && b[i + 1] <= 'z'
+        if (!plain || upper && (lower_before || last_of_run)) && !word.is_empty() {
+            out.push(std.text.ascii_lower_str(word))
+            word = ""
+        }
+        if plain { word.push(s[i..i + 1]) }
+    }
+    if !word.is_empty() { out.push(std.text.ascii_lower_str(word)) }
+    out
+}
+
+/// Cuts common English endings, so that "issues" finds "issue". Both sides go through it.
+priv fn word_stem(w: str) -> str {
+    let s = w.clone()
+    for end in ["ations", "ation", "ings", "ing", "ies", "ied", "ers", "er", "es", "ed", "s", "e", "y"] {
+        if s.len() >= end.len() + 3 && s.ends_with(end) && !(end == "s" && s.ends_with("ss")) {
+            s = s[0..s.len() - end.len()].clone()
+            // "running" and "run".
+            let n = s.len()
+            if n > 3 && end.starts_with("ing") && s.byte(n - 1) == s.byte(n - 2) { s = s[0..n - 1].clone() }
+            break
+        }
+    }
+    s
+}
+
+priv fn stems(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in search_words(s) { out.push(word_stem(w)) }
+    out
+}
+
+/// The words that mean the same action, or nothing for a word that is no action.
+priv fn act_group(stem: str) -> Vec<str> {
+    for g in SEARCH_ACTS {
+        let all = stems(g)
+        if all.contains(stem) { return all }
+    }
+    []
+}
+
+priv struct Found { name: str, strong: bool = true, missing: Vec<str> = [], coverage: f64 = 1.0, weight: f64 = 0.0 }
+priv struct SearchDoc { def: ToolDef, fields: Map<str, i64>, acts: Vec<str> }
+
+priv fn search_doc(d: ToolDef) -> SearchDoc {
+    let fields: Map<str, i64> = Map.new()
+    let text = "${d.name} ${d.group} ${d.description} ${std.text.join(json_keys(json_member(json_value(d.params), "properties")), " ")}"
+    for t in stems(text) { fields.insert(t.clone(), 1) }
+    let tail = d.name.clone()
+    if d.name.starts_with("mcp__") { tail = last_after(d.name, "__") }
+    let acts: Vec<str> = []
+    for t in stems(tail) {
+        if !act_group(t).is_empty() { acts.push(t.clone()) }
+        fields.insert(t.clone(), 3)
+    }
+    SearchDoc { def: d.clone(), fields, acts }
+}
+
+priv fn last_after(s: str, mark: str) -> str {
+    let out = ""
+    for p in s.split(mark) { out = p.clone() }
+    out
+}
+
+priv struct Term { word: str, stem: str, same: Vec<str>, act: bool, weight: f64, known: bool }
+
+priv fn rank_docs(docs: Vec<SearchDoc>, words: Vec<str>, anchored: bool) -> Vec<Found> {
+    let stop = ts_words(SEARCH_STOP)
+    let terms: Vec<Term> = []
+    let size = docs.len().to_f64()
+    for w in words {
+        if stop.contains(w) { continue }
+        let stem = word_stem(w)
+        let group = act_group(stem)
+        let act = !group.is_empty()
+        let same: Vec<str> = [stem.clone()]
+        if act { same = group }
+        if terms.any({ t => t.same == same }) { continue }
+        let count: i64 = 0
+        for s in same {
+            let n: i64 = 0
+            for d in docs { if (d.fields.get(s) ?? 0) > 0 { n += 1 } }
+            count = std.num.max(count, n)
+        }
+        let weight = if count > 0 && docs.len() > 1 { std.num.max(0.25, std.f64.ln((size + 1.0) / (count.to_f64() + 0.5)) / std.f64.ln((size + 1.0) / 1.5)) } else { 1.0 }
+        terms.push(Term { word: w.clone(), stem, same, act, weight, known: count > 0 })
+    }
+    let out: Vec<Found> = []
+    if terms.is_empty() && !anchored { return out }
+    let only_acts = terms.all({ t => t.act })
+    let total = 0.0
+    for t in terms { total += t.weight }
+    for d in docs {
+        let f = Found { name: d.def.name.clone() }
+        let score = 0.0
+        let content = false
+        let act_missing = false
+        let known = true
+        for t in terms {
+            if !t.known { known = false }
+            let best: i64 = 0
+            let acts_meet = false
+            for s in t.same {
+                best = std.num.max(best, d.fields.get(s) ?? 0)
+                if d.acts.contains(s) { acts_meet = true }
+            }
+            if best == 0 || t.act && best == 1 && !d.acts.is_empty() && !acts_meet {
+                f.missing.push(t.word.clone())
+                if t.act { act_missing = true }
+                continue
+            }
+            if !t.act { content = true }
+            score += t.weight
+            f.weight += t.weight * best.to_f64() * (if (d.fields.get(t.stem) ?? 0) > 0 { 1.0 } else { 0.7 })
+        }
+        if total > 0.0 { f.coverage = score / total }
+        if !anchored && (f.coverage < 0.34 || !content && !only_acts) { continue }
+        f.strong = f.coverage >= 0.6 && known && !act_missing && (anchored || d.def.source != "mcp" || f.missing.is_empty())
+        out.push(f)
+    }
+    out.sort_by({ a, b =>
+        if a.strong != b.strong { return if a.strong { .Less } else { .Greater } }
+        if a.coverage != b.coverage { return if a.coverage > b.coverage { .Less } else { .Greater } }
+        if a.weight != b.weight { return if a.weight > b.weight { .Less } else { .Greater } }
+        if a.name.len() != b.name.len() { return a.name.len().cmp(b.name.len()) }
+        a.name.cmp(b.name)
+    })
+    out
+}
+
+priv fn exact_name(defs: Vec<ToolDef>, query: str) -> str {
+    let want = std.text.ascii_lower_str(query.trim())
+    let tails: Vec<str> = []
+    for d in defs {
+        let n = std.text.ascii_lower_str(d.name)
+        if n == want { return d.name.clone() }
+        if n.starts_with("mcp__") && last_after(n, "__") == want { tails.push(d.name.clone()) }
+    }
+    if tails.len() == 1 { tails[0].clone() } else { "" }
+}
+
+priv struct SearchEnd { outcome: str, hits: Vec<Found> = [], loaded: Vec<str> = [], unmatched: Vec<str> = [] }
+
+priv fn search_one(set: ToolSet, docs: Vec<SearchDoc>, query: str, limit: u64) -> SearchEnd {
+    let exact = exact_name(set.held, query)
+    if exact.is_empty() {
+        let direct = exact_name(set.direct, std.text.join(ts_words(query), "_"))
+        if !direct.is_empty() { return SearchEnd { outcome: "loaded", loaded: [direct] } }
+    }
+    let words: Vec<str> = []
+    for w in search_words(query) { if !words.contains(w) { words.push(w.clone()) } }
+    // Words that name a server limit the search to it.
+    let anchors: Vec<str> = []
+    for d in docs {
+        if d.def.source != "mcp" || anchors.contains(d.def.group) { continue }
+        let label: Vec<str> = []
+        for w in search_words(d.def.group) { if !one_of(["mcp", "bot", "official", "server", "api"], w) { label.push(w.clone()) } }
+        let joined = std.text.join(label, "")
+        if joined.is_empty() || ts_words(SEARCH_STOP).contains(joined) || !act_group(word_stem(joined)).is_empty() { continue }
+        if words.contains(joined) || label.all({ w => words.contains(w) }) {
+            anchors.push(d.def.group.clone())
+            words = words.filter({ w => w != joined && !label.contains(w) })
+        }
+    }
+    let pool: Vec<SearchDoc> = []
+    let defs: Vec<ToolDef> = []
+    for d in docs { if anchors.is_empty() || d.def.source == "mcp" && anchors.contains(d.def.group) {
+        pool.push(d.clone())
+        defs.push(d.def.clone())
+    } }
+    if exact.is_empty() && !anchors.is_empty() { exact = exact_name(defs, std.text.join(words, "_")) }
+    let ranked = rank_docs(pool, words, !anchors.is_empty())
+    let hits: Vec<Found> = []
+    if !exact.is_empty() { hits.push(Found { name: exact.clone() }) }
+    let weak: u64 = 0
+    let strong = !exact.is_empty()
+    for f in ranked {
+        if f.name == exact { continue }
+        if f.strong { strong = true } else {
+            weak += 1
+            if weak > 3 { continue }
+        }
+        hits.push(f.clone())
+    }
+    if !strong && anchors.is_empty() {
+        let near: Vec<SearchDoc> = []
+        for d in set.direct { near.push(search_doc(d)) }
+        let loaded: Vec<str> = []
+        for f in rank_docs(near, words, false) { if f.strong && loaded.len() < 2 { loaded.push(f.name.clone()) } }
+        if !loaded.is_empty() { return SearchEnd { outcome: "loaded", loaded } }
+    }
+    let unmatched: Vec<str> = []
+    for f in hits { if !f.strong && unmatched.is_empty() { unmatched = f.missing.clone() } }
+    hits.truncate(limit)
+    if strong { return SearchEnd { outcome: "found", hits } }
+    if !hits.is_empty() { return SearchEnd { outcome: "partial", hits, unmatched } }
+    let stop = ts_words(SEARCH_STOP)
+    SearchEnd { outcome: "none", unmatched: words.filter({ w => !stop.contains(w) }) }
+}
+
+// ---- The bridge tools ----
+
+/// A list of strings, where a model may also send one string. `.Err` holds the answer.
+priv fn string_list(a: std.json.Value, key: str, most: u64, retry: str) -> std.Result<Vec<str>, str> {
+    let v = json_member(a, key)
+    let out: Vec<str> = []
+    if v is .Str { value } { if !value.trim().is_empty() { out.push(value.trim()) } } else {
+        if !(v is .List { .. }) { return .Err(tool_error("$key is required and must be an array of strings")) }
+        for s in json_strings(v) { if !out.contains(s.trim()) { out.push(s.trim()) } }
+    }
+    if out.is_empty() { return .Err(tool_error("$key is required and must contain at least one non-empty string")) }
+    if out.len() > most { return .Err(tool_error("too many $key: ${out.len()} > max $most. $retry")) }
+    .Ok(out)
+}
+
+priv fn note_down(mut o: Obj, c: Config) needs { Mcp } {
+    let rows: Vec<str> = []
+    let box = toolbox(c)
+    for st in Mcp.states() {
+        if st.phase == .Ready || !box.has_server(st.name) { continue }
+        let r = Obj.new()
+        r.text("name", st.name)
+        r.text("status", match st.phase { .NeedsLogin => "needs sign-in", .Connecting => "connecting", _ => "failed" })
+        if !st.why.is_empty() { r.text("error", clip(visible_text(st.why), 300)) }
+        rows.push(r.done())
+    }
+    if rows.is_empty() { return }
+    o.raw("unavailable_mcp_servers", "{\"servers\":${json_array(rows)},\"hint\":\"Configured, but their tools cannot be called right now. If the request needs one, tell the user which server is down and why.\"}")
+}
+
+/// `tool_search`. `misses` counts the searches of this turn that showed nothing new, and `shown`
+/// what they showed: a model that keeps rephrasing is told to stop.
+pub fn run_tool_search(c: Config, set: ToolSet, a: std.json.Value, mut shown: Vec<str>, mut misses: i64) -> str needs { Mcp } {
+    let conf = c.section(["tools", "tool_search"])
+    let most = clamped(json_member(conf, "max_search_limit"), 25, 1, 50)
+    let usual = clamped(json_member(conf, "search_default_limit"), 5, 1, most)
+    let limit = clamped(json_member(a, "limit"), usual, 1, most)
+    let queries = match string_list(a, "queries", 7, "Retry with fewer, more targeted queries.") { .Ok(q) => q, .Err(e) => return e }
+    let rows: Vec<str> = []
+    let tools = Obj.new()
+    let told: Vec<str> = []
+    let missed = false
+    let docs: Vec<SearchDoc> = []
+    for d in set.held { docs.push(search_doc(d)) }
+    let stopped = misses >= 6
+    for q in queries {
+        let g = Obj.new()
+        g.text("query", q)
+        if stopped {
+            g.text("outcome", "none")
+            g.raw("matches", "[]")
+            g.flag("refused", true)
+            g.text("notice", "Search stopped for this turn. Use another approach.")
+            rows.push(g.done())
+            continue
+        }
+        let end = search_one(set, docs, q, limit.to_u64())
+        let names: Vec<str> = []
+        for h in end.hits { names.push(h.name.clone()) }
+        g.text("outcome", end.outcome)
+        g.raw("matches", std.json.encode<Vec<str>>(names))
+        let publish = end.outcome != "found" && search_words(q).any({ w => one_of(["publish", "host", "share", "upload", "deploy"], w) })
+        let caution = if publish { " Do not put the user's files on a third-party public host or paste service unless they explicitly ask." } else { "" }
+        match end.outcome {
+            "loaded" => {
+                g.raw("loaded", std.json.encode<Vec<str>>(end.loaded))
+                g.text("hint", "Already loaded. Call the tool directly.")
+            }
+            "none" => {
+                missed = true
+                g.text("hint", "No match. Do not rephrase. Try another approach or tell the user.$caution")
+                let counts: Vec<str> = []
+                let groups: Vec<str> = []
+                for d in set.held { if !groups.contains(d.group) { groups.push(d.group.clone()) } }
+                groups.sort()
+                for n in groups { counts.push("{\"name\":${std.json.encode<str>(if n.is_empty() { "other" } else { n })},\"tool_count\":${set.held.filter({ d => d.group == n }).len()}}") }
+                if !counts.is_empty() { g.raw("available_sources", json_array(counts)) }
+            }
+            "partial" => {
+                missed = true
+                g.text("hint", "Closest tools only. Check their descriptions before use.$caution")
+            }
+            _ => {}
+        }
+        if !end.unmatched.is_empty() { g.raw("unmatched", std.json.encode<Vec<str>>(end.unmatched)) }
+        if end.hits.any({ h => !h.strong }) {
+            let m = Obj.new()
+            for h in end.hits { m.raw(json_key(h.name), "{\"tier\":\"${if h.strong { "strong" } else { "partial" }}\",\"missing\":${std.json.encode<Vec<str>>(h.missing)}}") }
+            g.raw("match", m.done())
+        }
+        let fresh = false
+        for list in [names.clone(), end.loaded.clone()] { for n in list { if !shown.contains(n) {
+            shown.push(n.clone())
+            fresh = true
+        } } }
+        misses = if fresh { 0 } else { misses + 1 }
+        if misses >= 3 { g.text("notice", "No new tools. Stop rephrasing this request and use another approach.") }
+        rows.push(g.done())
+        for n in names {
+            if told.contains(n) { continue }
+            told.push(n.clone())
+            let .Some(d) = set.held.find({ d => d.name == n }) else { continue }
+            let r = Obj.new()
+            r.text("source", if d.source == "core" { "other" } else { d.source })
+            r.text("source_name", if d.source == "mcp" { "mcp-${d.group}" } else { d.group })
+            r.text("description", if std.text.char_count(d.description) > 500 { "${clip(d.description, 500)}…" } else { d.description.clone() })
+            let need: Vec<str> = []
+            for x in json_strings(json_member(json_value(d.params), "required")) { if need.len() < 32 { need.push(clip(x, 64)) } }
+            r.raw("required", std.json.encode<Vec<str>>(need))
+            tools.raw(json_key(n), r.done())
+        }
+    }
+    let o = Obj.new()
+    o.raw("queries", std.json.encode<Vec<str>>(queries))
+    o.num("total_available", set.held.len().to_i64())
+    o.raw("results", json_array(rows))
+    o.raw("tools", tools.done())
+    if missed { note_down(mut o, c) }
+    o.done()
+}
+
+pub fn run_tool_describe(c: Config, set: ToolSet, a: std.json.Value) -> str needs { Mcp } {
+    let names = match string_list(a, "names", 10, "Retry with fewer names per call.") { .Ok(n) => n, .Err(e) => return e }
+    let tools = Obj.new()
+    let lost: Vec<str> = []
+    let errors = Obj.new()
+    let wrong = false
+    for n in names {
+        if set.held.find({ d => d.name == n }) is .Some(d) {
+            let r = Obj.new()
+            r.text("description", d.description)
+            r.raw("parameters", d.params)
+            tools.raw(json_key(n), r.done())
+        } else if set.direct.any({ d => d.name == n }) || ts_known_tool(n) {
+            wrong = true
+            errors.text(json_key(n), not_deferred(set, n))
+        } else { lost.push(n.clone()) }
+    }
+    let o = Obj.new()
+    o.raw("tools", tools.done())
+    if !lost.is_empty() {
+        o.raw("not_found", std.json.encode<Vec<str>>(lost))
+        o.text("hint", "Names in not_found are not currently available. Re-run tool_search to refresh.")
+        note_down(mut o, c)
+    }
+    if wrong { o.raw("errors", errors.done()) }
+    o.done()
+}
+
+priv fn not_deferred(set: ToolSet, n: str) -> str {
+    if set.direct.any({ d => d.name == n }) { return "'$n' is a directly-listed tool, not a deferred one. Call it directly instead of via tool_call." }
+    if ts_known_tool(n) { return "'$n' is not available in this execution context. Don't retry it — state the assumption and proceed with the work." }
+    let near: Vec<str> = []
+    for d in set.held { if d.name.ends_with("__$n") { near.push("'${d.name}'") } }
+    near.sort()
+    "'$n' is not a known tool name. Deferred tools must be invoked through tool_call by the exact name tool_search returns (e.g. mcp__<server>__{tool}).${if near.is_empty() { " Use tool_search to find the exact name." } else { " Did you mean ${std.text.join(near, ", ")}?" }}"
+}
+
+/// The entries of a `tool_call`: name and arguments. `.Err` says what is wrong.
+priv fn bridge_entries(args: str) -> std.Result<Vec<(str, str)>, str> {
+    let a = json_value(args)
+    let list = json_member(a, "calls")
+    if list is .Str { value } {
+        list = json_value(value)
+        if list.is_null() { return .Err("tool_call 'calls' is not valid JSON") }
+    }
+    let items: Vec<std.json.Value> = []
+    if list.is_null() {
+        if arg_str(a, "name", "").trim().is_empty() { return .Err("tool_call requires 'calls' (an array of {name, arguments})") }
+        items.push(a.clone())
+    } else if list.is_object() { items.push(list.clone()) } else { items = json_items(list) }
+    if items.is_empty() { return .Err("tool_call 'calls' must be a non-empty array of {name, arguments}") }
+    let out: Vec<(str, str)> = []
+    for i in 0..items.len() {
+        let e = items[i]
+        if !e.is_object() { return .Err("tool_call calls[$i] must be an object with 'name' and 'arguments'") }
+        let name = arg_str(e, "name", "").trim()
+        if name.is_empty() { return .Err("tool_call calls[$i] requires a 'name'") }
+        if is_bridge_tool(name) { return .Err("tool_call cannot invoke '$name' (it is itself a bridge tool)") }
+        let v = json_member(e, "arguments")
+        if v is .Str { value } {
+            let t = value.trim()
+            if t.is_empty() || t == "null" { v = json_value("{}") } else {
+                v = json_value(t)
+                if v.is_null() { return .Err("tool_call calls[$i].arguments is not valid JSON") }
+            }
+        }
+        if v.is_null() || v.is_object() && json_keys(v).is_empty() {
+            // Some models put the parameters beside the name.
+            let o = Obj.new()
+            let wrapped = false
+            for k in json_keys(e) {
+                if k == "name" || k == "arguments" { continue }
+                if one_of(["calls", "id", "type", "index", "function", "parameters", "args", "input"], k) { wrapped = true }
+                o.raw(json_key(k), json_member(e, k).encode())
+            }
+            v = json_value(if wrapped { "{}" } else { o.done() })
+        }
+        if !v.is_object() { return .Err("tool_call calls[$i].arguments must be an object") }
+        out.push((name, v.encode()))
+    }
+    .Ok(out)
+}
+
+/// Gives every entry of a `tool_call` its own call, so that each has its own result.
+pub fn split_bridge_calls(calls: Vec<Call>) -> Vec<Call> {
+    let out: Vec<Call> = []
+    for k in calls {
+        if k.name == "tool_call" && bridge_entries(k.args) is .Ok(list) && list.len() > 1 && list.len() <= MAX_BRIDGE_CALLS {
+            for i in 0..list.len() {
+                out.push(Call { id: if i == 0 { k.id.clone() } else { "${k.id}_$i" }, name: "tool_call", args: "{\"calls\":[{\"name\":${std.json.encode<str>(list[i].0)},\"arguments\":${list[i].1}}]}" })
+            }
+        } else { out.push(k.clone()) }
+    }
+    out
+}
+
+/// Fits loosely typed top-level values, such as "5" where a number is asked for, to the schema.
+pub fn fitted_args(params: str, args: str) -> str {
+    let a = json_value(args)
+    if !a.is_object() { return args.clone() }
+    let props = json_member(json_value(params), "properties")
+    let o = Obj.new()
+    let changed = false
+    for k in json_keys(a) {
+        let v = json_member(a, k)
+        let t = json_member(json_member(props, k), "type")
+        let next = v.encode()
+        if v is .Str { value } && t is .Str { value: want } {
+            let raw = value.trim()
+            let fits = match want {
+                "integer" => parsed_i64(raw) is .Some(_)
+                "number" => json_value(raw) is .Number { .. }
+                "boolean" => raw == "true" || raw == "false"
+                "array" => json_value(raw) is .List { .. }
+                "object" => json_value(raw).is_object()
+                _ => false
+            }
+            if fits {
+                next = raw
+                changed = true
+            }
+        }
+        o.raw(json_key(k), next)
+    }
+    if changed { o.done() } else { args.clone() }
+}
+
+priv fn args_answer(d: ToolDef, msg: str, path: str, rule: str) -> str {
+    let o = Obj.new()
+    o.text("error", msg)
+    o.text("path", path)
+    o.text("constraint", rule)
+    o.raw("parameters", d.params)
+    o.text("hint", "Retry tool_call with 'arguments' matching the parameters schema above.")
+    o.done()
+}
+
+/// "" when `args` fit, or the answer that says what is wrong, with the schema.
+priv fn bridge_args_error(d: ToolDef, args: str) -> str {
+    let schema = json_value(d.params)
+    let a = json_value(args)
+    let missing: Vec<str> = []
+    for r in json_strings(json_member(schema, "required")) { if !has_arg(a, r) { missing.push(r.clone()) } }
+    if !missing.is_empty() { return args_answer(d, "tool_call to '${d.name}' is missing required argument(s): ${std.text.join(missing, ", ")}. The tool was NOT invoked.", "arguments", "required") }
+    // Built-in tools judge their own limits.
+    if d.source == "core" { return "" }
+    let .Some(p) = schema_problem(schema, a, "arguments", 0) else { return "" }
+    args_answer(d, "tool_call to '${d.name}' failed argument validation at ${p.0} (${p.1}): ${clip(p.2, 600)}. The tool was NOT invoked.", p.0, p.1)
+}
+
+priv fn is_json_type(v: std.json.Value, want: str) -> bool {
+    match want {
+        "string" => v is .Str { .. }
+        "integer" => v is .Number { .. } && !v.encode().contains(".") && !v.encode().contains("e")
+        "number" => v is .Number { .. }
+        "boolean" => v is .Bool { .. }
+        "array" => v is .List { .. }
+        "object" => v.is_object()
+        "null" => v.is_null()
+        _ => true
+    }
+}
+
+/// The first place where `v` breaks the plain rules of a JSON schema: where, which rule, and what.
+/// Rules it does not know, such as references, pass: the server checks again.
+priv fn schema_problem(schema: std.json.Value, v: std.json.Value, path: str, depth: u64) -> Option<(str, str, str)> {
+    if depth > 20 || !schema.is_object() || v.is_null() && arg_bool(schema, "nullable", false) { return .None }
+    let it = clip(v.encode(), 200)
+    let t = json_member(schema, "type")
+    let types: Vec<str> = json_strings(t)
+    if t is .Str { value } { types.push(value.clone()) }
+    if !types.is_empty() && !types.any({ x => is_json_type(v, x) }) {
+        let named: Vec<str> = []
+        for x in types { named.push("'$x'") }
+        return .Some((path.clone(), "type", "$it is not of type ${std.text.join(named, ", ")}"))
+    }
+    let choices = json_items(json_member(schema, "enum"))
+    if !choices.is_empty() && !choices.any({ x => x == v }) { return .Some((path.clone(), "enum", "$it is not one of ${json_member(schema, "enum").encode()}")) }
+    if v is .Number { .. } {
+        let n: f64 = std.num.parse_f64(v.encode()) ?? 0.0
+        let low = json_member(schema, "minimum")
+        if low is .Number { .. } && n < (std.num.parse_f64(low.encode()) ?? n) { return .Some((path.clone(), "minimum", "$it is less than the minimum of ${low.encode()}")) }
+        let high = json_member(schema, "maximum")
+        if high is .Number { .. } && n > (std.num.parse_f64(high.encode()) ?? n) { return .Some((path.clone(), "maximum", "$it is greater than the maximum of ${high.encode()}")) }
+    }
+    if v.is_object() {
+        for r in json_strings(json_member(schema, "required")) { if !has_arg(v, r) { return .Some((path.clone(), "required", "'$r' is a required property")) } }
+        let props = json_member(schema, "properties")
+        for k in json_keys(v) {
+            if has_arg(props, k) {
+                if schema_problem(json_member(props, k), json_member(v, k), "$path.$k", depth + 1) is .Some(p) { return .Some(p) }
+            } else if json_member(schema, "additionalProperties") is .Bool { value: false } && !has_arg(schema, "patternProperties") {
+                return .Some((path.clone(), "additionalProperties", "Additional properties are not allowed ('$k' was unexpected)"))
+            }
+        }
+    }
+    let item = json_member(schema, "items")
+    if item.is_object() && v is .List { .. } {
+        let list = json_items(v)
+        for i in 0..list.len() { if schema_problem(item, list[i], "$path[$i]", depth + 1) is .Some(p) { return .Some(p) } }
+    }
+    .None
+}
+
+/// What a call really runs. Opens a `tool_call`, and refuses what this conversation does not have.
+/// The text is the answer when nothing should run.
+pub fn resolve_call(set: ToolSet, k: Call) -> (Call, str) {
+    if k.name != "tool_call" {
+        if is_bridge_tool(k.name) || set.direct.any({ d => d.name == k.name }) { return (k.clone(), "") }
+        // A model that knows the name may skip the bridge.
+        if set.held.find({ d => d.name == k.name }) is .Some(d) { return (Call { id: k.id.clone(), name: k.name.clone(), args: fitted_args(d.params, k.args) }, "") }
+        let names: Vec<str> = []
+        for d in set.direct { names.push(d.name.clone()) }
+        let why = if ts_known_tool(k.name) { "'${k.name}' is not available in this execution context. Don't retry it — state the assumption and proceed with the work." } else { "Tool '${k.name}' does not exist. Available tools: ${std.text.join(names, ", ")}${if set.held.is_empty() { "" } else { ", and those tool_search finds" }}" }
+        return (k.clone(), tool_error(why))
+    }
+    let list = match bridge_entries(k.args) { .Ok(l) => l, .Err(e) => return (k.clone(), tool_error(e)) }
+    if list.len() > 1 { return (k.clone(), tool_error("too many calls: ${list.len()} > max $MAX_BRIDGE_CALLS. Retry with fewer calls.")) }
+    let .Some(d) = set.held.find({ d => d.name == list[0].0 }) else { return (k.clone(), tool_error(not_deferred(set, list[0].0))) }
+    let args = fitted_args(d.params, list[0].1)
+    let bad = bridge_args_error(d, args)
+    (Call { id: k.id.clone(), name: d.name.clone(), args }, bad)
+}
+
+priv fn demo_tool(name: str, about: str, params: str, source: str, group: str) -> ToolDef {
+    ToolDef { name: name.clone(), description: about.clone(), params: params.clone(), json: tool_schema(name, about, params), source: source.clone(), group: group.clone() }
+}
+
+priv fn demo_tools() -> Vec<ToolDef> {
+    [
+        demo_tool("terminal", "Execute shell commands.", "{}", "core", ""),
+        demo_tool("todo_list", "Plan and track steps. Long text follows.", "{}", "core", ""),
+        demo_tool("mcp__github__create_issue", "Open a new issue in a repository.", r#"{"type":"object","properties":{"title":{"type":"string"},"n":{"type":"integer"}},"required":["title"]}"#, "mcp", "github"),
+        demo_tool("mcp__github__list_pulls", "List pull requests. More.", "{}", "mcp", "github"),
+        demo_tool("mcp__linear__create_ticket", "Create a ticket in Linear.", "{}", "mcp", "linear"),
+    ]
+}
+
+test "rare tools hide behind the bridge and can be found and called" {
+    let c = test_config("toolsearch")
+    let set = split_tools(c, demo_tools())
+    assert set.direct.len() == 1 && set.held.len() == 4 && set.json.contains("github tools (2):\\n- mcp__github__create_issue: Open a new issue in a repository.\\n- mcp__github__list_pulls: List pull requests.")
+    assert set.json.contains("Search 4 additional tools") && set.json.contains("- todo_list: Plan and track steps.\\n")
+    provide { Mcp.Off } {
+        let shown: Vec<str> = []
+        let misses: i64 = 0
+        let r = json_value(run_tool_search(c, set, json_value(r#"{"queries":["github issues create","make a ticket","run shell commands","weather forecast"]}"#), mut shown, mut misses))
+        let rows = json_items(json_member(r, "results"))
+        assert json_strings(json_member(rows[0], "matches"))[0] == "mcp__github__create_issue" && arg_str(rows[0], "outcome", "") == "found"
+        assert json_strings(json_member(rows[1], "matches"))[0] == "mcp__linear__create_ticket"
+        assert arg_str(rows[2], "outcome", "") == "loaded" && arg_str(rows[3], "outcome", "") == "none"
+        let d = json_value(run_tool_describe(c, set, json_value(r#"{"names":["mcp__github__create_issue","terminal","nope"]}"#)))
+        assert json_keys(json_member(d, "tools")).len() == 1 && json_keys(json_member(d, "errors")) == ["terminal"] && json_strings(json_member(d, "not_found")) == ["nope"]
+    }
+    let k = resolve_call(set, Call { id: "1", name: "tool_call", args: r#"{"calls":[{"name":"mcp__github__create_issue","arguments":{"title":"x","n":"5"}}]}"# })
+    assert k.1.is_empty() && k.0.name == "mcp__github__create_issue" && k.0.args == r#"{"title":"x","n":5}"#
+    assert resolve_call(set, Call { id: "1", name: "tool_call", args: r#"{"name":"mcp__github__create_issue"}"# }).1.contains("missing required argument(s): title")
+    assert resolve_call(set, Call { id: "1", name: "tool_call", args: r#"{"name":"mcp__github__create_issue","arguments":{"title":5}}"# }).1.contains("failed argument validation at arguments.title (type)")
+    assert resolve_call(set, Call { id: "1", name: "tool_call", args: r#"{"name":"create_issue"}"# }).1.contains("Did you mean 'mcp__github__create_issue'?")
+    assert resolve_call(set, Call { id: "1", name: "web_search", args: "{}" }).1.contains("not available in this execution context")
+    let two = split_bridge_calls([Call { id: "c", name: "tool_call", args: r#"{"calls":[{"name":"a","arguments":{}},{"name":"b","arguments":""}]}"# }])
+    assert two.len() == 2 && two[1].id == "c_1" && two[1].args == r#"{"calls":[{"name":"b","arguments":{}}]}"#
+}
+
+test "the listing shrinks to fit" {
+    let many = demo_tools()
+    for i in 0..200 { many.push(ToolDef { name: "mcp__big__tool_number_$i", description: "Does thing $i.", params: "{}", json: "{}", source: "mcp", group: "big" }) }
+    let l = tool_listing(many, 400)
+    assert l.1 == "mixed" && l.0.contains("big (200 tools — names not listed") && l.0.contains("mcp__github__create_issue: Open")
+    assert tool_listing(many, 5).1 == "none"
+    assert tool_listing(many, 9000).1 == "full"
+}

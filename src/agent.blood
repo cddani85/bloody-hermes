@@ -32,6 +32,14 @@ pub struct Agent {
     pub compact_after: u64 = 0
     /// The tool list the model gets, as a JSON array.
     pub tools: str = ""
+    /// The built-in tools it was started with, and what `refresh_tools` made of them.
+    pub base_tools: str = ""
+    pub set: ToolSet = ToolSet { json: "" }
+    /// How long the first turn waits for MCP servers.
+    pub mcp_wait_ms: u64 = 1500
+    /// What `tool_search` showed in this turn, and its searches in a row that showed nothing new.
+    pub search_shown: Vec<str> = []
+    pub search_misses: i64 = 0
 }
 
 const MAX_CHILDREN: u64 = 10
@@ -142,7 +150,7 @@ priv fn is_read_only(name: str) -> bool {
 }
 
 priv fn run_read_only(ag: Agent, call: Call) -> Done
-    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, Web } {
+    needs { Sys, Web, Llm, Api, Front } {
     let parsed: Option<std.json.Value> = try std.json.Value.parse(if call.args.trim().is_empty() { "{}" } else { call.args })
     let .Some(a) = parsed else { return Done { text: tool_error("The arguments are not valid JSON") } }
     match call.name {
@@ -156,7 +164,7 @@ priv fn run_read_only(ag: Agent, call: Call) -> Done
         "skill_view" => Done { text: run_skill_view(ag.cfg, a) }
         "skills_list" => Done { text: run_skills_list(ag.cfg, a) }
         "web_extract" => Done { text: run_web_extract(ag.cfg, a) }
-        _ => Done { text: tool_error("Unknown tool") }
+        _ => Done { text: run_mcp_tool(tool_ctx(ag), call.name, a) ?? tool_error("Unknown tool") }
     }
 }
 
@@ -292,6 +300,8 @@ priv fn run_tool(mut ag: Agent, call: Call) -> Done
         "skill_manage" => Done { text: run_skill_manage(ag.cfg, a) }
         "memory" if !is_child => Done { text: run_memory(ag.cfg, a) }
         "delegate_task" if !is_child => Done { text: run_delegate(ag, a) }
+        "tool_search" => Done { text: run_tool_search(ag.cfg, ag.set, a, mut ag.search_shown, mut ag.search_misses) }
+        "tool_describe" => Done { text: run_tool_describe(ag.cfg, ag.set, a) }
         _ => Done { text: run_extra_tool(tool_ctx(ag), call.name, a) ?? tool_error("Unknown tool '${call.name}'") }
     }
 }
@@ -300,30 +310,63 @@ priv fn announce(ag: Agent, k: Call) needs { Front } {
     if ag.live { Front.tool(k.name, k.args) }
 }
 
-priv fn finish_call(mut ag: Agent, k: Call, d: Done) needs { sql.Db, std.sys.Clock, Front } {
+/// `k` is the call as the model wrote it, `name` the tool that ran.
+priv fn finish_call(mut ag: Agent, k: Call, name: str, d: Done) needs { sql.Db, std.sys.Clock, Front } {
     if !d.path.is_empty() && !d.stamp.is_empty() { ag.seen.insert(d.path.clone(), d.stamp.clone()) }
-    ag.tools_used.push(k.name.clone())
+    ag.tools_used.push(name.clone())
     add(mut ag, "tool", d.text, tool_message(k.id, k.name, d.text))
+}
+
+/// The tools for the next requests: toolsets, MCP servers and plugins can change between turns.
+priv fn refresh_tools(mut ag: Agent) needs { Sys } {
+    let first = ag.base_tools.is_empty()
+    if first { ag.base_tools = ag.tools.clone() }
+    let set = ag.cfg.section([if ag.mcp_wait_ms > 1500 { "mcp_single_query_discovery_timeout" } else { "mcp_discovery_timeout" }])
+    mcp_ready(ag.cfg, if first { seconds_ms(set, ag.mcp_wait_ms) } else { 0 })
+    ag.set = session_tools(ag.cfg, ag.base_tools)
+    ag.tools = ag.set.json.clone()
+    ag.search_shown = []
+    ag.search_misses = 0
+}
+
+/// A call, the tool it means, and the answer if that is already known.
+priv struct Planned { shown: Call, call: Call, answer: str = "" }
+
+priv fn plan_call(ag: Agent, k: Call) -> Planned {
+    if ag.set.json.is_empty() { return Planned { shown: k.clone(), call: k.clone() } }
+    let r = resolve_call(ag.set, k)
+    Planned { shown: k.clone(), call: r.0.clone(), answer: r.1.clone() }
+}
+
+priv fn may_overlap(ag: Agent, p: Planned) -> bool needs { Mcp } {
+    !p.answer.is_empty() || is_read_only(p.call.name) || mcp_may_overlap(ag.cfg, p.call.name)
+}
+
+priv fn run_overlapping(ag: Agent, p: Planned) -> Done needs { Sys, Web, Llm, Api, Front } {
+    if !p.answer.is_empty() { return Done { text: p.answer.clone() } }
+    run_read_only(ag, p.call)
 }
 
 /// Runs the calls in order. A run of read-only calls goes out in parallel.
 priv fn run_calls(mut ag: Agent, calls: Vec<Call>)
     needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let plan: Vec<Planned> = []
+    for k in calls { plan.push(plan_call(ag, k)) }
     let i: u64 = 0
-    while i < calls.len() {
+    while i < plan.len() {
         let end = i
-        while end < calls.len() && is_read_only(calls[end].name) { end += 1 }
+        while end < plan.len() && may_overlap(ag, plan[end]) { end += 1 }
         if end - i > 1 {
-            for j in i..end { announce(ag, calls[j]) }
+            for j in i..end { announce(ag, plan[j].call) }
             let from = i
-            let all_done = std.tasks.for_n_bounded<Done>(end - i, 8, { n => run_read_only(ag, calls[from + n]) })
-            for n in 0..all_done.len() { finish_call(mut ag, calls[from + n], all_done[n]) }
+            let all_done = std.tasks.for_n_bounded<Done>(end - i, 8, { n => run_overlapping(ag, plan[from + n]) })
+            for n in 0..all_done.len() { finish_call(mut ag, plan[from + n].shown, plan[from + n].call.name, all_done[n]) }
             i = end
             continue
         }
-        announce(ag, calls[i])
-        let d = if end > i { run_read_only(ag, calls[i]) } else { run_tool(mut ag, calls[i]) }
-        finish_call(mut ag, calls[i], d)
+        announce(ag, plan[i].call)
+        let d = if end > i { run_overlapping(ag, plan[i]) } else { run_tool(mut ag, plan[i].call) }
+        finish_call(mut ag, plan[i].shown, plan[i].call.name, d)
         i += 1
     }
 }
@@ -468,12 +511,14 @@ priv fn ask_fitting(mut ag: Agent) -> Reply needs { Llm, sql.Db, std.sys.Clock, 
 pub fn Agent.turn(mut ag: Agent, text: str) -> str
     needs { Sys, sql.Db, Llm, Web, Api, Front } fails { LlmError } {
     ag.request = text.clone()
+    refresh_tools(mut ag)
     add(mut ag, "user", text, text_message("user", text))
     let blanks: u64 = 0
     let cuts: u64 = 0
     let said = ""
     for _n in 0..ag.cfg.max_turns {
         let r = ask_fitting(mut ag)?
+        r.calls = split_bridge_calls(r.calls)
         if r.calls.is_empty() && r.content.trim().is_empty() && said.is_empty() && blanks < 2 {
             blanks += 1
             add(mut ag, "assistant", "", text_message("assistant", "(empty)"))
