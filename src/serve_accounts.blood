@@ -39,14 +39,22 @@ priv fn account_health(c: Config, id: str, now: i64) -> (str, str) needs { std.s
     ("stale", why)
 }
 
-priv fn account_card(c: Config, a: Account, now: i64) -> str needs { std.sys.Fs } {
+priv fn account_card(c: Config, a: Account, now: i64) -> str needs { std.sys.Fs, std.sys.Clock } {
     let rows = account_rows(c, a.id)
     let o = Obj.new()
     o.text("id", a.id)
     o.text("name", a.name)
     let can = a.flow == "paste" || a.flow != "none" && !client_for(c, a.id).is_empty()
     o.text("flow", if a.flow == "paste" { "pkce" } else if can { "device_code" } else { "external" })
-    o.text("cli_command", if can { "bhermes auth login ${a.id}" } else { "bhermes auth import ${a.id}" })
+    let codex = a.id == "openai-codex" && !can
+    if codex {
+        let st = codex_state(c)
+        o.flag("cli_login", true)
+        o.flag("cli_missing", st.step == .Missing)
+        o.text("sign_in_label", "Use my ChatGPT plan")
+        o.text("subtitle", match st.step { .Missing => "Works through OpenAI's Codex, which is not on this computer yet", .SignedOut => "Codex opens the sign-in page of ChatGPT in your browser", .KeyOnly | .Hidden => "Codex is installed, and its sign-in cannot be used yet", _ => "Codex is signed in${if st.label.is_empty() { "" } else { " as ${st.label}" }}: one click" })
+    }
+    o.text("cli_command", if codex { "bhermes auth codex" } else if can { "bhermes auth login ${a.id}" } else { "bhermes auth import ${a.id}" })
     o.text("docs_url", "")
     o.raw("disconnect_hint", "null")
     o.raw("disconnect_command", "null")
@@ -112,11 +120,55 @@ priv fn signing_json(x: Signing) -> str {
     o.done()
 }
 
-priv fn begin_signing(c: Config, a: Account) -> Res needs { Hub, Sys, Api } {
-    let s = match try start_sign_in(c, a, "", "") { .Ok(s) => s, .Err(e) => return Res.fail(400, e.why) }
-    let now = unix_now()
+/// What the codex sign-in of this profile is called among the actions of the server.
+const CODEX_ACTION: str = "codex-sign-in"
+
+/// Has `bhermes auth codex` do it in the background: it may wait minutes for the person.
+priv fn begin_codex(c: Config) -> Res needs { Hub, Sys } {
+    let st = codex_state(c)
+    if st.step == .Missing || st.step == .KeyOnly || st.step == .Hidden { return Res.fail(400, codex_words_for(c, st)) }
+    // One that was begun before may wait for a page that is long closed.
+    stop_action(c, CODEX_ACTION)
+    let r = start_action(c, CODEX_ACTION, ["auth", "codex"])
+    if r.status >= 400 { return r }
     let .Some(sid) = random_secret() else { return Res.fail(500, "No randomness") }
-    let x = Signing { sid, home: c.home.clone(), s: s.clone(), until: std.num.min(s.until, now + 900) }
+    let until = unix_now() + 900
+    let x = Signing { sid, home: c.home.clone(), s: SignIn { id: "openai-codex", flow: "cli_login", until }, until }
+    add_signing(x)
+    let o = Obj.new()
+    o.text("session_id", x.sid)
+    o.text("flow", "cli_login")
+    o.text("cli_message", codex_words_for(c, st))
+    o.num("expires_in", 900)
+    o.num("poll_interval", 1)
+    Res.ok(o.done())
+}
+
+/// How `bhermes auth codex` stands.
+priv fn poll_codex(c: Config, given: Signing) -> Res needs { Hub, Sys } {
+    let x = given.clone()
+    let said = json_value(action_state(c, CODEX_ACTION, 60) ?? "")
+    let lines = [json_plain(l) for l in json_items(json_member(said, "lines"))]
+    if x.status == "pending" {
+        let code = arg_i64(said, "exit_code", -1)
+        if code == 0 {
+            x.status = "approved"
+            for e in account_rows(c, "openai-codex") { if arg_str(e, "place", "") == "codex" { x.label = arg_str(e, "label", "") } }
+            tell_account(c, "openai-codex")
+        } else if code > 0 || !arg_bool(said, "running", false) {
+            x.status = "error"
+            let last = ""
+            for l in lines { if !l.trim().is_empty() { last = l.trim() } }
+            x.why = if last.is_empty() { "The sign-in of Codex did not run." } else { last }
+        }
+        if x.status != "pending" { put_signing(x) }
+    }
+    let v = with_field(json_value(signing_json(x)), "page_url", quoted(if x.status == "pending" { codex_page(std.text.join(lines, "\n")) } else { "" }))
+    Res.ok(v.encode())
+}
+
+priv fn add_signing(x: Signing) needs { Hub, std.sys.Clock } {
+    let now = unix_now()
     Hub.edit({ mut h =>
         let left: Vec<Signing> = []
         for o in h.signing { if o.until > now - 300 { left.push(o.clone()) } }
@@ -124,6 +176,15 @@ priv fn begin_signing(c: Config, a: Account) -> Res needs { Hub, Sys, Api } {
         left.push(x.clone())
         h.signing = move left
     })
+}
+
+priv fn begin_signing(c: Config, a: Account) -> Res needs { Hub, Sys, Api } {
+    if a.id == "openai-codex" && client_for(c, a.id).is_empty() { return begin_codex(c) }
+    let s = match try start_sign_in(c, a, "", "") { .Ok(s) => s, .Err(e) => return Res.fail(400, e.why) }
+    let now = unix_now()
+    let .Some(sid) = random_secret() else { return Res.fail(500, "No randomness") }
+    let x = Signing { sid, home: c.home.clone(), s: s.clone(), until: std.num.min(s.until, now + 900) }
+    add_signing(x)
     let o = Obj.new()
     o.text("session_id", x.sid)
     o.text("flow", if s.flow == "paste" { "pkce" } else { "device_code" })
@@ -167,6 +228,7 @@ priv fn end_signing(c: Config, given: Signing, got: std.Result<Option<SignedIn>,
 /// Asks the provider when it is time to. The app asks us more often than we may ask there.
 priv fn poll_signing(c: Config, sid: str) -> Res needs { Hub, Sys, Api } {
     let now = unix_now()
+    if signing_of(c, sid) is .Some(x) && x.s.flow == "cli_login" { return poll_codex(c, x) }
     let mine = false
     Hub.edit({ mut h => for i in 0..h.signing.len() {
         let x = h.signing[i].clone()
@@ -258,11 +320,13 @@ pub fn accounts_rest(c: Config, r: Req) -> Option<Res> needs { Hub, Sys, Api } {
     if parts[0] == "sessions" && parts.len() == 2 && r.method == "DELETE" {
         let sid = parts[1].clone()
         let had = false
+        let codex = false
         Hub.edit({ mut h =>
             let left: Vec<Signing> = []
-            for x in h.signing { if x.sid == sid && x.home == c.home { had = true } else { left.push(x.clone()) } }
+            for x in h.signing { if x.sid == sid && x.home == c.home { had = true; codex = x.s.flow == "cli_login" && x.status == "pending" } else { left.push(x.clone()) } }
             h.signing = move left
         })
+        if codex { stop_action(c, CODEX_ACTION) }
         return .Some(Res.ok(if had { "{\"ok\":true,\"session_id\":${js(sid)}}" } else { "{\"ok\":false,\"message\":\"session not found\"}" }))
     }
     // The guests of the Portal's free tier belong to Hermes's own app, so none ever moves here.
