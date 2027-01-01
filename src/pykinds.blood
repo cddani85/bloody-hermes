@@ -1,0 +1,211 @@
+/// The services that Python plugins bring: web search and page reading, pictures, videos, speech,
+/// transcription and models. A plugin registers them as in Hermes Agent; what it registered stands in
+/// `cache/plugins/python.json`, goes into `Config.plugin_kinds` when the settings are read, and so the
+/// tool schemas, the lists and the routes know it without starting Python. One call runs in the helper,
+/// with an end to how long it may take. Which service wins, and the messages, follow Hermes Agent (MIT,
+/// Nous Research).
+namespace bhermes
+
+/// What the active plugins registered, as `{kind: {name: {…, "plugin": NAME}}}`, or "".
+pub fn plugin_kinds(c: Config, all: Vec<Plugin>) -> str needs { std.sys.Fs } {
+    let kinds: Vec<(str, Obj)> = []
+    let seen: Vec<str> = []
+    for p in all {
+        if !p.python { continue }
+        let of = json_member(py_about(c, p.name), "kinds")
+        for k in json_keys(of) { for n in json_keys(json_member(of, k)) {
+            if seen.contains("$k/$n") { continue }
+            seen.push("$k/$n")
+            let at: u64 = 0
+            while at < kinds.len() && kinds[at].0 != k { at += 1 }
+            if at == kinds.len() { kinds.push((k.clone(), Obj.new())) }
+            kinds[at].1.raw(json_key(n), json_with(json_member(json_member(of, k), n), ["plugin"], .Some(js(p.name))))
+        } }
+    }
+    if kinds.is_empty() { return "" }
+    let o = Obj.new()
+    for k in kinds { o.raw(json_key(k.0), k.1.clone().done()) }
+    o.done()
+}
+
+/// The service `name` of a plugin, or null. Case does not count.
+pub fn svc_of(c: Config, kind: str, name: str) -> std.json.Value {
+    if c.plugin_kinds.is_empty() || name.is_empty() { return .Null }
+    let all = json_member(json_value(c.plugin_kinds), kind)
+    let low = std.text.ascii_lower_str(name)
+    for n in json_keys(all) { if std.text.ascii_lower_str(n) == low { return json_member(all, n) } }
+    .Null
+}
+
+pub fn svc_names(c: Config, kind: str) -> Vec<str> { if c.plugin_kinds.is_empty() { [] } else { json_keys(json_member(json_value(c.plugin_kinds), kind)) } }
+
+pub fn svc_has(c: Config, kind: str, name: str) -> bool { !(svc_of(c, kind, name) is .Null) }
+
+/// The one service of a plugin that is ready when nothing was chosen. Two are no choice.
+pub fn svc_alone(c: Config, kind: str, can: str) -> str {
+    let out = ""
+    for n in svc_names(c, kind) {
+        let k = svc_of(c, kind, n)
+        if !arg_bool(k, "ready", false) || !can.is_empty() && !arg_bool(k, can, false) { continue }
+        if !out.is_empty() { return "" }
+        out = n.clone()
+    }
+    out
+}
+
+/// One call of a plugin's service.
+pub fn py_service(c: Config, kind: str, name: str, method: str, args: str, secs: u64) -> std.Result<std.json.Value, str> needs { Sys } {
+    let o = Obj.new()
+    o.text("kind", kind)
+    o.text("name", name)
+    o.text("method", method)
+    o.raw("args", args)
+    match py_call(c, "service", o.done(), "", std.sys.Fs.resolve(".") ?? "", secs * 1000) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(mcp_clean_error(e))
+    }
+}
+
+// ---- The web ----
+
+pub fn py_search(c: Config, name: str, q: str, n: u64) -> Vec<WebHit> needs { Sys } fails { SearchFail } {
+    let k = svc_of(c, "web", name)
+    if !arg_bool(k, "search", true) { fail SearchFail { why: "'$name' reads pages but does not search. Choose another web.search_backend." } }
+    let a = Obj.new()
+    a.text("query", q)
+    a.num("limit", n.to_i64())
+    let v = match py_service(c, "web", name, "search", a.done(), 120) { .Ok(v) => v, .Err(e) => fail SearchFail { why: "$name search failed: $e" } }
+    if !arg_bool(v, "success", false) { fail SearchFail { why: mask_keys(arg_str(v, "error", "$name search failed")) } }
+    let out: Vec<WebHit> = []
+    for r in json_items(json_member(json_member(v, "data"), "web")) { if !arg_str(r, "url", "").is_empty() { out.push(WebHit { title: arg_str(r, "title", ""), url: arg_str(r, "url", ""), about: clip(std.text.join(std.text.split_whitespace(arg_str(r, "description", "")), " "), 1000) }) } }
+    out
+}
+
+pub fn py_extract(c: Config, name: str, urls: Vec<str>) -> Vec<PageText> needs { Sys } fails { SearchFail } {
+    if !arg_bool(svc_of(c, "web", name), "extract", false) { fail SearchFail { why: "'$name' is a search-only backend and cannot extract URL content. Set web.extract_backend to direct, firecrawl, tavily, keenable, exa, or parallel." } }
+    let v = match py_service(c, "web", name, "extract", "{\"urls\":${std.json.encode<Vec<str>>(urls)},\"format\":\"markdown\"}", 600) { .Ok(v) => v, .Err(e) => fail SearchFail { why: "$name extract failed: $e" } }
+    if !(v is .List { .. }) { fail SearchFail { why: mask_keys(arg_str(v, "error", "$name extract gave no list of pages")) } }
+    let rows = json_items(v)
+    let out: Vec<PageText> = []
+    for i in 0..urls.len() {
+        let hit = std.json.Value.Null
+        for r in rows { if hit.is_null() && arg_str(r, "url", "") == urls[i] { hit = r.clone() } }
+        // A service may answer with the address it was led to.
+        if hit.is_null() && rows.len() == urls.len() { hit = rows[i].clone() }
+        let text = arg_str(hit, "content", "")
+        if text.is_empty() { text = arg_str(hit, "raw_content", "") }
+        let why = if hit.is_null() { "extraction failed" } else { mask_keys(arg_str(hit, "error", "")) }
+        out.push(PageText { url: urls[i].clone(), title: arg_str(hit, "title", ""), text: clip(text, 2_000_000), why })
+    }
+    out
+}
+
+// ---- Pictures and videos ----
+
+/// A file the model named, as the plugin may read it: its full path, when the agent itself may read it.
+priv fn py_media_in(x: ToolCtx, v: str) -> std.Result<str, str> needs { std.sys.Fs } {
+    let low = std.text.ascii_lower_str(v)
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("data:") { return .Ok(v.clone()) }
+    let path = full_path(x.cfg, x.cwd, if low.starts_with("file://") { v[7..].clone() } else { v })
+    let no = read_refusal(x.cfg, path)
+    if no.is_empty() { .Ok(path) } else { .Err(no) }
+}
+
+priv fn py_media_fail(what: str, provider: str, why: str, kind: str) -> str {
+    let o = Obj.new()
+    o.flag("success", false)
+    o.raw(what, "null")
+    o.text("error", why)
+    o.text("error_type", kind)
+    o.text("provider", provider)
+    o.done()
+}
+
+/// `image_generate` and `video_generate` with a plugin's service. `a` holds the arguments of the model.
+pub fn py_make(x: ToolCtx, kind: str, provider: str, a: std.json.Value) -> str needs { Sys } {
+    let c = x.cfg
+    let caps = json_member(svc_of(c, kind, provider), "caps")
+    let o = Obj.new()
+    let controls = json_strings(json_member(caps, "creative_controls"))
+    for k in json_keys(a) {
+        let v = json_member(a, k)
+        let media = k.ends_with("_url") || k.ends_with("_urls")
+        if kind == "image" && !media && k != "prompt" && k != "aspect_ratio" && !(k == "upscale" && arg_bool(caps, "supports_upscale", false)) && !controls.contains(k) { continue }
+        if !media { o.raw(json_key(k), v.encode()); continue }
+        let out: Vec<str> = []
+        for p in if v is .List { .. } { json_strings(v) } else { [v.as_str() ?? ""].to_vec() } {
+            if p.trim().is_empty() { continue }
+            match py_media_in(x, p.trim()) { .Ok(t) => out.push(t), .Err(e) => return py_media_fail(kind, provider, e, "invalid_argument") }
+        }
+        if out.is_empty() { continue }
+        let most = match k { "reference_image_urls" => arg_i64(caps, "max_reference_images", 0), "reference_video_urls" => arg_i64(caps, "max_reference_videos", 0), "reference_audio_urls" => arg_i64(caps, "max_reference_audios", 0), _ => 1 }
+        if kind == "video" && out.len().to_i64() > most { return tool_error(if most > 0 { "$k takes at most $most items with the configured video model; got ${out.len()}. Pass fewer." } else { "The configured video model does not take $k. Leave it out." }) }
+        if kind == "image" && k == "image_url" && !json_strings(json_member(caps, "modalities")).contains("image") { return py_media_fail(kind, provider, "The configured image model makes pictures from text only. Leave image_url out.", "modality_unsupported") }
+        o.raw(json_key(k), if k.ends_with("_urls") { std.json.encode<Vec<str>>(if most > 0 { out.slice(0, std.num.min(out.len(), most.to_u64())) } else { out }) } else { js(out[0]) })
+    }
+    let section = if kind == "image" { "image_gen" } else { "video_gen" }
+    if kind == "video" && !c.at("$section.model", "").is_empty() { o.text("model", c.at("$section.model", "")) }
+    match py_service(c, kind, provider, "generate", o.done(), if kind == "image" { 900 } else { 1800 }) {
+        .Ok(v) => if v.is_object() && has_arg(v, "success") { mcp_fit(c, v.encode()) } else { py_media_fail(kind, provider, "'$provider' gave no result", "provider_contract") }
+        .Err(e) => py_media_fail(kind, provider, e, "provider_exception")
+    }
+}
+
+// ---- Speech ----
+
+/// The sound a plugin makes of `text`, as `ext`.
+pub fn py_speech(c: Config, name: str, text: str, ext: str, speed: str) -> Vec<u8> needs { Sys } fails { MediaError } {
+    let at = "${c.home}/cache/audio/.${media_id()}.$ext"
+    let o = Obj.new()
+    o.text("text", text)
+    o.text("output_path", at)
+    o.text("format", ext)
+    for k in ["voice", "model"] { let v = c.at("tts.$name.$k", "").trim(); if !v.is_empty() { o.text(k, v) } }
+    let fast = first_text([speed.clone(), c.at("tts.$name.speed", ""), c.at("tts.speed", "")])
+    if !fast.is_empty() { o.raw("speed", "${std.num.parse_f64(fast) ?? 1.0}") }
+    let got = py_service(c, "tts", name, "synthesize", o.done(), 600)
+    defer drop_file(at)
+    let made = match got { .Ok(v) => v.as_str() ?? at, .Err(e) => fail MediaError { why: e } }
+    // Only a file of the cache is taken over: what a service names is not the agent's to read.
+    let real = std.sys.Fs.resolve(made) ?? ""
+    let dir = std.sys.Fs.resolve("${c.home}/cache") ?? "-"
+    if !real.starts_with("$dir/") { fail MediaError { why: "'$name' wrote no audio below ${c.home}/cache", kind: "empty_response" } }
+    defer drop_file(real)
+    if path_ext(real) != ext && path_ext(real) != "" {
+        let other = "${c.home}/cache/audio/.${media_id()}.$ext"
+        defer drop_file(other)
+        if !convert_audio(c, real, other) { fail MediaError { why: "'$name' wrote ${path_ext(real)} instead of $ext, and ffmpeg could not change it", kind: "missing_dependency" } }
+        let b: Option<Vec<u8>> = try std.sys.Fs.read(other)
+        return b ?? []
+    }
+    let b: Option<Vec<u8>> = try std.sys.Fs.read(real)
+    if b is .Some(b) && !b.is_empty() && b.len() < 60_000_000 { b } else { fail MediaError { why: "'$name' wrote no audio", kind: "empty_response" } }
+}
+
+pub fn py_heard(c: Config, name: str, path: str, model: str) -> HeardMedia needs { Sys } fails { MediaError } {
+    let o = Obj.new()
+    o.text("file_path", path)
+    let m = if model.is_empty() { c.at("stt.$name.model", "") } else { model }
+    if !m.trim().is_empty() { o.text("model", m.trim()) }
+    for k in ["language", "prompt"] {
+        let v = c.at("stt.$name.$k", "").trim()
+        if v.is_empty() { v = c.at("stt.$k", "").trim() }
+        if !v.is_empty() && v != "auto" { o.text(k, v) }
+    }
+    let v = match py_service(c, "stt", name, "transcribe", o.done(), 900) { .Ok(v) => v, .Err(e) => fail MediaError { why: e } }
+    if !arg_bool(v, "success", false) { fail MediaError { why: arg_str(v, "error", "'$name' wrote nothing down") } }
+    let sure = json_member(v, "language_probability")
+    HeardMedia { text: arg_str(v, "transcript", "").trim(), provider: name.clone(), language: arg_str(v, "language", ""), sure: if sure.is_number() { sure.encode() } else { "" } }
+}
+
+test "services of plugins are found by name and chosen when alone" {
+    provide { std.sys.Host } {
+        let c = test_config("kinds")
+        c.plugin_kinds = r#"{"web":{"Mine":{"ready":true,"search":true,"extract":false,"plugin":"p"},"off":{"ready":false,"search":true}},"image":{"a":{"ready":true,"caps":{"modalities":["text","image"],"max_reference_images":3}},"b":{"ready":true}}}"#
+        assert svc_has(c, "web", "mine") && !svc_has(c, "web", "x") && !svc_has(c, "tts", "a")
+        assert svc_alone(c, "web", "search") == "Mine" && svc_alone(c, "web", "extract") == "" && svc_alone(c, "image", "") == ""
+        assert web_backend(c, "search") == "Mine" && web_backend(c, "extract") == ""
+        c.yaml_text = "image_gen:\n  provider: A\n"
+        assert image_provider(c) == "a" && image_ready(c) && image_schema(c).contains("reference_image_urls")
+    }
+}

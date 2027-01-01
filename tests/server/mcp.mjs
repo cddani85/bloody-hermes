@@ -72,7 +72,7 @@ const port = +(await until(() => /^HERMES_BACKEND_READY port=(\d+)$/m.exec(sv.ou
 const c = await socket(`ws://127.0.0.1:${port}/api/ws?token=${TOKEN}`); await c.event('gateway.ready'); await c.call('client.capabilities', { server_requests: true })
 const a = await c.call('session.create', { cwd: h.work, source: 'desktop' })
 let say = 'deny'; c.onask = q => c.send(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: q.method === 'approval' ? { choice: say } : { responses: { q1: 'Yes' }, answers: { q1: 'Yes' } } }))
-async function tool(name, args) { const from = c.events.length, n = seen.length; await c.call('prompt.submit', { session_id: a.session_id, text: plan({ steps: [[[name, args]]], final: 'fin' }) }); await c.turn(a.session_id, from); return seen.slice(n).flatMap(x => x.body.messages).filter(x => x.role === 'tool').at(-1)?.content }
+async function tool(name, args) { const from = c.events.length, n = seen.length, told = x => x.body.messages.filter(y => y.role === 'tool'), had = told(seen.at(-1) || { body: { messages: [] } }).length; await c.call('prompt.submit', { session_id: a.session_id, text: plan({ steps: [[[name, args]]], final: 'fin' }) }); await until(() => seen.slice(n).some(x => told(x).length > had)); await c.turn(a.session_id, from); return seen.slice(n).map(told).filter(x => x.length > had).at(-1)?.at(-1).content }
 let out = await tool('mcp__new__book', { room: 'blue' })
 ok('input_required is answered', /booked blue accept st8/.test(out), [out, c.asks])
 const call = calls.find(x => x.method === 'tools/call')
