@@ -1,0 +1,766 @@
+/// The full-screen interface: the conversation above, questions and the input field below it. This file
+/// holds what is on the screen and how keys change it; `screen_run.blood` connects it to the terminal
+/// and to the agent. The layout, the key names and the wording follow Hermes Agent (MIT, Nous Research).
+namespace bhermes
+
+@derive(Copy, std.Eq)
+pub enum Panels { Agree, Ask, Pick }
+
+/// A question or a list that waits for a choice.
+pub struct Panel {
+    pub kind: Panels
+    pub seq: u64 = 0
+    /// What a picked row is for: `model`, `session` or `rewind`.
+    pub what: str = ""
+    pub title: str
+    pub body: str = ""
+    /// The value and the label of each choice.
+    pub choices: Vec<(str, str)> = []
+    pub at: u64 = 0
+    pub many: bool = false
+    pub marks: Vec<str> = []
+    /// When it came to the front.
+    pub seen: u64 = 0
+}
+
+/// A completion: `text[from..to]` becomes `insert`.
+pub struct Cand { pub label: str, pub about: str = "", pub insert: str, pub from: u64, pub to: u64 }
+
+/// What the loop has to do after a key.
+pub enum Deed { Nothing, Quit, Submit { text: str }, Stop, Edit, Redraw, Answer { seq: u64, said: Option<str> }, Picked { what: str, value: str }, Rewind, Suspend }
+
+pub struct Screen {
+    pub c: Config
+    pub skin: Skin
+    pub light: bool = false
+    pub items: Vec<Item> = []
+    /// Rows between the last row and the bottom of the window. 0 follows the conversation.
+    pub scroll: u64 = 0
+    pub input: tui.TextInputState = tui.TextInputState.multiline()
+    pub hist: Vec<str> = []
+    pub hist_at: u64 = 0
+    pub draft: str = ""
+    /// Name and data URL of the pictures for the next message.
+    pub images: Vec<(str, str)> = []
+    pub pastes: Vec<str> = []
+    pub busy: bool = false
+    pub stopping: bool = false
+    pub begun: u64 = 0
+    /// Lines that wait for the end of the turn.
+    pub queue: Vec<str> = []
+    pub panels: Vec<Panel> = []
+    pub cands: Vec<Cand> = []
+    pub cand_at: u64 = 0
+    /// The text for which the person closed the completions.
+    pub quiet: str = ""
+    pub stats: Stats = Stats {}
+    pub title: str = ""
+    pub sid: str = ""
+    pub bar: bool = true
+    pub yolo: bool = false
+    pub hint: str = ""
+    pub hint_to: u64 = 0
+    pub ctrl_c: u64 = 0
+    pub esc: u64 = 0
+    /// The input goes to an editor after this key.
+    pub edit_asked: bool = false
+    pub leave_asked: bool = false
+    /// When the last character was typed.
+    pub typed_at: u64 = 0
+    pub w: u64 = 80
+    pub h: u64 = 24
+    /// Rows of the last frame that choose something when clicked.
+    pub clicks: Vec<(u64, u64)> = []
+    /// Height of the conversation in the last frame.
+    pub window: u64 = 10
+    pub total: u64 = 0
+}
+
+/// One frame, as text with looks. The input field lies between `top` and `low`.
+pub struct ScreenFrame { pub top: Vec<InkRow>, pub lines: Vec<str>, pub row: u64, pub col: u64, pub low: Vec<InkRow>, pub empty: bool }
+
+pub fn Screen.manner(s: Screen) -> Manner {
+    Manner { times: s.c.at("display.timestamps", "false") == "true", thoughts: s.c.at("display.show_reasoning", "true") != "false", tools: s.c.at("display.tool_progress", "all"), prompt: s.skin.get("branding.prompt_symbol").trim(), mark: s.skin.get("tool_prefix"), label: s.skin.get("branding.response_label") }
+}
+
+/// Forgets the rows, because the width, the skin or a setting changed.
+pub fn Screen.relay(mut s: Screen) { for i in 0..s.items.len() { s.items[i].width = 0 } }
+
+pub fn Screen.say(mut s: Screen, kind: Kind, text: str) { s.items.push(Item { kind, text: text.clone() }) }
+
+/// `text` in lines of `width` columns, and the line and column of byte `caret`.
+priv fn wrap_input(text: str, caret: u64, width: u64) -> (Vec<str>, u64, u64) {
+    let lines: Vec<str> = []
+    let line = ""
+    let cols: u64 = 0
+    let row: u64 = 0
+    let col: u64 = 0
+    let at: u64 = 0
+    while at <= text.len() {
+        if at == caret {
+            row = lines.len()
+            col = cols
+        }
+        if at == text.len() { break }
+        let n: u64 = 1
+        while at + n < text.len() && !text.is_char_boundary(at + n) { n += 1 }
+        let ch = text[at..at + n].clone()
+        if ch == "\n" {
+            lines.push(line.clone())
+            line = ""
+            cols = 0
+        } else {
+            let wide = std.text.str_width(ch)
+            if cols + wide > width {
+                lines.push(line.clone())
+                line = ""
+                cols = 0
+                if at == caret {
+                    row = lines.len()
+                    col = 0
+                }
+            }
+            line.push(ch)
+            cols += wide
+        }
+        at += n
+    }
+    lines.push(line)
+    if col >= width && width > 0 { col = width - 1 }
+    (lines, row, col)
+}
+
+// ---- Completion ----------------------------------------------------------------------------------
+
+/// The word around the caret: its start, up to the caret.
+priv fn word_start(text: str, caret: u64) -> u64 {
+    let at = caret
+    while at > 0 && text.byte(at - 1) != ' ' && text.byte(at - 1) != '\n' { at -= 1 }
+    at
+}
+
+priv fn path_cands(c: Config, cwd: str, typed: str, from: u64, to: u64, before: str, folders: bool, mut out: Vec<Cand>) needs { std.sys.Fs } {
+    let cut = (try typed.rfind("/")).ok()
+    let dir = if cut is .Some(n) { typed[0..n + 1].clone() } else { "" }
+    let stem = if cut is .Some(n) { typed[n + 1..].clone() } else { typed.clone() }
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(full_path(c, cwd, if dir.is_empty() { "." } else { dir }))
+    let names: Vec<(str, bool)> = []
+    for e in rows ?? [] {
+        if !e.name.starts_with(stem) || e.name.starts_with(".") && !stem.starts_with(".") { continue }
+        let is_dir = e.kind is .Dir || e.kind is .Symlink && is_ref_folder(full_path(c, cwd, "$dir${e.name}"))
+        if folders && !is_dir { continue }
+        names.push((e.name.clone(), is_dir))
+    }
+    names.sort_by({ a, b => a.0.cmp(b.0) })
+    for n in names {
+        if out.len() >= 50 { break }
+        let full = "$dir${n.0}${if n.1 { "/" } else { "" }}"
+        out.push(Cand { label: shown_text_tui(full), insert: "$before$full", from, to })
+    }
+}
+
+/// What could stand at the caret: a command, its first word, a reference or a path.
+pub fn cands_for(c: Config, cwd: str, text: str, caret: u64, forced: bool) -> Vec<Cand> needs { std.sys.Fs } {
+    let out: Vec<Cand> = []
+    let from = word_start(text, caret)
+    let word = text[from..caret].clone()
+    if text.starts_with("/") && from == 0 && !word[1..].contains("/") {
+        let want = std.text.ascii_lower_str(word[1..].clone())
+        let lang = slash_lang(c)
+        for pass in 0..3 {
+            for k in slash_table() {
+                if k.on == .Chat { continue }
+                // By name, then by another name, then by a part of the name.
+                let at: u64 = if k.name.starts_with(want) { 0 } else if want.len() > 1 && k.name.contains(want) { 2 } else { 9 }
+                for a in k.aliases.split(" ") { if at > 1 && !a.is_empty() && a.starts_with(want) { at = 1 } }
+                let hit = at == pass
+                if hit { out.push(Cand { label: "/${k.name}", about: slash_about(lang, k), insert: "/${k.name}", from, to: caret }) }
+            }
+        }
+        return out
+    }
+    if text.starts_with("/") && from > 0 {
+        let end = text.find(" ") ?? from
+        let .Some(k) = slash_find(text[1..end].clone()) else { return out }
+        if from == end + 1 {
+            let words: Vec<(str, str)> = []
+            for w in k.subs.split(" ") { if !w.is_empty() { words.push((w.clone(), "")) } }
+            if k.name == "skin" { for n in skin_names(c) { words.push(n.clone()) } }
+            if k.name == "personality" {
+                words.push(("none", "No personality"))
+                for p in personalities(c) { words.push((p.0.clone(), clip(p.1.replace("\n", " "), 60))) }
+            }
+            for w in words { if w.0.starts_with(word) && w.0 != word { out.push(Cand { label: w.0.clone(), about: w.1.clone(), insert: w.0.clone(), from, to: caret }) } }
+        }
+        if k.name == "image" { path_cands(c, cwd, text[end + 1..caret].clone(), end + 1, caret, "", false, mut out) }
+        return out
+    }
+    if word.starts_with("@") {
+        for p in [("@file:", false), ("@folder:", true)] { if word.starts_with(p.0) { path_cands(c, cwd, word[p.0.len()..].clone(), from, caret, p.0, p.1, mut out) } }
+        for k in [("@file:", "Attach a file, or lines of it with :10-20"), ("@folder:", "Attach a folder's listing"), ("@diff", "Attach the unstaged changes"), ("@staged", "Attach the staged changes"), ("@git:", "Attach the last N commits"), ("@url:", "Attach a web page")] {
+            if k.0.starts_with(word) && k.0 != word { out.push(Cand { label: k.0.clone(), about: k.1.clone(), insert: k.0.clone(), from, to: caret }) }
+        }
+        if out.is_empty() && word.len() > 1 && !word.contains(":") { path_cands(c, cwd, word[1..].clone(), from, caret, "@file:", false, mut out) }
+        return out
+    }
+    if forced && !word.is_empty() { path_cands(c, cwd, word, from, caret, "", false, mut out) }
+    out
+}
+
+pub fn Screen.look_up(mut s: Screen, forced: bool) needs { std.sys.Fs } {
+    let text = s.input.text().clone()
+    s.cand_at = 0
+    s.cands = []
+    if !forced && (text == s.quiet || s.hist_at < s.hist.len()) { return }
+    s.cands = cands_for(s.c, s.stats.cwd, text, s.input.caret(), forced)
+    // One that is already there as a whole needs no list.
+    if s.cands.len() == 1 && text == s.cands[0].insert { s.cands = [] }
+}
+
+pub fn Screen.accept(mut s: Screen) needs { std.sys.Fs } {
+    if s.cands.is_empty() { return }
+    let k = s.cands[std.num.min(s.cand_at, s.cands.len() - 1)].clone()
+    let more = k.insert.ends_with("/") || k.insert.ends_with(":")
+    let _ = s.input.replace_range(k.from, k.to, if more { k.insert } else { "${k.insert} " })
+    s.cands = []
+    if more { s.look_up(false) }
+}
+
+// ---- Keys ----------------------------------------------------------------------------------------
+
+pub fn Screen.set_input(mut s: Screen, text: str) {
+    s.input.set_text(text.clone())
+    s.cands = []
+    s.quiet = ""
+}
+
+pub fn Screen.hint(mut s: Screen, text: str, now: u64) {
+    s.hint = text.clone()
+    s.hint_to = now + 2_500_000_000
+}
+
+pub fn Screen.back_in_history(mut s: Screen, back: bool) {
+    if back {
+        if s.hist_at == 0 { return }
+        if s.hist_at == s.hist.len() { s.draft = s.input.text().clone() }
+        s.hist_at -= 1
+    } else {
+        if s.hist_at >= s.hist.len() { return }
+        s.hist_at += 1
+    }
+    let next = if s.hist_at == s.hist.len() { s.draft.clone() } else { s.hist[s.hist_at].clone() }
+    s.set_input(next)
+}
+
+pub fn Screen.roll(mut s: Screen, up: bool, n: u64) {
+    let most = if s.total > s.window { s.total - s.window } else { 0 }
+    s.scroll = if up { std.num.min(s.scroll + n, most) } else if s.scroll > n { s.scroll - n } else { 0 }
+}
+
+/// The choices that are shown, with their place in the full list.
+priv fn shown_choices(p: Panel, filter: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let want = std.text.ascii_lower_str(filter.trim())
+    for i in 0..p.choices.len() {
+        if p.kind != .Pick || want.is_empty() || std.text.ascii_lower_str("${p.choices[i].0} ${p.choices[i].1}").contains(want) { out.push(i) }
+    }
+    out
+}
+
+pub fn Screen.choose(mut s: Screen, at: u64) -> Deed {
+    let p = s.panels[0].clone()
+    let list = shown_choices(p, s.input.text())
+    if at >= list.len() { return .Nothing }
+    let value = p.choices[list[at]].0.clone()
+    if p.many {
+        // Enter on a row ticks it; the last row sends.
+        if value != "\0send" {
+            let rest: Vec<str> = []
+            for m in p.marks { if m != value { rest.push(m.clone()) } }
+            if rest.len() == p.marks.len() { rest.push(value) }
+            s.panels[0].marks = move rest
+            return .Nothing
+        }
+        value = std.text.join(p.marks, "\n")
+        if value.is_empty() { return .Nothing }
+    }
+    let _: Option<Panel> = try s.panels.remove(0)
+    if p.kind == .Pick {
+        s.set_input("")
+        return .Picked { what: p.what.clone(), value }
+    }
+    .Answer { seq: p.seq, said: .Some(value) }
+}
+
+pub fn Screen.panel_key(mut s: Screen, code: u32, mods: u8) -> Option<Deed> {
+    let p = s.panels[0].clone()
+    let n = shown_choices(p, s.input.text()).len()
+    let typed = !s.input.is_empty()
+    if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+        if n > 0 { s.panels[0].at = if code == terminal.KEY_UP { (std.num.min(p.at, n - 1) + n - 1) % n } else { (p.at + 1) % n } }
+        return .Some(.Nothing)
+    }
+    if code == terminal.KEY_ESCAPE {
+        let _: Option<Panel> = try s.panels.remove(0)
+        s.set_input("")
+        return .Some(if p.kind == .Pick { Deed.Nothing } else { Deed.Answer { seq: p.seq, said: .None } })
+    }
+    if code == terminal.KEY_ENTER && mods == 0 {
+        if p.kind == .Ask && typed {
+            let said = s.input.text().trim().clone()
+            let _: Option<Panel> = try s.panels.remove(0)
+            s.set_input("")
+            return .Some(.Answer { seq: p.seq, said: .Some(said) })
+        }
+        if n == 0 { return .Some(.Nothing) }
+        return .Some(s.choose(std.num.min(p.at, n - 1)))
+    }
+    if p.kind != .Pick && !typed && mods == 0 {
+        if code >= '1' && code <= '9' && (code - '1').to_u64() < n { return .Some(s.choose((code - '1').to_u64())) }
+        if code == ' ' && p.many { return .Some(s.choose(p.at)) }
+    }
+    if p.kind == .Agree {
+        let pick: u64 = if code == 'y' { 0 } else if code == 's' { 1 } else if code == 'n' { 2 } else { 9 }
+        if mods == 0 && pick < n { return .Some(s.choose(pick)) }
+        // Nothing may be typed into an approval by accident.
+        return if (mods & terminal.MOD_CTRL) != 0 || code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN { .None } else { .Some(.Nothing) }
+    }
+    .None
+}
+
+/// Handles one key.
+pub fn Screen.key(mut s: Screen, code: u32, mods: u8, kind: u8, now: u64) -> Deed needs { std.sys.Fs } {
+    if kind == terminal.KEY_RELEASE { return .Nothing }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'z' { return .Suspend }
+    if ctrl && code == 'c' {
+        if !s.panels.is_empty() { return s.panel_key(terminal.KEY_ESCAPE, 0) ?? Deed.Nothing }
+        if s.busy && !s.stopping {
+            s.hint("Stopping.", now)
+            return .Stop
+        }
+        if !s.input.is_empty() || !s.images.is_empty() {
+            s.set_input("")
+            s.images = []
+            s.hist_at = s.hist.len()
+            return .Nothing
+        }
+        if s.ctrl_c > 0 && now - s.ctrl_c < 2_500_000_000 { return .Quit }
+        s.ctrl_c = now
+        s.hint("Press Ctrl-C again to leave.", now)
+        return .Nothing
+    }
+    let letter = code >= 32 && code < 0xE000 || code == terminal.KEY_ENTER
+    let fast = letter && now - std.num.min(s.typed_at, now) < 500_000_000
+    if letter { s.typed_at = now }
+    if !s.panels.is_empty() {
+        // Somebody who is writing when an approval appears must not answer it by accident.
+        if s.panels[0].kind == .Agree && letter && !ctrl && (fast || now - std.num.min(s.panels[0].seen, now) < 500_000_000) { return .Nothing }
+        if s.panel_key(code, mods) is .Some(t) { return t }
+    }
+    if ctrl && code == 'd' && s.input.is_empty() { return .Quit }
+    if ctrl && code == 'l' { return .Redraw }
+    if ctrl && code == 'g' { return .Edit }
+    if ctrl && code == 'o' {
+        s.c.put("display.tool_progress", if s.c.at("display.tool_progress", "all") == "verbose" { "all" } else { "verbose" })
+        s.relay()
+        return .Nothing
+    }
+    if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+        s.roll(code == terminal.KEY_PAGE_UP, std.num.max(s.window, 3) - 2)
+        return .Nothing
+    }
+    if (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && (mods & terminal.MOD_SHIFT) != 0 {
+        s.roll(code == terminal.KEY_UP, 1)
+        return .Nothing
+    }
+    if ctrl && code == terminal.KEY_HOME { s.roll(true, s.total) ; return .Nothing }
+    if ctrl && code == terminal.KEY_END { s.scroll = 0 ; return .Nothing }
+    if code == terminal.KEY_ESCAPE {
+        if !s.cands.is_empty() {
+            s.cands = []
+            s.quiet = s.input.text().clone()
+            return .Nothing
+        }
+        if s.busy && !s.stopping {
+            s.hint("Stopping.", now)
+            return .Stop
+        }
+        let twice = s.esc > 0 && now - s.esc < 1_000_000_000
+        s.esc = now
+        if twice && s.input.is_empty() && !s.busy {
+            s.esc = 0
+            return .Rewind
+        }
+        if twice { s.set_input("") }
+        return .Nothing
+    }
+    if !s.cands.is_empty() && mods == 0 {
+        let n = s.cands.len()
+        if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+            s.cand_at = if code == terminal.KEY_UP { (s.cand_at + n - 1) % n } else { (s.cand_at + 1) % n }
+            return .Nothing
+        }
+        if code == terminal.KEY_TAB {
+            s.accept()
+            return .Nothing
+        }
+        if code == terminal.KEY_ENTER {
+            let k = s.cands[std.num.min(s.cand_at, n - 1)].clone()
+            // A whole command runs; anything else is completed first.
+            let whole = k.from == 0 && k.insert == s.input.text()
+            if !whole {
+                let bare = k.from == 0 && (if slash_find(k.insert[1..].clone()) is .Some(c) { c.args.is_empty() } else { false })
+                s.accept()
+                if !bare { return .Nothing }
+            }
+        }
+    } else if code == terminal.KEY_TAB && mods == 0 {
+        s.look_up(true)
+        if s.cands.len() == 1 { s.accept() }
+        return .Nothing
+    }
+    let caret = s.input.caret()
+    if code == terminal.KEY_UP && mods == 0 && !s.input.text()[0..caret].contains("\n") {
+        s.back_in_history(true)
+        return .Nothing
+    }
+    if code == terminal.KEY_DOWN && mods == 0 && !s.input.text()[caret..].contains("\n") {
+        s.back_in_history(false)
+        return .Nothing
+    }
+    // A backslash at the end of the line makes Enter start a new one.
+    if code == terminal.KEY_ENTER && mods == 0 && caret > 0 && s.input.text().byte(caret - 1) == '\\' {
+        let _ = s.input.replace_range(caret - 1, caret, "\n")
+        return .Nothing
+    }
+    match s.input.handle_key(tui.KeyEvent { code, mods, kind }) {
+        .Submit => {
+            let text = s.input.text().trim().clone()
+            if text.is_empty() && s.images.is_empty() { return .Nothing }
+            s.set_input("")
+            s.scroll = 0
+            return .Submit { text }
+        }
+        .Changed => {
+            if !s.panels.is_empty() { s.panels[0].at = 0 } else {
+                s.hist_at = s.hist.len()
+                s.look_up(false)
+            }
+        }
+        _ => {}
+    }
+    .Nothing
+}
+
+/// Pasted text. A long one becomes a short mark that stands for it.
+pub fn Screen.pasted(mut s: Screen, raw: str) needs { std.sys.Fs } {
+    if !s.panels.is_empty() && s.panels[0].kind == .Agree { return }
+    let text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = text.split("\n").len()
+    // Short text that would start a command when Enter is pressed is folded too.
+    let risky = lines > 1 && s.input.text().is_empty() && (text.trim_start().starts_with("/") || text.trim_start().starts_with("!"))
+    if lines > 5 || text.len() > 4000 || risky {
+        s.pastes.push(text)
+        let _ = s.input.insert("[Pasted text #${s.pastes.len()}: $lines lines]")
+    } else { let _ = s.input.paste(text) }
+    s.hist_at = s.hist.len()
+    s.look_up(false)
+}
+
+/// The typed text with its pasted parts put back.
+pub fn Screen.whole_text(s: Screen, text: str) -> str {
+    let out = text.clone()
+    // From the last one, so that a paste which holds such a mark is not expanded again.
+    for i in 0..s.pastes.len() {
+        let n = s.pastes.len() - i
+        out = out.replace("[Pasted text #$n: ${s.pastes[n - 1].split("\n").len()} lines]", s.pastes[n - 1])
+    }
+    out
+}
+
+pub fn Screen.click(mut s: Screen, row: u64) -> Deed {
+    for k in s.clicks.clone() {
+        if k.0 == row {
+            if !s.panels.is_empty() { return s.choose(k.1) }
+            s.cand_at = k.1
+        }
+    }
+    .Nothing
+}
+
+// ---- Drawing -------------------------------------------------------------------------------------
+
+/// The rows of a list with a marker at `at`, at most `most` of them.
+priv fn rows_window(n: u64, at: u64, most: u64) -> (u64, u64) {
+    if n <= most { return (0, n) }
+    let from = if at < most / 2 { 0 } else { std.num.min(at - most / 2, n - most) }
+    (from, from + most)
+}
+
+pub fn Screen.panel_rows(mut s: Screen, mut out: Vec<InkRow>) {
+    if s.panels.is_empty() { return }
+    let p = s.panels[0].clone()
+    let w = s.w
+    let edge = Font { pen: if p.kind == .Agree { .Warn } else { .Accent } }
+    let head = InkRow {}
+    head.add("╭─ ", edge)
+    head.add(p.title, Font { pen: edge.pen, bold: true })
+    if s.panels.len() > 1 { head.add(" (1 of ${s.panels.len()})", pen(.Dim)) }
+    out.push(move head)
+    let body: Vec<InkRow> = []
+    if !p.body.is_empty() { text_rows(shown_text_tui(p.body), pen(.Text), "│ ", w, mut body) }
+    let room = std.num.max(s.h / 3, 4)
+    for i in 0..std.num.min(body.len(), room) { out.push(body[i].clone()) }
+    if body.len() > room { text_rows("… ${body.len() - room} more lines", pen(.Dim), "│ ", w, mut out) }
+    let list = shown_choices(p, s.input.text())
+    let (from, to) = rows_window(list.len(), p.at, std.num.max(s.h / 3, 5))
+    for i in from..to {
+        let ch = p.choices[list[i]].clone()
+        let here = i == std.num.min(p.at, list.len() - 1)
+        let r = InkRow {}
+        r.add("│ ", edge)
+        r.add(if here { "❯ " } else { "  " }, Font { pen: .Accent, bold: true })
+        if p.many && ch.0 != "\0send" { r.add(if p.marks.contains(ch.0) { "[x] " } else { "[ ] " }, pen(.Accent)) } else if p.kind != .Pick { r.add("${i + 1}. ", pen(.Dim)) }
+        let label = if p.kind == .Pick { if ch.1.is_empty() { ch.0.clone() } else if p.what == "model" { "${ch.0}  ${ch.1}" } else { ch.1.clone() } } else { ch.1.clone() }
+        r.add(cut_to(shown_text_tui(label).replace("\n", " "), if w > 12 { w - 10 } else { 4 }), if here { Font { pen: .Accent, bold: true } } else { pen(.Text) })
+        s.clicks.push((out.len(), i))
+        out.push(move r)
+    }
+    if p.kind == .Pick && list.is_empty() { text_rows("nothing matches", pen(.Dim), "│ ", w, mut out) }
+    let foot = match p.kind { .Agree => "y once · s this session · n deny", .Ask => if p.choices.is_empty() { "type an answer · Esc skips" } else if p.many { "Enter ticks · or type an answer · Esc skips" } else { "a number, ↑↓ and Enter, or type an answer · Esc skips" }, .Pick => "type to filter · ↑↓ and Enter · Esc closes" }
+    let last = InkRow {}
+    last.add("╰─ ", edge)
+    last.add(cut_to(foot, if w > 4 { w - 4 } else { 1 }), pen(.Dim))
+    out.push(move last)
+}
+
+pub fn Screen.cand_rows(mut s: Screen, mut out: Vec<InkRow>) {
+    if s.cands.is_empty() { return }
+    let (from, to) = rows_window(s.cands.len(), s.cand_at, 8)
+    let wide: u64 = 12
+    for i in from..to { wide = std.num.max(wide, std.num.min(std.text.str_width(s.cands[i].label), 40)) }
+    for i in from..to {
+        let k = s.cands[i].clone()
+        let here = i == s.cand_at
+        let r = InkRow {}
+        r.add(if here { "❯ " } else { "  " }, pen(.Accent))
+        r.add(pad_cell(cut_to(k.label, 40), wide + 2), if here { Font { pen: .Accent, bold: true } } else { pen(.Label) })
+        let used = std.text.str_width(r.text())
+        if s.w > used + 2 { r.add(cut_to(k.about, s.w - used - 1), pen(.Dim)) }
+        s.clicks.push((out.len(), i))
+        out.push(move r)
+    }
+}
+
+const SPINNER: str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+const VERBS: str = "pondering|contemplating|musing|cogitating|ruminating|deliberating|mulling|reflecting|processing|reasoning|analyzing|computing|synthesizing|formulating|brainstorming"
+
+priv fn short_count(n: i64) -> str { if n < 1000 { "$n" } else if n < 100_000 { "${std.text.fmt_f64_fixed(n.to_f64() / 1000.0, 1)}K" } else if n < 1_000_000 { "${n / 1000}K" } else { "${std.text.fmt_f64_fixed(n.to_f64() / 1e6, 1)}M" } }
+
+pub fn Screen.status_row(s: Screen) -> InkRow {
+    let r = InkRow {}
+    let a = s.stats.clone()
+    let sep = Font { pen: .Dim }
+    let share = if a.window > 0 { a.used * 100 / a.window } else { 0 }
+    let parts: Vec<(str, Font)> = [("☤ ${if a.model.is_empty() { s.c.model.clone() } else { a.model.clone() }}", Font { pen: .Accent, bold: true })]
+    parts.push(("${short_count(a.used)}/${short_count(a.window)}", pen(.Text)))
+    parts.push(("${gauge(a.used, a.window, 10)} $share%", pen(if share >= 80 { .Bad } else if share >= 50 { .Warn } else { .Ok })))
+    if a.tokens_in + a.tokens_out > 0 { parts.push(("↑${short_count(a.tokens_in)} ↓${short_count(a.tokens_out)}", pen(.Dim))) }
+    if a.cost > 0.0 { parts.push((money(a.cost), pen(.Text))) }
+    if s.yolo { parts.push(("YOLO", Font { pen: .Bad, bold: true })) }
+    if !s.title.is_empty() { parts.push((shown_text_tui(s.title).replace("\n", " "), pen(.Dim))) }
+    let used: u64 = 1
+    r.add(" ", sep)
+    for i in 0..parts.len() {
+        let need = std.text.str_width(parts[i].0) + 3
+        if used + need > s.w {
+            if s.w > used + 8 && i == parts.len() - 1 {
+                r.add(" │ ", sep)
+                r.add(cut_to(parts[i].0, s.w - used - 4), parts[i].1)
+            }
+            break
+        }
+        if i > 0 { r.add(" │ ", sep) }
+        r.add(parts[i].0, parts[i].1)
+        used += need
+    }
+    r
+}
+
+/// Builds the next frame.
+pub fn Screen.frame(mut s: Screen, now: u64) -> ScreenFrame {
+    let w = s.w
+    let m = s.manner()
+    s.clicks = []
+    if !s.panels.is_empty() && s.panels[0].seen == 0 { s.panels[0].seen = now }
+    // What lies under the conversation.
+    let mid: Vec<InkRow> = []
+    s.panel_rows(mut mid)
+    if s.panels.is_empty() { s.cand_rows(mut mid) }
+    for i in 0..std.num.min(s.queue.len(), 3) { text_rows(cut_to("waiting: ${shown_text_tui(s.queue[i]).replace("\n", " ")}", if w > 4 { w - 4 } else { 1 }), pen(.Dim), "  ", w, mut mid) }
+    if s.queue.len() > 3 { text_rows("… and ${s.queue.len() - 3} more", pen(.Dim), "  ", w, mut mid) }
+    for p in s.images { text_rows(cut_to("📎 ${shown_text_tui(p.0)}", w - 2), pen(.Accent), "  ", w, mut mid) }
+    if s.busy {
+        let verbs = s.skin.get("spinner.thinking_verbs")
+        let words = (if verbs.is_empty() { VERBS } else { verbs }).split("|")
+        let gone = (now - std.num.min(s.begun, now)) / 1_000_000
+        let r = InkRow {}
+        let at = gone / 100 % 10
+        r.add(" ${SPINNER[at * 3..at * 3 + 3]} ", Font { pen: .Accent, bold: true })
+        r.add("${if s.stopping { "stopping" } else { words[gone / 4000 % words.len()].clone() }}… ", pen(.Accent))
+        r.add(cut_to("${took(gone.to_i64())} · Esc stops · Enter ${match s.c.at("display.busy_input_mode", "interrupt") { "queue" => "queues", "steer" => "steers", _ => "interrupts" }}", if w > 24 { w - 24 } else { 1 }), pen(.Dim))
+        mid.push(move r)
+    } else if !s.hint.is_empty() && now < s.hint_to { text_rows(s.hint, pen(.Warn), " ", w, mut mid) }
+    mid.push(row_of(std.text.repeat("─", w), pen(.Dim)))
+    let low: Vec<InkRow> = [row_of(std.text.repeat("─", w), pen(.Dim))]
+    if s.bar { low.push(s.status_row()) }
+
+    let inner = if w > 4 { w - 3 } else { 1 }
+    let (lines, row, col) = wrap_input(s.input.text(), s.input.caret(), inner)
+    let tall = std.num.min(lines.len(), std.num.max(std.num.min(s.h / 3, 10), 1))
+    let first = if row >= tall { row + 1 - tall } else { 0 }
+    let shown: Vec<str> = lines[first..std.num.min(first + tall, lines.len())].to_vec()
+
+    let below = low.len() + tall
+    let keep = if s.h > below { s.h - below } else { 0 }
+    // A small window keeps the end: the input's rule and the nearest rows.
+    if mid.len() > keep {
+        let cut = mid.len() - keep
+        mid = mid[cut..].to_vec()
+        for i in 0..s.clicks.len() { s.clicks[i].0 = if s.clicks[i].0 >= cut { s.clicks[i].0 - cut } else { 1_000_000 } }
+    }
+    s.window = keep - mid.len()
+    s.total = 0
+    for i in 0..s.items.len() {
+        if s.items[i].width != w {
+            let rows = item_rows(s.items[i], w, m)
+            s.items[i].rows = move rows
+            s.items[i].width = w
+        }
+        s.total += s.items[i].rows.len()
+    }
+    let most = if s.total > s.window { s.total - s.window } else { 0 }
+    s.scroll = std.num.min(s.scroll, most)
+    let to = s.total - s.scroll
+    let from = if to > s.window { to - s.window } else { 0 }
+    let top: Vec<InkRow> = []
+    let at: u64 = 0
+    for it in s.items {
+        let n = it.rows.len()
+        if at + n > from && at < to {
+            for j in 0..n { if at + j >= from && at + j < to { top.push(it.rows[j].clone()) } }
+        }
+        at += n
+    }
+    if s.scroll > 0 && !top.is_empty() {
+        let note = " ↓ ${s.scroll} more rows (Ctrl-End) "
+        top[top.len() - 1] = row_of(pad_cell("${std.text.repeat("·", 3)}$note", 1), pen(.Warn))
+    }
+    while top.len() < s.window { top.push(InkRow {}) }
+    for i in 0..s.clicks.len() { s.clicks[i].0 += s.window }
+    for r in mid { top.push(r.clone()) }
+    ScreenFrame { top, lines: shown, row: row - first, col, low, empty: s.input.is_empty() }
+}
+
+/// What a skin draws a look in. 0 leaves the terminal's own colour.
+pub fn Screen.ink(s: Screen, p: Ink) -> u32 {
+    let l = s.light
+    match p {
+        .Text | .Code => 0
+        .Dim => s.skin.color("banner_dim", l)
+        .Accent => s.skin.color("ui_accent", l)
+        .Label => s.skin.color("ui_label", l)
+        .Ok | .Added => s.skin.color("ui_ok", l)
+        .Bad | .Removed => s.skin.color("ui_error", l)
+        .Warn => s.skin.color("ui_warn", l)
+        .Keyword => if l { 0x8250DF } else { 0xC792EA }
+        .Quoted => if l { 0x0A7B34 } else { 0xA5D6A7 }
+        .Comment => if l { 0x6E7781 } else { 0x8A9199 }
+        .Number => if l { 0x953800 } else { 0xF78C6C }
+        .Type => if l { 0x0B6E99 } else { 0x82AAFF }
+        .Call => if l { 0x0550AE } else { 0x89DDFF }
+    }
+}
+
+priv fn test_screen(name: str) -> Screen {
+    let c = test_config(name)
+    c.model = "m1"
+    Screen { c, skin: Skin { name: "default", own: "" }, stats: Stats { cwd: c.home.clone(), window: 1000, used: 600 }, w: 60, h: 20 }
+}
+
+priv fn type_in(mut s: Screen, text: str) needs { std.sys.Fs } { for b in std.bytes.of_str(text) { let _ = s.key(b.to_u32(), 0, terminal.KEY_PRESS, 1) } }
+
+priv fn seen(f: ScreenFrame) -> str {
+    let out = ""
+    for r in f.top { out.push("${r.text()}\n") }
+    for l in f.lines { out.push("> $l\n") }
+    for r in f.low { out.push("${r.text()}\n") }
+    out
+}
+
+test "typing, completion and history" {
+    provide { std.sys.Host, Mcp.Off } {
+        let s = test_screen("screen-keys")
+        std.sys.Fs.make_dir_all("${s.c.home}/docs")?
+        std.sys.Fs.write("${s.c.home}/docs/a.md", std.bytes.of_str("x"))?
+        type_in(mut s, "/stat")
+        assert s.cands.len() == 2 && s.cands[0].label == "/status"
+        assert s.key(terminal.KEY_ENTER, 0, 1, 1) is .Submit { text } && text == "/status"
+        type_in(mut s, "see @file:do")
+        assert s.cands.len() == 1 && s.cands[0].insert == "@file:docs/"
+        let _ = s.key(terminal.KEY_TAB, 0, 1, 1)
+        let _ = s.key(terminal.KEY_TAB, 0, 1, 1)
+        assert s.input.text() == "see @file:docs/a.md "
+        let _ = s.key('j', terminal.MOD_CTRL, 1, 1)
+        type_in(mut s, "two")
+        assert s.key(terminal.KEY_ENTER, 0, 1, 1) is .Submit { text } && text == "see @file:docs/a.md \ntwo"
+        s.hist = ["one", "two\nlines"]
+        s.hist_at = 2
+        type_in(mut s, "draft")
+        let _ = s.key(terminal.KEY_UP, 0, 1, 1)
+        assert s.input.text() == "two\nlines"
+        let _ = s.key(terminal.KEY_UP, 0, 1, 1)
+        let _ = s.key(terminal.KEY_UP, 0, 1, 1)
+        assert s.input.text() == "one"
+        let _ = s.key(terminal.KEY_DOWN, 0, 1, 1)
+        let _ = s.key(terminal.KEY_DOWN, 0, 1, 1)
+        let _ = s.key(terminal.KEY_DOWN, 0, 1, 1)
+        assert s.input.text() == "draft"
+        assert s.key('c', terminal.MOD_CTRL, 1, 1) is .Nothing && s.input.is_empty()
+        assert s.key('c', terminal.MOD_CTRL, 1, 2) is .Nothing && s.key('c', terminal.MOD_CTRL, 1, 3) is .Quit
+        s.pasted("1\n2\n3\n4\n5\n6")
+        assert s.input.text() == "[Pasted text #1: 6 lines]" && s.whole_text("a [Pasted text #1: 6 lines]") == "a 1\n2\n3\n4\n5\n6"
+    }
+}
+
+test "frames have the size of the window and show panels" {
+    provide { std.sys.Host, Mcp.Off } {
+        let s = test_screen("screen-frame")
+        for i in 0..30 { s.say(.Note, "line $i") }
+        let f = s.frame(1)
+        assert f.top.len() + f.lines.len() + f.low.len() == 20
+        assert seen(f).contains("line 29") && !seen(f).contains("line 3\n") && seen(f).contains("600/1.0K") && seen(f).contains("60%")
+        s.roll(true, 1000)
+        assert seen(s.frame(1)).contains("line 0") && !seen(s.frame(1)).contains("line 29")
+        s.panels.push(Panel { kind: .Agree, seq: 7, title: "Approve?", body: "rm -rf \x1b[31mx", choices: [("once", "Once"), ("session", "Session"), ("no", "No")] })
+        let g = s.frame(1)
+        assert seen(g).contains("❯ 1. Once") && !seen(g).contains("\x1b")
+        assert s.key('x', 0, 1, 1) is .Nothing && s.input.is_empty()
+        assert s.key('y', 0, 1, 1_000) is .Nothing && s.key('e', 0, 1, 700_000_000) is .Nothing && s.key('y', 0, 1, 800_000_000) is .Nothing && s.panels.len() == 1
+        assert s.click(s.clicks[1].0) is .Answer { seq: 7, said } && said == .Some("session") && s.panels.is_empty()
+        s.panels.push(Panel { kind: .Pick, what: "model", title: "Models", choices: [("alpha", ""), ("beta", "in use")] })
+        type_in(mut s, "be")
+        assert !seen(s.frame(1)).contains("alpha")
+        assert s.key(terminal.KEY_ENTER, 0, 1, 1) is .Picked { what: _, value } && value == "beta" && s.input.is_empty()
+        s.panels.push(Panel { kind: .Ask, seq: 9, title: "Q", choices: [("a", "a"), ("b", "b"), ("\0send", "Send")], many: true })
+        let _ = s.key('2', 0, 1, 1)
+        let _ = s.key('1', 0, 1, 1)
+        assert s.key('3', 0, 1, 1) is .Answer { seq: 9, said } && said == .Some("b\na")
+        s.h = 4
+        let t = s.frame(1)
+        assert t.top.len() + t.lines.len() + t.low.len() == 4
+        let (l, r, c) = wrap_input("abcdef\nx", 5, 3)
+        assert l == ["abc", "def", "x"] && r == 1 && c == 2
+    }
+}

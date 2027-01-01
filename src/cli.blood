@@ -1,0 +1,768 @@
+/// The subcommands that look after settings, sessions, profiles, logs and the home folder. Names, flags
+/// and the log line's layout are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+pub fn is_cli_command(n: str) -> bool {
+    match n {
+        "config" | "profile" | "completion" | "version" | "logs" | "update" | "uninstall" | "import" | "sessions" | "insights" | "doctor" | "status" | "dump" | "debug" | "backup" | "snapshot" | "setup" | "worktree" | "skin" => true
+        _ => false
+    }
+}
+
+priv fn cli_ok(text: str) -> u8 needs { std.sys.Stdio } {
+    say("${text.trim_end()}\n")
+    0
+}
+
+priv fn refused(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}
+
+/// What stands after `--name`, or "".
+priv fn cli_flag(a: Vec<str>, names: Vec<str>) -> str {
+    for i in 0..a.len() {
+        for n in names {
+            if a[i] == n && i + 1 < a.len() { return a[i + 1].clone() }
+            if n.starts_with("--") && a[i].starts_with("$n=") { return a[i][n.len() + 1..].clone() }
+        }
+    }
+    ""
+}
+
+priv fn has_flag(a: Vec<str>, names: Vec<str>) -> bool {
+    for x in a { if names.contains(x) { return true } }
+    false
+}
+
+/// The words that are neither flags nor the values of `taking` flags.
+priv fn cli_words(a: Vec<str>, taking: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let skip = false
+    for x in a {
+        if skip { skip = false } else if taking.contains(x) { skip = true } else if !x.starts_with("-") || x == "-" { out.push(x.clone()) }
+    }
+    out
+}
+
+/// A typed answer. `.None` without a terminal, so that nothing is taken as a yes.
+priv fn typed(question: str) -> Option<str> needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
+    if !std.sys.Stdio.is_tty(0) { return .None }
+    say(question)
+    let left = std.bytes.Bytes.new()
+    if read_line(mut left, -1) is .Some(s) { .Some(s.trim().clone()) } else { .None }
+}
+
+priv fn sure(question: str, yes: bool) -> bool needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
+    if yes { return true }
+    match typed("$question [y/N] ") {
+        .Some(t) => match std.text.ascii_lower_str(t) { "y" | "yes" => true, _ => false }
+        .None => {
+            std.sys.Stdio.eprintln("This needs a yes at a terminal, or --yes.")
+            false
+        }
+    }
+}
+
+// ---- Before the database opens -------------------------------------------------------------------
+
+/// Commands that work without the sessions. `.None` for the others.
+pub fn early_command(c: Config, name: str, a: Vec<str>) -> Option<u8> needs { Sys, std.sys.Env } {
+    let words = cli_words(a, [])
+    let yes = has_flag(a, ["--yes", "-y"])
+    match name {
+        "version" => .Some(cli_ok(version_text()))
+        "update" => .Some(cli_ok(HOW_TO_UPDATE))
+        "config" => config_command(c, a)
+        "profile" => {
+            let (text, code) = profile_command(c, a, yes)
+            .Some(if code == 0 { cli_ok(text) } else {
+                std.sys.Stdio.eprintln(text)
+                code
+            })
+        }
+        "completion" => .Some(match completion(if words.is_empty() { "bash" } else { words[0] }) { "" => refused("Usage: bhermes completion bash|zsh|fish"), t => cli_ok(t) })
+        "logs" => .Some(logs_command(c, a))
+        "uninstall" => .Some(uninstall_command(c, a, yes))
+        "import" => .Some(import_command(c, a, yes))
+        "snapshot" => if words.len() > 1 && words[0] == "restore" { .Some(restore_command(c, words[1], yes)) } else { .None }
+        "skin" => {
+            let mine = c.clone()
+            let name = if words.is_empty() || words[0] == "list" { "" } else { words[words.len() - 1].clone() }
+            .Some(cli_ok(skin_command(mut mine, name)))
+        }
+        _ => .None
+    }
+}
+
+/// True for the name of a variable that belongs in `.env`, such as `OPENAI_API_KEY`.
+priv fn env_named(k: str) -> bool {
+    for b in std.bytes.of_str(k) { if !(b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { return false } }
+    !k.is_empty()
+}
+
+priv fn config_command(given: Config, a: Vec<str>) -> Option<u8> needs { Sys, std.sys.Env } {
+    let c = given.clone()
+    let words = cli_words(a, [])
+    let verb = if words.is_empty() { "show" } else { words[0].clone() }
+    let key = if words.len() > 1 { words[1].clone() } else { "" }
+    let file = "${c.home}/config.yaml"
+    match verb {
+        "show" => .Some(cli_ok(config_text(c)))
+        "path" => .Some(cli_ok(file))
+        "env-path" => .Some(cli_ok("${c.home}/.env"))
+        "get" => {
+            if key.is_empty() { return .Some(refused("Usage: bhermes config get KEY [--reveal]")) }
+            let v = if env_named(key) { c.secret(key) } else { c.at(key, "") }
+            if v.is_empty() {
+                let list = c.names(key)
+                return .Some(if list.is_empty() { refused("$key is not set.") } else { cli_ok(std.text.join(list, "\n")) })
+            }
+            .Some(cli_ok(if names_secret(key) && !has_flag(a, ["--reveal"]) { mask_key(v) } else { v }))
+        }
+        "set" => {
+            // The value may start with a dash, so it is taken by place.
+            let at: u64 = 0
+            while at < a.len() && a[at] != key { at += 1 }
+            if key.is_empty() || at + 1 >= a.len() { return .Some(refused("Usage: bhermes config set KEY VALUE")) }
+            let v = std.text.join(a[at + 1..].to_vec(), " ")
+            let bad = if env_named(key) { save_secret(c, key, v) } else { put_setting(mut c, key, .Some(v.clone())) }
+            .Some(if !bad.is_empty() { refused("$key was not changed: $bad") } else if env_named(key) { cli_ok("Set $key in ${c.home}/.env") } else { cli_ok("Set $key = ${if names_secret(key) { mask_key(v) } else { v }} in $file") })
+        }
+        "unset" => {
+            if key.is_empty() { return .Some(refused("Usage: bhermes config unset KEY")) }
+            let bad = if env_named(key) { save_secret(c, key, "") } else { put_setting(mut c, key, .None) }
+            .Some(if bad.is_empty() { cli_ok("Removed $key.") } else { refused("$key was not removed: $bad") })
+        }
+        "edit" => {
+            if !std.sys.Stdio.is_tty(0) { return .Some(refused("config edit needs a terminal. The file is $file")) }
+            let editor = std.sys.Env.var("VISUAL") ?? (std.sys.Env.var("EDITOR") ?? "vi")
+            let old = std.sys.Fs.read_text(file) ?? ""
+            match edited(c, editor, old) {
+                .Err(why) => .Some(refused(why))
+                .Ok(t) => {
+                    let next = "${t.trim_end()}\n"
+                    if next.trim() == old.trim() { return .Some(cli_ok("Nothing changed.")) }
+                    let bad = yaml_problem(next)
+                    if !bad.is_empty() && !sure("This is not valid: $bad\nSave it anyway?", false) { return .Some(refused("Not saved.")) }
+                    .Some(match try save_private(file, next) { .Ok(_) => cli_ok("Saved $file"), .Err(e) => refused("$e") })
+                }
+            }
+        }
+        "check" | "migrate" => {
+            let bad = config_problems(c)
+            .Some(if bad.is_empty() { cli_ok("✓ $file is in order.") } else { refused(std.text.join(bad, "\n")) })
+        }
+        _ => .Some(refused("Usage: bhermes config [show | get KEY | set KEY VALUE | unset KEY | edit | path | env-path | check]"))
+    }
+}
+
+/// "" when the text is YAML with a map at the top, or what is wrong.
+priv fn yaml_problem(text: str) -> str {
+    let r: std.Result<yaml.Doc, yaml.Error> = try yaml.Doc.parse(text)
+    match r {
+        .Err(e) => "$e"
+        .Ok(d) => if d.root_id() is .Some(i) { if d.kind(i) == .Map || text.trim().is_empty() { "" } else { "the top level must be settings with names" } } else { "" }
+    }
+}
+
+priv fn config_problems(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let bad = yaml_problem(c.yaml_text)
+    if !bad.is_empty() { out.push("✗ config.yaml cannot be read: $bad. No setting in it is in effect.") }
+    if c.model.is_empty() { out.push("✗ No model is set (model.default). bhermes setup asks for one.") }
+    if !c.base_url.starts_with("http://") && !c.base_url.starts_with("https://") { out.push("✗ model.base_url must start with http:// or https://") }
+    for k in ["model.context_length", "agent.max_turns"] { if !c.at(k, "1").is_empty() && parsed_u64(c.at(k, "1")) is .None { out.push("✗ $k must be a whole number, not '${c.at(k, "")}'") } }
+    let skin = c.at("display.skin", "default")
+    if !skin_exists(c, skin) { out.push("⚠ display.skin names '$skin', which does not exist.") }
+    for f in ["config.yaml", ".env"] {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat("${c.home}/$f")
+        if f == ".env" && st is .Some(s) && s.mode.to_u64() % 64 != 0 { out.push("⚠ ${c.home}/$f can be read by other users. chmod 600 it.") }
+    }
+    for l in c.yaml_text.lines() {
+        let y = yline(l)
+        if y.real && names_secret(y.key) && !y.rest.is_empty() && y.key != "api_key" { out.push("⚠ config.yaml holds a secret at '${y.key}'. It is safer in .env.") }
+    }
+    out
+}
+
+// ---- Logs ----------------------------------------------------------------------------------------
+
+/// Adds a line to `logs/agent.log`, and to `errors.log` when it is a warning or an error. A file that
+/// grows past 5 MB makes way for a new one; one old file is kept. Trouble here is no reason to stop.
+pub fn log_line(c: Config, level: str, sid: str, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let t: Option<std.time.DateTime> = try std.time.local(now)
+    let ms = now.ns / 1_000_000 % 1000
+    let line = "${std.time.format_civil(t ?? std.time.utc(now), "%Y-%m-%d %H:%M:%S")},${if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }}$ms $level [$sid] bhermes: ${clip(hide_secrets(text).replace("\n", " "), 2000)}\n"
+    let _: std.Result<(), std.sys.IoError> = try {
+        make_private_dir("${c.home}/logs")?
+        for f in ["agent.log", "errors.log"] {
+            if f == "errors.log" && level != "WARNING" && level != "ERROR" { continue }
+            let path = "${c.home}/logs/$f"
+            if file_len(path) > 5_000_000 { std.sys.Fs.rename(path, "$path.1")? }
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+        }
+    }
+}
+
+priv fn level_rank(l: str) -> i64 { match l { "DEBUG" => 0, "INFO" => 1, "WARNING" => 2, "ERROR" => 3, "CRITICAL" => 4, _ => -1 } }
+
+/// Seconds in `30m`, `2h`, `7d` or a plain number of days.
+priv fn span_secs(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let last = s.byte(s.len() - 1)
+    let unit: i64 = match last { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86_400, 'w' => 604_800, _ => 0 }
+    let n = parsed_i64(if unit == 0 { s } else { s[0..s.len() - 1].clone() })
+    if n is .Some(n) && n >= 0 && n < 100_000 { .Some(n * (if unit == 0 { 86_400i64 } else { unit })) } else { .None }
+}
+
+priv struct LogWant { rank: i64, sid: str, since: str, kept: bool = false }
+
+/// The lines that are wanted. One that does not start with a time belongs to the one before.
+priv fn wanted_lines(text: str, mut w: LogWant) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        if l.len() > 24 && l.byte(4) == '-' && l.byte(10) == ' ' {
+            let words = std.text.split_whitespace(l[0..l.floor_char_boundary(80)])
+            let rank = if words.len() > 2 { level_rank(words[2]) } else { -1 }
+            w.kept = (w.rank <= 0 || rank >= w.rank) && (w.sid.is_empty() || l.contains(w.sid)) && (w.since.is_empty() || l[0..19] >= w.since)
+        } else if w.rank <= 0 && w.sid.is_empty() && w.since.is_empty() { w.kept = true }
+        if w.kept { out.push(l.clone()) }
+    }
+    out
+}
+
+priv fn logs_command(c: Config, a: Vec<str>) -> u8 needs { Sys } {
+    let words = cli_words(a, ["-n", "--lines", "--level", "--session", "--since", "--component"])
+    let name = if words.is_empty() { "agent" } else { words[0].clone() }
+    if name == "list" {
+        let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${c.home}/logs")
+        for e in rows ?? [] { if e.kind is .File { say("  ${pad_cell(e.name, 28)}${with_commas(file_len("${c.home}/logs/${e.name}").to_i64())} bytes\n") } }
+        return 0
+    }
+    if !good_profile(name) { return refused("'$name' is not a log. bhermes logs list shows them.") }
+    let path = "${c.home}/logs/${match name { "mcp" => "mcp-stderr", n => n }}.log"
+    let want = LogWant { rank: 0, sid: cli_flag(a, ["--session"]), since: "" }
+    let level = std.text.ascii_upper_str(cli_flag(a, ["--level"]))
+    if !level.is_empty() {
+        want.rank = level_rank(level)
+        if want.rank < 0 { return refused("--level is DEBUG, INFO, WARNING, ERROR or CRITICAL.") }
+    }
+    let since = cli_flag(a, ["--since"])
+    if !since.is_empty() {
+        let .Some(n) = span_secs(since) else { return refused("--since takes a span such as 30m, 2h or 7d.") }
+        let at = std.time.Timestamp { ns: std.sys.Clock.wall().ns - n * 1_000_000_000 }
+        let t: Option<std.time.DateTime> = try std.time.local(at)
+        want.since = std.time.format_civil(t ?? std.time.utc(at), "%Y-%m-%d %H:%M:%S")
+    }
+    let most = parsed_u64(cli_flag(a, ["-n", "--lines"])) ?? 50
+    let follow = has_flag(a, ["-f", "--follow"])
+    if !follow && !(std.sys.Fs.exists(path) ?? false) { return refused("$path does not exist yet.") }
+    let text = std.text.from_utf8_lossy((std.sys.Fs.read(path) ?? []).view_of())
+    let rows = wanted_lines(text, mut want)
+    for l in rows[rows.len() - std.num.min(rows.len(), most)..].to_vec() { say("${std.text.escape_term_hazards(l)}\n") }
+    if !follow { return 0 }
+    let seen = file_len(path)
+    // Until Ctrl-C ends the program.
+    while (try std.tasks.sleep(std.time.millis(500))).ok() is .Some(_) {
+        let n = file_len(path)
+        if n < seen { seen = 0 }
+        if n == seen { continue }
+        let fd: Option<std.os.Fd> = try std.sys.Fs.open(path, .Read)
+        let .Some(f) = move fd else { continue }
+        let got = std.bytes.Bytes.new()
+        let _: Option<u64> = try std.sys.Fs.read_at(f, seen, std.num.min(n - seen, 1_000_000), mut got)
+        std.sys.Fs.close_quiet(move f)
+        // A line that is still being written waits for its end.
+        let end = got.len()
+        while end > 0 && got.view_of()[end - 1] != '\n' { end -= 1 }
+        if end == 0 { continue }
+        seen += end
+        for l in wanted_lines(std.text.from_utf8_lossy(got.view_of()[0..end]), mut want) { say("${std.text.escape_term_hazards(l)}\n") }
+    }
+    0
+}
+
+// ---- Shell completion ----------------------------------------------------------------------------
+
+const COMMANDS: str = "chat sessions setup config tools profile status doctor insights logs dump debug backup import snapshot completion update uninstall version skin worktree"
+const FLAGS: str = "--query --quiet --model --provider --base-url --reasoning --toolsets --skills --image --max-turns --resume --continue --worktree --profile --cli --yolo --help"
+const SUBS: [(str, str); 7] = [("sessions", "list browse search show rename export delete prune stats"), ("config", "show get set unset edit path env-path check"), ("profile", "list create use show rename delete"), ("tools", "list enable disable"), ("completion", "bash zsh fish"), ("snapshot", "list create restore prune"), ("logs", "agent errors gateway mcp list")]
+
+priv fn completion(shell: str) -> str {
+    let cases = ""
+    match shell {
+        "bash" => {
+            for s in SUBS { cases.push("    ${s.0}) words=\"${s.1}\" ;;\n") }
+            "_bhermes() {\n  local cur=\"$${COMP_WORDS[COMP_CWORD]}\" words=\"\"\n  case \"$${COMP_WORDS[COMP_CWORD-1]}\" in\n    -p|--profile) words=\"default $$(command ls -1 \"$${BHERMES_HOME:-$$HOME/.bhermes}/profiles\" 2>/dev/null)\" ;;\n    --image) COMPREPLY=($$(compgen -f -- \"$$cur\")); return ;;\n$cases    *) [[ $$COMP_CWORD -eq 1 ]] && words=\"$COMMANDS\" ;;\n  esac\n  [[ \"$$cur\" == -* ]] && words=\"$FLAGS\"\n  COMPREPLY=($$(compgen -W \"$$words\" -- \"$$cur\"))\n}\ncomplete -o default -F _bhermes bhermes"
+        }
+        "zsh" => {
+            for s in SUBS { cases.push("    ${s.0}) compadd ${s.1} ;;\n") }
+            "#compdef bhermes\n_bhermes() {\n  if [[ \"$$words[CURRENT]\" == -* ]]; then compadd -- $FLAGS; return; fi\n  if (( CURRENT == 2 )); then compadd $COMMANDS; return; fi\n  case \"$$words[CURRENT-1]\" in\n    -p|--profile) compadd default $${BHERMES_HOME:-$$HOME/.bhermes}/profiles/*(N:t) ;;\n$cases    *) _files ;;\n  esac\n}\ncompdef _bhermes bhermes"
+        }
+        "fish" => {
+            for s in SUBS { cases.push("complete -c bhermes -f -n '__fish_seen_subcommand_from ${s.0}' -a '${s.1}'\n") }
+            for f in FLAGS.split(" ") { cases.push("complete -c bhermes -l ${f[2..]}\n") }
+            "complete -c bhermes -f -n '__fish_use_subcommand' -a '$COMMANDS'\n$cases"
+        }
+        _ => ""
+    }
+}
+
+// ---- The home folder as an archive ---------------------------------------------------------------
+
+/// Folders that can be made again, and files that only mean something to a running program.
+priv fn left_out(rel: str) -> bool {
+    let parts = rel.split("/")
+    for p in parts { match p { "__pycache__" | "node_modules" | ".git" | ".venv" | "venv" | ".cache" => return true, _ => {} } }
+    match parts[0] { "shell" | "tmp" | "logs" | "state-snapshots" | "backups" | "checkpoints" | "browser_profiles" | "images_cache" => return true, _ => {} }
+    let leaf = parts[parts.len() - 1].clone()
+    leaf.ends_with(".db-wal") || leaf.ends_with(".db-shm") || leaf.ends_with(".db-journal") || leaf.ends_with(".lock") || leaf.ends_with(".pid") || leaf.ends_with(".sock")
+}
+
+/// Regular files below `dir`, by their path from `top`. Links are not followed.
+priv fn files_below(top: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(if rel.is_empty() { top } else { "$top/$rel" })? {
+        let r = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if left_out(r) { continue }
+        if e.kind is .Dir { files_below(top, r, mut out)? } else if e.kind is .File { out.push(r) }
+    }
+}
+
+/// A database as one whole file, taken by the database itself while others may use it. Answers "" or
+/// what went wrong; the library gives up above 128 MiB.
+pub fn whole_db(path: str, to: str) -> str needs { Sys } {
+    let bytes: Vec<u8> = []
+    let r: std.Result<(), sql.Error> = try {
+        provide { sql.sqlite.Open(path, .{ trusted: true }) } { bytes = sql.sqlite.Sqlite.export_bytes()? }
+    }
+    if r is .Err(e) { return if file_len(path) > 128 * 1024 * 1024 { "it is too large (over 128 MiB); stop bhermes and copy the file yourself" } else { "$e" } }
+    let w: std.Result<(), std.sys.IoError> = try write_secret_file(to, bytes)
+    match w { .Ok(_) => "", .Err(e) => "$e" }
+}
+
+priv fn backup_command(c: Config, a: Vec<str>) -> u8 needs { Sys } {
+    let stamp = new_session_id()
+    let to = cli_flag(a, ["-o", "--output"])
+    if to.is_empty() { to = "${c.user_home}/bhermes-backup-$stamp.zip" }
+    to = full_path(c, std.sys.Fs.resolve(".") ?? "/", to)
+    if std.sys.Fs.exists(to) ?? true { return refused("$to exists already.") }
+    let tmp = "${c.home}/tmp/backup-$stamp"
+    defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
+    let names: Vec<str> = []
+    let z = zip.Archive.new()
+    let r: std.Result<(), std.sys.IoError> = try {
+        make_private_dir(tmp)?
+        files_below(c.home, "", mut names)?
+    }
+    if r is .Err(e) { return refused("The backup failed: $e") }
+    for n in names {
+        let from = "${c.home}/$n"
+        if n.ends_with(".db") {
+            let _: Option<()> = try std.sys.Fs.remove("$tmp/x.db")
+            let bad = whole_db(from, "$tmp/x.db")
+            if !bad.is_empty() { return refused("The backup failed at $n: $bad") }
+            from = "$tmp/x.db"
+        }
+        let got: std.Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(from)
+        match got {
+            .Err(e) => return refused("The backup failed at $n: $e")
+            .Ok(b) => {
+                let p: std.Result<(), zip.Error> = try zip.Archive.put(mut z, n, b.view_of(), .Deflated)
+                if p is .Err(e) { return refused("The backup failed at $n: $e") }
+            }
+        }
+    }
+    let bytes = zip.Archive.to_bytes(z)
+    let w: std.Result<(), std.sys.IoError> = try write_secret_file(to, bytes)
+    if w is .Err(e) { return refused("The backup failed: $e") }
+    cli_ok("Backed up ${names.len()} files (${with_commas(bytes.len().to_i64())} bytes) to $to\nIt holds your keys and conversations: keep it private. bhermes import puts it back.")
+}
+
+/// A new file that only its owner can read.
+priv fn write_secret_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
+/// True for a path that stays inside the folder it is unpacked in.
+priv fn safe_member(p: str) -> bool {
+    if p.is_empty() || p.starts_with("/") || p.contains("\\") || p.contains("\0") || p.contains(":") { return false }
+    for s in p.split("/") { if s.is_empty() || s == "." || s == ".." { return false } }
+    true
+}
+
+priv fn import_command(c: Config, a: Vec<str>, yes: bool) -> u8 needs { Sys } {
+    let words = cli_words(a, [])
+    if words.is_empty() { return refused("Usage: bhermes import FILE.zip [--force]") }
+    let got: std.Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(words[0])
+    let data = match got { .Ok(d) => d, .Err(e) => return refused("${words[0]} cannot be read: $e") }
+    let opened: std.Result<zip.Archive, zip.Error> = try zip.Archive.from_bytes(data.view_of())
+    let z = match opened { .Ok(z) => z, .Err(e) => return refused("${words[0]} is not a usable archive: $e") }
+    let ours = false
+    for e in z.entries() {
+        if e.path.ends_with("/") { continue }
+        // The type bits of a Unix mode: a link could lead a later file out of the folder.
+        let kind = (e.external_attrs >> 28) & 15
+        if !safe_member(e.path) || kind != 0 && kind != 8 { return refused("The archive holds '${std.text.escape_term_hazards(e.path)}', which does not belong in a backup. Nothing was changed.") }
+        if e.path == "config.yaml" || e.path == "bhermes.db" { ours = true }
+    }
+    if !ours { return refused("${words[0]} is not a backup of bhermes: it has no config.yaml or bhermes.db.") }
+    let used = (std.sys.Fs.exists("${c.home}/config.yaml") ?? true) || (std.sys.Fs.exists("${c.home}/bhermes.db") ?? true)
+    if used && !sure("${c.home} is in use. Files in it that are also in the archive are replaced. Stop every running bhermes first. Go on?", yes || has_flag(a, ["--force"])) { return 1 }
+    // Everything is unpacked before anything is replaced.
+    let tmp = "${c.home}/tmp/import-${new_id()}"
+    defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
+    let names: Vec<str> = []
+    for i in 0..z.entries().len() {
+        let path = z.entries()[i].path.clone()
+        if path.ends_with("/") || left_out(path) { continue }
+        let plain: std.Result<Vec<u8>, zip.Error> = try z.bytes_at(i, zip.Options.default())
+        match plain {
+            .Err(e) => return refused("$path is damaged: $e. Nothing was changed.")
+            .Ok(b) => {
+                let w: std.Result<(), std.sys.IoError> = try {
+                    make_private_dir(std.path.parent("$tmp/$path") ?? tmp)?
+                    write_secret_file("$tmp/$path", b)?
+                }
+                if w is .Err(e) { return refused("$path could not be unpacked: $e. Nothing was changed.") }
+                names.push(path)
+            }
+        }
+    }
+    let done: u64 = 0
+    for n in names {
+        let to = real_path("${c.home}/$n")
+        if !to.starts_with("${real_path(c.home)}/") {
+            std.sys.Stdio.eprintln("  skipped $n: it leads out of ${c.home}")
+            continue
+        }
+        let w: std.Result<(), std.sys.IoError> = try {
+            make_private_dir(std.path.parent(to) ?? c.home)?
+            if n.ends_with(".db") { for x in ["-wal", "-shm"] { if std.sys.Fs.exists("$to$x")? { std.sys.Fs.remove("$to$x")? } } }
+            std.sys.Fs.rename("$tmp/$n", to)?
+        }
+        match w { .Ok(_) => done += 1, .Err(e) => std.sys.Stdio.eprintln("  $n: $e") }
+    }
+    if done == names.len() { cli_ok("Put back $done files in ${c.home}.") } else { refused("Put back $done of ${names.len()} files.") }
+}
+
+priv fn restore_command(c: Config, id: str, yes: bool) -> u8 needs { Sys } {
+    if !snap_ids(c).contains(id) { return refused("There is no snapshot '$id'. bhermes snapshot list shows them.") }
+    if !sure("Put back the settings, memory and sessions of snapshot $id? What is there now is replaced. Stop every running bhermes first.", yes) { return 1 }
+    for x in ["-wal", "-shm"] { let _: Option<()> = try std.sys.Fs.remove("${db_path(c)}$x") }
+    let bad = copy_state(c, "${c.home}/state-snapshots/$id", c.home)
+    if bad.is_empty() { cli_ok("Put back snapshot $id.") } else { refused(bad) }
+}
+
+priv fn uninstall_command(c: Config, a: Vec<str>, yes: bool) -> u8 needs { Sys } {
+    let exe = std.sys.Fs.resolve("/proc/self/exe") ?? ""
+    let data = has_flag(a, ["--full", "--data"])
+    let program = !has_flag(a, ["--data"]) && !exe.is_empty()
+    let what = ""
+    if program { what.push("  $exe\n") }
+    if data {
+        // Only a folder that is plainly ours goes as a whole.
+        let h = real_path(c.home)
+        let ours = (std.sys.Fs.exists("$h/config.yaml") ?? false) || (std.sys.Fs.exists("$h/bhermes.db") ?? false)
+        if !ours || h.split("/").len() < 3 || h == real_path(c.user_home) || (std.sys.Fs.exists("$h/.git") ?? true) { return refused("$h does not look like a home folder of bhermes, so it is not removed.") }
+        what.push("  $h  (settings, keys, memory, sessions, profiles)\n")
+    }
+    if what.is_empty() { return refused("There is nothing to remove.") }
+    say("This removes\n$what${if data { "" } else { "Your data in ${c.home} stays; --full removes it too.\n" }}")
+    if has_flag(a, ["--dry-run"]) { return 0 }
+    if data && !yes {
+        if typed("Type 'uninstall' to remove it all: ") != .Some("uninstall") { return refused("Nothing was removed.") }
+    } else if !sure("Go on?", yes) { return refused("Nothing was removed.") }
+    let r: std.Result<(), std.sys.IoError> = try {
+        if data { std.sys.Fs.remove_tree(c.home)? }
+        if program { std.sys.Fs.remove(exe)? }
+    }
+    match r { .Ok(_) => cli_ok("Removed."), .Err(e) => refused("$e") }
+}
+
+// ---- With the database ---------------------------------------------------------------------------
+
+/// Runs a command that needs the sessions or the network. Answers the exit code, and the id of a
+/// session to go on with or "".
+pub fn cli_command(given: Config, name: str, a: Vec<str>) -> (u8, str) needs { Sys, std.sys.Env, std.sys.Tty, sql.Db, Api } fails { sql.Error } {
+    let c = given.clone()
+    let words = cli_words(a, [])
+    let code = match name {
+        "sessions" => return sessions_command(c, a)?
+        "insights" => {
+            let days = parsed_i64(cli_flag(a, ["--days"])) ?? (if words.is_empty() { 30 } else { parsed_i64(words[0]) ?? 30 })
+            cli_ok(insights(std.num.clamp(days, 1, 3650))?)
+        }
+        "status" => cli_ok(install_status(c)?)
+        "doctor" => doctor(c, has_flag(a, ["--fix"]))
+        "dump" | "debug" => cli_ok(debug_report(c))
+        "backup" => backup_command(c, a)
+        "snapshot" => {
+            let w: Vec<str> = ["snapshot"]
+            for x in words { w.push(x.clone()) }
+            let text = snapshot_command(c, w)
+            if text.contains(" be copied") { refused(text) } else { cli_ok(text) }
+        }
+        "worktree" => cli_ok(worktree_command(c, std.sys.Fs.resolve(".") ?? "/", a))
+        "setup" => setup_wizard(c)
+        _ => 2
+    }
+    (code, "")
+}
+
+priv fn install_status(c: Config) -> str needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM sessions WHERE parent = ''".scalar<i64>()?
+    "${version_text()}\n\n  Profile:   ${profile_name(c)}\n  Home:      ${c.home}\n  Model:     ${if c.model.is_empty() { "(not set)" } else { c.model }}\n  Address:   ${c.base_url}\n  Key:       ${mask_key(c.api_key)}\n  Tools:     ${tools_in(tool_list(c, false)).len()}\n  Skills:    ${all_skills(c).len()}\n  Sessions:  ${with_commas(n)}\n\nbhermes doctor looks for problems."
+}
+
+priv fn sessions_command(c: Config, a: Vec<str>) -> (u8, str) needs { Sys, sql.Db } fails { sql.Error } {
+    let words = cli_words(a, ["--limit", "-n", "--format", "--older-than", "--session-id", "-o", "--output"])
+    let verb = if words.is_empty() { "list" } else { words[0].clone() }
+    let rest = std.text.join(words[std.num.min(words.len(), 1)..].to_vec(), " ")
+    let yes = has_flag(a, ["--yes", "-y"])
+    let limit = parsed_i64(cli_flag(a, ["--limit", "-n"])) ?? 20
+    let code: u8 = match verb {
+        "list" => cli_ok(sessions_text("", limit)?)
+        "search" => if rest.is_empty() { refused("Usage: bhermes sessions search WORDS") } else { cli_ok(sessions_text(rest, limit)?) }
+        "browse" => {
+            say("${sessions_text(rest, std.num.max(limit, 30))?}")
+            let who = typed("Number, id or title to go on with (empty leaves): ") ?? ""
+            if who.is_empty() { return (0, "") }
+            match session_named(who) { .Ok(s) => return (0, s.id.clone()), .Err(why) => refused(why) }
+        }
+        "show" => match session_named(rest) {
+            .Ok(s) => cli_ok(shown_text_tui(export_session(s, "md", false)?))
+            .Err(why) => refused(why)
+        }
+        "rename" => {
+            if words.len() < 3 { refused("Usage: bhermes sessions rename ID NEW TITLE") } else {
+                match session_named(words[1]) {
+                    .Ok(s) => match retitle(s.id, std.text.join(words[2..].to_vec(), " ")) { "" => cli_ok("Renamed ${s.id} to '${title_of(s.id)}'."), why => refused(why) }
+                    .Err(why) => refused(why)
+                }
+            }
+        }
+        "export" => export_command(c, a, words)?
+        "delete" => match session_named(rest) {
+            .Ok(s) => if sure("Delete '${shown_text_tui(s.title)}' (${s.id}, ${s.messages} messages)?", yes) {
+                drop_session(c, s.id)?
+                cli_ok("Deleted ${s.id}.")
+            } else { 1 }
+            .Err(why) => refused(why)
+        }
+        "prune" => {
+            let given = cli_flag(a, ["--older-than"])
+            let .Some(span) = span_secs(if given.is_empty() { "90" } else { given }) else { return (refused("--older-than takes days, or a span such as 12h or 2w."), "") }
+            let before = std.sys.Clock.wall().ns / 1_000_000_000 - span
+            let old: Vec<SessionInfo> = []
+            for s in list_sessions(1_000_000, "")? { if s.last < before { old.push(s.clone()) } }
+            if old.is_empty() { cli_ok("No session is that old.") } else if has_flag(a, ["--dry-run"]) {
+                for s in old { say("  ${s.id}  ${shown_text_tui(quoted_start(s.title))}\n") }
+                cli_ok("${old.len()} sessions would go.")
+            } else if sure("Delete ${old.len()} sessions that were last used more than ${span / 86_400} days ago?", yes) {
+                for s in old { drop_session(c, s.id)? }
+                cli_ok("Deleted ${old.len()} sessions.")
+            } else { 1 }
+        }
+        "optimize" => {
+            let was = file_len(db_path(c))
+            let _ = sql"VACUUM".exec()?
+            cli_ok("The database went from ${with_commas(was.to_i64())} to ${with_commas(file_len(db_path(c)).to_i64())} bytes.")
+        }
+        "stats" => {
+            let n = sql"SELECT count(*) FROM sessions WHERE parent = ''".scalar<i64>()?
+            let m = sql"SELECT count(*) FROM messages".scalar<i64>()?
+            let out = "  Sessions:  ${with_commas(n)}\n  Messages:  ${with_commas(m)}\n  Database:  ${with_commas(file_len(db_path(c)).to_i64())} bytes\n"
+            for r in sql"SELECT role AS name, count(*) AS n FROM messages GROUP BY role ORDER BY 2 DESC".query_as<Tally>()? { out.push("    ${pad_cell(r.name, 12)}${with_commas(r.n)}\n") }
+            cli_ok(out)
+        }
+        _ => refused("Usage: bhermes sessions [list | browse | search WORDS | show ID | rename ID TITLE | export [FILE] | delete ID | prune [--older-than 90d] | optimize | stats]")
+    }
+    (code, "")
+}
+
+/// `sessions export [FILE|-] [--session-id ID] [--format F] [--redact]`. All sessions go out as JSON lines.
+priv fn export_command(c: Config, a: Vec<str>, words: Vec<str>) -> u8 needs { Sys, sql.Db } fails { sql.Error } {
+    let file = if words.len() > 1 { words[1].clone() } else { "-" }
+    let who = cli_flag(a, ["--session-id"])
+    let format = match cli_flag(a, ["--format"]) {
+        "" => if file.ends_with(".md") { "md" } else if file.ends_with(".html") { "html" } else if file.ends_with(".json") { "json" } else { "jsonl" }
+        "markdown" => "md"
+        f => f
+    }
+    match format { "json" | "jsonl" | "md" | "html" => {}, _ => return refused("--format is jsonl, json, md or html.") }
+    let which: Vec<SessionInfo> = []
+    if who.is_empty() {
+        if format != "jsonl" { return refused("A $format file holds one session: name it with --session-id.") }
+        which = list_sessions(1_000_000, "")?
+    } else {
+        match session_named(who) { .Ok(s) => which.push(s), .Err(why) => return refused(why) }
+    }
+    let out = ""
+    for s in which { out.push(export_session(s, format, has_flag(a, ["--redact"]))?) }
+    if file == "-" {
+        say(out)
+        return 0
+    }
+    let to = full_path(c, std.sys.Fs.resolve(".") ?? "/", file)
+    if (std.sys.Fs.exists(to) ?? true) && !has_flag(a, ["--force"]) { return refused("$to exists already. --force replaces it.") }
+    match try save_private(to, out) { .Ok(_) => cli_ok("Wrote ${which.len()} sessions to $to"), .Err(e) => refused("$e") }
+}
+
+// ---- Doctor --------------------------------------------------------------------------------------
+
+priv fn doctor(c: Config, fix: bool) -> u8 needs { Sys, std.sys.Env, sql.Db, Api } {
+    let bad: i64 = 0
+    say("${version_text()}\n\n◆ Settings\n")
+    let found = config_problems(c)
+    for p in found {
+        if p.starts_with("✗") { bad += 1 }
+        say("  $p\n")
+    }
+    if found.is_empty() { say("  ✓ config.yaml\n") }
+    if fix && (std.sys.Fs.exists("${c.home}/.env") ?? false) {
+        let t: Option<str> = try std.sys.Fs.read_text("${c.home}/.env")
+        if t is .Some(x) && (try save_private("${c.home}/.env", x)).ok() is .Some(_) { say("  ✓ .env is private\n") }
+    }
+    say("\n◆ Home folder\n")
+    for d in ["memories", "skills", "logs"] {
+        if std.sys.Fs.exists("${c.home}/$d") ?? false { say("  ✓ $d\n") } else if fix && (try make_private_dir("${c.home}/$d")).ok() is .Some(_) { say("  ✓ $d, made now\n") } else { say("  ⚠ $d is not there yet (--fix makes it)\n") }
+    }
+    let probe = "${c.home}/.probe-${new_id()}"
+    let w: Option<()> = try save_private(probe, "x")
+    let _: Option<()> = try std.sys.Fs.remove(probe)
+    if w is .None { bad += 1 }
+    say(if w is .Some(_) { "  ✓ can be written\n" } else { "  ✗ ${c.home} cannot be written\n" })
+    // Reads every message, and so every page that holds one.
+    let all: std.Result<i64, sql.Error> = try sql"SELECT count(length(json)) + count(length(content)) FROM messages".scalar<i64>()
+    let ill = match all { .Ok(_) => "", .Err(e) => "$e" }
+    if !ill.is_empty() { bad += 1 }
+    say(if ill.is_empty() { "  ✓ session database\n" } else { "  ✗ session database: $ill\n" })
+    say("\n◆ Model\n")
+    if c.api_key.is_empty() { say("  ⚠ no key is set; a local server may not need one\n") }
+    let hs: Vec<(str, str)> = []
+    if !c.api_key.is_empty() { hs.push(("Authorization", "Bearer ${c.api_key}")) }
+    let r: std.Result<ApiReply, ApiError> = try Api.call(ApiCall { url: "${c.base_url}/models", headers: hs, timeout_ms: 10_000 })
+    match r {
+        .Err(e) => {
+            bad += 1
+            say("  ✗ ${c.base_url} does not answer: ${shown_text_tui(e.why)}\n")
+        }
+        .Ok(x) => if x.status == 200 {
+            say("  ✓ ${c.base_url} answers\n")
+            let names = model_names(c)
+            if !names.is_empty() && !c.model.is_empty() && !names.contains(c.model) { say("  ⚠ it does not list the model '${c.model}'\n") }
+        } else if x.status == 401 || x.status == 403 {
+            bad += 1
+            say("  ✗ ${c.base_url} refuses the key (HTTP ${x.status})\n")
+        } else { say("  ⚠ ${c.base_url}/models answers HTTP ${x.status}\n") }
+    }
+    say("\n◆ Programs\n")
+    for p in [("bash", "the terminal tool", true), ("git", "worktrees, /diff and /review", false), ("rg", "faster searches outside bhermes", false), ("python3", "execute_code and skills' scripts", false), ("node", "MCP servers and the browser", false), ("docker", "the docker terminal backend", false)] {
+        let at = std.sys.which(p.0, .BinaryOnly)
+        if at is .None && p.2 { bad += 1 }
+        say(if at is .Some(_) { "  ✓ ${p.0}\n" } else { "  ${if p.2 { "✗" } else { "⚠" }} ${p.0} is missing: ${p.1}\n" })
+    }
+    say("\n◆ Skills\n  ✓ ${all_skills(c).len()} skills\n\n")
+    if bad == 0 { cli_ok("All is well.") } else { refused(if bad == 1 { "One problem to fix." } else { "$bad problems to fix." }) }
+}
+
+// ---- Setup ---------------------------------------------------------------------------------------
+
+/// Places to get a model from: name, address, the variable for the key.
+const PLACES: [(str, str, str, str); 4] = [("OpenRouter: many models with one key", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "openrouter"), ("OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY", "openai-api"), ("A server on this computer, such as Ollama or LM Studio", "http://127.0.0.1:11434/v1", "", "custom"), ("Another address that speaks the OpenAI protocol", "", "", "custom")]
+
+priv fn setup_wizard(given: Config) -> u8 needs { Sys, std.sys.Tty, Api } {
+    let c = given.clone()
+    if !std.sys.Stdio.is_tty(0) { return refused("bhermes setup needs a terminal. Without one:\n  bhermes config set model.default NAME\n  bhermes config set model.base_url URL\n  bhermes config set OPENAI_API_KEY KEY") }
+    say("Welcome to bhermes. Enter keeps what is in brackets; Ctrl-C stops and keeps what was saved.\n\nWhere does the model run?\n")
+    for i in 0..PLACES.len() { say("  ${i + 1}. ${PLACES[i].0}\n") }
+    let pick = parsed_u64(typed("Number [keep ${c.base_url}]: ") ?? "") ?? 0
+    let bad: Vec<str> = []
+    if pick >= 1 && pick <= PLACES.len() {
+        let p = PLACES[pick - 1]
+        let url = p.1.clone()
+        if p.3 == "custom" {
+            let t = typed("Address [${if url.is_empty() { c.base_url.clone() } else { url.clone() }}]: ") ?? ""
+            if !t.is_empty() { url = t } else if url.is_empty() { url = c.base_url.clone() }
+            if !url.starts_with("http://") && !url.starts_with("https://") { return refused("An address starts with http:// or https://") }
+        }
+        let same = url == c.base_url
+        c.base_url = url.clone()
+        bad.push(put_setting(mut c, "model.provider", .Some(p.3.clone())))
+        bad.push(put_setting(mut c, "model.base_url", .Some(url)))
+        let has = if p.2.is_empty() { same && !c.api_key.is_empty() } else { !c.secret(p.2).is_empty() }
+        let key: Option<std.bytes.Bytes> = try std.sys.Tty.prompt_no_echo("Key, not shown while you type [${if has { "keep" } else { "none" }}]: ", 4000)
+        let k = if key is .Some(b) { std.text.from_utf8_lossy(b.view_of()).trim() } else { "" }
+        // A key goes only to the address it was given for.
+        if !k.is_empty() { bad.push(if p.2.is_empty() { put_setting(mut c, "model.api_key", .Some(k.clone())) } else { save_secret(c, p.2, k) }) }
+        c.api_key = if !k.is_empty() { k.clone() } else if p.2.is_empty() { if same { c.api_key.clone() } else { "" } } else { c.secret(p.2) }
+        if !same && (k.is_empty() || !p.2.is_empty()) && !c.at("model.api_key", "").is_empty() { bad.push(put_setting(mut c, "model.api_key", .None)) }
+    }
+    let names = model_names(c)
+    if names.is_empty() { say("\n${c.base_url} does not list its models, so the name is taken as you type it.\n") } else {
+        say("\nModels at ${c.base_url}\n")
+        for i in 0..std.num.min(names.len(), 30) { say("  ${i + 1}. ${shown_text_tui(names[i])}\n") }
+        if names.len() > 30 { say("  … and ${names.len() - 30} more; type a name\n") }
+    }
+    let m = typed("Number or name [${if c.model.is_empty() { "none" } else { c.model }}]: ") ?? ""
+    if parsed_u64(m) is .Some(n) && n >= 1 && n <= names.len() { m = names[n - 1].clone() }
+    if !m.is_empty() {
+        c.model = m.clone()
+        bad.push(put_setting(mut c, "model.default", .Some(m)))
+    }
+    let skins = skin_names(c)
+    let list: Vec<str> = []
+    for s in skins { list.push(s.0.clone()) }
+    let skin = typed("\nSkin (${std.text.join(list, ", ")}) [${c.at("display.skin", "default")}]: ") ?? ""
+    if !skin.is_empty() { if skin_exists(c, skin) { bad.push(put_setting(mut c, "display.skin", .Some(skin))) } else { say("There is no such skin; nothing changed.\n") } }
+    let failed: Vec<str> = []
+    for b in bad { if !b.is_empty() { failed.push(b.clone()) } }
+    if !failed.is_empty() { return refused("Not everything was saved: ${std.text.join(failed, "; ")}") }
+    if c.model.is_empty() { return refused("No model is set yet. bhermes setup asks again.") }
+    cli_ok("\nReady. bhermes starts a session, bhermes doctor looks for problems.\nSettings: ${c.home}/config.yaml")
+}
+
+test "subcommands do what they say" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Api.Off } {
+        open_store()?
+        let c = test_config("cli")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        std.sys.Fs.make_dir_all(c.home)?
+        assert cli_flag(["a", "--limit", "5"], ["--limit"]) == "5" && cli_flag(["--limit=6"], ["--limit"]) == "6" && cli_words(["x", "-n", "3", "y", "--z"], ["-n"]) == ["x", "y"]
+        assert span_secs("2h") == .Some(7200) && span_secs("90") == .Some(7_776_000) && span_secs("x") is .None && span_secs("") is .None
+        assert safe_member("a/b.txt") && !safe_member("../a") && !safe_member("/a") && !safe_member("a//b") && !safe_member("a/./b") && !safe_member("C:x")
+        assert early_command(c, "config", ["set", "agent.max_turns", "7"]) == .Some(0) && std.sys.Fs.read_text("${c.home}/config.yaml")?.contains("max_turns: 7")
+        assert early_command(c, "config", ["set", "MY_API_KEY", "k1"]) == .Some(0) && std.sys.Fs.read_text("${c.home}/.env")? == "MY_API_KEY=k1\n"
+        assert early_command(c, "config", ["get", "nope"]) == .Some(1) && yaml_problem("a: [") != "" && yaml_problem("a: 1\n") == "" && yaml_problem("") == ""
+        for s in ["bash", "zsh", "fish"] { assert completion(s).contains("sessions") }
+        // Logs keep levels apart and hide secrets.
+        log_line(c, "INFO", "s1", "fine")
+        log_line(c, "ERROR", "s2", "broken\nkey sk-abcdefghijklmnopqrstuvwxyz123456")
+        let text = std.sys.Fs.read_text("${c.home}/logs/agent.log")?
+        let w = LogWant { rank: 3, sid: "", since: "" }
+        assert text.lines().len() == 2 && !text.contains("abcdefghijklmnopqrstuvwxyz") && wanted_lines(text, mut w).len() == 1 && std.sys.Fs.read_text("${c.home}/logs/errors.log")?.contains("broken")
+        // A backup comes back as it was, and an archive that leads out is refused.
+        std.sys.Fs.make_dir_all("${c.home}/memories")?
+        std.sys.Fs.write("${c.home}/memories/MEMORY.md", std.bytes.of_str("remember"))?
+        let z = "${c.home}/../cli-backup.zip"
+        let _: Option<()> = try std.sys.Fs.remove(z)
+        assert backup_command(c, ["-o", "$z"]) == 0
+        std.sys.Fs.write("${c.home}/memories/MEMORY.md", std.bytes.of_str("other"))?
+        assert import_command(c, ["$z"], false) == 1 && import_command(c, ["$z", "--force"], false) == 0
+        assert std.sys.Fs.read_text("${c.home}/memories/MEMORY.md")? == "remember"
+        let evil = zip.Archive.new()
+        zip.Archive.put(mut evil, "config.yaml", b"x", .Stored)?
+        zip.Archive.put(mut evil, "a/../../../evil.txt", b"x", .Stored)?
+        let _: Option<()> = try std.sys.Fs.remove("$z.evil")
+        write_secret_file("$z.evil", zip.Archive.to_bytes(evil))?
+        assert import_command(c, ["$z.evil", "--force"], true) == 1 && std.sys.Fs.read_text("${c.home}/config.yaml")?.contains("max_turns")
+        assert uninstall_command(c, ["--data"], false) == 1 && std.sys.Fs.exists("${c.home}/config.yaml")?
+        assert cli_command(c, "sessions", ["delete", "none"])?.0 == 1 && cli_command(c, "sessions", ["stats"])?.0 == 0
+    }
+}
