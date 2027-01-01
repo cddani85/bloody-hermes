@@ -74,7 +74,7 @@ put(H + '/config.yaml', f'''model: {{default: mock, base_url: {M}/v1}}
 providers:
   other: {{base_url: {M}/other/v1, api_key: other-key}}
 streaming: {{enabled: true}}
-telegram: {{base_url: {T}, unauthorized_dm_behavior: pair}}
+telegram: {{base_url: {T}, unauthorized_dm_behavior: pair, rich_messages: true, local_mode: true, status_indicator: true, require_mention: true, mention_patterns: [spoken], voice_mention_patterns: true}}
 signal: {{http_url: {D}/signal}}
 mattermost: {{url: {D}/mm}}
 matrix: {{homeserver: {D}/mx, e2ee_mode: required}}
@@ -194,7 +194,7 @@ def clear(): js(D + '/ctl/clear'); js(T + '/ctl/clear')
 
 tglog = lambda: js(T + '/ctl/log')
 def tg(text, who=7, **k): js(T + '/ctl/up', {'message': {'message_id': fresh(), 'date': int(time.time()), 'chat': {'id': who, 'type': 'private'}, 'from': {'id': who, 'first_name': 'Ann', 'is_bot': False}, 'text': text, **k}})
-tgtext = lambda: [x['a'].get('text', '') for x in tglog() if x['k'] in ('sendMessage', 'editMessageText')]
+tgtext = lambda: [x['a'].get('text', '') for x in tglog() if x['k'] in ('sendMessage', 'editMessageText', 'sendMessageDraft')]
 def tgsee(w, t=10): return until(lambda: [x for x in tgtext() if w in x], f'{w!r} on Telegram; there is {tgtext()[-3:]}', t)[-1]
 
 def sg(text, who='+7', **k):
@@ -225,7 +225,9 @@ def quiet(p, w, secs=.5): time.sleep(secs); return not [x for x in out(p) if w i
 # ---- the parts --------------------------------------------------------------------------------
 def telegram():
     tg('hello'); tgsee('echo 1: hello'); idle()
-    clear(); tg('slow'); tgsee('word29', 20); check(len([x for x in tglog() if x['k'] == 'editMessageText']) >= 2, 'an answer grows by edits'); idle()
+    clear(); tg('slow'); until(lambda: [x for x in tglog() if x['k'] == 'sendMessage' and 'word29' in x['a']['text']], f'the whole answer; there is {tglog()[-3:]}', 20); d = [x['a'] for x in tglog() if x['k'] == 'sendMessageDraft']
+    check(len(d) >= 2 and len({x['draft_id'] for x in d}) == 1 and d[0]['draft_id'] and not [x for x in tglog() if x['k'] == 'editMessageText'], 'an answer grows as a draft in a private chat', d); idle()
+    js(T + '/ctl/fail', {'k': 'sendMessageDraft', 's': 400, 'd': 'Bad Request: drafts are not allowed'}); clear(); tg('slow'); until(lambda: [x for x in tglog() if x['k'] == 'editMessageText' and 'word29' in x['a']['text']], 'the whole answer by edits', 20); check(len([x for x in tglog() if x['k'] == 'sendMessageDraft']) == 1, 'without drafts it grows by edits'); idle()
     clear(); tg('run rm -rf /nonexistent/x'); q = until(lambda: [x for x in tglog() if 'reply_markup' in x['a']], 'buttons')[0]['a']['reply_markup']
     q = json.loads(q) if isinstance(q, str) else q; data = q['inline_keyboard'][0][0]['callback_data']
     press = lambda who: js(T + '/ctl/up', {'callback_query': {'id': f'cb{fresh()}', 'from': {'id': who}, 'message': {'message_id': 1, 'chat': {'id': 7, 'type': 'private'}}, 'data': data}})
@@ -238,6 +240,24 @@ def telegram():
     clear(); tg('/platforms'); check('signal' in tgsee('Connected'), '/platforms')
     clear(); tg('/topic'); tgsee('topics are enabled'); tg('hello lobby'); tgsee('reserved for system commands'); tg('hello topic', message_thread_id=77, is_topic_message=True); tgsee('echo 1: hello topic')
     tg('/topic off'); tgsee('now OFF'); idle(); check(not any('hello lobby' in x for x in tgtext()), '/topic: no turn in the lobby')
+
+def tgapp():
+    note = lambda text='', who=7, **k: js(T + '/ctl/up', {'message': {'message_id': fresh(), 'date': int(time.time()), 'chat': {'id': -5, 'type': 'supergroup', 'title': 'G'}, 'from': {'id': who, 'first_name': 'Ann', 'is_bot': False}, 'text': text, **k}})
+    calls = lambda k: [x['a'] for x in tglog() if x['k'] == k]
+    clear(); tg('table'); r = until(lambda: calls('sendRichMessage'), 'a rich message')[0]; check('|---|---|' in r['rich_message']['markdown'] and '\\#1 first' in r['rich_message']['markdown'], 'telegram: a table goes as a rich message', r); idle()
+    js(T + '/ctl/fail', {'k': 'sendRichMessage', 's': 400, 'd': 'Bad Request: cannot parse'}); clear(); tg('table'); check('<b>x</b>' in until(lambda: [x['text'] for x in calls('sendMessage') if 'end of it' in x['text']], 'the plain way')[0], 'telegram: a refused rich message goes the plain way'); idle()
+    clear(); tg('many'); q = until(lambda: [x for x in calls('sendMessage') if 'reply_markup' in x], 'boxes')[0]; k = q['reply_markup']['inline_keyboard']; check([x[0]['text'] for x in k] == ['☐ Red', '☐ Blue', '☐ Green', '✏️ Other (type answer)', '✅ Send'] and 'Select one or more' in q['text'], 'telegram: several choices have boxes', k)
+    press = lambda data, who=7, lost=False: js(T + '/ctl/up', {'callback_query': {'id': f'cb{fresh()}', 'from': {'id': who}, **({} if lost else {'message': {'message_id': 1, 'chat': {'id': 7, 'type': 'private'}}}), 'data': data}})
+    data = [x[0]['callback_data'] for x in k]; press(data[4]); until(lambda: 'at least one' in json.dumps(calls('answerCallbackQuery')), 'word that nothing is chosen'); press(data[0]); press(data[2]); until(lambda: '☑ Green' in json.dumps(calls('editMessageReplyMarkup'), ensure_ascii=False) and '☑ Red' in json.dumps(calls('editMessageReplyMarkup')[-1], ensure_ascii=False), 'the ticks')
+    press(data[4], who=666, lost=True); time.sleep(.5); check(not any('you chose' in x for x in tgtext()), 'telegram: a stranger cannot send them'); press(data[4], lost=True); s = tgsee('you chose'); check('["Red","Green"]' in s.replace('&quot;', '"'), 'telegram: a tap without its message counts too', s); idle()
+    clear(); js(T + '/ctl/up', {'inline_query': {'id': 'q1', 'from': {'id': 7}, 'query': 'new now', 'offset': ''}}); js(T + '/ctl/up', {'inline_query': {'id': 'q2', 'from': {'id': 66}, 'query': 'new', 'offset': ''}}); a = until(lambda: len(calls('answerInlineQuery')) == 2 and calls('answerInlineQuery'), 'the lists'); check(json.dumps(a[0]).count('/new now') and json.loads(a[1]['results']) == [] if isinstance(a[1]['results'], str) else a[1]['results'] == [], 'telegram: commands by inline query, none for strangers', a)
+    clear(); place = lambda lat, **k: {'message_id': 900, 'chat': {'id': 7, 'type': 'private'}, 'from': {'id': 7, 'first_name': 'Ann', 'is_bot': False}, 'location': {'latitude': lat, 'longitude': 13.4, 'live_period': 900}, **k}
+    now = int(time.time()); js(T + '/ctl/up', {'message': place(52.5, date=now)}); tgsee('latitude: 52.5'); idle(); clear(); js(T + '/ctl/up', {'edited_message': place(52.5001, date=now, edit_date=now + 5)}); js(T + '/ctl/up', {'edited_message': {'message_id': 901, 'chat': {'id': 7, 'type': 'private'}, 'from': {'id': 7}, 'text': 'changed words'}}); time.sleep(.6); check(not tgtext(), 'telegram: a live place that stays starts no turn', tgtext()); js(T + '/ctl/up', {'edited_message': place(52.51, date=now, edit_date=now + 9)}); tgsee('52.51'); idle()
+    clear(); note('not for the bot'); time.sleep(.4); note(voice={'file_id': 'v1', 'mime_type': 'audio/ogg'}); check('spoken words' in tgsee('echo'), 'telegram: a spoken name calls the bot'); idle(); clear(); note(voice={'file_id': 'v2', 'mime_type': 'audio/ogg'}, who=66); time.sleep(.5); check(not tgtext() and not [x for x in calls('getFile')], 'telegram: no ear for strangers'); check(not any('not for the bot' == x for x in tgtext()), 'telegram: silent without a mention')
+    put(TMP + '/api/1:tok/documents/n.txt', 'on this disk'); put(TMP + '/api/other/n.txt', 'not yours'); os.symlink(TMP + '/api/other/n.txt', TMP + '/api/1:tok/documents/l.txt'); doc = lambda p: {'file_id': 'path:' + p, 'file_name': 'n.txt', 'mime_type': 'text/plain'}
+    clear(); tg('', caption='read it', document=doc(TMP + '/api/1:tok/documents/n.txt')); check('on this disk' in tgsee('echo'), 'telegram: a file of a local server'); idle(); clear(); tg('', caption='and this', document=doc(TMP + '/api/1:tok/documents/l.txt')); s = tgsee('echo'); check('not yours' not in s and 'could not be downloaded' in s, 'telegram: only from the folder of the bot', s); idle()
+    check(js(T + '/ctl/about') == 'Online', 'telegram: the online mark', js(T + '/ctl/about'))
+    clear(); js(T + '/ctl/fail', {'k': 'getUpdates', 's': 409, 'd': 'Conflict: terminated by other getUpdates request'}); tg('wake'); until(lambda: 'another program asks' in now_log() and 'Next try in 20 s' in now_log(), 'the clash in the log'); sg('/platforms pause telegram'); see('signal', 'paused'); sg('/platforms resume telegram'); tgsee('echo', 15) if not any('echo' in x for x in tgtext()) else 0; check(True, 'telegram: a clash waits longer'); idle()
 
 def picker():
     def tap(label):
@@ -418,7 +438,7 @@ def restart():
 node('model.mjs', PORT); node('telegram.mjs', PORT + 1); node('telegram.mjs', at(6), TOKEN='2:tok'); node('platforms.mjs', PORT + 2, CERTS=CERTS); time.sleep(.5)
 began = time.time(); gateway()
 for p in ('telegram', 'discord', 'slack', 'signal', 'mattermost', 'matrix', 'ntfy', 'line', 'google_chat', 'teams', 'whatsapp_cloud', 'whatsapp', 'buzz', 'photon', 'msgraph_webhook'): until(lambda: p + ': connected' in log(), f'{p} to connect; the log says {log()}', 15)
-for f in (telegram, picker, typed_answers, signal_, ntfy, files, discord, slack, matrix, whatsapp, line, buzz, photon, msgraph, voice, extras, profiles, jobs, webhook, kanban, restart):
+for f in (telegram, tgapp, picker, typed_answers, signal_, ntfy, files, discord, slack, matrix, whatsapp, line, buzz, photon, msgraph, voice, extras, profiles, jobs, webhook, kanban, restart):
     if ONLY and f.__name__.strip('_') != ONLY: continue
     t = time.time()
     try: f()

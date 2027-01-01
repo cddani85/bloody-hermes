@@ -9,13 +9,23 @@ priv fn mg_path(c: Config, key: str, usual: str) -> str { let p = mg_opt(c, key,
 
 pub fn mg_problem(c: Config) -> str {
     if mg_opt(c, "client_state", "").trim().is_empty() { return "MSGRAPH_WEBHOOK_CLIENT_STATE is not set (make one with `openssl rand -hex 32`)" }
-    // Blood's web server does not tell who calls, so a list of allowed addresses could not be checked.
-    match mg_opt(c, "host", "127.0.0.1") { "127.0.0.1" | "localhost" | "::1" => "", _ => "msgraph_webhook can only listen on 127.0.0.1: put a tunnel or a reverse proxy before it, and let that check Microsoft's addresses" }
+    if mg_host(c) != "127.0.0.1" && mg_nets(c).is_empty() { return "listening on ${mg_opt(c, "host", "")} needs platforms.msgraph_webhook.extra.allowed_source_cidrs, the addresses that Microsoft Graph calls from: set them, or listen on 127.0.0.1 behind a tunnel or a reverse proxy" }
+    ""
+}
+
+/// This machine only, unless the settings name another address: all of IPv4 then.
+priv fn mg_host(c: Config) -> str { match mg_opt(c, "host", "127.0.0.1") { "127.0.0.1" | "localhost" | "::1" => "127.0.0.1", _ => "0.0.0.0" } }
+
+/// The networks that may call. What is no IPv4 network is left out, because only IPv4 arrives here.
+pub fn mg_nets(c: Config) -> Vec<Ip4Net> {
+    let out: Vec<Ip4Net> = []
+    for t in chat_list(c, "msgraph_webhook", "allowed_source_cidrs", "MSGRAPH_WEBHOOK_ALLOWED_SOURCE_CIDRS") { if ip4_net(t) is .Some(n) { out.push(n) } }
+    out
 }
 
 pub fn mg_spots(c: Config) -> Vec<HookSpot> {
     let port = parsed_u64(mg_opt(c, "port", "8646")) ?? 8646
-    ["webhook_path", "health_path"].map({ k => HookSpot { platform: "msgraph_webhook", host: "127.0.0.1", port, path: mg_path(c, k, if k == "webhook_path" { "/msgraph/webhook" } else { "/health" }) } })
+    ["webhook_path", "health_path"].map({ k => HookSpot { platform: "msgraph_webhook", host: mg_host(c), port, path: mg_path(c, k, if k == "webhook_path" { "/msgraph/webhook" } else { "/health" }) } })
 }
 
 /// `accepted_resources`: whole names or beginnings of a path, with or without a star.
@@ -27,7 +37,12 @@ priv fn mg_wants(c: Config, resource: str) -> bool {
 }
 priv fn mg_bare(s: str) -> str { std.text.trim_bytes(s.trim(), |b| b == '/').clone() }
 
-pub fn mg_hook(c: Config, h: HookCall) -> HookReply needs { GwHub } {
+pub fn mg_hook(c: Config, h: HookCall) -> HookReply needs { GwHub, std.sys.Clock } {
+    let nets = mg_nets(c)
+    if !chat_list(c, "msgraph_webhook", "allowed_source_cidrs", "MSGRAPH_WEBHOOK_ALLOWED_SOURCE_CIDRS").is_empty() {
+        let .Some(who) = ip4_bits(h.header("x-bhermes-peer")) else { return HookReply { status: 403 } }
+        if !nets.any({ n => n.holds(who) }) { return HookReply { status: 403 } }
+    }
     if h.path == mg_path(c, "health_path", "/health") { return hook_json(200, "{\"status\":\"ok\",\"platform\":\"msgraph_webhook\",\"webhook_path\":${std.json.encode<str>(mg_path(c, "webhook_path", "/msgraph/webhook"))}}") }
     // Graph asks once whether the address is ours and wants its token back.
     let token = h.param("validationToken")
@@ -39,8 +54,10 @@ pub fn mg_hook(c: Config, h: HookCall) -> HookReply needs { GwHub } {
     let (taken, forged, other): (u64, u64, u64) = (0, 0, 0)
     let state = mg_opt(c, "client_state", "").trim()
     for n in json_items(value) {
-        if !n.is_object() || !mg_wants(c, json_text(n, "resource")) { other += 1 } else if !gw_same_secret(json_text(n, "clientState").trim(), state) { forged += 1 } else {
-            let id = json_text(n, "id")
+        // News about the subscription itself names no resource.
+        let life = !json_text(n, "lifecycleEvent").is_empty()
+        if !n.is_object() || !life && !mg_wants(c, json_text(n, "resource")) { other += 1 } else if !gw_same_secret(json_text(n, "clientState").trim(), state) { forged += 1 } else {
+            let id = if life { "${json_text(n, "subscriptionId")}:${json_text(n, "lifecycleEvent")}:${now_ms() / 600_000}" } else { json_text(n, "id") }
             if id.is_empty() || GwHub.claim("msgraph:$id") {
                 if !GwHub.hook_put("msgraph_webhook", n.encode()) {
                     let _ = GwHub.take("msgraph:$id")
@@ -53,7 +70,21 @@ pub fn mg_hook(c: Config, h: HookCall) -> HookReply needs { GwHub } {
     HookReply { status: if taken > 0 { 202 } else if forged > 0 && other == 0 { 403 } else { 400 } }
 }
 
-pub fn mg_event(c: Config, v: std.json.Value) needs { Chat, GwHub } {
+pub fn mg_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    if !json_text(v, "lifecycleEvent").is_empty() {
+        tp_lifecycle(c, v)
+        return
+    }
+    // Who asked for summaries of meetings wants no turn for each transcript.
+    if tp_on(c) {
+        let end: std.Result<bool, sql.Error> = try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { tp_take(c, v)? } }
+        match end {
+            .Ok(true) => {}
+            .Ok(false) => gw_log("teams meetings: a notification names no meeting")
+            .Err(e) => gw_log("teams meetings: the database: $e")
+        }
+        return
+    }
     let n = json_value(json_with(v, ["clientState"], .Some("\"[set]\"")))
     let o = Obj.new()
     o.raw("notification", n.encode())

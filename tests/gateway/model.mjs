@@ -18,13 +18,15 @@ http.createServer((q,r)=>{
     const call=(n,a)=>({tool:[n,a]})
     const card=(ms.find(m=>m.role==='user'&&/work kanban task (\S+)/.test(T(m.content)))&&1)
     const pick=()=>{ if(card){ if(all.includes('blue one')||reqs.filter(x=>x.model===j.model).length>12) return ms.some(m=>m.role==='tool'&&T(m.content).includes('"ok":true'))?{t:'bye'}:call('kanban_complete',{summary:'done, '+(all.includes('blue one')?'blue':'no comment')}); return call('terminal',{command:`sleep 1; echo ${reqs.length}`}) }
-      const m=(text.match(/(?:^|\n|\] )(run|long|slow|file|ask|two|fail|silent|call) ?(.*)$/s)||[])
+      const m=(text.match(/(?:^|\n|\] )(run|table|many|long|slow|file|ask|two|fail|silent|call)\b ?(.*)$/s)||[])
       if(text.includes('OUT-OF-BAND')) return {t:'steered: '+text.split('\n')[1]}
       if(text.startsWith('TRANSCRIPT')) return {t:'SUMMARY of talk'}
       if(m[1]==='run') return res.length?{t:'result: '+res[res.length-1].slice(0,300)}:{pre:'Let me run that.',...call('terminal',{command:m[2]})}
       if(m[1]==='call') {const [,n,a]=m[2].match(/^(\w+) ?(.*)$/s); return res.length?{t:'got: '+res[res.length-1].slice(0,900)}:call(n,JSON.parse(a||'{}'))}
       if(m[1]==='two') return res.length<2?call('terminal',{command:`sleep 1; echo step${res.length+1}`}):{t:'both done'}
       if(m[1]==='ask') return res.length?{t:'you chose: '+res[0].slice(0,300)}:call('clarify',{questions:[{question:'Which one?',choices:['Red','Blue']}]})
+      if(m[1]==='table') return {t:'| a | b |\n|---|---|\n| **x** | y |\n\n#1 first\nend of it'}
+      if(m[1]==='many') return res.length?{t:'you chose: '+res[0].slice(0,300)}:call('clarify',{questions:[{question:'Which ones?',choices:['Red','Blue','Green'],multi_select:true}]})
       if(m[1]==='long') return {t:Array.from({length:+(m[2]||200)},(_,i)=>`Line **${i}** of a long answer.`).join('\n')}
       if(m[1]==='slow') return {t:Array.from({length:30},(_,i)=>`word${i}`).join(' '),d:100}
       if(m[1]==='file') return {t:`Here it is.\nMEDIA:${m[2]}`}
