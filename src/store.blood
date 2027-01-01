@@ -1,0 +1,183 @@
+/// Sessions on disk: SQLite with a full-text index over every message.
+namespace bhermes
+
+const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, started INTEGER NOT NULL, cwd TEXT NOT NULL, model TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, session TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, json TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS compactions(id INTEGER PRIMARY KEY, session TEXT NOT NULL, upto INTEGER NOT NULL, json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session, id);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content); END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content); END;
+"""
+
+/// The session database of one home folder.
+pub fn db_path(c: Config) -> str { "${c.home}/state.db" }
+
+pub fn open_store() needs { sql.Db } fails { sql.Error } {
+    let have = sql"SELECT count(*) FROM sqlite_master WHERE name = 'messages_ad'".scalar<i64>()?
+    if have == 0 { sql.exec_script(SCHEMA)? }
+}
+
+@derive(sql.Row) pub struct SessionRow { pub id: str, pub started: i64, pub cwd: str, pub title: str }
+@derive(sql.Row) pub struct MessageRow { pub id: i64, pub role: str, pub content: str, pub json: str }
+@derive(sql.Row) pub struct HitRow { pub id: i64, pub session: str, pub role: str, pub content: str }
+
+pub fn add_session(id: str, cwd: str, model: str, title: str, parent: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let _ = sql"INSERT INTO sessions(id, started, cwd, model, title, parent) VALUES(${id}, ${now}, ${cwd}, ${model}, ${title}, ${parent})".exec()?
+}
+
+/// Stores one message and answers its id.
+pub fn add_message(session: str, role: str, content: str, json: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    sql"INSERT INTO messages(session, role, content, json, at) VALUES(${session}, ${role}, ${content}, ${json}, ${now}) RETURNING id".scalar<i64>()?
+}
+
+/// From now on the session starts with `json` in place of its messages up to `upto`.
+pub fn add_compaction(session: str, upto: i64, json: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO compactions(session, upto, json) VALUES(${session}, ${upto}, ${json})".exec()?
+}
+
+@derive(sql.Row) pub struct CompactionRow { pub upto: i64, pub json: str }
+
+pub fn last_compaction(session: str) -> Option<CompactionRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT upto, json FROM compactions WHERE session = ${session} ORDER BY id DESC LIMIT 1".query_as<CompactionRow>()?
+    if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
+}
+
+pub fn session_messages(session: str) -> Vec<MessageRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, role, content, json FROM messages WHERE session = ${session} ORDER BY id".query_as<MessageRow>()?
+}
+
+/// Newest first; sessions of subagents are left out.
+pub fn recent_sessions(limit: i64) -> Vec<SessionRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, started, cwd, title FROM sessions WHERE parent = '' ORDER BY started DESC, rowid DESC LIMIT ${limit}".query_as<SessionRow>()?
+}
+
+priv fn day_text(secs: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 }) }
+
+priv fn message_json(m: MessageRow, cap: u64) -> str {
+    let o = Obj.new()
+    o.num("id", m.id)
+    o.text("role", m.role)
+    o.text("content", clip_middle(m.content, cap, ""))
+    o.done()
+}
+
+/// Every word as a quoted term, for a query FTS5 cannot parse as written.
+priv fn plain_query(q: str) -> str {
+    let out: Vec<str> = []
+    for w in std.text.split_whitespace(q.replace("\"", " ")) { out.push("\"$w\"") }
+    std.text.join(out, " ")
+}
+
+/// The text around the first query word, which is marked. Blood's SQLite has no `snippet()`.
+priv fn snippet_of(text: str, q: str) -> str {
+    for w in std.text.split_whitespace(q.replace("\"", " ").replace("(", " ").replace(")", " ").replace("*", "")) {
+        if w == "AND" || w == "OR" || w == "NOT" { continue }
+        let hit: Option<u64> = try std.text.find_fold_from(text, w, 0)
+        let .Some(at) = hit else { continue }
+        let end = std.num.min(at + w.len(), text.len())
+        let lo = text.floor_char_boundary(if at > 120 { at - 120 } else { 0 })
+        let hi = text.floor_char_boundary(std.num.min(end + 120, text.len()))
+        return "${if lo > 0 { "..." } else { "" }}${text[lo..at]}>>>${text[at..end]}<<<${text[end..hi]}${if hi < text.len() { "..." } else { "" }}"
+    }
+    clip(text, 240)
+}
+
+priv fn window_around(session: str, anchor: i64, n: i64) -> Vec<MessageRow> needs { sql.Db } fails { sql.Error } {
+    let before = sql"SELECT id, role, content, json FROM messages WHERE session = ${session} AND id <= ${anchor} ORDER BY id DESC LIMIT ${n + 1}".query_as<MessageRow>()?
+    let after = sql"SELECT id, role, content, json FROM messages WHERE session = ${session} AND id > ${anchor} ORDER BY id LIMIT ${n}".query_as<MessageRow>()?
+    before.reverse()
+    for m in after { before.push(m.clone()) }
+    before
+}
+
+priv fn hits_for(q: str, inside: str, not_in: str, roles: str) -> Vec<HitRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT m.id AS id, m.session AS session, m.role AS role, m.content AS content FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid WHERE messages_fts MATCH ${q} AND (${inside} = '' OR m.session = ${inside}) AND m.session <> ${not_in} AND instr(${roles}, ',' || m.role || ',') > 0 ORDER BY bm25(messages_fts) LIMIT 200".query_as<HitRow>()?
+}
+
+priv fn messages_json(rows: Vec<MessageRow>, cap: u64) -> str {
+    let out: Vec<str> = []
+    for m in rows { out.push(message_json(m, cap)) }
+    json_array(out)
+}
+
+priv fn search(a: std.json.Value, current: str) -> str needs { sql.Db } fails { sql.Error } {
+    let q = arg_str(a, "query", "").trim()
+    let sid = arg_str(a, "session_id", "")
+    let o = Obj.new()
+    o.flag("success", true)
+    if !sid.is_empty() && has_arg(a, "around_message_id") {
+        o.text("session_id", sid)
+        o.raw("messages", messages_json(window_around(sid, arg_i64(a, "around_message_id", 0), std.num.clamp(arg_i64(a, "window", 5), 1, 20))?, 4000))
+        return o.done()
+    }
+    if q.is_empty() && !sid.is_empty() {
+        o.text("session_id", sid)
+        o.raw("messages", messages_json(session_messages(sid)?, 2000))
+        return clip_middle(o.done(), 100_000, "Scroll with around_message_id")
+    }
+    let rows: Vec<str> = []
+    if q.is_empty() {
+        for s in recent_sessions(std.num.clamp(arg_i64(a, "limit", 10), 1, 10) + 1)? {
+            if s.id == current { continue }
+            let x = Obj.new()
+            x.text("session_id", s.id)
+            x.text("title", s.title)
+            x.text("when", day_text(s.started))
+            x.text("cwd", s.cwd)
+            rows.push(x.done())
+        }
+        o.raw("results", json_array(rows))
+        return o.done()
+    }
+    let roles = ",${arg_str(a, "role_filter", "user,assistant").replace(" ", "")},"
+    let first: Option<Vec<HitRow>> = try hits_for(q, sid, current, roles)
+    let hits = match first { .Some(h) => h, .None => hits_for(plain_query(q), sid, current, roles)? }
+    let limit = std.num.clamp(arg_i64(a, "limit", 3), 1, 10).to_u64()
+    let seen: Vec<str> = []
+    for h in hits {
+        if seen.contains(h.session) { continue }
+        if seen.len() >= limit { break }
+        seen.push(h.session.clone())
+        let about = sql"SELECT id, started, cwd, title FROM sessions WHERE id = ${h.session}".query_as<SessionRow>()?
+        let x = Obj.new()
+        x.text("session_id", h.session)
+        if about.len() > 0 {
+            x.text("title", about[0].title)
+            x.text("when", day_text(about[0].started))
+        }
+        x.num("match_message_id", h.id)
+        x.text("matched_role", h.role)
+        x.text("snippet", snippet_of(h.content, q))
+        x.raw("messages", messages_json(window_around(h.session, h.id, 5)?, 1500))
+        rows.push(x.done())
+    }
+    o.text("query", q)
+    o.num("count", rows.len().to_i64())
+    o.raw("results", json_array(rows))
+    o.done()
+}
+
+pub fn run_session_search(a: std.json.Value, current: str) -> str needs { sql.Db } {
+    match try search(a, current) { .Ok(s) => s, .Err(e) => tool_error("Session search failed: $e") }
+}
+
+test "past sessions can be found, scrolled and listed" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_store()?
+        open_store()?
+        add_session("a", "/w", "m", "fox hunt", "")?
+        let _ = add_message("a", "user", "where did the quick fox go", "{}")?
+        let _ = add_message("a", "assistant", "over the lazy dog", "{}")?
+        add_session("b", "/w", "m", "now", "")?
+        let _ = add_message("b", "user", "fox again", "{}")?
+        let r = run_session_search(cmd_arg(r#"{"query":"fox"}"#), "b")
+        assert r.contains("\"session_id\":\"a\"") && r.contains(">>>fox<<<") && r.contains("lazy dog") && !r.contains("again")
+        assert run_session_search(cmd_arg(r#"{"query":"what's (broken"}"#), "b").contains("\"count\":0")
+        assert run_session_search(cmd_arg("{}"), "b").contains("fox hunt")
+        assert run_session_search(cmd_arg(r#"{"session_id":"a","around_message_id":1,"window":1}"#), "b").contains("lazy dog")
+    }
+}

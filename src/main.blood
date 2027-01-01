@@ -1,0 +1,215 @@
+/// Command line: one-shot prompts and an interactive session.
+namespace bhermes
+
+const USAGE: str = """
+bhermes: the core of Hermes Agent, in Blood
+
+  bhermes                     interactive session
+  bhermes -z PROMPT           answer one prompt and exit
+  bhermes sessions            list recent sessions
+
+  -m, --model NAME            model to use
+  --resume ID                 go on with a session
+  -c, --continue              go on with the latest session
+  --yolo                      run risky commands without asking
+  -h, --help                  this text
+
+Settings: ~/.bhermes/config.yaml, or the folder in BHERMES_HOME.
+"""
+
+priv struct Args { prompt: Option<str> = .None, model: str = "", resume: str = "", latest: bool = false, yolo: bool = false, list: bool = false, help: bool = false, bad: str = "" }
+
+priv fn parse_args(v: Vec<str>) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < v.len() {
+        let k = v[i].clone()
+        let takes = k == "-z" || k == "--oneshot" || k == "-m" || k == "--model" || k == "--resume"
+        if takes && i + 1 >= v.len() {
+            a.bad = "$k needs a value"
+            return a
+        }
+        match k {
+            "-z" | "--oneshot" => a.prompt = .Some(v[i + 1].clone())
+            "-m" | "--model" => a.model = v[i + 1].clone()
+            "--resume" => a.resume = v[i + 1].clone()
+            "-c" | "--continue" => a.latest = true
+            "--yolo" => a.yolo = true
+            "sessions" => a.list = true
+            "-h" | "--help" => a.help = true
+            _ => {
+                a.bad = "Unknown argument: $k"
+                return a
+            }
+        }
+        i += if takes { 2 } else { 1 }
+    }
+    a
+}
+
+priv fn new_session_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let t = std.time.format_rfc3339(std.sys.Clock.wall())
+    "${t[0..10].clone().replace("-", "")}_${t[11..19].clone().replace(":", "")}_${clip(new_id(), 6)}"
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } {
+    let _: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())
+}
+
+/// One line of standard input without its newline, or `.None` at the end.
+priv fn read_line(mut left: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let n = std.bytes.find_byte(left.view_of(), 0, left.len(), '\n')
+        if n < left.len() {
+            let line = std.text.from_utf8_lossy(left.view_of()[0..n])
+            left.consume(n + 1)
+            return .Some(line)
+        }
+        let got: Option<u64> = try std.sys.Stdio.read_in(mut left)
+        if (got ?? 0) == 0 {
+            if left.len() == 0 { return .None }
+            let line = std.text.from_utf8_lossy(left.view_of())
+            left.clear()
+            return .Some(line)
+        }
+    }
+}
+
+priv fn show_sessions() needs { sql.Db, std.sys.Stdio } {
+    match try recent_sessions(20) {
+        .Ok(rows) => for s in rows { say("${s.id}  ${day_text(s.started)}  ${s.title}\n") }
+        .Err(e) => std.sys.Stdio.eprintln("bhermes: $e")
+    }
+}
+
+priv fn repl(mut ag: Agent)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, sql.Db, Llm, Web } {
+    ag.live = true
+    let left = std.bytes.Bytes.new()
+    let started = !ag.msgs.is_empty()
+    say("Hermes core on Blood. Model: ${ag.cfg.model}. Type /help for commands.\n")
+    loop {
+        say("\n> ")
+        let .Some(raw) = read_line(mut left) else { break }
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        match line {
+            "/quit" | "/exit" => break
+            "/help" => say("/new  start over    /compress  shorten the history    /sessions  list    /quit  leave\n")
+            "/sessions" => show_sessions()
+            "/compress" => say(if ag.compact() { "Shortened.\n" } else { "Nothing to shorten.\n" })
+            "/new" => {
+                close_shell(ag.cfg, ag.sid)
+                let fresh = Agent.new(ag.cfg, new_session_id(), ag.cwd, ag.mode, system_prompt(ag.cfg, ag.cwd))
+                fresh.live = true
+                ag = move fresh
+                started = false
+                say("New session.\n")
+            }
+            _ => {
+                if line.starts_with("/") && !line.contains(" ") && !line[1..].contains("/") {
+                    say("Unknown command $line. /help lists them.\n")
+                    continue
+                }
+                if !started { ag.start(line) }
+                started = true
+                match try ag.turn(line) {
+                    .Ok(_) => say("\n")
+                    .Err(e) => std.sys.Stdio.eprintln("\nbhermes: ${e.why}")
+                }
+            }
+        }
+    }
+}
+
+priv fn session(c: Config, a: Args, cwd: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, sql.Db, Llm, Web } fails { sql.Error } {
+    open_store()?
+    if a.list {
+        show_sessions()
+        return 0
+    }
+    let sid = a.resume.clone()
+    if a.latest {
+        let rows = recent_sessions(1)?
+        if rows.is_empty() {
+            std.sys.Stdio.eprintln("bhermes: there is no session to go on with")
+            return 1
+        }
+        sid = rows[0].id.clone()
+    }
+    let old = !sid.is_empty()
+    if !old { sid = new_session_id() }
+    let tty = std.sys.Stdio.is_tty(0)
+    let ag = Agent.new(c, sid, cwd, if a.yolo || c.yolo { .Yolo } else if a.prompt is .None && tty { .Ask } else { .Deny }, system_prompt(c, cwd))
+    if old {
+        ag.load()?
+        if ag.msgs.is_empty() {
+            std.sys.Stdio.eprintln("bhermes: no session '$sid'")
+            return 1
+        }
+    }
+    let code: u8 = 0
+    match a.prompt {
+        .Some(p) => {
+            if !old { ag.start(p) }
+            match try ag.turn(p) {
+                .Ok(text) => say("$text\n")
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("bhermes: ${e.why}")
+                    code = 1
+                }
+            }
+        }
+        .None => repl(mut ag)
+    }
+    close_shell(c, ag.sid)
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup } {
+        let a = parse_args(std.os.args())
+        if a.help {
+            say(USAGE)
+            return 0
+        }
+        if !a.bad.is_empty() {
+            std.sys.Stdio.eprintln("bhermes: ${a.bad}\n\n$USAGE")
+            return 2
+        }
+        let c = load_config()
+        if !a.model.is_empty() { c.model = a.model.clone() }
+        if c.model.is_empty() && !a.list {
+            std.sys.Stdio.eprintln("bhermes: no model is set. Add one to ${c.home}/config.yaml:\n\nmodel:\n  default: NAME\n  base_url: https://...\n")
+            return 2
+        }
+        let cwd = std.sys.Fs.resolve(".") ?? "/"
+        match try std.sys.Fs.make_dir_all(c.home) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bhermes: $e")
+                return 1
+            }
+        }
+        try {
+            provide {
+                http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
+                Llm.Http("${c.base_url}/chat/completions", c.api_key)
+                Web.Live(c.allow_private_urls)
+                sql.sqlite.Open(db_path(c), .{ trusted: true })
+            } { session(c, a, cwd)? }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bhermes: $e")
+                1
+            }
+        }
+    }
+}
+
+test "arguments" {
+    let a = parse_args(["-z", "hi there", "--yolo", "-m", "x"])
+    assert a.prompt == .Some("hi there") && a.yolo && a.model == "x" && a.bad.is_empty()
+    assert !parse_args(["-z"]).bad.is_empty() && !parse_args(["--nope"]).bad.is_empty()
+}

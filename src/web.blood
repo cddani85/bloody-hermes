@@ -1,0 +1,165 @@
+/// `web_extract`: fetches pages and turns HTML into readable text.
+namespace bhermes
+
+pub struct Page { pub status: u16, pub kind: str, pub body: str, pub url: str }
+pub struct WebError { pub why: str }
+
+pub shareable service Web { fn fetch(url: str) -> Page fails { WebError }; }
+
+/// Fetches over the network. Private and loopback addresses are refused unless `allow_private`,
+/// after DNS and on every redirect.
+pub layer Web.Live(allow_private: bool): Web
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    fn fetch(url: str) -> Page fails { WebError } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }) } {
+            let req = http.ClientRequest.get(url).with_max_response_bytes(10_000_000)
+            let req = match try req.with_header("User-Agent", "Mozilla/5.0 (compatible; bhermes/0.1)") { .Ok(r) => r, .Err(_) => fail WebError { why: "bad header" } }
+            match try http.execute_with_redirects(req, http.RedirectConfig {}) {
+                .Ok(r) => Page { status: r.status, kind: r.headers.get("content-type") ?? "", body: std.text.from_utf8_lossy(r.body.view_of()), url: if r.url.is_empty() { url.clone() } else { r.url.clone() } }
+                .Err(e) => fail WebError { why: "$e" }
+            }
+        }
+    }
+}
+
+priv fn is_block(tag: str) -> bool {
+    match tag {
+        "p" | "div" | "br" | "li" | "ul" | "ol" | "tr" | "table" | "section" | "article" | "header" | "footer" | "main" | "blockquote" | "pre" | "hr" | "dt" | "dd" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => true
+        _ => false
+    }
+}
+
+priv fn is_hidden(tag: str) -> bool {
+    match tag {
+        "script" | "style" | "noscript" | "svg" | "template" | "nav" | "title" => true
+        _ => false
+    }
+}
+
+priv fn attr_value(tag: str, name: str) -> str {
+    let low = std.text.ascii_lower_str(tag)
+    let .Some(i) = (try low.find_from(" $name=", 0)).ok() else { return "" }
+    let at = i + name.len() + 2
+    if at >= tag.len() { return "" }
+    let q = tag.byte(at)
+    if q == '"' || q == '\'' {
+        let end = (try tag.find_from(if q == '"' { "\"" } else { "'" }, at + 1)).ok() ?? tag.len()
+        return html.decode_entities(tag[at + 1..end].clone())
+    }
+    let rest = tag[at..].clone().split(" ")
+    rest[0].clone()
+}
+
+/// The text of an HTML page with headings, list items and links in Markdown form.
+pub fn html_text(page: str) -> str {
+    let out = ""
+    let low = std.text.ascii_lower_str(page)
+    let links: Vec<str> = []
+    let at: u64 = 0
+    while at < page.len() {
+        let lt = (try page.find_from("<", at)).ok() ?? page.len()
+        if lt > at {
+            let words = std.text.split_whitespace(html.decode_entities(page[at..lt].clone()))
+            let first = page.byte(at)
+            if (first == ' ' || first == '\n' || first == '\t') && !out.is_empty() && !out.ends_with(" ") && !out.ends_with("\n") { out.push(" ") }
+            out.push(std.text.join(words, " "))
+            let last = page.byte(lt - 1)
+            if !words.is_empty() && (last == ' ' || last == '\n' || last == '\t') { out.push(" ") }
+        }
+        if lt >= page.len() { break }
+        if page[lt..].starts_with("<!--") {
+            at = ((try page.find_from("-->", lt + 4)).ok() ?? page.len() - 3) + 3
+            continue
+        }
+        let gt = (try page.find_from(">", lt)).ok() ?? page.len() - 1
+        let body = page[lt + 1..std.num.max(gt, lt + 1)].clone()
+        at = gt + 1
+        let closing = body.starts_with("/")
+        let name_end: u64 = if closing { 1 } else { 0 }
+        let from = name_end
+        while name_end < body.len() && std.text.is_ascii_alnum(body.byte(name_end)) { name_end += 1 }
+        let tag = std.text.ascii_lower_str(body[from..name_end].clone())
+        if !closing && is_hidden(tag) && !body.ends_with("/") {
+            let end = (try low.find_from("</$tag", at)).ok() ?? page.len()
+            at = ((try page.find_from(">", end)).ok() ?? page.len() - 1) + 1
+            continue
+        }
+        if tag == "a" {
+            if !closing {
+                links.push(attr_value(body, "href"))
+                out.push("[")
+            } else if (try links.pop()).ok() is .Some(href) { out.push("](${href})") }
+        } else if is_block(tag) {
+            out = out.trim_end()
+            if !out.is_empty() { out.push(if tag == "li" || tag == "br" || tag == "tr" { "\n" } else { "\n\n" }) }
+            if !closing && tag == "li" { out.push("- ") }
+            if !closing && tag.len() == 2 && tag.starts_with("h") && tag != "hr" { out.push("${std.text.repeat("#", (tag.byte(1) - '0').to_u64())} ") }
+        } else if tag == "td" || tag == "th" { out.push(" ") }
+    }
+    out.trim()
+}
+
+priv fn page_title(page: str) -> str {
+    let low = std.text.ascii_lower_str(page)
+    let .Some(a) = (try low.find_from("<title", 0)).ok() else { return "" }
+    let .Some(b) = (try page.find_from(">", a)).ok() else { return "" }
+    let .Some(z) = (try low.find_from("</title", b)).ok() else { return "" }
+    html.decode_entities(page[b + 1..z].clone()).trim()
+}
+
+priv fn extract_one(c: Config, url: str, cap: u64) -> str needs { Web, std.sys.Fs, std.sys.Random } {
+    let o = Obj.new()
+    o.text("url", url)
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        o.text("error", "Only http and https URLs can be fetched")
+        return o.done()
+    }
+    let p = match try Web.fetch(url) {
+        .Ok(p) => p
+        .Err(e) => {
+            o.text("error", e.why)
+            return o.done()
+        }
+    }
+    let is_html = p.kind.contains("html") || p.kind.is_empty() && p.body.trim_start().starts_with("<")
+    o.text("title", if is_html { page_title(p.body) } else { "" })
+    let text = if is_html { html_text(p.body) } else { p.body.clone() }
+    if p.status >= 400 { o.text("error", "HTTP ${p.status}") }
+    if text.len() > cap {
+        let dir = "${c.home}/cache/web"
+        let full = "$dir/${new_id()}.txt"
+        let _: Option<()> = try std.sys.Fs.make_dir_all(dir)
+        let kept: Option<()> = try std.sys.Fs.write_atomic(full, text)
+        text = clip_middle(text, cap, if kept is .Some(_) { "Full text: $full" } else { "" })
+    }
+    o.text("content", text)
+    o.done()
+}
+
+pub fn run_web_extract(c: Config, a: std.json.Value) -> str needs { Web, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let urls: Vec<str> = []
+    if a.get_view("urls") is .Some(list) {
+        for i in 0..std.num.min(list.len(), 5) { if list.at_view(i) is .Some(u) && u.as_str() is .Some(s) { urls.push(s) } }
+    }
+    if urls.is_empty() { return tool_error("web_extract needs urls") }
+    let cap = std.num.clamp(arg_i64(a, "char_limit", 15000), 2000, 200_000).to_u64()
+    let rows = std.tasks.par_map_dynamic<str, str>(urls.view_of(), 1, { u => extract_one(c, u, cap) })
+    "{\"results\":${json_array(rows)}}"
+}
+
+layer Web.Fake: Web {
+    fn fetch(url: str) -> Page fails { WebError } {
+        if url.contains("bad") { fail WebError { why: "no route" } }
+        Page { status: 200, kind: "text/html", body: "<html><head><title>T &amp; U</title><style>x{}</style></head><body><h1>Big</h1><p>Hello <a href=\"/x\">link</a> there</p><script>var a = '<p>no</p>'</script><ul><li>one</li><li>two</li></ul></body></html>", url: url.clone() }
+    }
+}
+
+test "html becomes readable text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Web.Fake } {
+        let c = test_config("web")
+        let r = run_web_extract(c, cmd_arg(r#"{"urls":["https://a.test/","https://bad.test/","file:///etc/passwd"]}"#))
+        assert r.contains(r#""title":"T & U""#)
+        assert r.contains(r#"# Big\n\nHello [link](/x) there\n- one\n- two"#)
+        assert r.contains("no route") && r.contains("Only http and https") && !r.contains("var a")
+    }
+}

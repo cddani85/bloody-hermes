@@ -1,0 +1,505 @@
+/// File tools: `read_file`, `write_file`, `patch` and `search_files`.
+namespace bhermes
+
+const READ_BUDGET: u64 = 100_000
+const MAX_LINE: u64 = 2_000
+const SEARCH_BATCH: u64 = 256
+const MAX_SEARCH_FILE: u64 = 20_000_000
+
+/// Identifies the version of a file a session has seen (size and modification time).
+pub fn file_stamp(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => "${st.len}:${st.modified.ns}"
+        .Err(_) => ""
+    }
+}
+
+priv fn is_binary(d: [u8]) -> bool {
+    let n = std.num.min(d.len(), 8192)
+    std.bytes.find_byte(d, 0, n, 0) < n
+}
+
+priv fn line_count(d: [u8]) -> u64 {
+    if d.len() == 0 { return 0 }
+    std.bytes.count_byte(d, '\n') + (if d[d.len() - 1] == '\n' { 0 } else { 1 })
+}
+
+priv fn read_dir_listing(path: str) -> str needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(path) {
+        .Ok(e) => e
+        .Err(e) => return tool_error("$e")
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    let out = "$path: ${entries.len()} entries\n"
+    for e in entries {
+        let full = "$path/${e.name}"
+        let size = match try std.sys.Fs.stat(full) { .Ok(st) => st.len, .Err(_) => 0 }
+        out.push("${size}\t${e.name}${if e.kind is .Dir { "/" } else { "" }}\n")
+    }
+    let o = Obj.new()
+    o.text("path", path)
+    o.flag("is_directory", true)
+    o.num("total_entries", entries.len().to_i64())
+    o.text("content", clip(out, READ_BUDGET))
+    o.done()
+}
+
+pub fn read_file(c: Config, cwd: str, a: std.json.Value) -> str needs { std.sys.Fs } {
+    let path = full_path(c, cwd, arg_str(a, "path", ""))
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(st) => st
+        .Err(e) => {
+            let o = Obj.new()
+            o.text("error", if e.kind is .NotFound { "File not found: $path" } else { "$e" })
+            o.flag("not_found", e.kind is .NotFound)
+            return o.done()
+        }
+    }
+    if st.kind is .Dir { return read_dir_listing(path) }
+    let raw = match try std.sys.Fs.read(path) {
+        .Ok(b) => b
+        .Err(e) => return tool_error("$e")
+    }
+    let d = raw.view_of()
+    let o = Obj.new()
+    if is_binary(d) {
+        o.text("error", "Cannot read binary file: $path")
+        o.num("file_size", d.len().to_i64())
+        o.flag("is_binary", true)
+        return o.done()
+    }
+    let total = line_count(d)
+    let asked = arg_i64(a, "offset", 1)
+    let first: u64 = if asked < 0 {
+        let back = (0 - asked).to_u64()
+        if back >= total { 1 } else { total - back + 1 }
+    } else if asked == 0 { 1 } else { asked.to_u64() }
+    let limit = std.num.clamp(arg_i64(a, "limit", 2000), 1, 2000).to_u64()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let line: u64 = 1
+    let shown: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if line >= first {
+            if shown >= limit || (shown > 0 && out.len() + (end - at) > READ_BUDGET) { break }
+            if shown > 0 { out.push_byte('\n') }
+            out.push_u64(line)
+            out.push_byte('|')
+            out.push_bytes(d[at..std.num.min(end, at + MAX_LINE)])
+            if end - at > MAX_LINE { out.push_str("... [line truncated]") }
+            shown += 1
+        }
+        line += 1
+        at = end + 1
+    }
+    o.text("content", std.text.from_utf8_lossy(out.view_of()))
+    o.num("total_lines", total.to_i64())
+    o.num("file_size", d.len().to_i64())
+    let more = first + shown <= total
+    o.flag("truncated", more)
+    if more { o.num("next_offset", (first + shown).to_i64()) }
+    o.done()
+}
+
+/// Checks the syntax of a file just written. Python goes through the system `python3`.
+priv fn lint(path: str, text: str) -> str needs { std.sys.Process } {
+    let bad = if path.ends_with(".json") {
+        match try std.json.Value.parse(text) { .Ok(_) => "", .Err(e) => "$e" }
+    } else if path.ends_with(".yaml") || path.ends_with(".yml") {
+        match try yaml.Doc.parse(text) { .Ok(_) => "", .Err(e) => "$e" }
+    } else if path.ends_with(".py") {
+        let cmd = std.sys.command("python3")
+        cmd.args = ["-I", "-S", "-c", "import sys\ntry: compile(open(sys.argv[1],'rb').read(), sys.argv[1], 'exec', 0x400)\nexcept SyntaxError as e: print(f'SyntaxError: {e.msg} (line {e.lineno}, column {e.offset})')", path.clone()]
+        cmd.timeout_ns = 10_000_000_000
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(r) => r.stdout.trim()
+            .Err(_) => return r#"{"status":"skipped","message":"python3 is not available"}"#
+        }
+    } else {
+        return r#"{"status":"skipped","message":"No linter for this file type"}"#
+    }
+    let o = Obj.new()
+    o.text("status", if bad.is_empty() { "ok" } else { "error" })
+    if !bad.is_empty() { o.text("output", bad) }
+    o.done()
+}
+
+/// Writes through a temporary file and a rename. An existing file keeps its mode.
+priv fn store(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    } else {
+        if (try std.path.parent(path)).ok() is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write_atomic(path, text)?
+    }
+}
+
+/// `seen` is the stamp of the version this session read or wrote last, "" when it never did.
+pub fn write_file(c: Config, cwd: str, a: std.json.Value, seen: Map<str, str>) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !has_arg(a, "path") || !has_arg(a, "content") { return tool_error("write_file needs 'path' and 'content'") }
+    let path = full_path(c, cwd, arg_str(a, "path", ""))
+    let text = arg_str(a, "content", "")
+    let now = file_stamp(path)
+    if !now.is_empty() {
+        let known = seen.lookup(path) ?? ""
+        if known.is_empty() { return tool_error("Refusing to overwrite $path: it exists and was not read in this session. Call read_file first, merge, then retry.") }
+        if known != now { return tool_error("Refusing to overwrite $path: it changed on disk since it was last read. Call read_file again, merge, then retry.") }
+    }
+    match try store(path, text) {
+        .Ok(_) => {}
+        .Err(e) => return tool_error("$e")
+    }
+    let back: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let o = Obj.new()
+    o.num("bytes_written", text.len().to_i64())
+    o.flag("verified", back is .Some(b) && b.view_of().eq(std.bytes.of_str(text).view_of()))
+    o.raw("lint", lint(path, text))
+    o.text("resolved_path", path)
+    o.done()
+}
+
+priv struct Hit { lo: u64, hi: u64 }
+
+priv fn exact_hits(text: str, old: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let at: u64 = 0
+    while (try text.find_from(old, at)).ok() is .Some(i) {
+        out.push(Hit { lo: i, hi: i + old.len() })
+        at = i + old.len()
+    }
+    out
+}
+
+/// A line with every run of spaces and tabs as one space, and no space at either end.
+priv fn squeeze(s: str) -> str {
+    let out = ""
+    let gap = false
+    for part in s.replace("\t", " ").split(" ") {
+        if part.is_empty() { continue }
+        if gap { out.push(" ") }
+        out.push(part)
+        gap = true
+    }
+    out
+}
+
+/// Matches whole lines after `norm`, for edits whose whitespace is slightly off.
+priv fn line_hits(text: str, old: str, norm: fn(str) -> str) -> Vec<Hit> {
+    let want: Vec<str> = []
+    for l in old.split("\n") { want.push(norm(l)) }
+    while want.len() > 1 && want[want.len() - 1].is_empty() { want.truncate(want.len() - 1) }
+    let lines = text.split("\n")
+    let have: Vec<str> = []
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    for l in lines {
+        have.push(norm(l))
+        starts.push(at)
+        at += l.len() + 1
+    }
+    let out: Vec<Hit> = []
+    if want.len() > have.len() { return out }
+    let i: u64 = 0
+    while i + want.len() <= have.len() {
+        let same = true
+        for j in 0..want.len() {
+            if have[i + j] != want[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            let last = i + want.len() - 1
+            out.push(Hit { lo: starts[i], hi: starts[last] + lines[last].len() })
+            i += want.len()
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn indent_of(s: str) -> str { s[0..s.len() - s.trim_start().len()].clone() }
+
+/// Shifts `new` from the indentation the model guessed to the one the file uses.
+priv fn reindent(new: str, guessed: str, actual: str) -> str {
+    if guessed == actual { return new.clone() }
+    let out: Vec<str> = []
+    for l in new.split("\n") {
+        if l.trim().is_empty() {
+            out.push(l.clone())
+        } else if l.starts_with(guessed) {
+            out.push("$actual${l[guessed.len()..]}")
+        } else {
+            out.push(l.clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+@derive(Show)
+pub struct NoPatch { pub why: str }
+
+/// The text after one replacement (or all), with increasingly tolerant matching.
+pub fn apply_patch(text: str, old: str, new: str, all_hits: bool) -> str fails { NoPatch } {
+    if old.is_empty() { fail NoPatch { why: "old_string must not be empty" } }
+    if old == new { fail NoPatch { why: "new_string must differ from old_string" } }
+    let hits = exact_hits(text, old)
+    let loose = hits.is_empty()
+    if loose { hits = line_hits(text, old, { l => l.trim() }) }
+    if loose && hits.is_empty() { hits = line_hits(text, old, { l => squeeze(l) }) }
+    if hits.is_empty() { fail NoPatch { why: "Could not find old_string in the file. Read the file again and copy the text exactly." } }
+    if hits.len() > 1 && !all_hits { fail NoPatch { why: "Found ${hits.len()} matches for old_string. Add surrounding lines to make it unique, or set replace_all=true." } }
+    let out = ""
+    let at: u64 = 0
+    for h in hits {
+        out.push(text[at..h.lo])
+        let found: view str = text[h.lo..h.hi]
+        let put = if loose { reindent(new, indent_of(old), indent_of(found)) } else { new.clone() }
+        if found.contains("\r\n") && !put.contains("\r\n") { put = put.replace("\n", "\r\n") }
+        out.push(put)
+        at = h.hi
+    }
+    out.push(text[at..])
+    out
+}
+
+/// A one-hunk unified diff that covers every changed line.
+pub fn unified_diff(path: str, before: str, after: str) -> str {
+    let a = before.split("\n")
+    let b = after.split("\n")
+    let lo: u64 = 0
+    while lo < a.len() && lo < b.len() && a[lo] == b[lo] { lo += 1 }
+    let a_hi = a.len()
+    let b_hi = b.len()
+    while a_hi > lo && b_hi > lo && a[a_hi - 1] == b[b_hi - 1] {
+        a_hi -= 1
+        b_hi -= 1
+    }
+    let from = if lo > 3 { lo - 3 } else { 0 }
+    let to = std.num.min(a_hi + 3, a.len())
+    let tail = to - a_hi
+    let out = "--- a/$path\n+++ b/$path\n@@ -${from + 1},${to - from} +${from + 1},${b_hi + tail - from} @@\n"
+    for i in from..lo { out.push(" ${a[i]}\n") }
+    for i in lo..a_hi { out.push("-${a[i]}\n") }
+    for i in lo..b_hi { out.push("+${b[i]}\n") }
+    for i in a_hi..to { out.push(" ${a[i]}\n") }
+    out
+}
+
+pub fn patch_file(c: Config, cwd: str, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } {
+    let path = full_path(c, cwd, arg_str(a, "path", ""))
+    let before = match try std.sys.Fs.read(path) {
+        .Ok(b) => match try std.bytes.to_str(b) { .Ok(s) => s, .Err(_) => return tool_error("$path is not UTF-8 text") }
+        .Err(e) => return tool_error("$e")
+    }
+    let after = match try apply_patch(before, arg_str(a, "old_string", ""), arg_str(a, "new_string", ""), arg_bool(a, "replace_all", false)) {
+        .Ok(s) => s
+        .Err(e) => return tool_error(e.why)
+    }
+    match try store(path, after) {
+        .Ok(_) => {}
+        .Err(e) => return tool_error("$e")
+    }
+    let o = Obj.new()
+    o.flag("success", true)
+    o.text("diff", clip(unified_diff(path, before, after), 20_000))
+    o.raw("lint", lint(path, after))
+    o.text("resolved_path", path)
+    o.done()
+}
+
+priv struct Match { line: u64, text: str, hit: bool }
+priv struct FileMatches { path: str, rows: Vec<Match>, count: u64 }
+
+priv fn scan_file(path: str, m: regex.Matcher, context: u64, keep: u64) -> FileMatches needs { std.sys.Fs } {
+    let none = FileMatches { path: path.clone(), rows: [], count: 0 }
+    let raw = match try std.sys.Fs.read(path) { .Ok(b) => b, .Err(_) => return none }
+    let d = raw.view_of()
+    if d.len() > MAX_SEARCH_FILE || is_binary(d) { return none }
+    let out = none
+    let at: u64 = 0
+    let line: u64 = 1
+    let counted: u64 = 0
+    let last_row: u64 = 0
+    while at < d.len() {
+        let .Some(sp) = m.find_bytes_at(d, at) else { break }
+        if sp.lo >= d.len() { break }
+        line += std.bytes.count_byte(d[counted..sp.lo], '\n')
+        counted = sp.lo
+        let start = sp.lo
+        while start > 0 && d[start - 1] != '\n' { start -= 1 }
+        let end = std.bytes.find_byte(d, sp.lo, d.len(), '\n')
+        out.count += 1
+        if out.count <= keep {
+            if context > 0 {
+                // Walk back over the context lines this file has not shown yet.
+                let back = start
+                let n: u64 = 0
+                while n < context && back > 0 && line - n > last_row + 1 {
+                    back -= 1
+                    while back > 0 && d[back - 1] != '\n' { back -= 1 }
+                    n += 1
+                }
+                let p = back
+                while p < start {
+                    let e = std.bytes.find_byte(d, p, d.len(), '\n')
+                    out.rows.push(Match { line: line - n, text: std.text.from_utf8_lossy(d[p..std.num.min(e, p + 500)]), hit: false })
+                    n -= 1
+                    p = e + 1
+                }
+            }
+            out.rows.push(Match { line, text: std.text.from_utf8_lossy(d[start..std.num.min(end, start + 500)]), hit: true })
+            last_row = line
+            if context > 0 {
+                let p = end + 1
+                let n: u64 = 1
+                while n <= context && p < d.len() {
+                    let e = std.bytes.find_byte(d, p, d.len(), '\n')
+                    if m.find_bytes_at(d, p) is .Some(next) && next.lo <= e { break }
+                    out.rows.push(Match { line: line + n, text: std.text.from_utf8_lossy(d[p..std.num.min(e, p + 500)]), hit: false })
+                    last_row = line + n
+                    n += 1
+                    p = e + 1
+                }
+            }
+        }
+        at = end + 1
+        if at <= d.len() {
+            line += 1
+            counted = at
+        }
+    }
+    out
+}
+
+/// A walk of `root` that honours ignore files and skips hidden entries. File paths keep the prefix
+/// the caller wrote, as ripgrep does.
+priv fn walk_files(root: str) -> walk.Walk {
+    let o = walk.Options.from_strs([root.clone()])
+    o.sorted = false
+    o.gitignore = .Always
+    walk.Walk.new(move o)
+}
+
+priv fn find_by_name(root: str, pattern: str, limit: u64, offset: u64, newest: bool) -> str needs { std.sys.Fs } {
+    let g = walk.Glob.parse(pattern)
+    let w = walk_files(root)
+    let found: Vec<(i64, str)> = []
+    let more = false
+    while w.next() is .Some(e) {
+        if !(e.kind is .File) || !g.matches(e.rel.to_str_lossy(), .File) { continue }
+        if !newest && found.len() >= offset + limit {
+            more = true
+            break
+        }
+        let p = e.path.to_str_lossy()
+        let when = if newest { match try std.sys.Fs.stat(p) { .Ok(st) => st.modified.ns, .Err(_) => 0 } } else { 0 }
+        found.push((when, p))
+    }
+    if newest { found.sort_by { x, y => y.0.cmp(x.0) } }
+    let names: Vec<str> = []
+    for i in offset..std.num.min(offset + limit, std.num.max(found.len(), offset)) { names.push(std.json.encode<str>(found[i].1)) }
+    let o = Obj.new()
+    o.num("total_count", found.len().to_i64())
+    o.raw("files", json_array(names))
+    if more || found.len() > offset + limit { o.flag("truncated", true) }
+    o.done()
+}
+
+pub fn search_files(c: Config, cwd: str, a: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let pattern = arg_str(a, "pattern", "")
+    let root = full_path(c, cwd, arg_str(a, "path", "."))
+    let limit = std.num.clamp(arg_i64(a, "limit", 50), 1, 1000).to_u64()
+    let offset = std.num.max(arg_i64(a, "offset", 0), 0).to_u64()
+    if !(std.sys.Fs.exists(root) ?? false) { return tool_error("Path not found: $root") }
+    if arg_str(a, "target", "content") == "files" {
+        return find_by_name(root, pattern, limit, offset, arg_str(a, "order", "discovery") == "modified")
+    }
+    let m = match try regex.Matcher.compile("(?m)$pattern", regex.CompileOptions { budget: .Runtime }) {
+        .Ok(m) => m
+        .Err(_) => return tool_error("Invalid regex: $pattern")
+    }
+    let mode = arg_str(a, "output_mode", "content")
+    let context = std.num.clamp(arg_i64(a, "context", 0), 0, 20).to_u64()
+    let want_glob = arg_str(a, "file_glob", "")
+    let g = walk.Glob.parse(want_glob)
+    let w = walk_files(root)
+    let keep = offset + limit
+    let files: Vec<FileMatches> = []
+    let total: u64 = 0
+    let ended = false
+    // Walk a batch, scan it on every core, and stop once the page is full.
+    while !ended && (if mode == "content" { total } else { files.len() }) <= keep {
+        let batch: Vec<str> = []
+        while batch.len() < SEARCH_BATCH {
+            let .Some(e) = w.next() else {
+                ended = true
+                break
+            }
+            if e.kind is .File && (want_glob.is_empty() || g.matches(e.rel.to_str_lossy(), .File)) { batch.push(e.path.to_str_lossy()) }
+        }
+        let scanned = std.tasks.par_map_dynamic<str, FileMatches>(batch.view_of(), 16, { p => scan_file(p, m, context, keep + 1) })
+        for f in move scanned {
+            if f.count > 0 {
+                total += f.count
+                files.push(move f)
+            }
+        }
+    }
+    let o = Obj.new()
+    o.num("total_count", total.to_i64())
+    if mode == "content" {
+        let rows: Vec<str> = []
+        let hits: u64 = 0
+        for f in files {
+            for r in f.rows {
+                if r.hit { hits += 1 }
+                if hits < offset + (if r.hit { 1 } else { 0 }) || hits > keep || rows.len() >= limit * (2 * context + 1) { continue }
+                let x = Obj.new()
+                x.text("path", f.path)
+                x.num("line", r.line.to_i64())
+                x.text("content", r.text)
+                if context > 0 && !r.hit { x.flag("context", true) }
+                rows.push(x.done())
+            }
+        }
+        o.raw("matches", json_array(rows))
+    } else {
+        let rows: Vec<str> = []
+        for i in offset..std.num.min(keep, std.num.max(files.len(), offset)) {
+            let name = std.json.encode<str>(files[i].path)
+            rows.push(if mode == "count" { "$name:${files[i].count}" } else { name })
+        }
+        if mode == "count" { o.raw("counts", "{${std.text.join(rows, ",")}}") } else { o.raw("files", json_array(rows)) }
+    }
+    if !ended || (if mode == "content" { total } else { files.len() }) > keep {
+        o.flag("truncated", true)
+        o.text("_hint", "Results truncated. Use offset=$keep to see more, or narrow with a more specific pattern or file_glob.")
+    }
+    o.done()
+}
+
+test "exact edits need one match" {
+    assert apply_patch("a\nb\na\n", "b", "c", false)? == "a\nc\na\n"
+    assert apply_patch("a\nb\na\n", "a", "c", true)? == "c\nb\nc\n"
+    assert (try apply_patch("a\nb\na\n", "a", "c", false)) is .Err(_)
+    assert (try apply_patch("a", "zz", "c", false)) is .Err(_)
+}
+
+test "loose edits keep the file's indentation" {
+    let src = "def f():\n        x = 1\n        return x\n"
+    let got = apply_patch(src, "    x = 1\n    return x", "    x = 2\n    return x", false)?
+    assert got == "def f():\n        x = 2\n        return x\n"
+    assert apply_patch("a  =  1\n", "a = 1", "a = 2", false)? == "a = 2\n"
+}
+
+test "crlf files stay crlf" {
+    assert apply_patch("a\r\nb\r\n", "a\nb", "x\ny", false)?.contains("x\r\ny")
+}
+
+test "diff covers the change with context" {
+    let d = unified_diff("f", "1\n2\n3\n4\n5\n6\n", "1\n2\n3\n4\nX\n6\n")
+    assert d.contains("@@ -2,6 +2,6 @@") && d.contains("-5\n+X\n")
+}

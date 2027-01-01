@@ -1,0 +1,294 @@
+/// `terminal` and `process_manage`: a shell whose folder and environment last for the session.
+namespace bhermes
+
+const OUTPUT_CAP: u64 = 50_000
+const HEAD_KEEP: u64 = 4_000_000
+const TAIL_KEEP: u64 = 4_000_000
+
+/// Runs `$3` with the folder and environment the last command left in `$1`, then saves both.
+/// The provider keys never reach a command.
+const WRAPPER: str = r#"unset OPENAI_API_KEY OPENROUTER_API_KEY
+__bh_s=$1; __bh_c=$3
+[ -f "$__bh_s/env" ] && . "$__bh_s/env" >/dev/null 2>&1
+cd -- "$2" || exit 126
+trap '__bh_r=$?; { export -p; declare -f; } > "$__bh_s/env.$$" 2>/dev/null && mv -f "$__bh_s/env.$$" "$__bh_s/env"; pwd -P > "$__bh_s/cwd"; exit $__bh_r' EXIT
+set --
+eval "$__bh_c""#
+
+const BACKGROUND: str = r#"unset OPENAI_API_KEY OPENROUTER_API_KEY
+[ -f "$1/env" ] && . "$1/env" >/dev/null 2>&1
+cd -- "$2" || exit 126
+setsid bash --norc --noprofile -c '__bh_d=$1; __bh_c=$2; set --; ( eval "$__bh_c" ); echo $? > "$__bh_d/exit.part"; mv "$__bh_d/exit.part" "$__bh_d/exit"' bhermes "$4" "$3" > "$4/log" 2>&1 < /dev/null &
+echo $!"#
+
+priv fn exit_number(e: std.sys.Exit) -> i64 {
+    match e { .Code(c) => c.to_i64(), .Signal(n) => 128 + n.to_i64(), .Unknown => -1 }
+}
+
+/// What one foreground command did.
+pub struct Ran { pub code: i64, pub out: str, pub timed_out: bool }
+
+/// Runs `cmd` to its end or its deadline and keeps what it printed either way. A job the command
+/// left in the background does not hold the call open.
+pub fn run_bounded(cmd: std.sys.Command, limit_ns: u64) -> Ran needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+    let begun = std.sys.Clock.now()
+    let head = std.bytes.Bytes.new()
+    let tail = std.bytes.Bytes.new()
+    let lost: u64 = 0
+    let exited: Option<std.sys.Exit> = .None
+    let timed_out = false
+    let step: u64 = 20_000_000
+    loop {
+        let spent = std.sys.Clock.now() - begun
+        if spent >= limit_ns {
+            timed_out = true
+            break
+        }
+        let n: Option<u64> = if head.len() < HEAD_KEEP {
+            try child.read_stdout_within(mut head, std.num.min(step, limit_ns - spent))
+        } else {
+            try child.read_stdout_within(mut tail, std.num.min(step, limit_ns - spent))
+        }
+        if tail.len() > 2 * TAIL_KEEP {
+            lost += tail.len() - TAIL_KEEP
+            tail.consume(tail.len() - TAIL_KEEP)
+        }
+        match n {
+            .Some(0) => {
+                exited = match try child.wait_within(limit_ns - std.num.min(limit_ns, std.sys.Clock.now() - begun)) { .Ok(x) => x, .Err(_) => .None }
+                timed_out = exited is .None
+                break
+            }
+            .Some(_) => {}
+            .None => {
+                // Quiet for a moment: the shell may be gone while a job it started holds the pipe.
+                if exited is .Some(_) { break }
+                exited = match try child.try_wait() { .Ok(x) => x, .Err(_) => .None }
+            }
+        }
+    }
+    if timed_out || exited is .None { child.abort() } else {
+        // `close_exit` would wait for the pipe, which a background job can hold for hours.
+        match child.detach() {
+            .Ok(_) => {}
+            .Err(e) => {
+                let std.sys.IoDetachError { child, error: _ } = move e
+                child.abort()
+            }
+        }
+    }
+    let text = std.text.from_utf8_lossy(head.view_of())
+    if lost > 0 { text.push("\n\n... [$lost bytes dropped] ...\n\n") }
+    text.push(std.text.from_utf8_lossy(tail.view_of()))
+    Ran { code: if timed_out { 124 } else { match exited { .Some(e) => exit_number(e), .None => -1 } }, out: text, timed_out }
+}
+
+/// The folder that holds a session's saved shell state.
+pub fn shell_dir(c: Config, sid: str) -> str { "${c.home}/shell/$sid" }
+
+priv fn new_id() -> str needs { std.sys.Random } {
+    let b: Option<Vec<u8>> = try std.sys.Random.bytes(6)
+    match b { .Some(v) => std.enc.hex_str(v.view_of()), .None => "000000000000" }
+}
+
+pub fn run_terminal(c: Config, sid: str, mut cwd: str, a: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let command = arg_str(a, "command", "")
+    if command.trim().is_empty() { return tool_error("terminal needs a command") }
+    let asked = arg_str(a, "workdir", "")
+    let dir = if asked.is_empty() { cwd.clone() } else { full_path(c, cwd, asked) }
+    let state = shell_dir(c, sid)
+    match try std.sys.Fs.make_dir_all(state) { .Ok(_) => {}, .Err(e) => return tool_error("$e") }
+    if arg_bool(a, "background", false) { return start_background(c, state, dir, command) }
+    let secs = std.num.clamp(arg_i64(a, "timeout", 180), 1, 600).to_u64()
+    let cmd = std.sys.command("bash")
+    cmd.args = ["--norc", "--noprofile", "-c", WRAPPER.clone(), "bhermes", state.clone(), dir, command]
+    let r = match try run_bounded(cmd, secs * 1_000_000_000) {
+        .Ok(r) => r
+        .Err(e) => return tool_error("Could not start bash: $e")
+    }
+    if asked.is_empty() {
+        let now = (std.sys.Fs.read_text("$state/cwd") ?? "").trim()
+        if !now.is_empty() { cwd = now }
+    }
+    let o = Obj.new()
+    let out = r.out
+    if out.len() > OUTPUT_CAP {
+        let full = "$state/output-${new_id()}.txt"
+        let kept: Option<()> = try std.sys.Fs.write_atomic(full, out)
+        out = clip_middle(out, OUTPUT_CAP, if kept is .Some(_) { "Full output: $full" } else { "" })
+    }
+    if r.timed_out { out.push("\n[Command timed out after ${secs}s]") }
+    o.text("output", out.trim_end())
+    o.num("exit_code", r.code)
+    if r.timed_out { o.text("error", "Command timed out after ${secs}s and was stopped") } else { o.raw("error", "null") }
+    o.text("cwd", cwd)
+    o.done()
+}
+
+priv fn start_background(c: Config, state: str, dir: str, command: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let id = "proc_${new_id()}"
+    let d = "$state/$id"
+    match try std.sys.Fs.make_dir_all(d) { .Ok(_) => {}, .Err(e) => return tool_error("$e") }
+    let _: Option<()> = try std.sys.Fs.write_atomic("$d/command", command)
+    let cmd = std.sys.command("bash")
+    cmd.args = ["--norc", "--noprofile", "-c", BACKGROUND.clone(), "bhermes", state.clone(), dir.clone(), command.clone(), d.clone()]
+    let r = match try run_bounded(cmd, 10_000_000_000) {
+        .Ok(r) => r
+        .Err(e) => return tool_error("Could not start bash: $e")
+    }
+    let pid = r.out.trim()
+    if r.code != 0 || !(parsed_u64(pid) is .Some(_)) { return tool_error("Could not start the process: ${r.out}") }
+    let _: Option<()> = try std.sys.Fs.write_atomic("$d/pid", pid)
+    let o = Obj.new()
+    o.text("output", "Background process started")
+    o.text("session_id", id)
+    o.raw("pid", pid)
+    o.num("exit_code", 0)
+    o.raw("error", "null")
+    o.done()
+}
+
+priv fn proc_text(d: str, name: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("$d/$name") ?? "").trim() }
+
+/// `.Some(code)` once the process has ended.
+priv fn proc_exit(d: str) -> Option<i64> needs { std.sys.Fs, std.sys.Process } {
+    if parsed_i64(proc_text(d, "exit")) is .Some(n) { return .Some(n) }
+    let pid = std.num.parse_u64(proc_text(d, "pid")) ?? 0
+    if pid > 0 && (try std.sys.Process.kill(pid, 0)).ok() is .Some(_) { return .None }
+    // It may have written its code between the two looks.
+    .Some(std.num.parse_i64(proc_text(d, "exit")) ?? -1)
+}
+
+priv fn proc_row(d: str, id: str) -> Obj needs { std.sys.Fs, std.sys.Process } {
+    let o = Obj.new()
+    o.text("session_id", id)
+    o.text("command", clip(proc_text(d, "command"), 200))
+    o.raw("pid", "${std.num.parse_u64(proc_text(d, "pid")) ?? 0}")
+    match proc_exit(d) {
+        .Some(code) => {
+            o.text("status", "exited")
+            o.num("exit_code", code)
+        }
+        .None => o.text("status", "running")
+    }
+    o
+}
+
+priv fn kill_group(d: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid = std.num.parse_u64(proc_text(d, "pid")) ?? 0
+    if pid == 0 || proc_exit(d) is .Some(_) { return }
+    let cmd = std.sys.command("bash")
+    cmd.args = ["--norc", "--noprofile", "-c", "kill -TERM -- -$$1; for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- -$$1 2>/dev/null || exit 0; sleep 0.1; done; kill -KILL -- -$$1", "bhermes", "$pid"]
+    let _ = try run_bounded(cmd, 5_000_000_000)
+    if !(std.sys.Fs.exists("$d/exit") ?? false) { let _: Option<()> = try std.sys.Fs.write_atomic("$d/exit", "-15") }
+}
+
+priv fn proc_ids(state: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(state)
+    for e in rows ?? [] { if e.name.starts_with("proc_") { out.push(e.name.clone()) } }
+    out
+}
+
+pub fn run_process(c: Config, sid: str, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let state = shell_dir(c, sid)
+    let action = arg_str(a, "action", "")
+    let ids = proc_ids(state)
+    if action == "list" {
+        let rows: Vec<str> = []
+        for id in ids { rows.push(proc_row("$state/$id", id).done()) }
+        return "{\"processes\":${json_array(rows)}}"
+    }
+    let id = arg_str(a, "session_id", "")
+    if !ids.contains(id) { return tool_error("No process with session_id '$id'. Use action='list'.") }
+    let d = "$state/$id"
+    let timed_out = false
+    if action == "kill" {
+        kill_group(d)
+    } else if action == "wait" {
+        let limit = std.num.clamp(arg_i64(a, "timeout", 180), 1, 600).to_u64() * 1_000_000_000
+        let begun = std.sys.Clock.now()
+        let nap: i64 = 5
+        while proc_exit(d) is .None {
+            if std.sys.Clock.now() - begun >= limit {
+                timed_out = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(nap))
+            nap = std.num.min(nap * 2, 200)
+        }
+    } else if action != "poll" && action != "log" {
+        return tool_error("Unknown action '$action'. Use list, poll, log, wait or kill.")
+    }
+    let o = proc_row(d, id)
+    if timed_out { o.text("note", "Still running after the wait timeout.") }
+    let raw: Option<Vec<u8>> = try std.sys.Fs.read("$d/log")
+    let log = match raw { .Some(b) => std.text.from_utf8_lossy(b.view_of()), .None => "" }
+    if action == "log" {
+        o.text("output", clip_middle(log, OUTPUT_CAP, "Full log: $d/log"))
+    } else {
+        let from = if log.len() > 4000 { log.floor_char_boundary(log.len() - 4000) } else { 0 }
+        o.text("output_preview", log[from..])
+    }
+    o.done()
+}
+
+/// Stops what a session left running and drops its saved shell state.
+pub fn close_shell(c: Config, sid: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let state = shell_dir(c, sid)
+    if !(std.sys.Fs.exists(state) ?? false) { return }
+    for id in proc_ids(state) { kill_group("$state/$id") }
+    let _: Option<()> = try std.sys.Fs.remove_tree(state)
+}
+
+priv fn test_config(name: str) -> Config {
+    Config { home: "/tmp/bhermes-test-$name", user_home: "/tmp", base_url: "", model: "", api_key: "" }
+}
+
+priv fn cmd_arg(json: str) -> std.json.Value { std.json.Value.parse(json) ?? std.json.Value.Null }
+
+test "the shell keeps its folder, its variables and its exit codes" {
+    provide { std.sys.Host } {
+        let c = test_config("shell")
+        let cwd = "/tmp"
+        let a = run_terminal(c, "s", mut cwd, cmd_arg(r#"{"command":"cd /usr; export FOO=bar; exit 3"}"#))
+        assert a.contains("\"exit_code\":3") && cwd == "/usr"
+        let b = run_terminal(c, "s", mut cwd, cmd_arg(r#"{"command":"echo $FOO; pwd; echo err >&2"}"#))
+        assert b.contains(r#""output":"bar\n/usr\nerr""#)
+        close_shell(c, "s")
+    }
+}
+
+test "a timeout keeps the output and a background job does not block" {
+    provide { std.sys.Host } {
+        let c = test_config("timeout")
+        let cwd = "/tmp"
+        let a = run_terminal(c, "s", mut cwd, cmd_arg(r#"{"command":"echo early; sleep 30","timeout":1}"#))
+        assert a.contains("early") && a.contains("\"exit_code\":124")
+        let begun = std.sys.Clock.now()
+        let b = run_terminal(c, "s", mut cwd, cmd_arg(r#"{"command":"sleep 20 & echo done"}"#))
+        assert b.contains("done") && std.sys.Clock.now() - begun < 5_000_000_000
+        close_shell(c, "s")
+    }
+}
+
+test "background processes report, wait and die" {
+    provide { std.sys.Host } {
+        let c = test_config("bg")
+        let cwd = "/tmp"
+        let a = run_terminal(c, "s", mut cwd, cmd_arg(r#"{"command":"echo hi; exit 4","background":true}"#))
+        let id = arg_str(cmd_arg(a), "session_id", "")
+        assert id.starts_with("proc_")
+        let w = run_process(c, "s", cmd_arg("{\"action\":\"wait\",\"session_id\":\"$id\",\"timeout\":5}"))
+        assert w.contains("\"exit_code\":4") && w.contains("hi")
+        let b = run_terminal(c, "s", mut cwd, cmd_arg(r#"{"command":"sleep 60","background":true}"#))
+        let id2 = arg_str(cmd_arg(b), "session_id", "")
+        assert run_process(c, "s", cmd_arg("{\"action\":\"poll\",\"session_id\":\"$id2\"}")).contains("running")
+        assert run_process(c, "s", cmd_arg("{\"action\":\"kill\",\"session_id\":\"$id2\"}")).contains("exited")
+        close_shell(c, "s")
+        assert !(std.sys.Fs.exists(shell_dir(c, "s"))?)
+    }
+}
