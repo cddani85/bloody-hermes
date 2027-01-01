@@ -547,7 +547,20 @@ priv fn kb_dispatch_in(c: Config, b: Board, most: i64, limit: i64, dry: bool) ->
 // ---- The worker ----
 
 /// Prints what the worker does to its log, and notes that it is alive.
-layer Front.Worker: Front needs { CronPulse, std.sys.Stdio } {
+layer Front.Worker(b: Board, id: str, me: str, seen: std.sync.Atomic<i64>, looked: std.sync.Atomic<i64>): Front needs { CronPulse, Sys } {
+    /// Comments that others wrote since the last look, at most one look in six seconds.
+    fn steer() -> str {
+        if kb_now() - looked.load(.SeqCst) < 6 { return "" }
+        looked.store(kb_now(), .SeqCst)
+        let notes: Vec<str> = []
+        for x in kb_comments_of(b, id) {
+            if x.int("id", 0) <= seen.load(.SeqCst) { continue }
+            seen.store(x.int("id", 0), .SeqCst)
+            if x.str("author") != me { notes.push("- ${x.str("author")}: ${clip(x.str("body").trim(), 8000).replace("\n", "\n  ")}") }
+        }
+        if notes.is_empty() { return "" }
+        "New note${if notes.len() > 1 { "s" } else { "" }} on your kanban task (delivered mid-run; each note starts with its author's name, which may be another agent rather than the user). Take ${if notes.len() > 1 { "them" } else { "it" }} into account for the work you're doing right now:\n${std.text.join(notes, "\n")}"
+    }
     fn text(_delta: str) { CronPulse.beat() }
     fn tool(name: str, args: str) {
         CronPulse.beat()
@@ -565,6 +578,11 @@ layer Front.Worker: Front needs { CronPulse, std.sys.Stdio } {
 pub fn kb_peek(b: Board, id: str) -> Option<Rec> needs { Sys } {
     let got: Option<Option<Rec>> = try { provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { kb_task(id)? } }
     got ?? .None
+}
+
+priv fn kb_comments_of(b: Board, id: str) -> Vec<Rec> needs { Sys } {
+    let got: Option<Vec<Rec>> = try { provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { kb_comments(id)? } }
+    got ?? []
 }
 
 priv fn kb_ours(b: Board, id: str, run: i64) -> bool needs { Sys } {
@@ -592,10 +610,10 @@ priv fn kb_guard(b: Board, id: str, run: i64, turn: std.tasks.CancelToken) needs
     }
 }
 
-priv fn kb_worker_turn(c: Config, b: Board, id: str, run: i64, sid: str, cwd: str, text: str, sig: i32) -> std.Result<str, LlmError> needs { Sys, sql.Db, Llm, Web, Api } {
+priv fn kb_worker_turn(c: Config, b: Board, id: str, run: i64, sid: str, cwd: str, text: str, seen: std.sync.Atomic<i64>, sig: i32) -> std.Result<str, LlmError> needs { Sys, sql.Db, Llm, Web, Api } {
     let end: std.Result<str, LlmError> = .Err(LlmError { why: "Interrupted", retry: false })
     provide { CronPulse.Live(std.sync.Atomic.new(kb_now()), std.sync.Atomic.new(0)) } {
-        provide { Llm.Noted, Front.Worker } {
+        provide { Llm.Noted, Front.Worker(b, id, kb_profile(c), seen, std.sync.Atomic.new(0)) } {
             scope {
                 let all = std.tasks.scope_token()
                 scope {
@@ -669,12 +687,12 @@ pub fn kb_worker(c: Config, sig: i32) -> u8 needs { Sys, sql.Db, Llm, Web, Api }
         return 0
     }
     let k = c.clone()
-    if t.has("model_override") { k.model = t.str("model_override") }
+    let wrong = pin_route(mut k, t.str("provider_override"), t.str("model_override"), "", t.str("reasoning_effort"))
     let cwd = if t.has("workspace_path") { t.str("workspace_path") } else { c.home.clone() }
     let sid = new_session_id()
     cli_say("[${iso_at(zone_for(c, ""), cron_now())}] $id, run $run, session $sid, model ${k.model}")
-    if k.model.is_empty() {
-        kb_worker_lost(c, b, id, run, "crashed", "No model is set for this profile. Add model.default to ${c.home}/config.yaml.")
+    if k.model.is_empty() || !wrong.is_empty() {
+        kb_worker_lost(c, b, id, run, "crashed", if !wrong.is_empty() { wrong } else { "No model is set for this profile. Add model.default to ${c.home}/config.yaml." })
         return 1
     }
     let goal = t.int("goal_mode", 0) == 1
@@ -684,8 +702,11 @@ pub fn kb_worker(c: Config, sig: i32) -> u8 needs { Sys, sql.Db, Llm, Web, Api }
     let nudges: i64 = 0
     let closing = false
     let silly: i64 = 0
+    // The worker reads the comments that are there when it looks at its card.
+    let seen: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+    for x in kb_comments_of(b, id) { seen.store(x.int("id", 0), .SeqCst) }
     loop {
-        let said = match kb_worker_turn(k, b, id, run, sid, cwd, prompt, sig) {
+        let said = match kb_worker_turn(k, b, id, run, sid, cwd, prompt, seen, sig) {
             .Ok(s) => s
             .Err(e) => {
                 cli_say("[stopped: ${safe_text(e.why)}]")
