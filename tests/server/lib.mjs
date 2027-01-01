@@ -41,7 +41,7 @@ export function model(port) {
 export function home(name, modelPort, extra = '') {
   const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), `bh-${name}-`))
   const work = path.join(dir, 'work'); fs.mkdirSync(work)
-  fs.writeFileSync(path.join(dir, 'config.yaml'), `model:\n  default: mock-a\n  base_url: http://127.0.0.1:${modelPort}/v1\n  api_key: upstream-secret\n${extra}`)
+  fs.writeFileSync(path.join(dir, 'config.yaml'), `model:\n  default: mock-a\n  base_url: http://127.0.0.1:${modelPort}/v1\n  api_key: upstream-secret\n  supports_vision: true\napprovals:\n  mode: manual\n${extra}`)
   return { dir, work }
 }
 
