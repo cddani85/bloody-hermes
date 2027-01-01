@@ -1,0 +1,455 @@
+/// `bhermes claw migrate`: brings an OpenClaw setup over — persona, memories, skills, model, tools,
+/// chat accounts. It shows a plan first; keys only come along with `--migrate-secrets`. What is taken
+/// from where follows Hermes Agent's guide (MIT, Nous Research).
+namespace bhermes
+
+priv struct ClawStep {
+    what: str
+    /// ready, conflict or skipped
+    state: str
+    note: str = ""
+    /// "text" writes `data` to `to`; "env" sets variable `to`; "yaml" sets the setting `to`; "skill" copies folder `data` to `to`.
+    kind: str = ""
+    to: str = ""
+    data: str = ""
+}
+
+/// Sets `path` in a YAML text and leaves every other line alone. `value` is written as it is. `.None`
+/// when the text is laid out in a way this cannot change safely.
+pub fn yaml_set(text: str, path: Vec<str>, value: str) -> Option<str> {
+    let lines: Vec<str> = []
+    for l in text.lines() { lines.push(l.clone()) }
+    while !lines.is_empty() && lines[lines.len() - 1].trim().is_empty() { lines.truncate(lines.len() - 1) }
+    let from: u64 = 0
+    let to = lines.len()
+    let indent: u64 = 0
+    for d in 0..path.len() {
+        let at: Option<u64> = .None
+        for i in from..to { if line_indent(lines[i]) == indent && (lines[i].trim().starts_with("${path[d]}:") || lines[i].trim().starts_with("\"${path[d]}\":")) { at = .Some(i) } }
+        let .Some(i) = at else {
+            let add: Vec<str> = []
+            for k in d..path.len() {
+                let pad = ""
+                for _ in 0..indent + (k - d) * 2 { pad.push(" ") }
+                add.push("$pad${path[k]}:${if k + 1 == path.len() { " $value" } else { "" }}")
+            }
+            return .Some(spliced(lines, to, to, add))
+        }
+        let end = i + 1
+        while end < to && (lines[end].trim().is_empty() || lines[end].trim().starts_with("#") || line_indent(lines[end]) > indent) { end += 1 }
+        // Blank lines and comments before the next key belong to that one.
+        while end > i + 1 && (lines[end - 1].trim().is_empty() || lines[end - 1].trim().starts_with("#")) { end -= 1 }
+        let mark: Option<u64> = try lines[i].find_from(":", 0)
+        let rest = lines[i][(mark ?? 0) + 1..].trim()
+        if d + 1 == path.len() {
+            if end > i + 1 || rest.starts_with("|") || rest.starts_with(">") || rest.starts_with("&") { return .None }
+            return .Some(spliced(lines, i, i + 1, ["${lines[i][0..(mark ?? 0) + 1]} $value"]))
+        }
+        if !rest.is_empty() && !rest.starts_with("#") { return .None }
+        from = i + 1
+        to = end
+        let inner = indent + 2
+        for j in i + 1..end { if !lines[j].trim().is_empty() && !lines[j].trim().starts_with("#") { inner = line_indent(lines[j]); break } }
+        if inner <= indent || from < to && lines[from].trim().starts_with("- ") { return .None }
+        indent = inner
+    }
+    .None
+}
+
+priv fn line_indent(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) { if b == ' ' { n += 1 } else { break } }
+    if s.trim().is_empty() || s.trim().starts_with("#") { 1_000_000 } else { n }
+}
+
+priv fn spliced(lines: Vec<str>, from: u64, to: u64, add: Vec<str>) -> str {
+    let out = ""
+    for i in 0..from { out.push("${lines[i]}\n") }
+    for a in add { out.push("$a\n") }
+    for i in to..lines.len() { out.push("${lines[i]}\n") }
+    out
+}
+
+/// The value at a dotted path, null when there is none.
+priv fn claw_at(v: std.json.Value, path: str) -> std.json.Value {
+    let out = v.clone()
+    for p in path.split(".") { out = out.get(p) ?? std.json.Value.Null }
+    out
+}
+
+priv fn claw_text(v: std.json.Value, path: str) -> str {
+    let x = claw_at(v, path)
+    if x.is_null() || x.is_object() || x.is_array() { "" } else { plain_json(x) }
+}
+
+/// OpenClaw's settings may have comments and commas at the end, so a failed parse is tried again without them.
+priv fn loose_json(text: str) -> std.json.Value {
+    let first: Option<std.json.Value> = try std.json.Value.parse(text)
+    if first is .Some(v) { return v }
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    let inside = false
+    while i < b.len() {
+        if inside {
+            if b[i] == '\\' && i + 1 < b.len() {
+                out.push_byte(b[i])
+                i += 1
+            } else if b[i] == '"' { inside = false }
+            out.push_byte(b[i])
+        } else if b[i] == '/' && i + 1 < b.len() && b[i + 1] == '/' {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+            continue
+        } else if b[i] == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i += 1
+        } else if b[i] == ',' {
+            let j = i + 1
+            while j < b.len() && std.text.is_ascii_space(b[j]) { j += 1 }
+            if !(j < b.len() && (b[j] == '}' || b[j] == ']')) { out.push_byte(',') }
+        } else {
+            if b[i] == '"' { inside = true }
+            out.push_byte(b[i])
+        }
+        i += 1
+    }
+    std.json.Value.parse(std.text.from_utf8_lossy(out.view_of())) ?? std.json.Value.Null
+}
+
+priv struct ClawHome { dir: str, doc: std.json.Value, env: str }
+
+priv fn claw_home(c: Config, given: str) -> Option<ClawHome> needs { std.sys.Fs } {
+    let dirs: Vec<str> = if given.is_empty() { ["${c.user_home}/.openclaw", "${c.user_home}/.clawdbot", "${c.user_home}/.moltbot"] } else { [full_path(c, std.sys.Fs.resolve(".") ?? "/", given)] }
+    for d in dirs {
+        if !(std.sys.Fs.exists(d) ?? false) { continue }
+        let h = ClawHome { dir: d.clone(), doc: std.json.Value.Null, env: std.sys.Fs.read_text("$d/.env") ?? "" }
+        for f in ["openclaw.json", "clawdbot.json", "moltbot.json"] { if h.doc.is_null() { h.doc = loose_json(std.sys.Fs.read_text("$d/$f") ?? "") } }
+        for part in ["env.vars", "env"] {
+            let vars = claw_at(h.doc, part)
+            match vars { .Object { keys, values } => for i in 0..keys.len() { if values[i].as_str() is .Some(s) && !s.contains("\n") && dotenv_get(h.env, keys[i]) is .None { h.env.push("\n${keys[i]}=$s") } }, _ => {} }
+        }
+        return .Some(h)
+    }
+    .None
+}
+
+/// A token in any of OpenClaw's three forms; "" when it is a reference that cannot be followed.
+priv fn claw_secret(h: ClawHome, v: std.json.Value) -> str {
+    if v.is_object() { return if arg_str(v, "source", "") == "env" { dotenv_get(h.env, arg_str(v, "id", "")) ?? "" } else { "" } }
+    let s = v.as_str() ?? ""
+    if s.starts_with("$${") && s.ends_with("}") { dotenv_get(h.env, s[2..s.len() - 1].clone()) ?? "" } else { s }
+}
+
+/// A channel's value, flat or below `accounts.default`.
+priv fn claw_channel(h: ClawHome, name: str, key: str) -> std.json.Value {
+    let flat = claw_at(h.doc, "channels.$name.$key")
+    if flat.is_null() { claw_at(h.doc, "channels.$name.accounts.default.$key") } else { flat }
+}
+
+/// Memory files of OpenClaw as entries: list points and paragraphs, headings left out.
+priv fn claw_entries(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    for line in "${text.replace("\r\n", "\n")}\n\n".split("\n") {
+        let t = line.trim()
+        let point = t.starts_with("- ") || t.starts_with("* ")
+        if (t.is_empty() || t.starts_with("#") || point) && !now.is_empty() {
+            out.push(now.clone())
+            now = ""
+        }
+        if t.is_empty() || t.starts_with("#") || t == "---" { continue }
+        let words = if point { t[2..].trim() } else { t }
+        now = if now.is_empty() { words } else { "$now $words" }
+    }
+    out
+}
+
+priv fn claw_memory(c: Config, h: ClawHome, target: str, files: Vec<str>, mut plan: Vec<ClawStep>) needs { std.sys.Fs } {
+    let path = "${c.home}/${memory_file(target)}"
+    let have = entries_of(std.sys.Fs.read_text(path) ?? "")
+    let most = parsed_u64(c.at(if target == "user" { "memory.user_char_limit" } else { "memory.memory_char_limit" }, if target == "user" { "1375" } else { "2200" })) ?? 2200
+    let size = std.text.char_count(std.text.join(have, SEP))
+    let added: u64 = 0
+    let left: u64 = 0
+    let bad: u64 = 0
+    for f in files {
+        for e in claw_entries(std.sys.Fs.read_text(f) ?? "") {
+            if have.contains(e) { continue }
+            if !threat_refusal(e, "strict").is_empty() { bad += 1 } else if size + std.text.char_count(e) + 3 > most { left += 1 } else {
+                size += std.text.char_count(e) + 3
+                have.push(e.clone())
+                added += 1
+            }
+        }
+    }
+    if added + left + bad == 0 { return }
+    let note = "$added new entries${if left > 0 { ", $left do not fit and stay where they are" } else { "" }}${if bad > 0 { ", $bad left out because they look like planted instructions" } else { "" }}"
+    plan.push(ClawStep { what: if target == "user" { "user profile" } else { "memory" }, state: if added > 0 { "ready" } else { "skipped" }, note, kind: "text", to: path, data: std.text.join(have, SEP) })
+}
+
+priv fn claw_setting(mut plan: Vec<ClawStep>, c: Config, what: str, to: str, value: str, over: bool) {
+    if value.is_empty() { return }
+    let now = c.at(to, "")
+    if now == value { return }
+    plan.push(ClawStep { what: what.clone(), state: if now.is_empty() || over { "ready" } else { "conflict" }, note: "$to: ${clip(value, 80)}${if now.is_empty() { "" } else { " (now: ${clip(now, 40)})" }}", kind: "yaml", to: to.clone(), data: if value == "true" || value == "false" || parsed_i64(value) is .Some(_) { value.clone() } else { std.json.encode<str>(value) } })
+}
+
+priv fn claw_plan(c: Config, h: ClawHome, args: Vec<str>) -> Vec<ClawStep> needs { std.sys.Fs } {
+    let plan: Vec<ClawStep> = []
+    let over = args.contains("--overwrite")
+    let secrets = args.contains("--migrate-secrets")
+    let all = flag_or(args, "--preset", "full") == "full"
+    let d = h.doc.clone()
+    let space = ""
+    for w in ["workspace", "workspace-main", "workspace.default"] { if space.is_empty() && (std.sys.Fs.exists("${h.dir}/$w") ?? false) { space = "${h.dir}/$w" } }
+    let soul = std.sys.Fs.read_text("$space/SOUL.md") ?? ""
+    if !soul.trim().is_empty() {
+        let now = std.sys.Fs.read_text("${c.home}/SOUL.md") ?? ""
+        let bad = threat_refusal(soul, "context")
+        if now != soul { plan.push(ClawStep { what: "persona", state: if !bad.is_empty() { "skipped" } else if now.trim().is_empty() || over { "ready" } else { "conflict" }, note: if bad.is_empty() { "SOUL.md" } else { clip(bad, 160) }, kind: "text", to: "${c.home}/SOUL.md", data: soul }) }
+    }
+    let agents = std.sys.Fs.read_text("$space/AGENTS.md") ?? ""
+    if !agents.is_empty() {
+        let to = flag_or(args, "--workspace-target", "")
+        if to.is_empty() { plan.push(ClawStep { what: "AGENTS.md", state: "skipped", note: "say where it belongs with --workspace-target DIR" }) } else {
+            let p = "${full_path(c, std.sys.Fs.resolve(".") ?? "/", to)}/AGENTS.md"
+            plan.push(ClawStep { what: "AGENTS.md", state: if !(std.sys.Fs.exists(p) ?? false) || over { "ready" } else { "conflict" }, note: p.clone(), kind: "text", to: p, data: agents })
+        }
+    }
+    let daily: Vec<str> = ["$space/MEMORY.md"]
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$space/memory")
+    let names: Vec<str> = []
+    for e in rows ?? [] { if e.kind is .File && e.name.ends_with(".md") { names.push("$space/memory/${e.name}") } }
+    names.sort()
+    for n in names { daily.push(n.clone()) }
+    claw_memory(c, h, "memory", daily, mut plan)
+    claw_memory(c, h, "user", ["$space/USER.md"], mut plan)
+    let how = flag_or(args, "--skill-conflict", "skip")
+    let taken: Vec<str> = []
+    for root in ["$space/skills", "${h.dir}/skills", "${c.user_home}/.agents/skills", "$space/.agents/skills"] {
+        let found: Vec<Skill> = []
+        find_skills(root, "", 0, "openclaw", mut found)
+        for s in found {
+            if taken.contains(s.name) { continue }
+            taken.push(s.name.clone())
+            let base = ends_part(s.dir)
+            let to = "${c.home}/skills/openclaw-imports/$base"
+            let here = std.sys.Fs.exists(to) ?? false
+            if here && how == "rename" { to = "$to-imported" }
+            let scan = scan_skill(s.dir, s.name, "openclaw", "community")
+            plan.push(ClawStep { what: "skill ${s.name}", state: if scan.verdict == "dangerous" { "skipped" } else if here && how == "skip" { "conflict" } else { "ready" }, note: if scan.verdict == "dangerous" { "the security scan finds it dangerous; look at ${s.dir} and copy it by hand if it is fine" } else { to.clone() }, kind: "skill", to, data: s.dir.clone() })
+        }
+    }
+    let model = claw_at(d, "agents.defaults.model")
+    claw_setting(mut plan, c, "model", "model.default", model.as_str() ?? arg_str(model, "primary", ""), over)
+    if all {
+        let a = "agents.defaults"
+        let secs = parsed_i64(claw_text(d, "$a.timeoutSeconds")) ?? 0
+        if secs > 0 { claw_setting(mut plan, c, "turn limit", "agent.max_turns", "${std.num.clamp(secs / 10, 1, 200)}", over) }
+        claw_setting(mut plan, c, "reasoning", "agent.reasoning_effort", match claw_text(d, "$a.thinkingDefault") { "always" | "high" | "xhigh" => "high", "auto" | "medium" | "adaptive" => "medium", "off" | "low" | "none" | "minimal" => "low", _ => "" }, over)
+        claw_setting(mut plan, c, "compression", "compression.enabled", match claw_text(d, "$a.compaction.mode") { "" => "", "off" => "false", _ => "true" }, over)
+        claw_setting(mut plan, c, "compression model", "auxiliary.compression.model", claw_text(d, "$a.compaction.model"), over)
+        claw_setting(mut plan, c, "time zone", "timezone", claw_text(d, "$a.userTimezone"), over)
+        claw_setting(mut plan, c, "command time limit", "terminal.timeout", claw_text(d, "tools.exec.timeoutSec"), over)
+        if claw_text(d, "$a.sandbox.backend") == "docker" {
+            claw_setting(mut plan, c, "sandbox", "terminal.backend", "docker", over)
+            claw_setting(mut plan, c, "sandbox image", "terminal.docker_image", claw_text(d, "$a.sandbox.docker.image"), over)
+        }
+        let dir = claw_text(d, "$a.workspace")
+        if !dir.is_empty() && !full_path(c, "/", dir).starts_with(h.dir) { claw_setting(mut plan, c, "working folder", "terminal.cwd", full_path(c, "/", dir), over) }
+        // "auto" means no questions at all, which nobody should get without asking for it here.
+        claw_setting(mut plan, c, "approvals", "approvals.mode", match claw_text(d, "approvals.exec.mode") { "always" => "manual", "smart" => "smart", _ => "" }, over)
+        if claw_text(d, "approvals.exec.mode") == "auto" { plan.push(ClawStep { what: "approvals", state: "skipped", note: "OpenClaw ran every command without asking. Set approvals.mode: off yourself if you want that." }) }
+        claw_setting(mut plan, c, "browser address", "browser.cdp_url", claw_text(d, "browser.cdpUrl"), over)
+        for t in ["messages.tts", "talk"] {
+            let p = claw_text(d, "$t.provider")
+            if p == "microsoft" { p = "edge" }
+            claw_setting(mut plan, c, "voice", "tts.provider", p, over)
+            claw_setting(mut plan, c, "voice", "tts.elevenlabs.voice_id", claw_text(d, "$t.providers.elevenlabs.voiceId"), over)
+            claw_setting(mut plan, c, "voice", "tts.openai.voice", claw_text(d, "$t.providers.openai.voice"), over)
+        }
+        match claw_at(d, "mcp.servers") {
+            .Object { keys, values } => for i in 0..keys.len() {
+                let o = Obj.new()
+                for k in ["command", "url", "cwd", "args", "tools"] { if values[i].get_view(k) is .Some(v) { o.raw(k, v.encode()) } }
+                let env = values[i].get("env") ?? std.json.Value.Null
+                if secrets && env.is_object() { o.raw("env", env.encode()) }
+                let have = c.names("mcp_servers").contains(keys[i])
+                plan.push(ClawStep { what: "MCP server ${keys[i]}", state: if is_env_name(keys[i].replace("-", "_")) && !have { "ready" } else if have { "conflict" } else { "skipped" }, note: if !secrets && env.is_object() { "without its variables, which need --migrate-secrets" } else { "" }, kind: "yaml", to: "mcp_servers.${keys[i]}", data: o.done() })
+            }
+            _ => {}
+        }
+        match claw_at(d, "models.providers") {
+            .Object { keys, values } => for i in 0..keys.len() {
+                let base = arg_str(values[i], "baseUrl", "")
+                if base.is_empty() || !is_env_name(keys[i].replace("-", "_")) { continue }
+                let kind = arg_str(values[i], "apiType", arg_str(values[i], "api", ""))
+                let o = Obj.new()
+                o.text("base_url", base)
+                o.text("api_mode", if kind.contains("anthropic") { "anthropic_messages" } else { "chat_completions" })
+                o.text("key_env", key_variable(keys[i]))
+                plan.push(ClawStep { what: "model provider ${keys[i]}", state: if c.names("providers").contains(keys[i]) { "conflict" } else { "ready" }, note: base, kind: "yaml", to: "providers.${keys[i]}", data: o.done() })
+            }
+            _ => {}
+        }
+        for p in [("slack", "SLACK_ALLOWED_USERS"), ("discord", "DISCORD_ALLOWED_USERS"), ("whatsapp", "WHATSAPP_ALLOWED_USERS"), ("signal", "SIGNAL_ALLOWED_USERS"), ("telegram", "TELEGRAM_ALLOWED_USERS")] {
+            let list = claw_channel(h, p.0, "allowFrom")
+            if p.0 == "telegram" && list.is_null() { list = (std.json.Value.parse(std.sys.Fs.read_text("${h.dir}/credentials/telegram-default-allowFrom.json") ?? "") ?? std.json.Value.Null).get("allowFrom") ?? std.json.Value.Null }
+            let ids: Vec<str> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(x) { let s = plain_json(x); if s != "*" && !s.contains("\n") { ids.push(s) } } }
+            claw_env(mut plan, c, "${p.0} people", p.1, std.text.join(ids, ","), over)
+        }
+        claw_env(mut plan, c, "signal", "SIGNAL_ACCOUNT", plain_or(claw_channel(h, "signal", "account")), over)
+        claw_env(mut plan, c, "signal", "SIGNAL_HTTP_URL", plain_or(claw_channel(h, "signal", "httpUrl")), over)
+    }
+    let keys: Vec<(str, str)> = []
+    for p in [("telegram", "botToken", "TELEGRAM_BOT_TOKEN"), ("discord", "token", "DISCORD_BOT_TOKEN"), ("slack", "botToken", "SLACK_BOT_TOKEN"), ("slack", "appToken", "SLACK_APP_TOKEN"), ("matrix", "accessToken", "MATRIX_ACCESS_TOKEN"), ("mattermost", "botToken", "MATTERMOST_BOT_TOKEN")] {
+        let v = claw_channel(h, p.0, p.1)
+        let s = claw_secret(h, v)
+        if s.is_empty() && v.is_object() { plan.push(ClawStep { what: p.2.clone(), state: "skipped", note: "it is kept in a file or behind a command; add it to ${c.home}/.env by hand" }) }
+        keys.push((p.2.clone(), s))
+    }
+    match claw_at(d, "models.providers") { .Object { keys: names, values } => for i in 0..names.len() { keys.push((key_variable(names[i]), claw_secret(h, values[i].get("apiKey") ?? std.json.Value.Null))) }, _ => {} }
+    keys.push(("BRAVE_API_KEY", claw_secret(h, claw_at(d, "tools.web.search.brave.apiKey"))))
+    for n in ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "ZAI_API_KEY", "MINIMAX_API_KEY", "ELEVENLABS_API_KEY", "TELEGRAM_BOT_TOKEN", "VOICE_TOOLS_OPENAI_KEY"] { keys.push((n.clone(), dotenv_get(h.env, n) ?? "")) }
+    let done: Vec<str> = []
+    for k in keys {
+        if k.1.is_empty() || k.0.is_empty() || done.contains(k.0) { continue }
+        done.push(k.0.clone())
+        if secrets { claw_env(mut plan, c, k.0, k.0, k.1, over) } else { plan.push(ClawStep { what: k.0.clone(), state: "skipped", note: "keys come along only with --migrate-secrets" }) }
+    }
+    for f in ["IDENTITY.md", "TOOLS.md", "HEARTBEAT.md", "BOOTSTRAP.md"] { if std.sys.Fs.exists("$space/$f") ?? false { plan.push(ClawStep { what: f.clone(), state: "ready", note: "kept for reading in the migration folder", kind: "archive", to: f.clone(), data: std.sys.Fs.read_text("$space/$f") ?? "" }) } }
+    for k in ["cron", "plugins", "hooks", "memory", "bindings", "agents.list"] {
+        let v = claw_at(d, k)
+        if !v.is_null() { plan.push(ClawStep { what: "$k settings", state: "ready", note: "kept for reading in the migration folder", kind: "archive", to: "$k.json", data: if secrets { v.encode() } else { masked_json(v) } }) }
+    }
+    plan
+}
+
+/// The same JSON with values of key-like names hidden.
+priv fn masked_json(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<str> = []
+            for i in 0..keys.len() {
+                let low = std.text.ascii_lower_str(keys[i])
+                let hide = (low.contains("key") || low.contains("token") || low.contains("secret") || low.contains("password") || low == "env" || low == "headers") && !values[i].is_bool()
+                out.push("${std.json.encode<str>(keys[i])}:${if hide { "\"[left out]\"" } else { masked_json(values[i]) }}")
+            }
+            "{${std.text.join(out, ",")}}"
+        }
+        _ => {
+            if !v.is_array() { return v.encode() }
+            let out: Vec<str> = []
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(masked_json(x)) } }
+            "[${std.text.join(out, ",")}]"
+        }
+    }
+}
+
+priv fn plain_or(v: std.json.Value) -> str { if v.is_null() || v.is_object() { "" } else { plain_json(v) } }
+
+/// "my-provider" → "MY_PROVIDER_API_KEY".
+priv fn key_variable(name: str) -> str {
+    let s = std.text.ascii_upper_str(name.replace("-", "_"))
+    if is_env_name(s) { "${s}_API_KEY" } else { "" }
+}
+
+priv fn claw_env(mut plan: Vec<ClawStep>, c: Config, what: str, name: str, value: str, over: bool) {
+    if value.is_empty() || value.contains("\n") || value.contains("\r") || c.secret(name) == value { return }
+    plan.push(ClawStep { what: what.clone(), state: if c.secret(name).is_empty() || over { "ready" } else { "conflict" }, note: "$name in .env", kind: "env", to: name.clone(), data: value.clone() })
+}
+
+priv fn claw_apply(c: Config, s: ClawStep, archive: str) -> str needs { Sys } {
+    match s.kind {
+        "text" => match try store(s.to, s.data) { .Ok(_) => "", .Err(e) => "$e" }
+        "archive" => match try store("$archive/${s.to}", s.data) { .Ok(_) => "", .Err(e) => "$e" }
+        "env" => if save_env_line(c, s.to, s.data) { "" } else { ".env could not be written" }
+        "yaml" => {
+            let p = "${c.home}/config.yaml"
+            let text = std.sys.Fs.read_text(p) ?? ""
+            let .Some(next) = yaml_set(text, s.to.split("."), s.data) else { return "config.yaml is laid out so that this has to be added by hand: ${s.to}: ${s.data}" }
+            // A file that no longer parses would lose every setting.
+            let ok: Option<yaml.Doc> = try yaml.Doc.parse(next)
+            if ok is .None { return "config.yaml would not be readable afterwards; add by hand: ${s.to}: ${s.data}" }
+            match try store(p, next) { .Ok(_) => "", .Err(e) => "$e" }
+        }
+        "skill" => {
+            let b = HubBundle { name: ends_part(s.to), source: "openclaw", id: s.data.clone(), trust: "community" }
+            read_bundle(s.data, "", mut b)
+            let _: Option<()> = try std.sys.Fs.remove_tree(s.to)
+            write_bundle(b, s.to)
+        }
+        _ => ""
+    }
+}
+
+pub fn claw_command(c: Config, given: Vec<str>) -> u8 needs { Sys, Front } {
+    let args = given.clone()
+    if !args.is_empty() && args[0] == "cleanup" {
+        for d in [".openclaw", ".clawdbot", ".moltbot"] {
+            let from = "${c.user_home}/$d"
+            if !(std.sys.Fs.exists(from) ?? false) { continue }
+            if !confirmed(args, "Rename $from to $from.pre-migration?") { continue }
+            match try std.sys.Fs.rename(from, "$from.pre-migration") { .Ok(_) => say_line("Renamed to $from.pre-migration"), .Err(e) => { let _ = fail_line("$e") } }
+        }
+        return 0
+    }
+    if args.is_empty() || args[0] != "migrate" && args[0] != "openclaw" {
+        say_line("usage: bhermes claw migrate [--dry-run] [--preset full|user-data] [--migrate-secrets] [--overwrite] [--source DIR] [--workspace-target DIR] [--skill-conflict skip|overwrite|rename] [--no-backup] [--yes]\n       bhermes claw cleanup [--yes]")
+        return 2
+    }
+    let .Some(h) = claw_home(c, flag_or(args, "--source", "")) else { return fail_line("OpenClaw directory not found. Use --source DIR.") }
+    let plan = claw_plan(c, h, args)
+    say_line("From ${h.dir}:")
+    let ready: u64 = 0
+    let clash: u64 = 0
+    for s in plan {
+        if s.state == "ready" { ready += 1 }
+        if s.state == "conflict" { clash += 1 }
+        say_line("  ${match s.state { "ready" => "+", "conflict" => "!", _ => "-" }} ${std.text.escape_term_hazards(s.what)}  ${std.text.escape_term_hazards(s.note)}${if s.state == "conflict" { "  [already there]" } else { "" }}")
+    }
+    say_line("$ready to bring over, $clash conflicts${if clash > 0 { " (left alone; --overwrite replaces them)" } else { "" }}.")
+    if ready == 0 || args.contains("--dry-run") { return 0 }
+    if !confirmed(args, "Go on?") { return 1 }
+    let stamp = digits_of(now_text())
+    if !args.contains("--no-backup") {
+        let cmd = std.sys.command("tar")
+        let _: Option<()> = try make_private_dir("${c.home}/backups")
+        cmd.args = ["-czf", "${c.home}/backups/pre-migration-$stamp.tar.gz", "-C", c.home.clone(), "--exclude=./backups", "--exclude=./logs", "--exclude=./cache", "."]
+        let r: Option<Ran> = try run_bounded(cmd, 300_000_000_000)
+        // tar answers 1 when a file changed while it was read, which the open database may do.
+        if !(r is .Some(x) && x.code <= 1) { return fail_line("The backup failed, so nothing was changed. Use --no-backup to go on without one.") }
+        say_line("Backup: ${c.home}/backups/pre-migration-$stamp.tar.gz")
+    }
+    let code: u8 = 0
+    let n: u64 = 0
+    for s in plan {
+        if s.state != "ready" { continue }
+        let bad = claw_apply(c, s, "${c.home}/migration/openclaw/$stamp/archive")
+        if bad.is_empty() { n += 1 } else { code = fail_line("${s.what}: $bad") }
+    }
+    say_line("$n brought over. Start a new session to use them. WhatsApp has to be paired again.")
+    code
+}
+
+test "yaml settings are changed in place" {
+    assert yaml_set("a: 1\n\n# note\nb:\n  c: 2 # old\n\nd: 3\n", ["b", "c"], "9") == .Some("a: 1\n\n# note\nb:\n  c: 9\n\nd: 3\n")
+    assert yaml_set("b:\n    c: 2\nd: 3\n", ["b", "x", "y"], "9") == .Some("b:\n    c: 2\n    x:\n      y: 9\nd: 3\n")
+    assert yaml_set("", ["m", "p"], "x") == .Some("m:\n  p: x\n")
+    assert yaml_set("m:\nq: 1\n", ["m", "p"], "x") == .Some("m:\n  p: x\nq: 1\n")
+    assert yaml_set("m: {}\n", ["m", "p"], "x") is .None && yaml_set("m:\n  p:\n    q: 1\n", ["m", "p"], "x") is .None && yaml_set("m:\n- a\n", ["m", "p"], "x") is .None
+}
+
+test "a server written as one line is read back" {
+    let c = Config { home: "/h", user_home: "/u", base_url: "", model: "", api_key: "", yaml_text: yaml_set("a: 1\n", ["mcp_servers", "fs"], r#"{"command":"npx","args":["-y","x: y"]}"#) ?? "" }
+    assert c.at("mcp_servers.fs.command", "") == "npx"
+}
+
+test "settings with comments are read" {
+    let v = loose_json("{ // x\n \"a\": \"http://y\", /* z */ \"b\": [1, 2,],\n}")
+    assert claw_text(v, "a") == "http://y" && claw_at(v, "b").len() == 2
+    assert claw_entries("# T\n- one\n  more\n- two\n\npara\nline\n") == ["one more", "two", "para line"]
+    assert masked_json(loose_json(r#"{"a":[{"apiKey":"s","n":1}]}"#)) == r#"{"a":[{"apiKey":"[left out]","n":1}]}"#
+}
