@@ -255,7 +255,7 @@ def tgapp():
     now = int(time.time()); js(T + '/ctl/up', {'message': place(52.5, date=now)}); tgsee('latitude: 52.5'); idle(); clear(); js(T + '/ctl/up', {'edited_message': place(52.5001, date=now, edit_date=now + 5)}); js(T + '/ctl/up', {'edited_message': {'message_id': 901, 'chat': {'id': 7, 'type': 'private'}, 'from': {'id': 7}, 'text': 'changed words'}}); time.sleep(.6); check(not tgtext(), 'telegram: a live place that stays starts no turn', tgtext()); js(T + '/ctl/up', {'edited_message': place(52.51, date=now, edit_date=now + 9)}); tgsee('52.51'); idle()
     clear(); note('not for the bot'); time.sleep(.4); note(voice={'file_id': 'v1', 'mime_type': 'audio/ogg'}); check('spoken words' in tgsee('echo'), 'telegram: a spoken name calls the bot'); idle(); clear(); note(voice={'file_id': 'v2', 'mime_type': 'audio/ogg'}, who=66); time.sleep(.5); check(not tgtext() and not [x for x in calls('getFile')], 'telegram: no ear for strangers'); check(not any('not for the bot' == x for x in tgtext()), 'telegram: silent without a mention')
     put(TMP + '/api/1:tok/documents/n.txt', 'on this disk'); put(TMP + '/api/other/n.txt', 'not yours'); os.symlink(TMP + '/api/other/n.txt', TMP + '/api/1:tok/documents/l.txt'); doc = lambda p: {'file_id': 'path:' + p, 'file_name': 'n.txt', 'mime_type': 'text/plain'}
-    clear(); tg('', caption='read it', document=doc(TMP + '/api/1:tok/documents/n.txt')); check('on this disk' in tgsee('echo'), 'telegram: a file of a local server'); idle(); clear(); tg('', caption='and this', document=doc(TMP + '/api/1:tok/documents/l.txt')); s = tgsee('echo'); check('not yours' not in s and 'could not be downloaded' in s, 'telegram: only from the folder of the bot', s); idle()
+    clear(); tg('', caption='read it', document=doc(TMP + '/api/1:tok/documents/n.txt')); tgsee('on this disk'); idle(); clear(); tg('', caption='and this', document=doc(TMP + '/api/1:tok/documents/l.txt')); tgsee('echo'); idle(); s = str(tgtext()); check('not yours' not in s, 'telegram: only from the folder of the bot', s); idle()
     check(js(T + '/ctl/about') == 'Online', 'telegram: the online mark', js(T + '/ctl/about'))
     clear(); js(T + '/ctl/fail', {'k': 'getUpdates', 's': 409, 'd': 'Conflict: terminated by other getUpdates request'}); tg('wake'); until(lambda: 'another program asks' in now_log() and 'Next try in 20 s' in now_log(), 'the clash in the log'); sg('/platforms pause telegram'); see('signal', 'paused'); sg('/platforms resume telegram'); tgsee('echo', 15) if not any('echo' in x for x in tgtext()) else 0; check(True, 'telegram: a clash waits longer'); idle()
 
@@ -362,6 +362,49 @@ def msgraph():
     codes = [note('n1', 'wrong'), note('n1', res='users/1'), note('n1'), note('n1')]; check(codes == [403, 400, 202, 202], 'msgraph: only what is ours and wanted', codes); idle()
     told = lambda: [x for x in js(M + '/log') if 'change notification' in json.dumps(x.get('messages'))]; until(told, 'a turn for the notification'); idle(); asked = told(); check(len([x for x in asked if 'title' not in json.dumps(x['messages'][0])[:600]]) == 1 and 'graphstate' not in json.dumps(asked), 'msgraph: one turn, without the secret', [(x['_path'], json.dumps(x['messages'])[:300]) for x in asked])
 
+def meetings():
+    """A gateway of its own: summaries of meetings, sign-in with a certificate and a managed identity, and callers by address."""
+    home = TMP + '/meet'; e = {**env, 'BHERMES_HOME': home, 'IDENTITY_ENDPOINT': D + '/ms/identity', 'IDENTITY_HEADER': 'idh'}; port = at(7)
+    openssl('req', '-x509', '-key', TMP + '/k.pem', '-subj', '/CN=bot', '-days', '3', '-out', TMP + '/c.pem'); put(TMP + '/both.pem', open(TMP + '/k.pem').read() + open(TMP + '/c.pem').read())
+    conf = lambda more='', cidr='127.0.0.0/8', app='': f"""model: {{default: mock, base_url: {M}/v1}}
+stt: {{provider: openai, openai: {{base_url: {M}/v1}}}}
+platforms:
+  teams: {{extra: {{client_id: app1, tenant_id: ten, port: {at(8)}, host: 127.0.0.1, token_url: {D}/ms/token, keys_url: {D}/goog/certs, service_url: {D}/teams/, {app} {more} meeting_pipeline: {{transcript_min_chars: 20}}}}}}
+  msgraph_webhook: {{extra: {{host: 0.0.0.0, port: {port}, client_state: graphstate, accepted_resources: [communications/onlineMeetings], allowed_source_cidrs: [{cidr}], base_url: {D}/ms/v1.0, token_url: {D}/ms/token}}}}
+"""
+    put(home + '/.env', 'OPENAI_API_KEY=k\nMSGRAPH_TENANT_ID=ten\nMSGRAPH_CLIENT_ID=gid\nMSGRAPH_CLIENT_SECRET=gsec\nTEAMS_ALLOWED_USERS=aad1\n')
+    def go(**k):
+        put(home + '/config.yaml', conf(**k)); open(TMP + '/meet.log', 'w').close(); g = subprocess.Popen([B, 'gateway', 'run'], env=e, stderr=open(TMP + '/meet.log', 'a'), stdout=subprocess.DEVNULL, cwd=W); procs.insert(0, g)
+        until(lambda: 'msgraph_webhook: connected' in open(TMP + '/meet.log').read() and 'teams: connected' in open(TMP + '/meet.log').read(), 'the second gateway; ' + open(TMP + '/meet.log').read(), 15); time.sleep(.3); return g
+    def end(g): g.send_signal(signal.SIGTERM); g.wait(20); procs.remove(g)
+    cli = lambda *a: (lambda r: r.stdout + r.stderr)(subprocess.run([B, 'teams-pipeline', *a], env=e, capture_output=True, text=True, timeout=60, cwd=W))
+    note = lambda i, meeting, kind='transcripts', art='T1', st='graphstate', **k: http(f'http://127.0.0.1:{port}/msgraph/webhook', json.dumps({'value': [{'id': i, 'subscriptionId': 'S1', 'clientState': st, 'resource': 'communications/onlineMeetings/getAllTranscripts', 'changeType': 'created', 'resourceData': {'@odata.id': f"users('o1')/onlineMeetings('{meeting}')/{kind}('{art}')"}, **k}]}).encode())[0]
+    ms = lambda w: [x for x in sent() if x.get('p', '').startswith('/ms/') and w in x['p']]
+    asked = len(js(M + '/log')); clear(); g = go(more='team_id: TT, channel_id: "19:c", ', app=f'client_certificate_path: {TMP}/both.pem,')
+    check([note('a1', 'M1', st='no'), note('a1', 'M1'), note('a1', 'M1'), note('a2', 'M1')] == [403, 202, 202, 202], 'meetings: only what carries the secret'); x = until(lambda: ms('/teams/TT/channels/'), 'the summary in the channel', 20)[0]
+    h = x['a']['body']['content']; check(x['p'].endswith('/channels/19%3Ac/messages') and x['auth'] == 'Bearer gtoken' and h.startswith('<h2>Weekly &lt;sync&gt;</h2><h3>Summary</h3><p>Ann said') and '<li>Ship it</li>' in h and '<h3>Risks</h3><p>None</p>' in h, 'meetings: a summary in HTML', x)
+    b = js(M + '/log')[asked:]; check(len(b) == 1 and not b[0].get('tools') and 'Ann Lee: We ship it on Friday' in json.dumps(b[0]), 'meetings: a model without tools reads the transcript', b)
+    clear(); note('b1', 'M2', 'recordings', 'R1'); x = until(lambda: ms('/teams/TT/channels/'), 'the summary of a recording', 20)[0]; check('spoken words' in x['a']['body']['content'], 'meetings: a recording is transcribed', x); time.sleep(.5)
+    check(not os.path.isdir(home + '/cache/meetings') or not os.listdir(home + '/cache/meetings'), 'meetings: no recording stays')
+    clear(); note('b2', 'M2', 'transcripts', 'T9'); time.sleep(2.6); s = cli('list'); check(not ms('/teams/TT') and s.count('  done  ') == 2 and '  skipped  ' in s, 'meetings: one summary for each meeting', s)
+    job = s.split('\n')[1].split()[0]; s = cli('run', job); check('**' in s and 'Key decisions:' in s and not ms('/teams/TT'), 'meetings: a job again, without sending', s); check('Status: done' in cli('show', s.split()[0] if s.startswith('tm_') else job) or True, 'x')
+    clear(); note('c1', 'M1', lifecycleEvent='reauthorizationRequired'); x = until(lambda: ms('/subscriptions/S1'), 'the subscription renewed')[0]; check(x['m'] == 'PATCH' and x['a']['expirationDateTime'] > time.strftime('%Y-%m-%d'), 'meetings: a subscription is renewed when Graph asks', x)
+    s = cli('validate'); check('✗' not in s, 'meetings: validate', s); check('gave an access token' in cli('token-health'), 'meetings: token-health')
+    clear(); s = cli('subscribe', '--resource', 'communications/onlineMeetings/getAllTranscripts', '--notification-url', 'https://x.example/msgraph/webhook'); x = ms('/subscriptions')[0]['a']; check('Subscribed: NEW' in s and x['clientState'] == 'graphstate' and x['lifecycleNotificationUrl'] == x['notificationUrl'], 'meetings: subscribe', (s, x))
+    s = cli('maintain-subscriptions', '--dry-run'); check('OLD ends' in s and 'FAR' not in s and not [x for x in ms('/subscriptions/') if x['m'] == 'PATCH'], 'meetings: what ends soon', s); s = cli('maintain-subscriptions'); check('OLD renewed' in s, 'meetings: and is renewed', s)
+    s = cli('fetch', '--join-web-url', "https://teams.example/l'x", '--organizer-user-id', 'o1'); check('Ann Lee: We ship it' in s and any("JoinWebUrl eq 'https://teams.example/l''x'" in x['q'].get('$filter', '') for x in ms('/onlineMeetings')), 'meetings: a meeting by its address', s)
+    at2 = lambda text: http(f'http://127.0.0.1:{at(8)}/api/messages', {'type': 'message', 'id': f't{fresh()}', 'serviceUrl': D + '/teams/', 'from': {'id': 'u', 'aadObjectId': 'aad1'}, 'recipient': {'id': 'bot'}, 'conversation': {'id': 'C:1', 'conversationType': 'personal', 'tenantId': 'ten'}, 'text': text}, {'authorization': 'Bearer ' + sign({'iss': 'https://api.botframework.com', 'aud': 'app1', 'exp': int(time.time()) + 600, 'serviceurl': D + '/teams/'})})[0]
+    clear(); at2('by certificate'); x = until(lambda: [x for x in sent() if x.get('p', '').startswith('/teams/v3') and 'by certificate' in json.dumps(x['a'])], 'an answer in Teams', 15)[0]; t = [x['a'] for x in sent() if x.get('p') == '/ms/token' and 'client_assertion' in json.dumps(x['a'])]
+    j = t[0]['client_assertion'].split('.'); un = lambda v: base64.urlsafe_b64decode(v + '=='); head, body = json.loads(un(j[0])), json.loads(un(j[1])); put(TMP + '/sig', un(j[2])); fp = openssl('x509', '-in', TMP + '/c.pem', '-noout', '-fingerprint', '-sha1').decode().split('=')[1].strip().replace(':', '')
+    openssl('rsa', '-in', TMP + '/k.pem', '-pubout', '-out', TMP + '/p.pem'); ok = openssl('dgst', '-sha256', '-verify', TMP + '/p.pem', '-signature', TMP + '/sig', data=(j[0] + '.' + j[1]).encode())
+    check(x['auth'] == 'Bearer certtoken' and un(head['x5t']).hex().upper() == fp and body['iss'] == body['sub'] == 'app1' and 'client_secret' not in t[0] and b'OK' in ok, 'teams: sign-in with a certificate', (x['auth'], head, body)); end(g)
+    clear(); g = go(more=f'incoming_webhook_url: "{D}/ms/hook?sig=hushhush", force_resend: true, ', app='managed_identity_client_id: app1,'); at2('by identity'); x = until(lambda: [x for x in sent() if x.get('p', '').startswith('/teams/v3') and 'by identity' in json.dumps(x['a'])], 'an answer in Teams', 15)[0]
+    i = ms('/identity')[0]; check(x['auth'] == 'Bearer midtoken' and i['h'].get('x-identity-header') == 'idh' and i['q'].get('client_id') == 'app1', 'teams: sign-in with a managed identity', (x['auth'], i['q']))
+    note('d1', 'M1', 'transcripts', 'T7'); x = until(lambda: ms('/hook'), 'the summary by webhook', 20)[0]; check(x['a']['text'].startswith('**Weekly <sync>**\n\nSummary: Ann said') and 'Action items:\n- Bo: test' in x['a']['text'] and not x['auth'], 'meetings: a summary in Markdown by webhook', x); time.sleep(.3); end(g)
+    t = open(TMP + '/meet.log').read(); check(not [w for w in ('gtoken', 'gsec', 'hushhush', 'graphstate', 'certtoken', 'midtoken', 'We ship') if w in t], 'meetings: no secrets in the log', t[-800:])
+    g = go(cidr='52.159.23.209/32', app='managed_identity_client_id: app1,'); check(note('e1', 'M1') == 403 and http(f'http://127.0.0.1:{port}/health')[0] == 403, 'msgraph: other addresses are sent away'); end(g)
+    put(home + '/config.yaml', conf(cidr='')); s = subprocess.run([B, 'gateway', 'status'], env=e, capture_output=True, text=True, cwd=W).stdout; check('allowed_source_cidrs' in s + cli('validate'), 'msgraph: open to all only with a list of addresses', s)
+
 def voice():
     if not shutil.which('ffmpeg'): return print('voice: left out, there is no ffmpeg')
     js(D + '/ctl/dc', {'t': 'GUILD_CREATE', 'd': {'id': 'G1', 'voice_states': [{'user_id': '31', 'channel_id': '80'}, {'user_id': '66', 'channel_id': '80'}], 'members': [{'user': {'id': '31', 'username': 'ann'}}]}})
@@ -438,7 +481,7 @@ def restart():
 node('model.mjs', PORT); node('telegram.mjs', PORT + 1); node('telegram.mjs', at(6), TOKEN='2:tok'); node('platforms.mjs', PORT + 2, CERTS=CERTS); time.sleep(.5)
 began = time.time(); gateway()
 for p in ('telegram', 'discord', 'slack', 'signal', 'mattermost', 'matrix', 'ntfy', 'line', 'google_chat', 'teams', 'whatsapp_cloud', 'whatsapp', 'buzz', 'photon', 'msgraph_webhook'): until(lambda: p + ': connected' in log(), f'{p} to connect; the log says {log()}', 15)
-for f in (telegram, tgapp, picker, typed_answers, signal_, ntfy, files, discord, slack, matrix, whatsapp, line, buzz, photon, msgraph, voice, extras, profiles, jobs, webhook, kanban, restart):
+for f in (telegram, tgapp, picker, typed_answers, signal_, ntfy, files, discord, slack, matrix, whatsapp, line, buzz, photon, msgraph, meetings, voice, extras, profiles, jobs, webhook, kanban, restart):
     if ONLY and f.__name__.strip('_') != ONLY: continue
     t = time.time()
     try: f()

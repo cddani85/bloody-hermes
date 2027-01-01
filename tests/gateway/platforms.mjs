@@ -24,6 +24,16 @@ const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=20
  // a queue for each stand-in of a library: the check puts things in, the stand-in waits for them
  if(p.startsWith('/ctl/qpull/')){const k=p.slice(11),o=Q[k]??=[];const end=Date.now()+4000;const t=setInterval(()=>{if(o.length||Date.now()>end||r.destroyed){clearInterval(t);if(!r.destroyed)J(o.splice(0))}},15);return}
  if(p.startsWith('/ctl/q/')){(Q[p.slice(7)]??=[]).push(JSON.parse(raw));return J({})}
+ // Microsoft's sign-in and Graph, for the summaries of meetings
+ if(p.startsWith('/ms/')){rec();const k=p.slice(4)
+  if(k==='identity')return J({access_token:'midtoken',expires_in:3600}); if(k==='token')return J({access_token:a.client_assertion?'certtoken':'gtoken',expires_in:3600}); if(k==='hook')return r.end('1')
+  if(auth!=='Bearer gtoken')return J({error:{message:'no'}},401); const g=decodeURIComponent(k)
+  if(g.endsWith('/transcripts'))return J({value:g.includes("/M2/")?[]:[{id:'T0',createdDateTime:'2026-01-01'},{id:'T1',createdDateTime:'2026-02-01'}]}); if(g.endsWith('/T9/content')||g.includes('/M2/transcripts'))return J({},404)
+  if(g.includes('/transcripts/'))return r.end('WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n<v Ann Lee>We ship it on Friday.</v>\n\n00:00:02.000 --> 00:00:03.000\n<v Bo>I test it.</v>\n')
+  if(g.includes('/recordings/')){const w=Buffer.alloc(44+32000);w.write('RIFF',0);w.writeUInt32LE(36+32000,4);w.write('WAVEfmt ',8);w.writeUInt32LE(16,16);w.writeUInt16LE(1,20);w.writeUInt16LE(1,22);w.writeUInt32LE(16000,24);w.writeUInt32LE(32000,28);w.writeUInt16LE(2,32);w.writeUInt16LE(16,34);w.write('data',36);w.writeUInt32LE(32000,40);return r.end(w)}
+  if(g.endsWith('/onlineMeetings'))return J({value:[{id:'M1'}]}); if(/onlineMeetings\/M\d$/.test(g))return J({id:'M',subject:g.endsWith('M1')?'Weekly <sync>':'Talk',startDateTime:'2026-02-01T10:00:00Z'})
+  if(g==='v1.0/subscriptions'&&q.method==='GET')return J({value:[{id:'OLD',resource:'r',expirationDateTime:new Date(Date.now()+36e5).toISOString()},{id:'FAR',resource:'r',expirationDateTime:new Date(Date.now()+60*36e5).toISOString()}]})
+  if(g.includes('/subscriptions'))return J({id:'NEW',expirationDateTime:a.expirationDateTime}); return J({id:'msg1',webUrl:'https://teams.example/1'},201)}
  // signal-cli
  if(p==='/signal/api/v1/events'){r.writeHead(200,{'content-type':'text/event-stream'});r.write(':\n\n');sse.push(r);q.on('close',()=>{sse=sse.filter(x=>x!==r)});return}
  if(p==='/signal/api/v1/rpc'){const ts=Date.now()*10+(++n%10);log.push({k:a.method,a:a.params,ts});
@@ -57,7 +67,7 @@ const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=20
  if(p==='/ctl/pub'){mxq.push({ackId:'a'+(++n),message:{data:Buffer.from(raw).toString('base64')}});return J({})}
  // teams
  if(p==='/teams/token'){rec();return J({access_token:'ttok',expires_in:3600})}
- if(p.startsWith('/teams/')){if(auth!=='Bearer ttok')return J({},401);rec();return J({id:'T'+(++n)})}
+ if(p.startsWith('/teams/')){if(!/^Bearer (t|cert|mid)tok/.test(auth))return J({},401);rec();return J({id:'T'+(++n)})}
  // bluebubbles
  if(p.startsWith('/bb/')){if(u.searchParams.get('password')!=='bpw'&&u.searchParams.get('guid')!=='bpw')return J({status:401},401);rec();if(p.includes('/attachment/')&&p.endsWith('/download'))return r.end('bb file');if(p.endsWith('/webhook')&&q.method==='GET')return J({status:200,data:[]});return J({status:200,data:{guid:'B'+(++n)}})}
  rec();J({},404)})

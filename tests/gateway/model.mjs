@@ -19,6 +19,7 @@ http.createServer((q,r)=>{
     const card=(ms.find(m=>m.role==='user'&&/work kanban task (\S+)/.test(T(m.content)))&&1)
     const pick=()=>{ if(card){ if(all.includes('blue one')||reqs.filter(x=>x.model===j.model).length>12) return ms.some(m=>m.role==='tool'&&T(m.content).includes('"ok":true'))?{t:'bye'}:call('kanban_complete',{summary:'done, '+(all.includes('blue one')?'blue':'no comment')}); return call('terminal',{command:`sleep 1; echo ${reqs.length}`}) }
       const m=(text.match(/(?:^|\n|\] )(run|table|many|long|slow|file|ask|two|fail|silent|call)\b ?(.*)$/s)||[])
+      if(T(ms[0].content).startsWith('You write the minutes'))return {t:'```json\n'+JSON.stringify({title:'T',summary:'Ann said: '+(text.includes('spoken words')?'spoken words':'we ship.'),key_decisions:['Ship it'],action_items:['Bo: test'],risks:[]})+'\n```'}
       if(text.includes('OUT-OF-BAND')) return {t:'steered: '+text.split('\n')[1]}
       if(text.startsWith('TRANSCRIPT')) return {t:'SUMMARY of talk'}
       if(m[1]==='run') return res.length?{t:'result: '+res[res.length-1].slice(0,300)}:{pre:'Let me run that.',...call('terminal',{command:m[2]})}
