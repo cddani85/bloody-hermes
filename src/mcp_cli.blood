@@ -1,0 +1,554 @@
+/// `bhermes mcp`: the servers in config.yaml from the command line. Commands, output and exit codes
+/// follow Hermes Agent (MIT, Nous Research).
+namespace bhermes
+
+const MCP_USAGE: str = """
+  Commands:
+  bhermes mcp add <name> <url>                   Add an HTTP server (--auth oauth for OAuth)
+  bhermes mcp add <name> -- <cmd> [args...]      Add a stdio server (--env KEY=VALUE before --)
+  bhermes mcp list [--json]                      List configured servers
+  bhermes mcp get <name> [--json] [--probe]      Inspect or probe a server
+  bhermes mcp test <name>                        Connect and show its tools
+  bhermes mcp enable|disable <name>              Enable or disable a server
+  bhermes mcp remove <name>                      Remove a server
+  bhermes mcp login <name> | --all               Authenticate OAuth server(s)
+  bhermes mcp logout <name> | --all              Clear stored OAuth tokens
+  bhermes mcp configure <name>                   Toggle tools
+  bhermes mcp serve                              Offer your conversations to another agent over stdio
+  bhermes mcp serve --tools                      Offer web, skill and other safe tools over stdio
+"""
+
+priv fn mcp_info(s: str) needs { std.sys.Stdio } { put_line("  ${visible_text(s)}") }
+priv fn mcp_done(s: str) needs { std.sys.Stdio } { put_line("  ✓ ${visible_text(s)}") }
+priv fn mcp_warn(s: str) needs { std.sys.Stdio } { put_line("  ⚠ ${visible_text(s)}") }
+priv fn mcp_bad(s: str) needs { std.sys.Stdio } { put_line("  ✗ ${visible_text(s)}") }
+
+/// Asks for a yes or no. Nobody there means `fallback`.
+priv fn mcp_sure(question: str, fallback: bool) -> bool needs { Front } {
+    let .Some(said) = Front.ask("$question [${if fallback { "Y/n" } else { "y/N" }}]", []) else { return fallback }
+    let w = std.text.ascii_lower_str(said.trim())
+    w == "y" || w == "yes"
+}
+
+priv fn pad_to(s: str, n: u64) -> str {
+    let out = s.clone()
+    for _i in std.text.char_count(s)..n { out.push(" ") }
+    out
+}
+
+/// An address without a name, a password or a query, which may hold a key.
+priv fn plain_url(u: str) -> str {
+    let shown = rx_replace(r#"://[^/@]*@"#, u, "://***@")
+    if find_at(shown, "?") is .Some(at) { "${shown[0..at]}?***" } else { shown }
+}
+
+priv fn mcp_named(c: Config, name: str) -> Option<std.json.Value> needs { std.sys.Stdio } {
+    let all = c.section(["mcp_servers"])
+    if has_arg(all, name) { return .Some(json_member(all, name)) }
+    mcp_bad("Server '$name' not found in config.")
+    let names = json_keys(all)
+    if !names.is_empty() { mcp_info("Available: ${std.text.join(names, ", ")}") }
+    .None
+}
+
+/// Connects to one server as `entry` describes it, without its tool filter.
+priv fn mcp_probe(c: Config, name: str, entry: std.json.Value) -> McpState needs { Sys, Mcp } {
+    let open = json_with(json_value(json_with(entry, ["enabled"], .Some("true"))), ["tools"], .None)
+    let o = Obj.new()
+    o.raw(json_key(name), json_with(json_value(open), ["disabled"], .None))
+    let only = c.clone()
+    only.yaml_text = "{\"mcp_servers\":${o.done()}}"
+    Mcp.reload()
+    Mcp.forget(name)
+    Mcp.want(only)
+    let s = mcp_server(only, name, json_member(only.section(["mcp_servers"]), name))
+    let until = std.sys.Clock.now() + s.connect_ms * 1_000_000
+    while !std.tasks.scope_cancelled() && std.sys.Clock.now() < until {
+        if Mcp.state(name) is .Some(st) { if st.phase != .Connecting || !st.why.is_empty() { return st } }
+        mcp_pause(10)
+    }
+    McpState { name: name.clone(), phase: .Failed, why: "no answer within ${s.connect_ms / 1000} seconds" }
+}
+
+priv fn mcp_next_step(name: str, entry: std.json.Value, st: McpState) -> str {
+    if st.phase == .NeedsLogin || st.why.contains("HTTP 401") || st.why.contains("HTTP 403") { return "The server rejected the sign-in. Run: bhermes mcp login $name" }
+    if st.why.contains("not found. Install") { return "Install that command, or set mcp_servers.$name.command in config.yaml to its full path." }
+    let _ = entry
+    "Check the server is running and the URL/command in its config, then run: bhermes mcp test $name"
+}
+
+priv fn mcp_tool_rows(tools: Vec<McpTool>) needs { std.sys.Stdio } {
+    for t in tools { put_line("    ${pad_to(visible_text(t.raw), 36)} ${clip(visible_text(t.description).replace("\n", " "), 55)}") }
+    for t in tools { if !t.warnings.is_empty() { mcp_warn("Tool '${t.raw}': its description or parameter text looks like instructions to the model (${std.text.join(t.warnings, ", ")}). Only keep this server if you trust it.") } }
+}
+
+priv fn mcp_own_tools(st: McpState) -> Vec<McpTool> { st.tools.filter({ t => !t.raw.is_empty() }) }
+
+priv fn mcp_cli_list(c: Config, as_json: bool) needs { std.sys.Stdio } {
+    let all = c.section(["mcp_servers"])
+    let names = json_keys(all)
+    if as_json {
+        let rows: Vec<str> = []
+        for n in names {
+            let e = json_member(all, n)
+            let o = Obj.new()
+            o.text("name", n)
+            o.text("transport", if has_arg(e, "url") { "http" } else { "stdio" })
+            o.text("target", if has_arg(e, "url") { plain_url(arg_str(e, "url", "")) } else { arg_str(e, "command", "") })
+            o.flag("enabled", mcp_server(c, n, e).enabled)
+            rows.push(o.done())
+        }
+        put_line(json_array(rows))
+        return
+    }
+    if names.is_empty() {
+        mcp_info("No MCP servers configured.")
+        mcp_info("Add one with:")
+        mcp_info("  bhermes mcp add <name> <url>")
+        mcp_info("  bhermes mcp add <name> -- <cmd> [args...]")
+        return
+    }
+    put_line("\n  MCP Servers:\n\n  ${pad_to("Name", 16)} ${pad_to("Transport", 30)} ${pad_to("Tools", 12)} Status")
+    for n in names {
+        let e = json_member(all, n)
+        let s = mcp_server(c, n, e)
+        let target = if has_arg(e, "url") { plain_url(arg_str(e, "url", "")) } else if has_arg(e, "command") { mcp_clean_error("${arg_str(e, "command", "")} ${std.text.join(json_strings(json_member(e, "args")), " ")}".trim()) } else { "?" }
+        if std.text.char_count(target) > 28 { target = "${clip(target, 25)}..." }
+        let tools = if s.include is .Some(l) { "${l.len()} selected" } else if !s.exclude.is_empty() { "-${s.exclude.len()} excluded" } else { "all" }
+        put_line(visible_text("  ${pad_to(n, 16)} ${pad_to(target, 30)} ${pad_to(tools, 12)} ${if s.enabled { "✓ enabled" } else { "✗ disabled" }}"))
+        if !s.problem.is_empty() && s.enabled { mcp_warn(s.problem) }
+    }
+    put_line("")
+}
+
+priv fn mcp_cli_test(c: Config, name: str, entry: std.json.Value) -> u8 needs { Sys, Mcp } {
+    put_line("\n  Testing '${visible_text(name)}'...")
+    let s = mcp_server(c, name, entry)
+    if has_arg(entry, "url") { mcp_info("Transport: HTTP → ${plain_url(arg_str(entry, "url", ""))}") } else { mcp_info("Transport: stdio → ${arg_str(entry, "command", "?")}") }
+    if s.oauth { mcp_info("Auth: OAuth 2.0") } else if s.headers.is_empty() { mcp_info("Auth: none") } else {
+        for h in s.headers { mcp_info("  ${h.0}: ${if h.1.len() > 12 { "${h.1[0..4]}***" } else { "***" }}") }
+    }
+    let begun = std.sys.Clock.now()
+    let st = mcp_probe(c, name, entry)
+    let took = (std.sys.Clock.now() - begun) / 1_000_000
+    if st.phase != .Ready {
+        mcp_bad("Connection failed (${std.text.fmt_f64_fixed(took.to_f64() / 1000.0, 1)}s): ${st.why}")
+        mcp_info(mcp_next_step(name, entry, st))
+        return 1
+    }
+    mcp_done("Connected (${took}ms)")
+    let all = mcp_own_tools(st)
+    mcp_done("Tools discovered: ${all.len()}")
+    for n in st.skipped { mcp_warn("Skipped tool '$n': its definition is invalid") }
+    let keep = all.filter({ t => mcp_keeps(s, t.raw) })
+    if keep.len() < all.len() { mcp_info("${keep.len()} kept by this server's tools.include/tools.exclude, ${all.len() - keep.len()} filtered out") }
+    mcp_tool_rows(keep)
+    for w in s.include ?? s.exclude { if !w.contains("*") && !w.contains("?") && !w.contains("[") && !all.any({ t => t.raw == w }) { mcp_warn("The tools filter names '$w', which this server does not have") } }
+    0
+}
+
+priv fn mcp_keeps(s: McpServer, raw: str) -> bool {
+    match s.include { .Some(l) => any_glob(l, raw), .None => !any_glob(s.exclude, raw) }
+}
+
+priv fn mcp_key_name(name: str) -> str {
+    let out = ""
+    let up = std.text.ascii_upper_str(name)
+    for b in std.bytes.of_str(up) {
+        // One "_" for a whole character, however many bytes it has.
+        if b >= 128 && b < 192 { continue }
+        let one: Vec<u8> = [if b < 128 && is_word_byte(b) { b } else { '_' }]
+        out.push(std.text.from_utf8_lossy(one))
+    }
+    while out.starts_with("_") { out = out[1..].clone() }
+    while out.ends_with("_") { out = out[0..out.len() - 1].clone() }
+    "MCP_${out}_API_KEY"
+}
+
+priv fn hidden_answer(question: str) -> str needs { std.sys.Stdio, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(0) { return "" }
+    let b: Option<std.bytes.Bytes> = try std.sys.Tty.prompt_no_echo(question, 8192)
+    match b { .Some(x) => std.text.from_utf8_lossy(x.view_of()).trim(), .None => "" }
+}
+
+/// Asks which of the tools stay. `.None` leaves the filter as it is.
+priv fn mcp_pick(all: Vec<McpTool>, s: McpServer) -> Option<Vec<str>> needs { Front, std.sys.Stdio } {
+    for i in 0..all.len() { put_line("    ${if mcp_keeps(s, all[i].raw) { "[x]" } else { "[ ]" }} ${i + 1}. ${visible_text(all[i].raw)}  ${clip(visible_text(all[i].description).replace("\n", " "), 60)}") }
+    let .Some(said) = Front.ask("Numbers of the tools to keep, such as 1,3-5 (Enter leaves it as it is)", []) else { return .None }
+    let out: Vec<str> = []
+    for part in said.replace(" ", ",").split(",") {
+        if part.trim().is_empty() { continue }
+        let ends = part.trim().split("-")
+        let from = parsed_u64(ends[0]) ?? 0
+        let to = if ends.len() > 1 { parsed_u64(ends[1]) ?? 0 } else { from }
+        if from == 0 || to > all.len() || from > to { return .None }
+        for n in from..to + 1 { if !out.contains(all[n - 1].raw) { out.push(all[n - 1].raw.clone()) } }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv struct McpAdd { name: str = "", url: str = "", command: str = "", args: Vec<str> = [], env: Vec<(str, str)> = [], auth: str = "", bad: str = "" }
+
+priv fn mcp_add_args(args: Vec<str>) -> McpAdd {
+    let a = McpAdd {}
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let k = args[i].clone()
+        i += 1
+        if k == "--" || k == "--args" {
+            while i < args.len() {
+                if !(k == "--args" && args[i] == "--" && rest.len() < 2) { rest.push(args[i].clone()) }
+                i += 1
+            }
+            break
+        }
+        // What follows the command is the command's own.
+        if rest.len() >= 2 && a.url.is_empty() {
+            rest.push(k)
+            continue
+        }
+        if k == "--url" || k == "--command" || k == "--auth" || k == "--env" {
+            if i >= args.len() {
+                a.bad = "$k needs a value"
+                return a
+            }
+            let v = args[i].clone()
+            i += 1
+            match k {
+                "--url" => a.url = v
+                "--command" => a.command = v
+                "--auth" => a.auth = v
+                _ => {
+                    let .Some(at) = find_at(v, "=") else {
+                        a.bad = "Invalid --env value '${clip(v, 40)}' (expected KEY=VALUE)"
+                        return a
+                    }
+                    let key = v[0..at].trim()
+                    if !rx_hit(r#"^[A-Za-z_][A-Za-z0-9_]*$"#, key) {
+                        a.bad = "Invalid --env variable name '$key'"
+                        return a
+                    }
+                    a.env.push((key, v[at + 1..].clone()))
+                }
+            }
+            continue
+        }
+        if k.starts_with("--") {
+            a.bad = "Unknown option $k"
+            return a
+        }
+        rest.push(k)
+    }
+    if rest.is_empty() {
+        a.bad = "Usage: bhermes mcp add <name> <url>, or bhermes mcp add <name> -- <cmd> [args...]"
+        return a
+    }
+    a.name = rest[0].clone()
+    let from: u64 = 1
+    if a.url.is_empty() && a.command.is_empty() && rest.len() > 1 {
+        if rest.len() == 2 && (rest[1].starts_with("http://") || rest[1].starts_with("https://")) { a.url = rest[1].clone() } else { a.command = rest[1].clone() }
+        from = 2
+    }
+    for w in rest[from..] { a.args.push(w.clone()) }
+    if a.auth != "" && a.auth != "oauth" && a.auth != "header" { a.bad = "--auth must be oauth or header" }
+    if a.url.is_empty() && a.command.is_empty() { a.bad = "Must specify --url <endpoint> or --command <cmd>" }
+    if !a.url.is_empty() && !a.env.is_empty() { a.bad = "--env is only supported for stdio MCP servers (--command)" }
+    if !rx_hit(r#"^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$"#, a.name) { a.bad = "'${a.name}' is not a good server name: use letters, digits, '-', '_' and '.'" }
+    a
+}
+
+priv fn mcp_cli_add(mut c: Config, args: Vec<str>, sig: i32) -> u8 needs { Sys, Mcp, Api, Front, std.sys.Tty } fails { EditError } {
+    let a = mcp_add_args(args)
+    if !a.bad.is_empty() {
+        mcp_bad(a.bad)
+        return 2
+    }
+    if has_arg(c.section(["mcp_servers"]), a.name) && !mcp_sure("Server '${a.name}' already exists. Overwrite?", false) {
+        mcp_info("Cancelled.")
+        return 1
+    }
+    let o = Obj.new()
+    if !a.url.is_empty() { o.text("url", a.url) } else {
+        o.text("command", a.command)
+        if !a.args.is_empty() { o.raw("args", std.json.encode<Vec<str>>(a.args)) }
+        if !a.env.is_empty() {
+            let e = Obj.new()
+            for x in a.env { e.text(json_key(x.0), x.1) }
+            o.raw("env", e.done())
+        }
+    }
+    let entry = json_value(o.done())
+    let issues = mcp_entry_issues(mcp_server(c, a.name, entry))
+    if !issues.is_empty() {
+        for i in issues { mcp_warn(i) }
+        mcp_warn("Server '${a.name}' was NOT saved due to suspicious configuration.")
+        return 1
+    }
+    if !a.url.is_empty() {
+        if a.auth == "oauth" {
+            entry = json_value(json_with(entry, ["auth"], .Some("\"oauth\"")))
+            if (try oauth_login(c, mcp_server(c, a.name, entry), sig)) is .Err(e) {
+                mcp_bad("Authentication failed: ${e.why}")
+                return 1
+            }
+            mcp_done("Authenticated")
+        } else if a.auth == "header" || std.sys.Stdio.is_tty(0) && mcp_sure("Does this server require an API key?", false) {
+            let key = mcp_key_name(a.name)
+            if c.secret(key).is_empty() {
+                let token = hidden_answer("  API key / Bearer token: ")
+                if std.text.ascii_lower_str(token).starts_with("bearer ") { token = token[7..].trim() }
+                if token.is_empty() {
+                    mcp_bad("Bearer token is required. Put it in ${c.home}/.env as $key and try again.")
+                    return 1
+                }
+                set_secret(mut c, key, token)?
+                mcp_done("Saved to ${c.home}/.env as $key")
+            } else { mcp_done("$key: already configured") }
+            entry = json_value(json_with(entry, ["headers"], .Some("{\"Authorization\":\"Bearer $${$key}\"}")))
+        }
+    }
+    put_line("\n  Connecting to '${a.name}'...")
+    let st = mcp_probe(c, a.name, entry)
+    if st.phase != .Ready {
+        mcp_bad("Failed to connect: ${st.why}")
+        mcp_info(mcp_next_step(a.name, entry, st))
+        if !mcp_sure("Save config anyway (you can test later)?", false) { return 1 }
+        set_config(mut c, ["mcp_servers", a.name.clone()], .Some(json_with(entry, ["enabled"], .Some("false"))))?
+        mcp_done("Saved '${a.name}' to config (disabled)")
+        mcp_info("Fix the issue, then: bhermes mcp test ${a.name}")
+        return 1
+    }
+    let all = mcp_own_tools(st)
+    let kept = all.len()
+    if all.is_empty() { mcp_warn("Server connected but reported no tools.") } else {
+        mcp_done("Connected! Found ${all.len()} tool(s) from '${a.name}':")
+        mcp_tool_rows(all)
+        let said = std.text.ascii_lower_str(Front.ask("Enable all ${all.len()} tools? [Y/n/select]", []) ?? "y")
+        if said == "n" || said == "no" {
+            mcp_info("Cancelled — server not saved.")
+            return 1
+        }
+        if said == "s" || said == "select" {
+            let .Some(only) = mcp_pick(all, McpServer { name: a.name.clone() }) else {
+                mcp_info("No tools selected — server not saved.")
+                return 1
+            }
+            kept = only.len()
+            entry = json_value(json_with(entry, ["tools", "include"], .Some(std.json.encode<Vec<str>>(only))))
+        }
+    }
+    set_config(mut c, ["mcp_servers", a.name.clone()], .Some(json_with(entry, ["enabled"], .Some("true"))))?
+    mcp_done("Saved '${a.name}' to ${c.home}/config.yaml ($kept/${all.len()} tools enabled)")
+    mcp_info("Open sessions pick up the change with their next message.")
+    0
+}
+
+priv fn mcp_cli_login(mut c: Config, name: str, entry: std.json.Value, sig: i32) -> u8 needs { Sys, Mcp, Api, Front } fails { EditError } {
+    let s = mcp_server(c, name, entry)
+    if s.url.is_empty() {
+        mcp_bad("Server '$name' has no URL — not an OAuth-capable server")
+        return 1
+    }
+    let auth = arg_str(entry, "auth", "")
+    if !auth.is_empty() && !s.oauth {
+        mcp_bad("Server '$name' is not configured for OAuth (auth=$auth)")
+        return 1
+    }
+    if !s.problem.is_empty() {
+        mcp_bad(s.problem)
+        return 1
+    }
+    if auth.is_empty() { mcp_info("Server '$name' has no auth configured — setting up OAuth for it.") }
+    mcp_info("Starting OAuth flow for '$name'...")
+    if (try oauth_login(c, s, sig)) is .Err(e) {
+        mcp_bad("Authentication failed: ${e.why}")
+        return 1
+    }
+    let next = json_value(json_with(entry, ["auth"], .Some("\"oauth\"")))
+    let st = mcp_probe(c, name, next)
+    if st.phase != .Ready {
+        mcp_bad("Signed in, but the connection failed: ${st.why}")
+        return 1
+    }
+    let n = mcp_own_tools(st).len()
+    mcp_done(if n > 0 { "Authenticated — $n tool(s) available" } else { "Authenticated (server reported no tools)" })
+    if auth.is_empty() {
+        set_config(mut c, ["mcp_servers", name.clone(), "auth"], .Some("\"oauth\""))?
+        mcp_done("Saved auth: oauth for '$name' in ${c.home}/config.yaml")
+    }
+    0
+}
+
+priv fn mcp_cli_get(c: Config, name: str, entry: std.json.Value, as_json: bool, probe: bool) -> u8 needs { Sys, Mcp } {
+    if probe && !as_json { return mcp_cli_test(c, name, entry) }
+    let s = mcp_server(c, name, entry)
+    let web = has_arg(entry, "url")
+    if !as_json {
+        put_line("\n  MCP Server: ${visible_text(name)}")
+        mcp_info("Transport: ${if web { "http" } else { "stdio" }}")
+        mcp_info("Target:    ${if web { plain_url(arg_str(entry, "url", "")) } else { arg_str(entry, "command", "?") }}")
+        mcp_info("Enabled:   ${if s.enabled { "yes" } else { "no" }}")
+        if !s.problem.is_empty() { mcp_warn(s.problem) }
+        return 0
+    }
+    let o = Obj.new()
+    o.text("name", name)
+    o.text("transport", if web { "http" } else { "stdio" })
+    o.flag("enabled", s.enabled)
+    o.raw("url", if web { std.json.encode<str>(plain_url(arg_str(entry, "url", ""))) } else { "null" })
+    o.raw("command", if web { "null" } else { std.json.encode<str>(arg_str(entry, "command", "")) })
+    let args: Vec<str> = []
+    for a in json_strings(json_member(entry, "args")) { args.push(mcp_clean_error(a)) }
+    o.raw("args", std.json.encode<Vec<str>>(args))
+    o.raw("tools", json_member(entry, "tools").encode())
+    let code: u8 = 0
+    if probe {
+        let st = mcp_probe(c, name, entry)
+        if st.phase == .Ready {
+            let rows: Vec<str> = []
+            for t in mcp_own_tools(st) { rows.push("{\"name\":${std.json.encode<str>(t.raw)},\"description\":${std.json.encode<str>(t.description)}}") }
+            o.raw("probe", "{\"ok\":true,\"tools\":${json_array(rows)}}")
+        } else {
+            o.raw("probe", "{\"ok\":false,\"error\":${std.json.encode<str>(st.why)}}")
+            code = 1
+        }
+    }
+    put_line(o.done())
+    code
+}
+
+priv fn mcp_cli_configure(mut c: Config, name: str, entry: std.json.Value) -> u8 needs { Sys, Mcp, Front } fails { EditError } {
+    if !std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.eprintln("Error: 'bhermes mcp configure' requires an interactive terminal. Use 'bhermes tools enable|disable $name:TOOL'.")
+        return 1
+    }
+    put_line("\n  Connecting to '${visible_text(name)}' to discover tools...")
+    let st = mcp_probe(c, name, entry)
+    if st.phase != .Ready {
+        mcp_bad("Failed to connect: ${st.why}")
+        return 1
+    }
+    let all = mcp_own_tools(st)
+    if all.is_empty() {
+        mcp_warn("Server reports no tools.")
+        return 0
+    }
+    let .Some(only) = mcp_pick(all, mcp_server(c, name, entry)) else {
+        mcp_info("No changes made.")
+        return 0
+    }
+    let tools = json_with(json_value(json_object(json_member(entry, "tools").encode())), ["exclude"], .None)
+    tools = json_with(json_value(tools), ["include"], if only.len() == all.len() { .None } else { .Some(std.json.encode<Vec<str>>(only)) })
+    set_config(mut c, ["mcp_servers", name.clone(), "tools"], .Some(tools))?
+    mcp_done("Updated config: ${only.len()}/${all.len()} tools enabled")
+    0
+}
+
+pub fn mcp_command(c0: Config, args: Vec<str>, sig: i32) -> u8 needs { Sys, Mcp, sql.Db, Llm, Web, Api, Front, std.sys.Tty } {
+    let c = c0.clone()
+    match try mcp_dispatch(mut c, args, sig) {
+        .Ok(code) => code
+        .Err(e) => {
+            mcp_bad(e.why)
+            1
+        }
+    }
+}
+
+priv fn mcp_dispatch(mut c: Config, args: Vec<str>, sig: i32) -> u8 needs { Sys, Mcp, sql.Db, Llm, Web, Api, Front, std.sys.Tty } fails { EditError } {
+    let verb = if args.is_empty() { "" } else { args[0].clone() }
+    let rest: Vec<str> = if args.is_empty() { [] } else { args[1..].to_vec() }
+    let flags = rest.filter({ a => a.starts_with("--") })
+    let names = rest.filter({ a => !a.starts_with("--") })
+    let as_json = flags.contains("--json")
+    match verb {
+        "add" => return mcp_cli_add(mut c, rest, sig)?
+        "serve" => return mcp_serve(c, flags.contains("--tools"), sig)
+        "list" | "ls" | "" => {
+            mcp_cli_list(c, as_json)
+            if verb.is_empty() { put_line(MCP_USAGE) }
+            return 0
+        }
+        "-h" | "--help" | "help" => {
+            put_line(MCP_USAGE)
+            return 0
+        }
+        "logout" if flags.contains("--all") => {
+            let all = json_keys(c.section(["mcp_servers"]))
+            for n in all { oauth_forget(c, n) }
+            mcp_done("Cleared stored OAuth tokens for ${all.len()} server(s).")
+            return 0
+        }
+        "login" | "reauth" if flags.contains("--all") => {
+            let code: u8 = 0
+            let all = c.section(["mcp_servers"])
+            let any = false
+            for n in json_keys(all) {
+                if !mcp_server(c, n, json_member(all, n)).oauth { continue }
+                any = true
+                put_line("\n  ── ${visible_text(n)} ──")
+                if mcp_cli_login(mut c, n, json_member(all, n), sig)? != 0 { code = 1 }
+            }
+            if !any { mcp_info("No OAuth-based MCP servers found in config.") }
+            return code
+        }
+        "remove" | "rm" | "get" | "test" | "configure" | "config" | "login" | "reauth" | "logout" | "enable" | "disable" => {}
+        _ => {
+            mcp_bad("Unknown command '$verb'")
+            put_line(MCP_USAGE)
+            return 2
+        }
+    }
+    if names.len() != 1 {
+        mcp_bad(if verb == "logout" || verb == "login" { "Specify a server name or --all." } else { "Specify a server name." })
+        return 2
+    }
+    let name = names[0].clone()
+    if verb == "logout" {
+        oauth_forget(c, name)
+        mcp_done("Cleared stored OAuth tokens for '$name'.")
+        return 0
+    }
+    let .Some(entry) = mcp_named(c, name) else { return if verb == "test" || verb == "login" { 3 } else { 1 } }
+    match verb {
+        "get" => mcp_cli_get(c, name, entry, as_json, flags.contains("--probe"))
+        "test" => mcp_cli_test(c, name, entry)
+        "configure" | "config" => mcp_cli_configure(mut c, name, entry)?
+        "login" | "reauth" => mcp_cli_login(mut c, name, entry, sig)?
+        "remove" | "rm" => {
+            if !mcp_sure("Remove server '$name'?", true) {
+                mcp_info("Cancelled.")
+                return 0
+            }
+            set_config(mut c, ["mcp_servers", name.clone()], .None)?
+            mcp_done("Removed '$name' from config")
+            if oauth_signed_in(c, name) { mcp_done("Cleaned up OAuth tokens") }
+            oauth_forget(c, name)
+            0
+        }
+        _ => {
+            let on = verb == "enable"
+            if on {
+                let issues = mcp_entry_issues(mcp_server(c, name, entry))
+                if !issues.is_empty() {
+                    mcp_bad(issues[0])
+                    return 1
+                }
+            }
+            if has_arg(entry, "disabled") { set_config(mut c, ["mcp_servers", name.clone(), "disabled"], .None)? }
+            set_config(mut c, ["mcp_servers", name.clone(), "enabled"], .Some(if on { "true" } else { "false" }))?
+            mcp_done("${if on { "Enabled" } else { "Disabled" }} '$name'")
+            0
+        }
+    }
+}
+
+test "what `mcp add` takes" {
+    let a = mcp_add_args(["gh", "--env", "K=a=b", "--", "npx", "-y", "x"])
+    assert a.bad.is_empty() && a.name == "gh" && a.command == "npx" && a.args == ["-y", "x"] && a.env[0].1 == "a=b"
+    assert mcp_add_args(["w", "https://h/mcp", "--auth", "oauth"]).url == "https://h/mcp"
+    assert mcp_add_args(["w", "--command", "npx", "--args", "-y", "--json"]).args == ["-y", "--json"]
+    assert !mcp_add_args(["w"]).bad.is_empty() && !mcp_add_args(["../x", "https://h"]).bad.is_empty() && !mcp_add_args(["w", "https://h", "--env", "A=1"]).bad.is_empty()
+    assert mcp_key_name("my-srv.2") == "MCP_MY_SRV_2_API_KEY" && plain_url("https://u:p@h/x?key=1") == "https://***@h/x?***"
+}
