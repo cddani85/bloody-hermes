@@ -1,0 +1,300 @@
+/// Matrix over the client-server API, for rooms without encryption. Settings and rules follow Hermes
+/// Agent's adapter (MIT, Nous Research).
+namespace bhermes
+
+pub fn mx_caps() -> Caps { Caps { label: "Matrix", limit: 4000, edits: true, typing_ms: 15_000, tier: "medium", tables: true } }
+
+priv fn mx_base(c: Config) -> str {
+    let b = chat_opt(c, "matrix", "homeserver", "MATRIX_HOMESERVER", "")
+    if b.ends_with("/") { b[..b.len() - 1].clone() } else { b }
+}
+priv fn mx_file(c: Config) -> str { "${c.home}/platforms/matrix-session.json" }
+
+/// The token from the settings, or the one a sign-in with the password got.
+priv fn mx_token(c: Config) -> str needs { std.sys.Fs } {
+    let t = chat_opt(c, "matrix", "token", "MATRIX_ACCESS_TOKEN", "")
+    if !t.is_empty() { return t }
+    let v = json_value(std.sys.Fs.read_text(mx_file(c)) ?? "")
+    if json_text(v, "user") == mx_user(c) { json_text(v, "token") } else { "" }
+}
+priv fn mx_user(c: Config) -> str { chat_opt(c, "matrix", "user_id", "MATRIX_USER_ID", "") }
+priv fn mx_password(c: Config) -> str { chat_opt(c, "matrix", "password", "MATRIX_PASSWORD", "") }
+
+pub fn mx_problem(c: Config) -> str {
+    if mx_base(c).is_empty() { return "MATRIX_HOMESERVER is not set" }
+    if chat_opt(c, "matrix", "token", "MATRIX_ACCESS_TOKEN", "").is_empty() && (mx_password(c).is_empty() || mx_user(c).is_empty()) { "MATRIX_ACCESS_TOKEN is not set (or MATRIX_USER_ID with MATRIX_PASSWORD)" } else { "" }
+}
+
+priv fn mx_call(c: Config, method: str, path: str, body: str, wait_ms: u64) -> std.json.Value needs { Api, std.sys.Fs } fails { ChatError } {
+    let t = mx_token(c)
+    let call = json_call(method, "${mx_base(c)}/_matrix/client/v3/$path", t, body)
+    call.timeout_ms = wait_ms
+    mx_result(call, t)?
+}
+
+priv fn mx_result(call: ApiCall, token: str) -> std.json.Value needs { Api } fails { ChatError } {
+    match try chat_call(call, [token.clone()]) {
+        .Ok(r) => r.json()
+        .Err(e) => {
+            let wait = e.wait_ms
+            if e.why.contains("M_LIMIT_EXCEEDED") && (try std.text.find(e.why, "{")).ok() is .Some(i) { wait = std.num.clamp(arg_i64(json_value(e.why[i..]), "retry_after_ms", 1000), 500, 600_000).to_u64() }
+            fail ChatError { why: "Matrix ${e.why}", retry: e.retry, wait_ms: wait, dead: e.why.contains("M_FORBIDDEN") && e.why.contains("not in room") }
+        }
+    }
+}
+
+priv fn mx_put(c: Config, room: str, content: str) -> str needs { Api, std.sys.Fs, std.sys.Random } fails { ChatError } {
+    json_text(mx_call(c, "PUT", "rooms/${chat_url_part(room)}/send/m.room.message/bh${new_id()}", content, 60_000)?, "event_id")
+}
+
+priv fn mx_thread(mut o: Obj, to: Source, reply_to: str) {
+    if !to.thread_id.is_empty() {
+        let back = std.json.encode<str>(if reply_to.is_empty() { to.thread_id } else { reply_to })
+        o.raw("m.relates_to", "{\"rel_type\":\"m.thread\",\"event_id\":${std.json.encode<str>(to.thread_id)},\"is_falling_back\":true,\"m.in_reply_to\":{\"event_id\":$back}}")
+    } else if !reply_to.is_empty() { o.raw("m.relates_to", "{\"m.in_reply_to\":{\"event_id\":${std.json.encode<str>(reply_to)}}}") }
+}
+
+priv fn mx_text(md: str) -> Obj {
+    let o = Obj.new()
+    o.text("msgtype", "m.text")
+    o.text("body", md)
+    o.text("format", "org.matrix.custom.html")
+    o.text("formatted_body", render_markup(.Html, md))
+    // Nobody is pinged by what the model writes.
+    o.raw("m.mentions", "{}")
+    o
+}
+
+pub fn mx_send(c: Config, to: Source, md: str, reply_to: str) -> str needs { Api, std.sys.Fs, std.sys.Random } fails { ChatError } {
+    let o = mx_text(md)
+    mx_thread(mut o, to, reply_to)
+    mx_put(c, to.chat_id, o.done())?
+}
+
+pub fn mx_edit(c: Config, to: Source, id: str, md: str) needs { Api, std.sys.Fs, std.sys.Random } fails { ChatError } {
+    let o = mx_text("* $md")
+    o.raw("m.new_content", mx_text(md).done())
+    o.raw("m.relates_to", "{\"rel_type\":\"m.replace\",\"event_id\":${std.json.encode<str>(id)}}")
+    let _ = mx_put(c, to.chat_id, o.done())?
+}
+
+pub fn mx_delete(c: Config, to: Source, id: str) needs { Api, std.sys.Fs, std.sys.Random } fails { ChatError } {
+    let _ = mx_call(c, "PUT", "rooms/${chat_url_part(to.chat_id)}/redact/${chat_url_part(id)}/bh${new_id()}", "{}", 30_000)?
+}
+
+pub fn mx_typing(c: Config, to: Source) needs { Api, std.sys.Fs, GwHub } {
+    let _: Option<std.json.Value> = try mx_call(c, "PUT", "rooms/${chat_url_part(to.chat_id)}/typing/${chat_url_part(GwHub.get("mx:me"))}", "{\"typing\":true,\"timeout\":20000}", 15_000)
+}
+
+/// A reaction is an event of its own, which is taken back by its id.
+pub fn mx_react(c: Config, to: Source, id: str, emoji: str) needs { Api, std.sys.Fs, std.sys.Random, GwHub } fails { ChatError } {
+    let old = GwHub.take("mx:react:$id")
+    if !old.is_empty() { let _: Option<()> = try mx_delete(c, to, old) }
+    if emoji.is_empty() { return }
+    let key = match emoji { "👍" => "✅", "👎" => "❌", x => x.clone() }
+    let v = mx_call(c, "PUT", "rooms/${chat_url_part(to.chat_id)}/send/m.reaction/bh${new_id()}", "{\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":${std.json.encode<str>(id)},\"key\":${std.json.encode<str>(key)}}}", 30_000)?
+    if emoji == "👀" { GwHub.set("mx:react:$id", json_text(v, "event_id")) }
+}
+
+pub fn mx_send_file(c: Config, to: Source, path: str, caption: str) -> str needs { Api, std.sys.Fs, std.sys.Random } fails { ChatError } {
+    let p = file_part("file", path)?
+    let t = mx_token(c)
+    let call = ApiCall { method: "POST", url: "${mx_base(c)}/_matrix/media/v3/upload?filename=${chat_url_part(p.name)}", headers: [("Authorization", "Bearer $t"), ("Content-Type", p.mime.clone())], body: p.bytes.clone(), timeout_ms: 300_000 }
+    let uri = json_text(mx_result(call, t)?, "content_uri")
+    if uri.is_empty() { fail ChatError { why: "Matrix did not keep the file" } }
+    let o = Obj.new()
+    o.text("msgtype", match file_kind(path) { "image" => "m.image", "video" => "m.video", "audio" => "m.audio", _ => "m.file" })
+    o.text("body", if caption.is_empty() { p.name.clone() } else { caption.clone() })
+    o.text("filename", p.name)
+    o.text("url", uri)
+    o.raw("info", "{\"mimetype\":${std.json.encode<str>(p.mime)},\"size\":${p.bytes.len()}}")
+    mx_thread(mut o, to, "")
+    mx_put(c, to.chat_id, o.done())?
+}
+
+// ---- what comes in --------------------------------------------------------------------------
+
+priv struct MxRoom { pub members: u64, pub name: str, pub names: Map<str, str> }
+
+priv fn mx_room(c: Config, mut rooms: Map<str, MxRoom>, id: str) -> MxRoom needs { Api, std.sys.Fs } {
+    if rooms.lookup(id) is .Some(r) { return r.clone() }
+    let r = MxRoom { members: 0, name: "", names: Map.new() }
+    let v: Option<std.json.Value> = try mx_call(c, "GET", "rooms/${chat_url_part(id)}/joined_members", "", 30_000)
+    if v is .Some(v) {
+        let all = json_member(v, "joined")
+        for k in json_keys(all) {
+            r.members += 1
+            r.names.insert(k.clone(), json_text(json_member(all, k), "display_name"))
+        }
+    }
+    let n: Option<std.json.Value> = try mx_call(c, "GET", "rooms/${chat_url_part(id)}/state/m.room.name", "", 30_000)
+    if n is .Some(n) { r.name = json_text(n, "name") }
+    if r.members > 0 { rooms.insert(id.clone(), r.clone()) }
+    r
+}
+
+/// Takes the quoted part off a reply: "> <@a:b> words\n\nanswer".
+priv fn mx_quote(body: str) -> (str, str) {
+    if !body.starts_with("> ") { return ("", body.clone()) }
+    let quoted: Vec<str> = []
+    let lines = body.split("\n")
+    let i: u64 = 0
+    while i < lines.len() && lines[i].starts_with(">") {
+        quoted.push(lines[i][1..].trim())
+        i += 1
+    }
+    let first = quoted[0].clone()
+    if first.starts_with("<@") && (try std.text.find(first, ">")).ok() is .Some(n) { quoted[0] = first[n + 1..].trim() }
+    (std.text.join(quoted, "\n"), std.text.join(lines.slice(i, lines.len()), "\n").trim())
+}
+
+priv fn mx_event(c: Config, me: str, mut rooms: Map<str, MxRoom>, room: str, v: std.json.Value) needs { Chat, Api, GwHub } {
+    let kind = json_text(v, "type")
+    let user = json_text(v, "sender")
+    let id = json_text(v, "event_id")
+    if kind == "m.room.member" || kind == "m.room.name" {
+        let _ = rooms.remove(room)
+        return
+    }
+    if user == me || id.is_empty() { return }
+    if kind == "m.room.encrypted" {
+        if GwHub.claim("mx:crypt:$room") { gw_log("matrix: ${room} is encrypted. Encrypted rooms cannot be read.") }
+        return
+    }
+    if kind != "m.room.message" { return }
+    let m = json_member(v, "content")
+    let type_ = json_text(m, "msgtype")
+    let rel = json_member(m, "m.relates_to")
+    // An edit is not asked again.
+    if json_text(rel, "rel_type") == "m.replace" || type_ == "m.notice" && !chat_flag(c, "matrix", "process_notices", "MATRIX_PROCESS_NOTICES", false) { return }
+    let r = mx_room(c, mut rooms, room)
+    let dm = r.members > 0 && r.members <= 2
+    let root = if json_text(rel, "rel_type") == "m.thread" { json_text(rel, "event_id") } else { "" }
+    let in_thread = !root.is_empty()
+    if root.is_empty() && (dm && chat_flag(c, "matrix", "dm_auto_thread", "MATRIX_DM_AUTO_THREAD", false) || !dm && chat_opt(c, "matrix", "session_scope", "MATRIX_SESSION_SCOPE", "") != "room" && chat_flag(c, "matrix", "auto_thread", "MATRIX_AUTO_THREAD", true)) { root = id.clone() }
+    let body = json_text(m, "body")
+    let (quoted, text) = if !chat_json_at(rel, "m.in_reply_to").is_null() || !json_member(rel, "m.in_reply_to").is_null() { mx_quote(body) } else { ("", body.clone()) }
+    let own_name = r.names.lookup(me) ?? ""
+    let called = json_strings(json_member(json_member(m, "m.mentions"), "user_ids")).contains(me)
+    let short = me.split(":")[0].clone()
+    for at in [me.clone(), short, own_name] {
+        if at.len() < 3 { continue }
+        if (try std.text.find_fold_from(text, at, 0)).ok() is .Some(i) && !is_wordy(text, i + at.len()) && (at.starts_with("@") || called) {
+            let rest = text[i + at.len()..].clone()
+            text = "${text[..i]}${if rest.starts_with(":") || rest.starts_with(",") { rest[1..].clone() } else { rest }}".trim()
+            called = true
+        }
+    }
+    let name = r.names.lookup(user) ?? ""
+    let e = Event {
+        src: Source { platform: "matrix", chat_id: room.clone(), chat_type: if dm { "dm" } else { "group" }, chat_name: if dm { "" } else { r.name.clone() }, user_id: user.clone(), user_name: if name.is_empty() { user.clone() } else { name }, thread_id: root, is_bot: type_ == "m.notice" }
+        id, quoted, text: text.trim()
+        to_me: dm || called || text.trim().starts_with("/")
+    }
+    if e.text.starts_with("!") && !command_name(e.text[1..].clone().split(" ")[0]).is_empty() {
+        e.text = "/${e.text[1..]}"
+        e.to_me = true
+    }
+    let _ = in_thread
+    let url = json_text(m, "url")
+    if !url.is_empty() && type_ != "m.text" {
+        let fname = json_text(m, "filename")
+        // Without a file name of its own the text is the name, not a caption.
+        if fname.is_empty() || fname == body {
+            fname = body.clone()
+            e.text = ""
+        }
+        if may_talk(c, e) {
+            if mx_keep(c, url, fname, json_text(m, "info.mimetype")) is .Some(p) { e.files.push(p) } else { e.text = "${lost_file(fname)}\n${e.text}".trim() }
+        }
+    }
+    if !e.text.is_empty() || !e.files.is_empty() { GwHub.push(e) }
+}
+
+/// "mxc://server/id" from our own server, which fetches it from others.
+priv fn mx_keep(c: Config, uri: str, name: str, mime: str) -> Option<str> needs { Chat, Api } {
+    if !uri.starts_with("mxc://") { return .None }
+    let p = uri[6..].clone().split("/")
+    if p.len() != 2 || p[0].is_empty() || p[1].is_empty() || p[0].starts_with(".") || p[1].starts_with(".") { return .None }
+    let t = mx_token(c)
+    let at = "${chat_url_part(p[0])}/${chat_url_part(p[1])}"
+    let head: Vec<(str, str)> = [("Authorization", "Bearer $t")]
+    let got: std.Result<ApiReply, ChatError> = try chat_download("${mx_base(c)}/_matrix/client/v1/media/download/$at", head, [t.clone()])
+    if got is .Ok(r) {
+        let kept: Option<str> = try keep_incoming(c, name, mime, r.body)
+        return kept
+    }
+    fetch_incoming(c, "${mx_base(c)}/_matrix/media/v3/download/$at", head, [t.clone()], name, mime)
+}
+
+priv fn mx_sign_in(c: Config) needs { Chat, Api } fails { ChatError } {
+    let o = Obj.new()
+    o.text("type", "m.login.password")
+    o.raw("identifier", "{\"type\":\"m.id.user\",\"user\":${std.json.encode<str>(mx_user(c))}}")
+    o.text("password", mx_password(c))
+    o.text("initial_device_display_name", "Hermes")
+    let v = mx_result(json_call("POST", "${mx_base(c)}/_matrix/client/v3/login", "", o.done()), mx_password(c))?
+    let keep = Obj.new()
+    keep.text("user", mx_user(c))
+    keep.text("token", json_text(v, "access_token"))
+    if (try gw_write_private(mx_file(c), std.bytes.of_str(keep.done()))) is .Err(e) { fail ChatError { why: "$e" } }
+}
+
+pub fn mx_listen(c0: Config) needs { Chat, Api, GwHub } {
+    let wait: u64 = 2000
+    let me = ""
+    let since = ""
+    let rooms: Map<str, MxRoom> = Map.new()
+    let began = now_ms() - 5000
+    while !std.tasks.scope_cancelled() {
+        let c = fresh_config(c0)
+        let end: std.Result<(), ChatError> = try {
+            if me.is_empty() {
+                if mx_token(c).is_empty() { mx_sign_in(c)? }
+                me = json_text(mx_call(c, "GET", "account/whoami", "", 30_000)?, "user_id")
+                GwHub.set("mx:me", me)
+            }
+            let first = since.is_empty()
+            let filter = chat_url_part("{\"room\":{\"timeline\":{\"limit\":50},\"state\":{\"lazy_load_members\":true}},\"presence\":{\"types\":[]}}")
+            let v = mx_call(c, "GET", "sync?timeout=${if first { "0" } else { "30000" }}&filter=$filter${if first { "" } else { "&since=${chat_url_part(since)}" }}", "", 60_000)?
+            since = json_text(v, "next_batch")
+            if first || GwHub.get("up:matrix") != "connected" { chat_up("matrix", me) }
+            wait = 2000
+            let asked = json_member(json_member(v, "rooms"), "invite")
+            for room in json_keys(asked) { mx_invite(c, me, room, json_member(asked, room)) }
+            let in_ = json_member(json_member(v, "rooms"), "join")
+            for room in json_keys(in_) {
+                for x in json_items(json_member(json_member(json_member(in_, room), "timeline"), "events")) {
+                    // What was said before the gateway came up stays unanswered.
+                    if arg_i64(x, "origin_server_ts", 0) >= began { mx_event(c, me, mut rooms, room, x) }
+                }
+            }
+        }
+        if end is .Err(e) {
+            if std.tasks.scope_cancelled() { return }
+            if e.why.contains("M_UNKNOWN_TOKEN") {
+                let _: Option<()> = try std.sys.Fs.remove(mx_file(c))
+                me = ""
+            }
+            chat_down("matrix", ChatError { why: e.why.clone(), wait_ms: e.wait_ms }, mut wait)
+        }
+    }
+}
+
+/// Joins a room only when someone who may use the bot asks.
+priv fn mx_invite(c: Config, me: str, room: str, v: std.json.Value) needs { Chat, Api } {
+    for x in json_items(json_member(json_member(v, "invite_state"), "events")) {
+        if json_text(x, "type") != "m.room.member" || json_text(x, "state_key") != me || json_text(json_member(x, "content"), "membership") != "invite" { continue }
+        let who = json_text(x, "sender")
+        if !may_talk(c, Event { src: Source { platform: "matrix", chat_id: room.clone(), user_id: who.clone() } }) {
+            gw_log("matrix: an invitation from $who was not accepted")
+            return
+        }
+        match try mx_call(c, "POST", "join/${chat_url_part(room)}", "{}", 60_000) { .Ok(_) => gw_log("matrix: joined $room"), .Err(e) => gw_log("matrix: $room could not be joined: ${e.why}") }
+        return
+    }
+}
+
+test "the quoted part of a Matrix reply" {
+    assert mx_quote("> <@a:b> one\n> two\n\nyes") == ("one\ntwo", "yes") && mx_quote("plain") == ("", "plain")
+}

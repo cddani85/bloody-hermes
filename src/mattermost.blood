@@ -1,0 +1,179 @@
+/// Mattermost: the event socket for what comes in, REST for what goes out. Settings follow Hermes
+/// Agent's adapter (MIT, Nous Research).
+namespace bhermes
+
+pub fn mm_caps() -> Caps { Caps { label: "Mattermost", limit: 4000, edits: true, typing_ms: 4000, tier: "medium", tables: true } }
+
+priv fn mm_token(c: Config) -> str { chat_opt(c, "mattermost", "token", "MATTERMOST_TOKEN", "") }
+priv fn mm_base(c: Config) -> str {
+    let b = chat_opt(c, "mattermost", "url", "MATTERMOST_URL", "")
+    if b.ends_with("/") { b[..b.len() - 1].clone() } else { b }
+}
+
+pub fn mm_problem(c: Config) -> str {
+    if mm_token(c).is_empty() { return "MATTERMOST_TOKEN is not set" }
+    if !mm_base(c).starts_with("http://") && !mm_base(c).starts_with("https://") { "MATTERMOST_URL is not set to an http(s) address" } else { "" }
+}
+
+priv fn mm_call(c: Config, method: str, path: str, body: str) -> std.json.Value needs { Api } fails { ChatError } {
+    let t = mm_token(c)
+    match try chat_call(json_call(method, "${mm_base(c)}/api/v4/$path", t, body), [t.clone()]) {
+        .Ok(r) => r.json()
+        .Err(e) => fail ChatError { why: "Mattermost ${e.why}", retry: e.retry, wait_ms: e.wait_ms, dead: e.why.contains("HTTP 404") && path == "posts" }
+    }
+}
+
+priv fn mm_me(c: Config) -> str needs { Api, GwHub } {
+    let known = GwHub.get("mm:me")
+    if !known.is_empty() { return known }
+    let v: Option<std.json.Value> = try mm_call(c, "GET", "users/me", "")
+    let id = if v is .Some(v) { json_text(v, "id") } else { "" }
+    GwHub.set("mm:me", id)
+    id
+}
+
+/// Ids become parts of addresses that carry the bot's token, so nothing else may be in them.
+priv fn mm_id(s: str) -> bool { s.len() == 26 && std.text.trim_bytes(s, |b| std.text.is_ascii_alnum(b)).is_empty() }
+
+priv fn mm_post(to: Source, md: str) -> Obj {
+    let o = Obj.new()
+    o.text("channel_id", to.chat_id)
+    o.text("message", md)
+    if !to.thread_id.is_empty() { o.text("root_id", to.thread_id) }
+    o
+}
+
+pub fn mm_send(c: Config, to: Source, md: str) -> str needs { Api } fails { ChatError } { json_text(mm_call(c, "POST", "posts", mm_post(to, md).done())?, "id") }
+
+pub fn mm_edit(c: Config, id: str, md: str) needs { Api } fails { ChatError } {
+    let o = Obj.new()
+    o.text("message", md)
+    let _ = mm_call(c, "PUT", "posts/${chat_url_part(id)}/patch", o.done())?
+}
+
+pub fn mm_delete(c: Config, id: str) needs { Api } fails { ChatError } { let _ = mm_call(c, "DELETE", "posts/${chat_url_part(id)}", "")? }
+
+pub fn mm_typing(c: Config, to: Source) needs { Api, GwHub } {
+    let o = Obj.new()
+    o.text("channel_id", to.chat_id)
+    if !to.thread_id.is_empty() { o.text("parent_id", to.thread_id) }
+    let _: Option<std.json.Value> = try mm_call(c, "POST", "users/${mm_me(c)}/typing", o.done())
+}
+
+pub fn mm_react(c: Config, id: str, emoji: str) needs { Api, GwHub } fails { ChatError } {
+    let me = mm_me(c)
+    if emoji != "👀" { let _: Option<std.json.Value> = try mm_call(c, "DELETE", "users/$me/posts/${chat_url_part(id)}/reactions/eyes", "") }
+    if emoji.is_empty() { return }
+    let o = Obj.new()
+    o.text("user_id", me)
+    o.text("post_id", id)
+    o.text("emoji_name", match emoji { "👀" => "eyes", "👍" => "white_check_mark", "👎" => "x", x => x.replace(":", "") })
+    let _ = mm_call(c, "POST", "reactions", o.done())?
+}
+
+pub fn mm_file(c: Config, to: Source, path: str, caption: str) -> str needs { Chat, Api } fails { ChatError } {
+    let t = mm_token(c)
+    let call = form_call(ApiCall { method: "POST", url: "${mm_base(c)}/api/v4/files", headers: [("Authorization", "Bearer $t")], timeout_ms: 300_000 }, [text_part("channel_id", to.chat_id), file_part("files", path)?])
+    let v = chat_call(call, [t.clone()])?.json()
+    let infos = json_items(json_member(v, "file_infos"))
+    if infos.is_empty() { fail ChatError { why: "Mattermost did not keep the file" } }
+    let o = mm_post(to, caption)
+    o.raw("file_ids", "[${std.json.encode<str>(json_text(infos[0], "id"))}]")
+    json_text(mm_call(c, "POST", "posts", o.done())?, "id")
+}
+
+priv fn mm_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    if json_text(v, "event") != "posted" { return }
+    let d = json_member(v, "data")
+    let p = json_value(json_text(d, "post"))
+    let user = json_text(p, "user_id")
+    let id = json_text(p, "id")
+    let hooked = json_text(p, "props.from_webhook") == "true"
+    if user == mm_me(c) || user.is_empty() || !json_text(p, "type").is_empty() && !(json_text(p, "type") == "slack_attachment" && !json_text(p, "message").trim().is_empty() && !hooked) { return }
+    let kind = json_text(d, "channel_type")
+    let root = json_text(p, "root_id")
+    if root.is_empty() && kind != "D" && chat_opt(c, "mattermost", "reply_mode", "MATTERMOST_REPLY_MODE", "off") == "thread" { root = id.clone() }
+    let text = json_text(p, "message")
+    let name = json_text(d, "sender_name")
+    let e = Event {
+        src: Source { platform: "mattermost", chat_id: json_text(p, "channel_id"), chat_type: match kind { "D" => "dm", "G" | "P" => "group", _ => "channel" }, chat_name: if kind == "D" { "" } else { json_text(d, "channel_display_name") }, user_id: user.clone(), user_name: if name.starts_with("@") { name[1..].clone() } else { name }, thread_id: root, is_bot: json_text(p, "props.from_bot") == "true" || hooked }
+        id, to_me: kind == "D"
+    }
+    for at in ["@${GwHub.get("mm:name")}", "@${mm_me(c)}"] {
+        if at.len() < 2 { continue }
+        while (try std.text.find_fold_from(text, at, 0)).ok() is .Some(i) {
+            if is_wordy(text, i + at.len()) { break }
+            text = "${text[..i]}${text[i + at.len()..]}"
+            e.to_me = true
+        }
+    }
+    e.text = text.trim()
+    if may_talk(c, e) {
+        let t = mm_token(c)
+        for f in json_strings(json_member(p, "file_ids")) {
+            let info: Option<std.json.Value> = if mm_id(f) { try mm_call(c, "GET", "files/$f/info", "") } else { .None }
+            let fname = if info is .Some(i) { json_text(i, "name") } else { f.clone() }
+            let got: Option<str> = .None
+            if info is .Some(i) { got = fetch_incoming(c, "${mm_base(c)}/api/v4/files/$f", [("Authorization", "Bearer $t")], [t.clone()], fname, json_text(i, "mime_type")) }
+            if got is .Some(x) { e.files.push(x.clone()) } else { e.text = "${lost_file(fname)}\n${e.text}".trim() }
+        }
+    }
+    if !e.text.is_empty() || !e.files.is_empty() { GwHub.push(e) }
+}
+
+priv fn mm_session(c: Config, mut conn: http.WsConn, mut up: bool) needs { Chat, GwHub } fails { ChatError } {
+    socket_send(mut conn, "{\"seq\":1,\"action\":\"authentication_challenge\",\"data\":{\"token\":${std.json.encode<str>(mm_token(c))}}}")?
+    let heard = now_ms()
+    let asked = false
+    while !std.tasks.scope_cancelled() {
+        let got = socket_read(mut conn, 1000)?
+        if got.idle {
+            if now_ms() - heard > 75_000 { fail ChatError { why: "the server has gone silent", retry: true } }
+            if now_ms() - heard > 30_000 && !asked {
+                socket_ping(mut conn)?
+                asked = true
+            }
+            continue
+        }
+        heard = now_ms()
+        asked = false
+        let v = json_value(got.text)
+        if json_text(v, "status") == "FAIL" { fail ChatError { why: "the server refused the sign-in: ${clip(json_text(v, "error.message"), 200)}", retry: true } }
+        if json_text(v, "event") == "hello" || json_text(v, "status") == "OK" && !up {
+            if !up { chat_up("mattermost", "@${GwHub.get("mm:name")}") }
+            up = true
+        }
+        if json_text(v, "event") == "posted" { let _ = GwHub.hook_put("mattermost", got.text) }
+    }
+}
+
+pub fn mm_listen(c: Config) needs { Chat, Api, GwHub } {
+    let wait: u64 = 2000
+    while GwHub.get("mm:name").is_empty() {
+        match try mm_call(c, "GET", "users/me", "") {
+            .Ok(v) => {
+                GwHub.set("mm:me", json_text(v, "id"))
+                GwHub.set("mm:name", json_text(v, "username"))
+            }
+            .Err(e) => chat_down("mattermost", ChatError { why: e.why.clone(), wait_ms: if e.why.contains("HTTP 401") { 300_000 } else { e.wait_ms } }, mut wait)
+        }
+        if std.tasks.scope_cancelled() { return }
+    }
+    let base = mm_base(c)
+    let url = "ws${base[4..]}/api/v4/websocket"
+    scope {
+        let work = fork { queue_work(c, "mattermost") }
+        while !std.tasks.scope_cancelled() {
+            let up = false
+            let end: std.Result<(), ChatError> = try {
+                let conn = socket_open(url, [], true)?
+                let end: std.Result<(), ChatError> = try mm_session(c, mut conn, mut up)
+                http.WsConn.close(move conn, .Status { code: 1000, reason: "" }, 500)
+                if end is .Err(e) { fail ChatError { why: e.why.clone() } }
+            }
+            if up { wait = 2000 }
+            if end is .Err(e) { chat_down("mattermost", ChatError { why: e.why.clone() }, mut wait) }
+        }
+        work.join_ok()
+    }
+}
