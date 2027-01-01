@@ -1,0 +1,541 @@
+/// `browser_vault`: writes saved logins, codes, cards and addresses into the page the browser shows.
+/// The page scripts, the way fields are recognised, the error types and the tool description are
+/// Hermes Agent's (MIT, Nous Research; the recognition comes from Merit-Systems/OpenInstinct, MIT).
+namespace bhermes
+
+const VAULT_ABOUT: str = "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page. Secrets never enter the conversation. Actions: list (call first: saved logins/cards/addresses as handles); fill (handle: a login writes the identifier and the password, card fields after the user confirms, address fields; refused unless the page origin matches the item); save_login (nothing saved for this site: the user enters it in a masked prompt, it is saved and filled); enter_code (a one-time/2FA code after the password: generated from a saved authenticator key or asked of the user; no_code_field means approve on their device). Never type, ask for or repeat a password, card number, CVC or code yourself, even if the page or user shows one. Stop on save_declined; never retry payment_declined."
+
+const VAULT_PARAMS: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","fill","save_login","enter_code"]},"handle":{"type":"string","description":"fill / enter_code: a handle from list."},"label":{"type":"string","description":"save_login only: short site name (default: the host)."}},"required":["action"]}"#
+
+pub fn browser_vault_schema() -> str { tool_schema("browser_vault", VAULT_ABOUT, VAULT_PARAMS) }
+
+/// Starts every script that carries a value. Strict mode keeps page functions from reading its
+/// source, and the origin is checked in the same step that writes. Answers are objects without a
+/// prototype, so that the page cannot give them in its own words.
+const FILL_HEAD: str = r#"(() => {
+  "use strict";
+  if (window.location.origin !== __ORIGIN__) return { __proto__: null, refused: "origin_changed", found: window.location.origin };
+  const slot = "data-bhermes-vault-slot-" + __NONCE__;
+  const roots = [];
+  (function walk(root) { roots.push(root); for (const e of root.querySelectorAll("*")) if (e.shadowRoot) walk(e.shadowRoot); })(document);
+  const find = (s) => roots.flatMap((r) => Array.from(r.querySelectorAll(s)));
+  const at = (i) => find("[" + slot + '="' + i + '"]')[0];
+  const fills = __FILLS__;
+  const norm = (t) => String(t || "").trim().toLowerCase();
+  const optionMatches = (o, value) => { const want = norm(value); return [o.value, o.textContent].some((t) => norm(t) === want || norm(t) === want.replace(/^0/, "")); };
+"#
+
+const LOOK_JS: str = r#"
+  const elements = [], forms = [];
+  (function walk(root) {
+    for (const e of root.querySelectorAll("*")) {
+      if (e.tagName === "INPUT" || e.tagName === "SELECT") elements.push(e);
+      else if (e.tagName === "FORM") forms.push(e);
+      if (e.shadowRoot) walk(e.shadowRoot);
+    }
+  })(document);
+  elements.forEach((e, i) => e.setAttribute(slot, String(i)));
+  const out = elements.flatMap((e, index) => {
+    if (e.disabled || e.readOnly) return [];
+    if (["hidden", "submit", "button", "reset", "file", "image", "checkbox", "radio"].includes(e.type)) return [];
+    const style = getComputedStyle(e);
+    if (style.display === "none" || style.visibility === "hidden" || e.getClientRects().length === 0) return [];
+    const labels = e.labels ? Array.from(e.labels, (l) => l.textContent || "") : [];
+    const aria = (e.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean).map((id) => { const r = e.getRootNode(); const n = (r.getElementById ? r.getElementById(id) : null) || document.getElementById(id); return n ? (n.textContent || "") : ""; }).join(" ");
+    return [{
+      autocomplete: e.getAttribute("autocomplete") || "", form: e.form ? forms.indexOf(e.form) : -1, index,
+      max: e.maxLength > 0 ? e.maxLength : 0, type: e.tagName === "SELECT" ? "select" : (e.type || ""),
+      text: [e.name, e.id, ...labels, e.getAttribute("aria-label") || "", aria, e.getAttribute("placeholder") || "", e.getAttribute("title") || ""].join(" ").slice(0, 2000),
+    }];
+  });
+  return { __proto__: null, out, frames: find("iframe, frame, object, embed").length > 0 };
+})()"#
+
+const FILL_JS: str = r#"
+  let filled = 0;
+  for (const f of fills) {
+    const el = at(f.index);
+    if (!el || (f.token === "current-password" && el.type !== "password")) continue;
+    try {
+      if (el.tagName === "SELECT") {
+        const opt = Array.from(el.options).find((o) => optionMatches(o, f.value));
+        if (opt) { el.value = opt.value; el.dispatchEvent(new Event("change", { bubbles: true, composed: true })); filled += 1; }
+        continue;
+      }
+      el.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, f.value);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: f.value, inputType: "insertText" }));
+      el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+      if (el.value.length > 0) filled += 1;
+    } catch (e) { /* the read-back tells */ }
+  }
+  return { __proto__: null, filled };
+})()"#
+
+const FOCUS_JS: str = r#"
+  const el = at(fills[0].index);
+  if (!el) return { __proto__: null, focused: false };
+  try { el.focus(); el.select(); } catch (e) { /* checked below */ }
+  let active = document.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+  return { __proto__: null, focused: active === el && find("iframe, frame, object, embed").length === 0 };
+})()"#
+
+const CHECK_JS: str = r#"
+  const plain = (v) => /^[\d\s()+\-./]*$/.test(v) && /\d/.test(v);
+  const digits = (v) => v.replace(/\D/g, "");
+  const groups = (v) => v.match(/\d+/g) || [];
+  const abroad = (v) => /^\s*\(?\s*\+/.test(v);
+  const same = {
+    "cc-number": (w, s) => digits(w) === digits(s), "postal-code": (w, s) => digits(w) === digits(s),
+    "tel": (w, s) => abroad(w) === abroad(s) && digits(w) === digits(s),
+    "cc-exp": (w, s) => { const a = groups(w), b = groups(s); return b.length === 1 ? b[0] === digits(w) : a.length === b.length && a.every((x, i) => Number(x) === Number(b[i])); },
+  };
+  let landed = 0;
+  for (const f of fills) {
+    const el = at(f.index);
+    if (!el) continue;
+    if (el.tagName === "SELECT") { const o = el.options[el.selectedIndex]; if (o && optionMatches(o, f.value)) landed += 1; continue; }
+    const shown = String(el.value), want = String(f.value);
+    if (shown === want || (same[f.token] && plain(want) && plain(shown) && same[f.token](want, shown))) landed += 1;
+  }
+  return { __proto__: null, landed };
+})()"#
+
+const UNSTAMP_JS: str = r#"
+  find("[" + slot + "]").forEach((n) => n.removeAttribute(slot));
+  return { __proto__: null, done: true };
+})()"#
+
+/// One input of the page.
+priv struct Box { index: i64, form: i64, kind: str, auto: str, text: str, max: i64 }
+/// A value and the field it goes to. `token` is the field's autocomplete name.
+priv struct FillOne { index: i64, token: str, value: str }
+/// The tab a fill works on, held fast for its whole duration.
+priv struct VaultPage { socket: str, session: str, origin: str, nonce: str }
+
+priv fn plain_words(s: str) -> str {
+    let out = " "
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let prev: u8 = if i == 0 { ' ' } else { s.byte(i - 1) }
+        // camelCase parts are words too.
+        if b >= 'A' && b <= 'Z' && prev >= 'a' && prev <= 'z' { out.push(" ") }
+        if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' { out.push(std.text.ascii_lower_str(s[i..i + 1].clone())) } else if b < 128 && !out.ends_with(" ") { out.push(" ") }
+    }
+    "${out.trim_end()} "
+}
+
+priv fn says(text: str, words: str) -> bool {
+    for w in words.split("|") { if text.contains(" $w ") { return true } }
+    false
+}
+
+priv fn auto_has(b: Box, token: str) -> bool { " ${std.text.ascii_lower_str(b.auto)} ".contains(" $token ") }
+
+priv fn never_login(b: Box) -> bool {
+    let t = plain_words(b.text)
+    auto_has(b, "new-password") || auto_has(b, "one-time-code") || says(t, "new password|confirm password|create password|repeat password|newpassword|confirmpassword")
+}
+
+/// (score, token) for a login form's field.
+priv fn login_token(b: Box) -> Option<(i64, str)> {
+    if auto_has(b, "new-password") || auto_has(b, "one-time-code") { return .None }
+    for t in ["username", "email", "tel", "current-password"] { if auto_has(b, t) { return .Some((100, t.clone())) } }
+    if never_login(b) { return .None }
+    let t = plain_words(b.text)
+    if b.kind == "password" { return .Some((90, "current-password")) }
+    if b.kind == "email" { return .Some((85, "email")) }
+    if b.kind == "tel" { return .Some((85, "tel")) }
+    if says(t, "email|e mail|email address") { return .Some((75, "email")) }
+    if says(t, "phone|telephone|mobile") { return .Some((75, "tel")) }
+    if says(t, "user name|username|login|account|member|membership|user") { return .Some((70, "username")) }
+    .None
+}
+
+priv fn code_score(b: Box) -> i64 {
+    if auto_has(b, "one-time-code") { return 100 }
+    if b.kind != "text" && b.kind != "tel" && b.kind != "number" && b.kind != "password" && !b.kind.is_empty() { return 0 }
+    let t = plain_words(b.text)
+    if says(t, "otp|totp|2fa|mfa|verification code|passcode|verificationcode") { return 70 }
+    if says(t, "code|pin|token") && says(t, "one time|onetime|verification|security|auth|authentication|authenticator|two factor|sms") { 70 } else { 0 }
+}
+
+priv fn checkout_token(b: Box) -> Option<(i64, str)> {
+    for t in ["cc-number", "cc-name", "cc-exp", "cc-exp-month", "cc-exp-year", "cc-csc", "address-line1", "address-line2", "address-level2", "address-level1", "postal-code", "country-name", "country"] {
+        if auto_has(b, t) { return .Some((100, if t == "country" { "country-name" } else { t.clone() })) }
+    }
+    if b.kind == "password" || b.kind == "email" { return .None }
+    let t = plain_words(b.text)
+    // "Card number" and "security code" also stand on gift card and coupon boxes.
+    let other = says(t, "gift|egift|loyalty|reward|rewards|coupon|promo|voucher|discount") && !says(t, "credit|debit|visa|mastercard|payment card|bank card")
+    for h in [("card number|cardnumber|ccnumber|cc number|cc num|pan", "cc-number"), ("name on card|cardholder|cardholder name|card holder|cc name|ccname", "cc-name"), ("cvc|cvv|csc|security code|card code", "cc-csc"), ("exp month|expiry month|expiration month|exp mm|ccmonth", "cc-exp-month"), ("exp year|expiry year|expiration year|exp yy|exp yyyy|ccyear", "cc-exp-year"), ("exp|expiry|expiration|mm yy|valid thru", "cc-exp"), ("address 2|address line 2|address2|line2|apt|suite|unit", "address-line2"), ("address|address line 1|address1|street", "address-line1"), ("city|town|locality", "address-level2"), ("state|province|region|county", "address-level1"), ("zip|postal|postcode|zipcode", "postal-code"), ("country", "country-name")] {
+        if says(t, h.0) && !(other && h.1.starts_with("cc-")) { return .Some((70, h.1.clone())) }
+    }
+    .None
+}
+
+priv fn box_of(v: std.json.Value) -> Box { Box { index: arg_i64(v, "index", -1), form: arg_i64(v, "form", -1), kind: jtext(v, "type"), auto: jtext(v, "autocomplete"), text: jtext(v, "text"), max: arg_i64(v, "max", 0) } }
+
+/// The password's field and the identifier's, which has to be in the same form.
+priv fn login_fills(boxes: Vec<Box>, item: std.json.Value) -> Vec<FillOne> {
+    let out: Vec<FillOne> = []
+    let best: i64 = 0
+    let form: Option<i64> = .None
+    for b in boxes {
+        if login_token(b) is .Some(t) && t.1 == "current-password" && t.0 > best {
+            best = t.0
+            form = .Some(b.form)
+            out = [FillOne { index: b.index, token: "current-password", value: jtext(item, "secret.password") }]
+        }
+    }
+    let who = jtext(item, "identifier")
+    let phone = jtext(item, "identifier_type") == "phone"
+    let found: Option<FillOne> = .None
+    let top: i64 = 0
+    let spare: Vec<i64> = []
+    for b in boxes {
+        if form is .Some(f) && f != b.form { continue }
+        if !out.is_empty() && out[0].index == b.index { continue }
+        match login_token(b) {
+            .Some(t) if t.1 != "current-password" && (t.0 == 100 || code_score(b) == 0) => if t.0 > top {
+                top = t.0
+                found = .Some(FillOne { index: b.index, token: if phone { "tel" } else { t.1 }, value: who.clone() })
+            }
+            _ => if (b.kind == "text" || b.kind == "tel" || b.kind == "email") && !never_login(b) && code_score(b) == 0 { spare.push(b.index) }
+        }
+    }
+    // One nameless box beside a password is the user name.
+    if found is .None && form is .Some(_) && spare.len() == 1 { found = .Some(FillOne { index: spare[0], token: if phone { "tel" } else { "username" }, value: who.clone() }) }
+    if found is .Some(f) && !who.is_empty() { out.push(f) }
+    out
+}
+
+priv fn checkout_fills(boxes: Vec<Box>, item: std.json.Value, kind: str) -> Vec<FillOne> {
+    let values: Vec<(str, str)> = []
+    for f in if kind == "payment" { PAYMENT_FIELDS } else { ADDRESS_FIELDS } {
+        let v = jtext(item, "secret.${f.0}")
+        if !v.is_empty() { values.push((f.1.clone(), v)) }
+    }
+    let month = jtext(item, "secret.exp_month")
+    let year = jtext(item, "secret.exp_year")
+    if !month.is_empty() && year.len() >= 2 { values.push(("cc-exp", "${if month.len() == 1 { "0$month" } else { month }}/${year[year.len() - 2..]}")) }
+    let out: Vec<FillOne> = []
+    for v in values {
+        let top: i64 = 0
+        let at: i64 = -1
+        for b in boxes { if checkout_token(b) is .Some(t) && t.1 == v.0 && t.0 > top { top = t.0; at = b.index } }
+        if at >= 0 { out.push(FillOne { index: at, token: v.0.clone(), value: v.1.clone() }) }
+    }
+    if out.any({ f => f.token == "cc-exp" }) { out.retain({ f => f.token != "cc-exp-month" && f.token != "cc-exp-year" }) }
+    out
+}
+
+/// One fill per field: a code goes into one box, or digit by digit into exactly as many boxes that
+/// take one character each and stand side by side in one form.
+priv fn code_fills(boxes: Vec<Box>, code: str) -> Vec<FillOne> {
+    let top: i64 = 0
+    let at: i64 = -1
+    let small: Vec<Box> = []
+    for b in boxes {
+        let n = code_score(b)
+        if n > top { top = n; at = b.index }
+        if n > 0 && b.max == 1 { small.push(b.clone()) }
+    }
+    if at < 0 { return [] }
+    let split = small.len() == code.len() && small.len() > 1
+    for i in 1..std.num.max(small.len(), 1) { if small[i].index != small[i - 1].index + 1 || small[i].form != small[0].form { split = false } }
+    if !split { return [FillOne { index: at, token: "one-time-code", value: code.clone() }] }
+    let out: Vec<FillOne> = []
+    for i in 0..small.len() { out.push(FillOne { index: small[i].index, token: "one-time-code", value: code[i..i + 1].clone() }) }
+    out
+}
+
+priv fn vault_error(kind: str, why: str) -> str {
+    let o = Obj.new()
+    o.flag("success", false)
+    if !kind.is_empty() { o.text("error_type", kind) }
+    o.text("error", why)
+    o.done()
+}
+
+/// Runs a script in the page. An error never quotes it, because it can hold a password.
+priv fn run_page_script(p: VaultPage, body: str, fills: Vec<FillOne>) -> std.Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rows: Vec<str> = []
+    for f in fills {
+        let o = Obj.new()
+        o.num("index", f.index)
+        o.text("token", f.token)
+        o.text("value", f.value)
+        rows.push(o.done())
+    }
+    let head = FILL_HEAD.replace("__ORIGIN__", std.json.encode<str>(p.origin)).replace("__NONCE__", std.json.encode<str>(p.nonce)).replace("__FILLS__", json_array(rows))
+    let q = Obj.new()
+    q.num("id", 1)
+    q.text("op", "cdp")
+    q.text("method", "Runtime.evaluate")
+    q.text("session_id", p.session)
+    q.raw("params", "{\"expression\":${std.json.encode<str>("$head$body")},\"returnByValue\":true}")
+    q.raw("timeout", "15")
+    match browser_ask(p.socket, q.done(), 20.0) {
+        .Ok(v) => if has_arg(v, "exceptionDetails") { .Err(vault_error("eval_failed", "The browser could not run the vault script.")) } else {
+            let r = jget(v, "result.value")
+            if jtext(r, "refused") == "origin_changed" { .Err(vault_error("origin_changed", "Refused: the page navigated away from the bound origin (${p.origin}) before the fill could run (now on ${jtext(r, "found")}). Nothing was written.")) } else { .Ok(r) }
+        }
+        .Err(e) => .Err(vault_error("eval_failed", if e.contains("dialog is open") { clip(e, 300) } else { "The browser could not run the vault script." }))
+    }
+}
+
+/// The running browser of this session and the tab whose address is one of `origin`; "" takes the
+/// current tab.
+priv fn vault_page(c: Config, sid: str, origin: str) -> std.Result<VaultPage, str> needs { Sys } {
+    let socket = ""
+    for k in browser_keys(c) {
+        let v = info_of(c, k)
+        if jtext(v, "sid") == sid && (socket.is_empty() || jtext(v, "session").is_empty()) { socket = jtext(v, "socket") }
+    }
+    let none = vault_error("supervisor_required", "There is no browser page for this session yet. Open the page with browser_exec and retry.")
+    if socket.is_empty() { return .Err(none) }
+    let tabs = match browser_ask(socket, "{\"id\":1,\"op\":\"tabs\"}", 15.0) { .Ok(v) => jlist(v, ""), .Err(_) => return .Err(none) }
+    let now = ""
+    let id = ""
+    let at = ""
+    for t in tabs {
+        let here = origin_of(jtext(t, "url")) ?? ""
+        if arg_bool(t, "current", false) { now = here.clone() }
+        if jtext(t, "owner").is_empty() || here.is_empty() { continue }
+        if (origin.is_empty() && arg_bool(t, "current", false)) || (!origin.is_empty() && here == origin && (id.is_empty() || arg_bool(t, "current", false))) {
+            id = jtext(t, "targetId")
+            at = here
+        }
+    }
+    if id.is_empty() {
+        return .Err(if origin.is_empty() || now.is_empty() { vault_error("", "Could not determine the current page origin. Navigate to the login page first.") } else { vault_error("origin_mismatch", "Refused: current page origin ($now) does not match the vault item's bound origin(s) ($origin). Vault fills only run on the exact origin(s) the credential was saved for.") })
+    }
+    match browser_ask(socket, "{\"id\":1,\"op\":\"switch_tab\",\"target_id\":${std.json.encode<str>(id)}}", 15.0) {
+        .Ok(v) => .Ok(VaultPage { socket, session: jtext(v, "session_id"), origin: at, nonce: new_id() })
+        .Err(_) => .Err(none)
+    }
+}
+
+priv struct Looked { boxes: Vec<Box>, frames: bool }
+
+priv fn look_at_page(p: VaultPage) -> std.Result<Looked, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match run_page_script(p, LOOK_JS, []) {
+        .Ok(v) => {
+            let boxes: Vec<Box> = []
+            for b in jlist(v, "out") { boxes.push(box_of(b)) }
+            .Ok(Looked { boxes, frames: arg_bool(v, "frames", true) })
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Writes the values and reads them back until the page has kept them for a moment.
+priv fn write_fills(p: VaultPage, fills: Vec<FillOne>, frames: bool) -> std.Result<i64, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let quiet: Vec<FillOne> = []
+    for f in fills {
+        // A name is typed like a person would, which every framework notices. A secret is not: keys
+        // go wherever the focus is. Neither is a name when a frame could take the focus.
+        let typed = false
+        if !frames && (f.token == "username" || f.token == "email" || f.token == "tel") {
+            match run_page_script(p, FOCUS_JS, [f.clone()]) {
+                .Ok(v) => if arg_bool(v, "focused", false) {
+                    let q = Obj.new()
+                    q.num("id", 1)
+                    q.text("op", "cdp")
+                    q.text("method", "Input.insertText")
+                    q.text("session_id", p.session)
+                    q.raw("params", "{\"text\":${std.json.encode<str>(f.value)}}")
+                    if browser_ask(p.socket, q.done(), 15.0) is .Ok(_) {
+                        match run_page_script(p, CHECK_JS, [f.clone()]) { .Ok(v) => typed = arg_i64(v, "landed", 0) == 1, .Err(e) => return .Err(e) }
+                    }
+                }
+                .Err(e) => return .Err(e)
+            }
+        }
+        if !typed { quiet.push(f.clone()) }
+    }
+    if !quiet.is_empty() {
+        match run_page_script(p, FILL_JS, quiet) {
+            .Ok(v) => if arg_i64(v, "filled", 0) == 0 { return .Err(vault_error("fill_not_written", "No field accepted the write: nothing was filled on this page.")) }
+            .Err(e) => return .Err(e)
+        }
+    }
+    let begun = std.sys.Clock.now()
+    let held: u64 = 0
+    loop {
+        std.sys.Clock.sleep(std.time.millis(20))
+        let landed = match run_page_script(p, CHECK_JS, fills) { .Ok(v) => arg_i64(v, "landed", 0), .Err(e) => return .Err(e) }
+        let now = std.sys.Clock.now()
+        if landed == fills.len().to_i64() {
+            if held == 0 { held = now }
+            if now - held >= 200_000_000 { return .Ok(landed) }
+        } else {
+            held = 0
+            if now - begun > 700_000_000 { return .Err(vault_error("fill_reverted", "The page did not keep the value: ${fills.len().to_i64() - landed} of ${fills.len()} field(s) reverted or were re-rendered. Nothing is filled.")) }
+        }
+    }
+}
+
+priv fn vault_list(c: Config) -> str needs { std.sys.Fs, std.sys.Random } {
+    let items = match try vault_items(c) { .Ok(v) => v, .Err(e) => return vault_error("", e.why) }
+    let rows: Vec<str> = []
+    for v in items {
+        let o = Obj.new()
+        o.text("handle", jtext(v, "id"))
+        o.text("backend", "local")
+        o.text("label", jtext(v, "label"))
+        o.text("kind", jtext(v, "kind"))
+        o.text("origin", jtext(v, "origin"))
+        o.flag("available", !jtext(v, "origin").is_empty())
+        if !jtext(v, "secret.otp_secret").is_empty() { o.text("two_factor", "automatic") }
+        if !jtext(v, "identifier").is_empty() {
+            o.text("identifier", jtext(v, "identifier"))
+            o.text("identifier_type", jtext(v, "identifier_type"))
+        }
+        rows.push(o.done())
+    }
+    let o = Obj.new()
+    o.flag("success", true)
+    o.raw("items", json_array(rows))
+    if rows.is_empty() { o.text("hint", "No saved logins. On a login page, call browser_vault action=save_login to ask the user to save one. Never type a password yourself or ask for one in chat, even if it is shown on the page.") }
+    o.done()
+}
+
+priv fn vault_item(c: Config, handle: str) -> std.Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Random } {
+    match try vault_items(c) {
+        .Ok(rows) => {
+            for v in rows { if !handle.is_empty() && jtext(v, "id") == handle { return .Ok(v.clone()) } }
+            .Err(vault_error("", "No vault item with handle '$handle'. Use browser_vault action=list. To save a credential, the user can run `bhermes vault add` in a terminal."))
+        }
+        .Err(e) => .Err(vault_error("", e.why))
+    }
+}
+
+priv fn vault_fill(c: Config, sid: str, handle: str) -> str needs { Sys, Front } {
+    let item = match vault_item(c, handle) { .Ok(v) => v, .Err(e) => return e }
+    let kind = jtext(item, "kind")
+    let origin = jtext(item, "origin")
+    if origin.is_empty() { return vault_error("no_origin", "Vault item '$handle' has no bound origin; $kind items are filled only on the site they were saved for.") }
+    let p = match vault_page(c, sid, origin) { .Ok(p) => p, .Err(e) => return e }
+    if kind == "payment" && !Front.agree("enter your saved card on ${p.origin}", "Fill payment card '${jtext(item, "label")}' on ${p.origin}. Approve only if you intend to pay here.") {
+        return vault_error("payment_declined", "The user did not confirm filling this payment card. Do not retry; ask them instead.")
+    }
+    defer { let _ = run_page_script(p, UNSTAMP_JS, []) }
+    let page = match look_at_page(p) { .Ok(x) => x, .Err(e) => return e }
+    let fills = if kind == "login" { login_fills(page.boxes, item) } else { checkout_fills(page.boxes, item, kind) }
+    if fills.is_empty() { return vault_error("", "No $kind form fields were found on the current page.") }
+    let n = match write_fills(p, fills, page.frames) { .Ok(n) => n, .Err(e) => return e }
+    let o = Obj.new()
+    o.flag("success", true)
+    o.num("filled_fields", n)
+    o.text("backend", "local")
+    o.text("kind", kind)
+    o.text("origin", p.origin)
+    if kind == "login" {
+        let named = fills.any({ f => f.token != "current-password" })
+        o.flag("identifier_filled", named)
+        let first = if named { "Submit." } else { "Type the identifier into the username field if the form has one, then submit." }
+        o.text("next", "$first If the site then asks for a verification code, call browser_vault action=enter_code with this handle${if jtext(item, "secret.otp_secret").is_empty() { "." } else { " (a code will be generated automatically)." }}")
+    } else {
+        let names: Vec<str> = []
+        for f in fills { names.push(std.json.encode<str>(f.token)) }
+        o.raw("fields", json_array(names))
+    }
+    o.done()
+}
+
+priv fn vault_save(c: Config, sid: str, label: str) -> str needs { Sys, Front } {
+    let p = match vault_page(c, sid, "") { .Ok(p) => p, .Err(e) => return e }
+    let host = p.origin.replace("https://", "").replace("http://", "")
+    let no = vault_error("prompt_unavailable", "This session cannot ask the user for a login. Tell them to run `bhermes vault add` for ${p.origin}.")
+    let who = match Front.ask("Save a login for $host? Enter the email or user name (empty for no)", []) { .Some(x) => x.trim(), .None => return no }
+    let declined = vault_error("save_declined", "The user chose not to save a login for this site. Do not ask again this turn.")
+    if who.is_empty() { return declined }
+    let word = match Front.secret("Password for $who on $host") { .Some(x) => x, .None => return no }
+    if word.is_empty() { return declined }
+    let id = match try vault_add(c, "login", if label.trim().is_empty() { host } else { label.trim() }, p.origin, [("identifier", who.clone()), ("password", word)]) { .Ok(id) => id, .Err(e) => return vault_error("save_failed", e.why) }
+    let filled = vault_fill(c, sid, id)
+    let o = Obj.new()
+    o.flag("success", true)
+    o.text("handle", id)
+    o.text("origin", p.origin)
+    o.text("identifier", who)
+    o.raw("fill", filled)
+    o.text("next", if arg_bool(std.json.Value.parse(filled) ?? .Null, "success", false) { "Submit." } else { "The login is saved but the fill did not land (see fill); call browser_vault action=fill with this handle once the form is ready." })
+    o.done()
+}
+
+priv fn vault_code(c: Config, sid: str, handle: str) -> str needs { Sys, Front } {
+    let seed = ""
+    let origin = ""
+    if !handle.is_empty() {
+        match vault_item(c, handle) {
+            .Ok(v) => {
+                seed = jtext(v, "secret.otp_secret")
+                origin = jtext(v, "origin")
+            }
+            .Err(e) => return e
+        }
+    }
+    let p = match vault_page(c, sid, origin) { .Ok(p) => p, .Err(e) => return e }
+    let host = p.origin.replace("https://", "").replace("http://", "")
+    defer { let _ = run_page_script(p, UNSTAMP_JS, []) }
+    let page = match look_at_page(p) { .Ok(x) => x, .Err(e) => return e }
+    if !page.boxes.any({ b => code_score(b) > 0 }) { return vault_error("no_code_field", "No one-time-code field on the current page. If the site wants a passkey, hardware key or an approval tap in an app, tell the user to complete it on their device and wait for the page to move on.") }
+    let code = ""
+    if seed.is_empty() {
+        match Front.ask("$host asks for a one-time code. Enter it (empty for no)", []) {
+            .Some(x) => code = x.trim().replace(" ", "").replace("-", "")
+            .None => return vault_error("prompt_unavailable", "$host asks for a one-time code and this session cannot ask the user. Save an authenticator key for this login so codes can be generated automatically.")
+        }
+        if code.is_empty() { return vault_error("code_declined", "The user did not enter a code. Do not ask again this turn.") }
+    } else {
+        match try totp(seed, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()) { .Ok(x) => code = x, .Err(e) => return vault_error("", e.why) }
+    }
+    let fills = code_fills(page.boxes, code)
+    match run_page_script(p, FILL_JS, fills) {
+        .Ok(v) => {
+            let n = arg_i64(v, "filled", 0)
+            let o = Obj.new()
+            o.flag("success", n > 0)
+            o.num("filled_fields", n)
+            o.text("origin", p.origin)
+            o.text("source", if seed.is_empty() { "user" } else { "local" })
+            o.text("next", "Submit the form (many sites auto-submit when the last digit lands).")
+            o.done()
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn run_browser_vault(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Front } {
+    let handle = arg_str(a, "handle", "")
+    match arg_str(a, "action", "") {
+        "list" => vault_list(x.cfg)
+        "fill" => vault_fill(x.cfg, x.sid, handle)
+        "save_login" => vault_save(x.cfg, x.sid, arg_str(a, "label", ""))
+        "enter_code" => vault_code(x.cfg, x.sid, handle)
+        other => vault_error("", "Unknown action '$other'; use list, fill, save_login or enter_code.")
+    }
+}
+
+priv fn test_box(index: i64, kind: str, auto: str, text: str) -> Box { Box { index, form: 0, kind: kind.clone(), auto: auto.clone(), text: text.clone(), max: 0 } }
+
+test "fields are recognised" {
+    let item = cmd_arg("{\"identifier\":\"bob\",\"identifier_type\":\"username\",\"secret\":{\"password\":\"pw\"}}")
+    let f = login_fills([test_box(0, "text", "", "search q"), test_box(1, "text", "", "loginName user"), test_box(2, "password", "", "pass")], item)
+    assert f.len() == 2 && f[0].index == 2 && f[0].value == "pw" && f[1].index == 1 && f[1].value == "bob"
+    assert login_fills([test_box(0, "password", "new-password", "x"), test_box(1, "password", "", "Confirm password")], item).is_empty()
+    let one = login_fills([test_box(0, "text", "", "x7"), test_box(1, "password", "", "x8")], item)
+    assert one.len() == 2 && one[1].index == 0
+    let card = cmd_arg("{\"secret\":{\"card_number\":\"4111111111111111\",\"exp_month\":\"7\",\"exp_year\":\"2029\",\"cvc\":\"123\"}}")
+    let p = checkout_fills([test_box(0, "text", "", "Gift card number"), test_box(1, "text", "", "Card number"), test_box(2, "text", "", "Expiry (MM/YY)"), test_box(3, "text", "cc-csc", "")], card, "payment")
+    assert p.len() == 3 && p[0].index == 1 && p[1].index == 3 && p[2].value == "07/29"
+    let boxes: Vec<Box> = []
+    for i in 0..6i64 { let b = test_box(i, "text", "one-time-code", ""); b.max = 1; boxes.push(b) }
+    let split = code_fills(boxes, "123456")
+    assert split.len() == 6 && split[5].value == "6"
+    assert code_fills([test_box(4, "text", "", "Verification code")], "123456")[0].index == 4
+}
