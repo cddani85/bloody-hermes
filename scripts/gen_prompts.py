@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes src/prompts.blood: the prompts behind /plan, /init, /learn, /review, /btw, /refine and session
+"""Writes src/command_prompts.blood: the prompts behind /plan, /init, /learn, /review, /btw, /refine and session
 titles, and the built-in personalities, from a checkout of Hermes Agent.
 
 usage: python3 -I scripts/gen_prompts.py HERMES_CHECKOUT
@@ -55,5 +55,5 @@ for k, v in out.items():
     text += f'\nconst {k}: str = r###"{v}"###\n'
 rows = "\n".join(f"{k}\t{v}" for k, v in people["BUILTIN_PERSONALITIES"].items())
 text += f'\n/// One personality per line: its name, a tab and its prompt.\nconst PERSONALITIES: str = r###"{rows}"###\n'
-(here / "src/prompts.blood").write_text(text)
+(here / "src/command_prompts.blood").write_text(text)
 print({k: len(v) for k, v in out.items()}, len(rows.splitlines()))
