@@ -1,7 +1,13 @@
-# bhermes
+# Bloody Hermes
+
+> [!WARNING]
+> **This is an experiment.** It runs shell commands and changes files on your machine, it is young, and
+> it is built on a pre-alpha language. Expect bugs and breaking changes. Do not use it for anything
+> important, and read what it asks before you approve a command. It is not affiliated with or endorsed by
+> Nous Research or the Blood project.
 
 The core of [Hermes Agent](https://github.com/nousresearch/hermes-agent), written in
-[Blood](https://github.com/anomalyco/blood). One 10 MB program, about 3,200 lines of source.
+[Blood](https://github.com/anomalyco/blood). One 10 MB program called `bhermes`, about 3,200 lines of source.
 
 It covers the agent core, not all of Hermes. See [What is not ported](#what-is-not-ported).
 
@@ -115,4 +121,7 @@ The benchmark ran after these were fixed.
 
 ## Licence
 
-Tool descriptions, prompt text and safety rules come from Hermes Agent (MIT, Nous Research). See `NOTICE`.
+MIT, the same as Hermes Agent. See [LICENSE](LICENSE). Tool descriptions, prompt text and safety rules come
+from Hermes Agent, Copyright (c) 2025 Nous Research. [NOTICE](NOTICE) lists the files, and
+[LICENSE-hermes-agent](LICENSE-hermes-agent) is its full licence. None of Nous Research's OAuth client
+credentials are used here.
