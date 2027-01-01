@@ -17,7 +17,6 @@ src = open(f'{root}/tools/skills_guard.py').read()
 g = {'__name__': 'tools.skills_guard'}
 sys.modules['tools.skills_guard'] = types.ModuleType('tools.skills_guard')
 exec(compile(src, 'skills_guard', 'exec'), g)
-cron = load('cron.prompt_scan', 'cron/prompt_scan.py')
 guide = runpy.run_path(f'{root}/plugins/security-guidance/patterns.py')
 
 def fix(p):
@@ -27,7 +26,6 @@ def fix(p):
 # The engine has no conditional groups, so this rule is spelled out: a flag or path before the root.
 ROOT_RM = r'rm\s+-rf\s+(?:/|(?:[^\s;&|<>#][^\s;&|<>]*\s+)+?/(?!/(?:\s|$)))(?:(?!(?:tmp|var/tmp|dev/shm|run|var/lib/apt/lists|var/cache/(?:apt|apk|yum|dnf))(?:\b|/))|(?:tmp|var/tmp|dev/shm|run|var/lib/apt/lists|var/cache/(?:apt|apk|yum|dnf))/(?:[^/\s]*/)*\.\.(?=/|[\s;&|]|$))'
 rows = {'THREAT_RULES': [[pid, scope, fix(p)] for p, pid, scope in threat['_PATTERNS']],
-        'CRON_RULES': [[pid, 'cron', fix(p)] for p, pid in cron['_CRON_THREAT_PATTERNS'] + cron['_CRON_EXFIL_COMMAND_PATTERNS']],
         'SKILL_RULES': [[pid, sev, cat, desc, ROOT_RM if pid == 'destructive_root_rm' else fix(p)] for p, pid, sev, cat, desc in g['THREAT_PATTERNS']]
             + [[pid, sev, cat, desc, '(?-i:' + fix(p.pattern) + ')'] for p, pid, sev, cat, desc in sys.modules['tools.skills_guard_credentials'].SKILL_ONLY_PATTERNS]}
 kinds = {id(guide['_JS_ONLY']): 'js', id(guide['_PY_ONLY']): 'py', id(guide['_NOT_DOCS']): 'code'}
