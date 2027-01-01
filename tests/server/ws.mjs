@@ -96,11 +96,15 @@ await c.turn(a.session_id, from)
 ok('steer reached the model', JSON.stringify(seen.at(-1).body.messages.at(-1)).includes('mind the gap'), seen.at(-1).body.messages.at(-1))
 
 // Clarify
+c.asks.length = 0; from = c.events.length; c.onask = q => c.send(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { answers: { [q.params.questions[0].qid]: JSON.stringify(['red', 'blue']) } } }))
+await c.call('prompt.submit', { session_id: a.session_id, text: plan({ steps: [[['clarify', { questions: [{ question: 'Which ones?', choices: ['red', 'blue', 'green'], multi_select: true }] }]]], final: 'ok' }) })
+await c.turn(a.session_id, from)
+ok('clarify: pick several', c.asks[0]?.params.questions[0].multi_select === true && c.asks[0].params.questions[0].question === 'Which ones?' && JSON.parse(seen.at(-1).body.messages.at(-1).content).responses[0].user_response.join() === 'red,blue', [c.asks[0], seen.at(-1).body.messages.at(-1)])
 from = c.events.length; c.asks.length = 0
 c.onask = q => c.send(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { answers: { [q.params.questions[0].qid]: 'blue' } } }))
-await c.call('prompt.submit', { session_id: a.session_id, text: plan({ steps: [[['clarify', { question: 'Which?', choices: ['red', 'blue'] }]]], final: 'ok' }) })
+await c.call('prompt.submit', { session_id: a.session_id, text: plan({ steps: [[['clarify', { questions: [{ question: 'Which?', choices: ['red', 'blue'] }] }]]], final: 'ok' }) })
 await c.turn(a.session_id, from)
-if (c.asks.length) ok('clarify answer', JSON.stringify(seen.at(-1).body.messages.at(-1)).includes('blue')); else console.log('note: no clarify tool in this build')
+ok('clarify answer', c.asks.length === 1 && JSON.stringify(seen.at(-1).body.messages.at(-1)).includes('blue'))
 
 // Failure of the model
 from = c.events.length

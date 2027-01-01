@@ -93,6 +93,10 @@ ok('background: answer comes back to the session', (await c.event('background.co
 const btw = await call('prompt.btw', { session_id: b.session_id, text: 'by the way ' + plan({ final: 'yes' }) })
 ok('btw: answer', btw.task_id && (await c.event('btw.complete', b.session_id))?.payload.task_id === btw.task_id)
 ok('context split', (await call('session.context_breakdown', { session_id: b.session_id })).categories?.some(x => x.id === 'tool_definitions' && x.tokens > 0))
+{ const at = c.events.length
+await turn(plan({ steps: [[['delegate_task', { tasks: [{ goal: 'count the leaves' }] }]]], final: 'started' }))
+const ev = k => c.events.slice(at).find(e => e.type === k)?.payload
+ok('subagents: start and end are told', await until(() => ev('subagent.complete'), 12000) && ev('subagent.start')?.goal === 'count the leaves' && ev('subagent.complete').status === 'completed', [ev('subagent.start'), ev('subagent.complete')]) }
 ok('subagents: pause', (await call('delegation.pause', { paused: true })).paused && (await call('delegation.status')).paused && !(await call('delegation.pause', { paused: false })).paused)
 ok('slash: a shared command', /Model|mock/.test((await call('slash.exec', { session_id: b.session_id, command: '/status' })).output))
 ok('command line', /bhermes|Hermes/i.test((await call('cli.exec', { argv: ['version'] })).output) && (await call('cli.exec', { argv: ['setup'] })).blocked)
