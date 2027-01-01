@@ -1,0 +1,441 @@
+/// What all connections of one server process share: live sessions, connected clients, questions
+/// waiting for an answer, and the events a client can ask for again after a lost connection.
+/// The event names, the numbering and the request protocol are Hermes Agent's `tui_gateway`
+/// (MIT, Nous Research).
+namespace bhermes
+
+/// A prompt that waits for its turn.
+pub struct Prompt { pub text: str, pub images: Vec<str> = [], pub hidden: bool = false }
+
+/// A session somebody has open. `rid` names it on the wire; `key` names it in the database.
+pub struct Live {
+    pub rid: str
+    pub key: str
+    /// The same name as a number, which a new task can be handed.
+    pub num: u64 = 0
+    pub cfg: Config
+    pub cwd: str
+    pub mode: Approval
+    pub source: str = "desktop"
+    /// True once the session has its row in the database.
+    pub stored: bool = false
+    pub title: str = ""
+    /// Client slots that receive its events.
+    pub clients: Vec<u64> = []
+    /// The agent between turns; the running turn holds it.
+    pub agent: Option<Agent> = .None
+    pub running: bool = false
+    pub stop: bool = false
+    /// Ends when the last client leaves.
+    pub brief: bool = false
+    pub turn_at: i64 = 0
+    pub started: i64 = 0
+    pub active: i64 = 0
+    pub queue: Vec<Prompt> = []
+    pub nudges: Vec<str> = []
+    pub images: Vec<str> = []
+    pub asked: str = ""
+    pub said: str = ""
+    /// Risk rules the person allowed for the rest of the session.
+    pub allowed: Vec<str> = []
+    pub todos: str = ""
+    pub revision: i64 = 0
+    pub effort: str = ""
+    pub calls: i64 = 0
+    pub tokens_in: i64 = 0
+    pub tokens_out: i64 = 0
+    pub last_prompt: i64 = 0
+    pub began: Map<str, i64> = Map.new()
+    pub seq: i64 = 0
+    /// Highest number that is no longer in `ring`.
+    pub lost: i64 = 0
+    pub ring: Vec<(i64, str)> = []
+    pub ring_bytes: u64 = 0
+}
+
+/// A request from the server to the people: an approval or a question.
+pub struct Open {
+    pub id: str
+    pub rid: str
+    pub method: str
+    pub params: str
+    /// The answer as JSON, once there is one.
+    pub answer: Option<str> = .None
+    /// Answers to single questions of a set that came in early, by question id.
+    pub locked: Vec<(str, str)> = []
+    pub qids: Vec<str> = []
+}
+
+pub struct Client { pub used: bool = false, pub gen: u64 = 0, pub answers: bool = false, pub dead: bool = false }
+
+pub struct Hubs {
+    pub live: Vec<Live> = []
+    pub open: Vec<Open> = []
+    pub clients: Vec<Client> = []
+    pub gen: u64 = 0
+    /// Counts live sessions, for `Live.num`.
+    pub opened: u64 = 0
+}
+
+pub struct Out { pub gen: u64, pub line: str, pub end: bool = false }
+
+const SLOTS: u64 = 256
+const RING: u64 = 2048
+const RING_BYTES: u64 = 4_000_000
+
+pub shareable service Hub {
+    /// Works on the shared state under its lock. Never calls another operation from inside `f`.
+    fn edit(f: |mut Hubs| -> ());
+    /// Takes the agent out of a live session.
+    fn take_agent(rid: str) -> Option<Agent>;
+    fn give_agent(rid: str, ag: Agent);
+    /// Sends an event of a session to everyone who has it open and keeps it for a later replay.
+    /// An empty `payload` leaves that field out.
+    fn emit(rid: str, kind: str, payload: str);
+    /// Sends an event without a session to every client.
+    fn cast(kind: str, payload: str);
+    /// Sends one line to one client.
+    fn tell(slot: u64, line: str);
+    /// Asks the clients of a session that can answer.
+    fn request(rid: str, id: str, method: str, params: str, qids: Vec<str>);
+    /// A slot for a new client, and its number, or `.None` when the server is full.
+    fn join() -> Option<(u64, u64)>;
+    fn leave(slot: u64);
+    /// The next line for a client, or `.None` when its connection should end.
+    fn next(slot: u64, gen: u64) -> Option<str>;
+    /// A live session has a prompt to run.
+    fn job(num: u64);
+    fn take_job() -> Option<u64>;
+    fn stop();
+}
+
+priv fn hub_end(move c: std.sync.Channel<u64>) { let _ = std.sync.Channel.into_vec(move c) }
+priv fn hub_end_all(move v: Vec<std.sync.Channel<Out>>) { Vec.drain_with(move v) { move c => { let _ = std.sync.Channel.into_vec(move c) } } }
+priv fn hub_slots() -> Vec<std.sync.Channel<Out>> {
+    let v = Vec.new_linear<std.sync.Channel<Out>>()
+    for _i in 0..SLOTS { v.push_linear(std.sync.Channel.new(8192)) }
+    v
+}
+
+pub fn event_line(kind: str, rid: str, payload: str, seq: i64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":${event_params(kind, rid, payload, seq)}}"
+}
+
+priv fn event_params(kind: str, rid: str, payload: str, seq: i64) -> str {
+    let o = Obj.new()
+    o.text("type", kind)
+    if !rid.is_empty() { o.text("session_id", rid) }
+    if !payload.is_empty() { o.raw("payload", payload) }
+    if seq > 0 { o.num("seq", seq) }
+    o.done()
+}
+
+/// The position of a live session, or the list's length.
+pub fn Hubs.at(h: Hubs, rid: str) -> u64 {
+    for i in 0..h.live.len() { if h.live[i].rid == rid { return i } }
+    h.live.len()
+}
+
+/// The same by the stored id.
+pub fn Hubs.by_key(h: Hubs, key: str) -> u64 {
+    for i in 0..h.live.len() { if h.live[i].key == key { return i } }
+    h.live.len()
+}
+
+priv fn Live.keep(mut l: Live, params: str) {
+    l.ring_bytes += params.len()
+    l.ring.push((l.seq, params.clone()))
+    // Old entries go in one batch, so that the list does not move for every event.
+    if l.ring.len() > RING + 256 || l.ring_bytes > RING_BYTES {
+        let cut = l.ring.len() / 2
+        for i in 0..cut { l.ring_bytes -= l.ring[i].1.len() }
+        l.lost = l.ring[cut - 1].0
+        l.ring = l.ring[cut..].to_vec()
+    }
+}
+
+pub layer Hub.Live: Hub {
+    let st: std.sync.Shared<std.sync.Mutex<Hubs>> = std.sync.Shared.new_mutex<Hubs>(Hubs {})
+    let jobs: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    defer hub_end(move jobs)
+    let outs: Vec<std.sync.Channel<Out>> = hub_slots()
+    defer hub_end_all(move outs)
+    fn edit(f: |mut Hubs| -> ()) { std.sync.Shared.with_mutex(st, { mut s => f(mut s) }) }
+    fn take_agent(rid: str) -> Option<Agent> {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let i = s.at(rid)
+            if i < s.live.len() { std.mem.replace(mut s.live[i].agent, .None) } else { .None }
+        })
+    }
+    fn give_agent(rid: str, ag: Agent) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let i = s.at(rid)
+            if i < s.live.len() { s.live[i].agent = .Some(ag.clone()) }
+        })
+    }
+    fn emit(rid: str, kind: str, payload: str) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let i = s.at(rid)
+            if i < s.live.len() {
+                s.live[i].seq += 1
+                let p = event_params(kind, rid, payload, s.live[i].seq)
+                let line = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":$p}"
+                s.live[i].keep(p)
+                for c in s.live[i].clients.clone() {
+                    match outs[c].try_send(Out { gen: s.clients[c].gen, line: line.clone() }) { .Ok(_) => {}, .Err(_) => s.clients[c].dead = true }
+                }
+            }
+        })
+    }
+    fn cast(kind: str, payload: str) {
+        let line = event_line(kind, "", payload, 0)
+        std.sync.Shared.with_mutex(st, { mut s =>
+            for c in 0..s.clients.len() {
+                if s.clients[c].used {
+                    match outs[c].try_send(Out { gen: s.clients[c].gen, line: line.clone() }) { .Ok(_) => {}, .Err(_) => s.clients[c].dead = true }
+                }
+            }
+        })
+    }
+    fn tell(slot: u64, line: str) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            if slot < s.clients.len() {
+                match outs[slot].try_send(Out { gen: s.clients[slot].gen, line: line.clone() }) { .Ok(_) => {}, .Err(_) => s.clients[slot].dead = true }
+            }
+        })
+    }
+    fn request(rid: str, id: str, method: str, params: str, qids: Vec<str>) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.open.push(Open { id: id.clone(), rid: rid.clone(), method: method.clone(), params: params.clone(), qids: qids.clone() })
+            let i = s.at(rid)
+            if i < s.live.len() {
+                let line = "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"method\":\"$method\",\"params\":$params}"
+                for c in s.live[i].clients.clone() {
+                    if s.clients[c].answers {
+                        match outs[c].try_send(Out { gen: s.clients[c].gen, line: line.clone() }) { .Ok(_) => {}, .Err(_) => s.clients[c].dead = true }
+                    }
+                }
+            }
+        })
+    }
+    fn join() -> Option<(u64, u64)> {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let at: u64 = 0
+            while at < s.clients.len() && s.clients[at].used { at += 1 }
+            if at >= SLOTS { .None } else {
+                s.gen += 1
+                if at == s.clients.len() { s.clients.push(Client {}) }
+                s.clients[at] = Client { used: true, gen: s.gen }
+                .Some((at, s.gen))
+            }
+        })
+    }
+    fn leave(slot: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            if slot < s.clients.len() {
+                let gen = s.clients[slot].gen
+                s.clients[slot].used = false
+                for i in 0..s.live.len() {
+                    let left: Vec<u64> = []
+                    for c in s.live[i].clients { if c != slot { left.push(c) } }
+                    s.live[i].clients = move left
+                }
+                let _ = outs[slot].try_send(Out { gen, line: "", end: true })
+            }
+        })
+    }
+    fn next(slot: u64, gen: u64) -> Option<str> {
+        loop {
+            let got: Option<Out> = try outs[slot].recv()
+            let .Some(o) = got else { return .None }
+            if o.gen != gen { continue }
+            if o.end { return .None }
+            let dead = false
+            std.sync.Shared.with_mutex(st, { mut s => dead = s.clients[slot].dead })
+            return if dead { .None } else { .Some(o.line) }
+        }
+    }
+    fn job(num: u64) { let _ = jobs.try_send(num) }
+    fn take_job() -> Option<u64> {
+        let r: Option<u64> = try jobs.recv()
+        r
+    }
+    fn stop() { std.sync.Channel.close(jobs) }
+}
+
+/// What a session looks like from outside, as plain values.
+priv fn has_live(rid: str) -> bool needs { Hub } {
+    let yes = false
+    Hub.edit({ mut h => yes = h.at(rid) < h.live.len() })
+    yes
+}
+
+/// Puts a question to the people of a session and waits. `.None` after `ms`, or when the turn stops.
+pub fn ask_people(rid: str, method: str, mut params: Obj, qids: Vec<str>, ms: u64) -> Option<str>
+    needs { Hub, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let id = "srq-${new_id()}"
+    params.text("session_id", rid)
+    params.text("request_id", id)
+    Hub.request(rid, id, method, params.done(), qids)
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    let why = "timeout"
+    let answer: Option<str> = .None
+    loop {
+        let done = false
+        Hub.edit({ mut h =>
+            for i in 0..h.open.len() { if h.open[i].id == id && h.open[i].answer is .Some(_) { answer = h.open[i].answer.clone(); done = true } }
+        })
+        if done || std.sys.Clock.now() >= end { break }
+        let on: Option<()> = try std.tasks.sleep(std.time.millis(20))
+        if on is .None {
+            why = "interrupt"
+            break
+        }
+    }
+    Hub.edit({ mut h =>
+        let left: Vec<Open> = []
+        for i in 0..h.open.len() { if h.open[i].id != id { left.push(h.open[i].clone()) } }
+        h.open = move left
+    })
+    let o = Obj.new()
+    o.text("id", id)
+    o.text("method", method)
+    o.text("reason", if answer is .Some(_) { "answered" } else { why })
+    Hub.emit(rid, "request.cancel", o.done())
+    answer
+}
+
+priv fn take_nudges(rid: str) -> str needs { Hub } {
+    let words: Vec<str> = []
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() {
+            words = h.live[i].nudges.clone()
+            h.live[i].nudges = []
+        }
+    })
+    std.text.join(words, "\n\n")
+}
+
+/// A short look at a call's main argument, for a tool row.
+pub fn call_context(args: str) -> str {
+    let v: Option<std.json.Value> = try std.json.Value.parse(args)
+    let .Some(v) = v else { return "" }
+    for k in ["command", "path", "query", "url", "urls", "name", "pattern", "goal", "question", "action", "text"] {
+        let .Some(x) = v.get_view(k) else { continue }
+        let s = x.as_str() ?? (match x.at_view(0) { .Some(y) => y.as_str() ?? "", .None => "" })
+        if !s.is_empty() { return clip(s.replace("\n", " "), 80) }
+    }
+    ""
+}
+
+priv fn number_s(ns: i64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1e9, 3) }
+
+/// A front end at the other end of a WebSocket or of standard input: everything becomes an event.
+pub layer Front.Wire(rid: str): Front needs { Hub, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    fn text(delta: str) {
+        Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].said.push(delta) } })
+        let o = Obj.new()
+        o.text("text", delta)
+        Hub.emit(rid, "message.delta", o.done())
+    }
+    fn think(delta: str) {
+        let o = Obj.new()
+        o.text("text", delta)
+        Hub.emit(rid, "reasoning.delta", o.done())
+    }
+    fn tool(_name: str, _args: str) {}
+    fn began(id: str, name: str, args: str) {
+        let now = std.sys.Clock.now().to_i64()
+        Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].began.insert(id.clone(), now); h.live[i].said = "" } })
+        let o = Obj.new()
+        o.text("tool_id", id)
+        o.text("name", name)
+        o.text("context", call_context(args))
+        let v: Option<std.json.Value> = try std.json.Value.parse(args)
+        if v is .Some(v) && v.is_object() { o.raw("args", v.encode()) }
+        Hub.emit(rid, "tool.start", o.done())
+    }
+    fn ended(id: str, name: str, args: str, result: str) {
+        let now = std.sys.Clock.now().to_i64()
+        let from = now
+        Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { from = h.live[i].began.get(id) ?? now; let _ = h.live[i].began.remove(id) } })
+        let o = Obj.new()
+        o.text("tool_id", id)
+        o.text("name", name)
+        let v: Option<std.json.Value> = try std.json.Value.parse(args)
+        if v is .Some(v) && v.is_object() { o.raw("args", v.encode()) }
+        o.raw("duration_s", number_s(std.num.max(now - from, 0)))
+        let r: Option<std.json.Value> = try std.json.Value.parse(result)
+        if r is .Some(r) {
+            o.raw("result", r.encode())
+            let diff = arg_str(r, "diff", "")
+            if !diff.is_empty() { o.text("inline_diff", diff) }
+        } else { o.text("result", result) }
+        let list = ""
+        if name == "todo_list" && r is .Some(r) { if r.get_view("todos") is .Some(t) { list = t.encode() } }
+        if !list.is_empty() {
+            let rev: i64 = 0
+            Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].todos = list.clone(); h.live[i].revision += 1; rev = h.live[i].revision } })
+            o.raw("todos", list)
+            o.num("revision", rev)
+            Hub.emit(rid, "tool.complete", o.done())
+            Hub.emit(rid, "todo.updated", "{\"todos\":$list,\"revision\":$rev}")
+            return
+        }
+        Hub.emit(rid, "tool.complete", o.done())
+    }
+    fn steer() -> str {
+        take_nudges(rid)
+    }
+    fn note(s: str) {
+        let o = Obj.new()
+        o.text("kind", "warn")
+        o.text("text", s)
+        Hub.emit(rid, "status.update", o.done())
+    }
+    fn agree(why: str, command: str) -> bool {
+        let ok = false
+        Hub.edit({ mut h => let i = h.at(rid); ok = i < h.live.len() && h.live[i].allowed.contains(why) })
+        if ok { return true }
+        let o = Obj.new()
+        o.text("command", command)
+        o.text("description", why)
+        o.text("pattern_key", why)
+        o.text("kind", "command")
+        o.text("tool_name", "terminal")
+        o.raw("choices", "[\"once\",\"session\",\"deny\"]")
+        o.flag("allow_session", true)
+        o.flag("allow_permanent", false)
+        let got = ask_people(rid, "approval", mut o, [], 300_000) ?? "{}"
+        let choice = arg_str(std.json.Value.parse(got) ?? std.json.Value.Null, "choice", "deny")
+        if choice == "session" { Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].allowed.push(why.clone()) } }) }
+        choice == "once" || choice == "session"
+    }
+    fn ask(question: str, choices: Vec<str>) -> Option<str> {
+        let q = Obj.new()
+        q.text("qid", "q1")
+        q.text("question", question)
+        if !choices.is_empty() { q.raw("choices", std.json.encode<Vec<str>>(choices)) }
+        q.flag("multi_select", false)
+        let o = Obj.new()
+        o.raw("questions", "[${q.done()}]")
+        let .Some(got) = ask_people(rid, "clarify", mut o, ["q1"], 600_000) else { return .None }
+        let v = std.json.Value.parse(got) ?? std.json.Value.Null
+        let .Some(a) = v.get_view("answers") else { return .None }
+        let .Some(x) = a.get_view("q1") else { return .None }
+        x.as_str()
+    }
+}
+
+test "events are numbered, replayed and forgotten in order" {
+    let l = Live { rid: "r", key: "k", cfg: test_config("hub"), cwd: "/", mode: .Ask }
+    for _i in 0..3000 {
+        l.seq += 1
+        l.keep("x")
+    }
+    assert l.ring[l.ring.len() - 1].0 == 3000 && l.ring.len() <= 2304 && l.lost + l.ring.len().to_i64() == 3000 && l.ring_bytes == l.ring.len()
+    assert event_line("a", "", "", 0) == r#"{"jsonrpc":"2.0","method":"event","params":{"type":"a"}}"#
+    assert event_line("a", "s", "{}", 4) == r#"{"jsonrpc":"2.0","method":"event","params":{"type":"a","session_id":"s","payload":{},"seq":4}}"#
+    assert call_context(r#"{"path":"/a\nb"}"#) == "/a b" && call_context("no") == "" && call_context(r#"{"urls":["u"]}"#) == "u"
+}
