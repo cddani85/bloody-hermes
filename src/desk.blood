@@ -1,0 +1,370 @@
+/// Between the screen and the agent: what the agent reports, what the person answers, and the tasks
+/// that run turns while the screen stays responsive.
+namespace bhermes
+
+/// What the agent's side tells the screen.
+pub enum News {
+    Text { s: str }
+    Think { s: str }
+    Began { id: str, name: str, args: str }
+    Ended { id: str, name: str, args: str, result: str }
+    Note { s: str }
+    /// A question that waits for `Desk.reply(seq)`.
+    Agree { seq: u64, why: str, command: str }
+    Ask { seq: u64, question: str, choices: Vec<str> }
+    /// Nobody waits for this question any more.
+    Withdrawn { seq: u64 }
+    /// A job has ended. `bad` says what went wrong.
+    Done { stats: Stats, cfg: Config, bad: str, stopped: bool }
+    /// The worker did a slash command.
+    Act { act: SlashAct }
+    /// Another session is open now, with the rows to show.
+    Opened { id: str, title: str, old: Vec<str>, show: str, fill: str }
+    Title { id: str, title: str }
+    /// Choices for a list on the screen.
+    Pick { what: str, rows: Vec<(str, str)> }
+    /// A side job has an answer.
+    Aside { head: str, text: str }
+}
+
+/// Numbers for the status bar.
+pub struct Stats { pub model: str = "", pub used: i64 = 0, pub window: i64 = 0, pub tokens_in: i64 = 0, pub tokens_out: i64 = 0, pub calls: i64 = 0, pub cost: f64 = 0.0, pub cwd: str = "", pub sid: str = "", pub yolo: bool = false }
+
+pub struct DeskState {
+    pub news: Vec<News> = []
+    pub replies: Vec<(u64, Option<str>)> = []
+    pub asked: u64 = 0
+    pub steer: str = ""
+    pub yolo: bool = false
+    /// Risks the person allowed for the rest of the session.
+    pub allowed: Vec<str> = []
+    /// The person wants the running job to stop.
+    pub stop: bool = false
+    /// Side jobs that have not started, by number.
+    pub asides: Vec<(u64, SideJob)> = []
+}
+
+/// Work for the agent's task, one after the other.
+pub enum Job {
+    /// A message for the model.
+    Turn { text: str, images: Vec<str> }
+    Slash { name: str, args: str }
+    Open { id: str, show: str, fill: str }
+    Fresh { title: str }
+    Settings { cfg: Config }
+    Models
+}
+
+/// Work beside the conversation.
+pub enum SideJob {
+    Run { cfg: Config, cwd: str, prompt: str, yolo: bool }
+    Btw { cfg: Config, sid: str, cwd: str, question: str }
+    Name { cfg: Config, sid: str, first: str }
+}
+
+pub shareable service Desk {
+    /// Works on the shared state under its lock. Never calls another operation from inside `f`.
+    fn edit(f: |mut DeskState| -> ());
+    /// Tells the screen something and wakes it.
+    fn post(n: News);
+    fn give(j: Job);
+    /// The next job, or `.None` when the screen has closed.
+    fn take() -> Option<Job>;
+    fn aside(j: SideJob);
+    /// The number of the next side job.
+    fn take_aside() -> Option<u64>;
+    /// Ends both waits.
+    fn close();
+}
+
+priv fn drop_jobs(move c: std.sync.Channel<Job>) { let _ = std.sync.Channel.into_vec(move c) }
+priv fn drop_asides(move c: std.sync.Channel<u64>) { let _ = std.sync.Channel.into_vec(move c) }
+
+pub layer Desk.Live(w: terminal.Waker): Desk needs { terminal.TermWakeSys } {
+    let st: std.sync.Shared<std.sync.Mutex<DeskState>> = std.sync.Shared.new_mutex<DeskState>(DeskState {})
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    defer drop_jobs(move jobs)
+    let asides: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    defer drop_asides(move asides)
+    fn edit(f: |mut DeskState| -> ()) { std.sync.Shared.with_mutex(st, { mut s => f(mut s) }) }
+    fn post(n: News) {
+        std.sync.Shared.with_mutex(st, { mut s => add_news(mut s.news, n) })
+        let _ = w.wake()
+    }
+    fn give(j: Job) { let _ = jobs.send(j.clone()) }
+    fn take() -> Option<Job> {
+        let j: Option<Job> = try jobs.recv()
+        j
+    }
+    fn aside(j: SideJob) {
+        let n: u64 = 0
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.asked += 1
+            n = s.asked
+            s.asides.push((n, j.clone()))
+        })
+        let _ = asides.send(n)
+    }
+    fn take_aside() -> Option<u64> {
+        let n: Option<u64> = try asides.recv()
+        n
+    }
+    fn close() {
+        jobs.close()
+        asides.close()
+    }
+}
+
+/// Pieces of text that the screen has not taken yet become one.
+priv fn add_news(mut v: Vec<News>, n: News) {
+    if !v.is_empty() {
+        let last = v.len() - 1
+        if v[last] is .Text { s: a } && n is .Text { s: b } {
+            v[last] = News.Text { s: "$a$b" }
+            return
+        }
+        if v[last] is .Think { s: a } && n is .Think { s: b } {
+            v[last] = News.Think { s: "$a$b" }
+            return
+        }
+    }
+    v.push(n.clone())
+}
+
+/// Waits for the person's answer to question `seq`. `.None` when the turn is stopped first.
+priv fn await_reply(seq: u64) -> Option<str> needs { Desk, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        let got: Option<Option<str>> = .None
+        Desk.edit({ mut s =>
+            for i in 0..s.replies.len() {
+                if s.replies[i].0 == seq {
+                    got = .Some(s.replies[i].1.clone())
+                    let _: Option<(u64, Option<str>)> = try s.replies.remove(i)
+                    break
+                }
+            }
+        })
+        if got is .Some(r) { return r }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(40))
+    }
+    Desk.post(.Withdrawn { seq })
+    .None
+}
+
+priv fn next_question() -> u64 needs { Desk } {
+    let n: u64 = 0
+    Desk.edit({ mut s =>
+        s.asked += 1
+        n = s.asked
+    })
+    n
+}
+
+priv fn taken_steer() -> str needs { Desk } {
+    let said = ""
+    Desk.edit({ mut s =>
+        said = s.steer.clone()
+        s.steer = ""
+    })
+    said
+}
+
+/// The person at the full-screen interface.
+pub layer Front.Screen: Front needs { Desk, std.tasks.Tasks } {
+    fn text(delta: str) { Desk.post(.Text { s: delta.clone() }) }
+    fn think(delta: str) { Desk.post(.Think { s: delta.clone() }) }
+    fn tool(_name: str, _args: str) {}
+    fn began(id: str, name: str, args: str) { Desk.post(.Began { id: id.clone(), name: name.clone(), args: args.clone() }) }
+    fn ended(id: str, name: str, args: str, result: str) { Desk.post(.Ended { id: id.clone(), name: name.clone(), args: args.clone(), result: clip_middle(result, 60_000, "") }) }
+    fn note(s: str) { Desk.post(.Note { s: s.clone() }) }
+    fn agree(why: str, command: str) -> bool {
+        let free = false
+        Desk.edit({ mut s => free = s.yolo || s.allowed.contains(why) })
+        if free { return true }
+        let seq = next_question()
+        Desk.post(.Agree { seq, why: why.clone(), command: command.clone() })
+        let said = await_reply(seq) ?? "no"
+        if said == "session" { Desk.edit({ mut s => s.allowed.push(why.clone()) }) }
+        said == "once" || said == "session"
+    }
+    fn ask(question: str, choices: Vec<str>) -> Option<str> {
+        let seq = next_question()
+        Desk.post(.Ask { seq, question: question.clone(), choices: choices.clone() })
+        await_reply(seq)
+    }
+    fn steer() -> str { taken_steer() }
+}
+
+priv fn stats_of(ag: Agent) -> Stats needs { sql.Db } {
+    let cost: f64 = 0.0
+    let rows: Option<Vec<UsageSum>> = try session_usage(ag.sid)
+    for r in rows ?? [] { cost += r.cost }
+    Stats { model: ag.cfg.model.clone(), used: estimated_tokens(ag).to_i64(), window: ag.cfg.context_length.to_i64(), tokens_in: ag.tokens_in, tokens_out: ag.tokens_out, calls: ag.api_calls, cost, cwd: ag.cwd.clone(), sid: ag.sid.clone(), yolo: ag.mode == .Yolo }
+}
+
+priv fn json_of(ag: Agent) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in ag.msgs { out.push(m.json.clone()) }
+    out
+}
+
+/// A job's work, which the person can stop. Answers what went wrong, or "", and whether it was stopped.
+priv fn run_stoppable(mut ag: Agent, job: Job) -> (str, bool) needs { Desk, Sys, sql.Db, Llm, Web, Api, Front } {
+    let bad = ""
+    let stopped = false
+    scope {
+        let turn = std.tasks.scope_token()
+        scope {
+            let t = fork { watch_stop_key(turn) }
+            bad = run_job(mut ag, job)
+            t.cancel()
+        }
+        stopped = std.tasks.scope_cancelled()
+        Desk.edit({ mut s => s.stop = false })
+    }
+    (bad, stopped)
+}
+
+priv fn watch_stop_key(turn: std.tasks.CancelToken) needs { Desk, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        let now = false
+        Desk.edit({ mut s => now = s.stop })
+        if now {
+            turn.cancel()
+            return
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(30))
+    }
+}
+
+priv fn run_job(mut ag: Agent, job: Job) -> str needs { Desk, Sys, sql.Db, Llm, Web, Api, Front } {
+    match job {
+        .Turn { text, images } => {
+            let x = attach_refs(ag.cfg, ag.cwd, ag.cwd, text)
+            for w in x.warnings { Desk.post(.Note { s: w.clone() }) }
+            if x.blocked { return "The references are too large for this model. Nothing was sent." }
+            let new = ag.msgs.is_empty()
+            ag.begin(text)
+            ag.images = images.clone()
+            let end = try ag.turn(x.text)
+            ag.mend()
+            if end is .Err(e) { return e.why.clone() }
+            if new && ag.cfg.at("auxiliary.title_generation.enabled", "true") != "false" { Desk.aside(.Name { cfg: ag.cfg.clone(), sid: ag.sid.clone(), first: text.clone() }) }
+        }
+        .Slash { name, args } => {
+            let .Some(k) = slash_find(name) else { return slash_unknown(name) }
+            let act = slash_run(mut ag, k, args)
+            if k.name == "undo" || k.name == "rewind" || k.name == "retry" { Desk.post(.Opened { id: ag.sid.clone(), title: title_of(ag.sid), old: json_of(ag), show: "", fill: "" }) }
+            Desk.post(.Act { act })
+        }
+        .Open { id, show, fill } => {
+            let next = Agent.new(ag.cfg, id, ag.cwd, ag.mode, ag.system)
+            let r: std.Result<(), sql.Error> = try next.load()
+            if r is .Err(e) { return "$e" }
+            next.live = true
+            if id != ag.sid { close_shell(ag.cfg, ag.sid) }
+            ag = move next
+            Desk.edit({ mut s => s.allowed = [] })
+            Desk.post(.Opened { id: id.clone(), title: title_of(id), old: json_of(ag), show: show.clone(), fill: fill.clone() })
+        }
+        .Fresh { title } => {
+            close_shell(ag.cfg, ag.sid)
+            let next = Agent.new(ag.cfg, new_session_id(), ag.cwd, ag.mode, system_prompt(ag.cfg, ag.cwd))
+            next.live = true
+            ag = move next
+            Desk.edit({ mut s => s.allowed = [] })
+            let why = ""
+            if !title.is_empty() {
+                ag.begin(title)
+                why = retitle(ag.sid, title)
+            }
+            Desk.post(.Opened { id: ag.sid.clone(), title: title_of(ag.sid), old: [], show: if why.is_empty() { "New session." } else { "New session. $why" }, fill: "" })
+        }
+        .Settings { cfg } => {
+            let persona = ag.cfg.at("display.personality", "") != cfg.at("display.personality", "")
+            ag.cfg = cfg.clone()
+            ag.tools = tool_list(ag.cfg, false)
+            if persona { ag.system = system_prompt(ag.cfg, ag.cwd) }
+        }
+        .Models => {
+            let rows: Vec<(str, str)> = []
+            for m in model_names(ag.cfg) { rows.push((m.clone(), if m == ag.cfg.model { "in use" } else { "" })) }
+            if rows.is_empty() { Desk.post(.Act { act: .Say { text: "Model: ${ag.cfg.model}\n${ag.cfg.base_url} does not list its models. /model NAME switches." } }) } else { Desk.post(.Pick { what: "model", rows }) }
+        }
+    }
+    ""
+}
+
+/// Runs the jobs of one session until the screen closes. Has its own database connection.
+pub fn desk_worker(first: Agent) needs { Desk, Sys, Llm, Web, Api, Front } {
+    let r: std.Result<(), sql.Error> = try {
+        provide { sql.sqlite.Open(db_path(first.cfg), .{ trusted: true }) } { work(first) }
+    }
+    if r is .Err(e) { Desk.post(.Done { stats: Stats {}, cfg: first.cfg.clone(), bad: "The session store cannot be opened: $e", stopped: false }) }
+}
+
+priv fn work(first: Agent) needs { Desk, Sys, sql.Db, Llm, Web, Api, Front } {
+    let ag = first.clone()
+    Desk.post(.Done { stats: stats_of(ag), cfg: ag.cfg.clone(), bad: "", stopped: false })
+    while Desk.take() is .Some(job) {
+        let free = false
+        Desk.edit({ mut s => free = s.yolo })
+        ag.mode = if free { .Yolo } else { .Ask }
+        let end = run_stoppable(mut ag, job)
+        Desk.edit({ mut s => s.yolo = ag.mode == .Yolo })
+        Desk.post(.Done { stats: stats_of(ag), cfg: ag.cfg.clone(), bad: end.0.clone(), stopped: end.1 })
+    }
+    close_shell(ag.cfg, ag.sid)
+}
+
+/// Runs side jobs, each as a task of its own, until the screen closes.
+pub fn desk_asides() needs { Desk, Sys, Llm, Web, Api, Front } {
+    scope {
+        let busy = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while Desk.take_aside() is .Some(n) { busy.push_linear(fork { aside_task(n) }) }
+        Vec.drain_with(move busy) { move t => t.cancel() }
+    }
+}
+
+priv fn aside_task(n: u64) needs { Desk, Sys, Llm, Web, Api, Front } {
+    let mine: Option<SideJob> = .None
+    Desk.edit({ mut s =>
+        for a in s.asides { if a.0 == n { mine = .Some(a.1.clone()) } }
+        let rest: Vec<(u64, SideJob)> = []
+        for a in s.asides { if a.0 != n { rest.push(a.clone()) } }
+        s.asides = move rest
+    })
+    let .Some(j) = mine else { return }
+    let path = match j { .Run { cfg, .. } => db_path(cfg), .Btw { cfg, .. } => db_path(cfg), .Name { cfg, .. } => db_path(cfg) }
+    let r: std.Result<(), sql.Error> = try {
+        provide { sql.sqlite.Open(path, .{ trusted: true }) } { run_aside(j)? }
+    }
+    if r is .Err(e) { Desk.post(.Note { s: "$e" }) }
+}
+
+priv fn run_aside(j: SideJob) needs { Desk, Sys, sql.Db, Llm, Web, Api, Front } fails { sql.Error } {
+    match j {
+        .Run { cfg, cwd, prompt, yolo } => {
+            let sid = "bg_${new_session_id()}"
+            let ag = Agent.new(cfg, sid, cwd, if yolo { .Yolo } else { .Ask }, system_prompt(cfg, cwd))
+            ag.start(prompt)
+            let end = try ag.turn(prompt)
+            close_shell(cfg, sid)
+            Desk.post(.Aside { head: "Background: ${quoted_start(prompt)}  ($sid)", text: match end { .Ok(t) => t.clone(), .Err(e) => "Failed: ${e.why}" } })
+        }
+        .Btw { cfg, sid, cwd, question } => {
+            let ag = Agent.new(cfg, sid, cwd, .Deny, "")
+            ag.load()?
+            Desk.post(.Aside { head: "By the way: ${quoted_start(question)}", text: side_answer(cfg, sid, cwd, ag.msgs, question) })
+        }
+        .Name { cfg, sid, first } => {
+            let t = made_title(cfg, sid, first)
+            // A title the person has given in the meantime stays.
+            let now = title_of(sid)
+            if !t.is_empty() && now == clip(first.replace("\n", " "), 80) {
+                let why = retitle(sid, t)
+                if why.is_empty() { Desk.post(.Title { id: sid.clone(), title: t }) }
+            }
+        }
+    }
+}
