@@ -1,0 +1,968 @@
+/// The JSON-RPC server behind the terminal UI and the desktop app. Method names, parameters, result
+/// shapes and error codes are Hermes Agent's `tui_gateway` (MIT, Nous Research).
+/// `docs/desktop-protocol.md` lists what is here and what is not.
+namespace bhermes
+
+pub struct RpcError { pub code: i64, pub why: str }
+
+impl std.Show for RpcError {
+    fn show(x: Self, mut s: str) { s.push(x.why) }
+}
+
+/// Who calls: the server's settings as they were at start, and the client's slot.
+pub struct Caller { pub cfg: Config, pub slot: u64, pub gen: u64, pub cwd: str }
+
+priv fn rpc_err(code: i64, why: str) -> RpcError { RpcError { code, why: why.clone() } }
+
+priv fn rpc_error_line(id: str, e: RpcError) -> str {
+    let o = Obj.new()
+    o.num("code", e.code)
+    o.text("message", e.why)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":${o.done()}}"
+}
+
+/// Methods that can take long. They run beside the connection, so that it can still stop a turn.
+priv fn is_slow(method: str) -> bool {
+    match method {
+        "session.compress" | "llm.oneshot" | "model.options" | "slash.exec" | "command.dispatch" | "shell.exec" | "cli.exec" | "complete.path" | "prompt.btw" | "prompt.background" | "reload.mcp" | "session.branch" => true
+        _ => false
+    }
+}
+
+/// Handles one line from a client. A slow call goes to `later` instead of running here.
+pub fn rpc_take(w: Caller, line: str, later: std.sync.Channel<str>) needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+    let .Some(v) = parsed else {
+        Hub.tell(w.slot, rpc_error_line("null", rpc_err(-32700, "parse error")))
+        return
+    }
+    if !v.is_object() {
+        Hub.tell(w.slot, rpc_error_line("null", rpc_err(-32600, "invalid request")))
+        return
+    }
+    let method = arg_str(v, "method", "")
+    if method.is_empty() {
+        if v.get_view("id") is .Some(_) && (has_arg(v, "result") || has_arg(v, "error")) {
+            take_answer(w, v)
+        } else { Hub.tell(w.slot, rpc_error_line(rpc_id(v), rpc_err(-32600, "invalid request"))) }
+        return
+    }
+    if is_slow(method) && later.try_send(line.clone()) is .Ok(_) { return }
+    rpc_run(w, v)
+}
+
+priv fn rpc_id(v: std.json.Value) -> str { match v.get_view("id") { .Some(i) => i.encode(), .None => "null" } }
+
+/// Runs one call and sends its answer.
+pub fn rpc_run(w: Caller, v: std.json.Value) needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+    let id = rpc_id(v)
+    let p = v.get("params") ?? std.json.Value.Null
+    let line = if !p.is_object() && !p.is_null() { rpc_error_line(id, rpc_err(-32602, "params must be an object")) } else {
+        try {
+            let r = rpc_call(w, arg_str(v, "method", ""), p)?
+            "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$r}"
+        } catch { e => rpc_error_line(id, e) }
+    }
+    if id != "null" { Hub.tell(w.slot, line) }
+}
+
+/// Runs a call that `rpc_take` put aside, with a database connection of its own.
+pub fn rpc_run_later(w: Caller, later: std.sync.Channel<str>) needs { Hub, Sys, Web, Api, http.Client } {
+    let got: Option<str> = try later.recv()
+    let .Some(line) = got else { return }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+    let .Some(v) = parsed else { return }
+    try {
+        provide { sql.sqlite.Open(db_path(w.cfg), .{ trusted: true }) } { rpc_run(w, v) }
+    } catch { e => Hub.tell(w.slot, rpc_error_line(rpc_id(v), rpc_err(5000, "The session store could not be opened: $e"))) }
+}
+
+/// An answer to one of the server's own requests.
+priv fn take_answer(w: Caller, v: std.json.Value) needs { Hub } {
+    let id = match v.get_view("id") { .Some(i) => i.as_str() ?? "", .None => "" }
+    let result = match v.get_view("result") { .Some(r) => r.encode(), .None => "{}" }
+    if v.get_view("error") is .Some(e) {
+        // 4404: this window does not show the session. Another one may still answer.
+        if arg_i64(e, "code", 0) == 4404 { return }
+        result = "{}"
+    }
+    let _ = settle_request(id, result, w.slot)
+}
+
+/// Stores the answer to an open request. Only a client that has the session open may answer.
+pub fn settle_request(id: str, result: str, slot: u64) -> bool needs { Hub } {
+    let ok = false
+    Hub.edit({ mut h =>
+        for i in 0..h.open.len() {
+            if h.open[i].id == id && h.open[i].answer is .None {
+                let at = h.at(h.open[i].rid)
+                if at < h.live.len() && h.live[at].clients.contains(slot) {
+                    h.open[i].answer = .Some(if h.open[i].method == "clarify" { with_locked(result, h.open[i].locked) } else { result.clone() })
+                    ok = true
+                }
+            }
+        }
+    })
+    ok
+}
+
+/// A set of answers with those that were given one by one before.
+priv fn with_locked(result: str, locked: Vec<(str, str)>) -> str {
+    let v = std.json.Value.parse(result) ?? std.json.Value.Null
+    let a = Obj.new()
+    for l in locked { a.raw(json_name(l.0), l.1) }
+    if v.get_view("answers") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let old = false
+            for l in locked { if l.0 == keys[i] { old = true } }
+            if !old { a.raw(json_name(keys[i]), values[i].encode()) }
+        }
+    }
+    "{\"answers\":${a.done()}}"
+}
+
+/// `k` escaped for use as an object key with `Obj.raw`.
+pub fn json_name(k: str) -> str {
+    let s = std.json.encode<str>(k)
+    s[1..s.len() - 1].clone()
+}
+
+pub fn opt_text(v: std.json.Value, k: str) -> Option<str> { match v.get_view(k) { .Some(x) => x.as_str(), .None => .None } }
+
+// ── Stored sessions ─────────────────────────────────────────────────────────────────────────────
+
+@derive(sql.Row) pub struct StoredRow {
+    pub id: str, pub started: i64, pub cwd: str, pub model: str, pub title: str, pub source: str, pub archived: i64, pub hidden: i64, pub pinned: i64
+    pub read_at: i64, pub active: i64, pub count: i64, pub preview: str, pub origin: str, pub tokens_in: i64, pub tokens_out: i64
+}
+
+pub struct Find { pub id: str = "", pub title: str = "", pub source: str = "", pub skip_source: str = "", pub archived: i64 = 0, pub hidden: bool = false, pub min_messages: i64 = 0, pub limit: i64 = 50, pub offset: i64 = 0, pub oldest: bool = false }
+
+/// Stored sessions, last used first. `archived`: 0 leaves them out, 1 takes only them, 2 takes all.
+pub fn stored_sessions(f: Find) -> Vec<StoredRow> needs { sql.Db } fails { sql.Error } {
+    let hidden: i64 = if f.hidden { 1 } else { 0 }
+    sql"SELECT * FROM (SELECT s.id AS id, s.started AS started, s.cwd AS cwd, s.model AS model, s.title AS title, COALESCE(NULLIF(m.source, ''), 'cli') AS source, COALESCE(m.archived, 0) AS archived, COALESCE(m.hidden, 0) AS hidden, COALESCE(m.pinned, 0) AS pinned, COALESCE(m.read_at, 0) AS read_at, COALESCE((SELECT at FROM messages WHERE session = s.id ORDER BY id DESC LIMIT 1), s.started) AS active, (SELECT count(*) FROM messages WHERE session = s.id) AS count, COALESCE((SELECT substr(content, 1, 200) FROM messages WHERE session = s.id AND role = 'user' AND content <> '' ORDER BY id LIMIT 1), '') AS preview, COALESCE(m.origin, '') AS origin, COALESCE((SELECT sum(tokens_in) FROM srv_usage WHERE session = s.id), 0) AS tokens_in, COALESCE((SELECT sum(tokens_out) FROM srv_usage WHERE session = s.id), 0) AS tokens_out FROM sessions s LEFT JOIN srv_meta m ON m.id = s.id WHERE s.parent = '' AND (${f.id} = '' OR s.id = ${f.id}) AND (${f.title} = '' OR s.title = ${f.title})) WHERE (${f.source} = '' OR source = ${f.source}) AND (${f.skip_source} = '' OR instr(${f.skip_source}, ',' || source || ',') = 0) AND (${f.archived} = 2 OR archived = ${f.archived}) AND (${hidden} = 1 OR hidden = 0) AND count >= ${f.min_messages} ORDER BY active DESC, started DESC LIMIT ${f.limit} OFFSET ${f.offset}".query_as<StoredRow>()?
+}
+
+/// The stored id behind an id or an exact title. "" when there is none.
+pub fn find_session(name: str) -> str needs { sql.Db } fails { sql.Error } {
+    if name.is_empty() { return "" }
+    let a = stored_sessions(Find { id: name.clone(), archived: 2, hidden: true, limit: 1 })?
+    if !a.is_empty() { return a[0].id.clone() }
+    let b = stored_sessions(Find { title: name.clone(), archived: 2, hidden: true, limit: 1 })?
+    if b.is_empty() { "" } else { b[0].id.clone() }
+}
+
+@derive(sql.Row) pub struct TimedRow { pub id: i64, pub role: str, pub content: str, pub json: str, pub at: i64 }
+
+pub fn timed_messages(key: str) -> Vec<TimedRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, role, content, json, at FROM messages WHERE session = ${key} ORDER BY id".query_as<TimedRow>()?
+}
+
+/// Stored rows as a client shows them: what the loop said to itself is left out, and a tool row
+/// carries the call it answers.
+pub fn transcript(rows: Vec<TimedRow>) -> Vec<str> {
+    let out: Vec<str> = []
+    let calls: Map<str, (str, str)> = Map.new()
+    for r in rows {
+        let v = std.json.Value.parse(r.json) ?? std.json.Value.Null
+        let o = Obj.new()
+        if r.role == "tool" {
+            let id = arg_str(v, "tool_call_id", "")
+            let (name, args) = calls.get(id) ?? (arg_str(v, "name", "tool"), "{}")
+            o.text("role", "tool")
+            o.text("name", name)
+            o.text("context", call_context(args))
+            if name == "write_file" || name == "patch" || name == "skill_manage" || name == "clarify" { o.text("content", r.content) }
+            o.text("tool_call_id", id)
+            o.num("timestamp", r.at)
+            o.num("row_id", r.id)
+            let a: Option<std.json.Value> = try std.json.Value.parse(args)
+            if a is .Some(a) && a.is_object() { o.raw("args", a.encode()) }
+            out.push(o.done())
+            continue
+        }
+        if v.get_view("tool_calls") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(k) && k.get_view("function") is .Some(f) { calls.insert(arg_str(k, "id", ""), (arg_str(f, "name", ""), arg_str(f, "arguments", "{}"))) }
+            }
+        }
+        if r.content.trim().is_empty() { continue }
+        o.text("role", r.role)
+        o.text("text", r.content)
+        o.num("timestamp", r.at)
+        o.num("row_id", r.id)
+        out.push(o.done())
+    }
+    out
+}
+
+priv fn stored_json(r: StoredRow) -> str {
+    let o = Obj.new()
+    o.text("id", r.id)
+    o.text("title", r.title)
+    o.text("preview", r.preview)
+    o.num("started_at", r.started)
+    o.num("message_count", r.count)
+    o.text("source", r.source)
+    o.flag("unread", r.read_at > 0 && r.active > r.read_at)
+    if r.read_at > 0 { o.num("last_read_at", r.read_at) }
+    o.done()
+}
+
+// ── Live sessions ───────────────────────────────────────────────────────────────────────────────
+
+/// The settings a live session starts with: those of the files now, with the model it asked for.
+priv fn session_config(w: Caller, model: str, provider: str) -> Config needs { Sys } {
+    let c = w.cfg.reload()
+    use_model(mut c, model, provider)
+    c
+}
+
+/// Points `c` at another model, and at the endpoint of a provider from `config.yaml` when named.
+pub fn use_model(mut c: Config, model: str, provider: str) {
+    if !model.is_empty() { c.model = model.clone() }
+    if provider.is_empty() || provider == provider_name(c) { return }
+    let name = if provider.starts_with("custom:") { provider[7..].clone() } else { provider.clone() }
+    for group in ["providers", "custom_providers"] {
+        let url = c.at("$group.$name.base_url", c.at("$group.$name.api", ""))
+        if url.is_empty() { continue }
+        c.base_url = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url }
+        let key = c.at("$group.$name.api_key", "")
+        let env = c.at("$group.$name.key_env", "")
+        c.api_key = if key.is_empty() && !env.is_empty() { c.secret(env) } else { key }
+        return
+    }
+}
+
+/// The folder a new session works in, or an error for one that is not there.
+priv fn session_cwd(w: Caller, c: Config, asked: str) -> str needs { Sys } fails { RpcError } {
+    let p = if asked.trim().is_empty() { c.at("terminal.cwd", "") } else { asked.trim() }
+    if p.is_empty() || p == "." || p == "auto" { return w.cwd.clone() }
+    let full = full_path(c, w.cwd, p)
+    let real = std.sys.Fs.resolve(full) ?? ""
+    if real.is_empty() || !is_folder(real) {
+        if asked.trim().is_empty() { return w.cwd.clone() }
+        fail rpc_err(4017, "working directory does not exist: $full")
+    }
+    real
+}
+
+pub fn is_folder(p: str) -> bool needs { std.sys.Fs } {
+    let s: Option<std.sys.Stat> = try std.sys.Fs.stat(p)
+    s is .Some(s) && s.kind == .Dir
+}
+
+priv fn open_mode(c: Config) -> Approval { if c.yolo || c.at("approvals.mode", "manual") == "off" { .Yolo } else { .Ask } }
+
+/// Puts a session on the live list with this client on it, and answers its runtime id. A session
+/// that is live already only gets the client.
+priv fn go_live(w: Caller, l: Live) -> str needs { Hub, std.sys.Random, std.sys.Clock } {
+    let rid = clip(new_id(), 12)
+    let now = now_s()
+    Hub.edit({ mut h =>
+        let i = h.by_key(l.key)
+        if i < h.live.len() {
+            rid = h.live[i].rid.clone()
+            if !h.live[i].clients.contains(w.slot) { h.live[i].clients.push(w.slot) }
+        } else {
+            h.opened += 1
+            let n = l.clone()
+            n.rid = rid.clone()
+            n.num = h.opened
+            n.started = now
+            n.active = now
+            n.clients = [w.slot]
+            h.live.push(n)
+        }
+    })
+    rid
+}
+
+/// The runtime id a call is about.
+priv fn live_id(p: std.json.Value) -> str needs { Hub } fails { RpcError } {
+    let rid = arg_str(p, "session_id", "")
+    if rid.is_empty() { fail rpc_err(4006, "session_id required") }
+    if !has_live(rid) { fail rpc_err(4001, "session not found") }
+    rid
+}
+
+pub fn live_key(rid: str) -> str needs { Hub } {
+    let key = ""
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { key = h.live[i].key.clone() } })
+    key
+}
+
+priv fn live_cwd(rid: str) -> str needs { Hub } {
+    let cwd = ""
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { cwd = h.live[i].cwd.clone() } })
+    cwd
+}
+
+/// The stored id for a parameter that may hold either kind of id.
+priv fn any_key(p: std.json.Value, name: str) -> str needs { Hub, sql.Db } fails { RpcError, sql.Error } {
+    let id = arg_str(p, name, "")
+    if id.is_empty() { fail rpc_err(4006, "$name required") }
+    let live = live_key(id)
+    if !live.is_empty() { return live }
+    let key = find_session(id)?
+    if key.is_empty() {
+        let fresh = false
+        Hub.edit({ mut h => fresh = h.by_key(id) < h.live.len() })
+        if fresh { return id }
+        fail rpc_err(4007, "session not found")
+    }
+    key
+}
+
+priv fn open_requests(rid: str) -> str needs { Hub } {
+    let rows: Vec<str> = []
+    Hub.edit({ mut h =>
+        for o in h.open {
+            if o.rid == rid && o.answer is .None {
+                let x = Obj.new()
+                x.text("id", o.id)
+                x.text("method", o.method)
+                x.raw("params", o.params)
+                rows.push(x.done())
+            }
+        }
+    })
+    json_array(rows)
+}
+
+/// What a client needs to show a live session again.
+priv fn attach_result(rid: str, rows: Vec<str>, omit: bool) -> str needs { Hub } {
+    let o = Obj.new()
+    o.text("session_id", rid)
+    o.num("message_count", rows.len().to_i64())
+    o.raw("messages", if omit { "[]" } else { json_array(rows) })
+    if omit { o.flag("messages_omitted", true) }
+    o.raw("info", live_info(rid))
+    let waits = open_requests(rid)
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() {
+            o.text("stored_session_id", h.live[i].key)
+            o.text("resumed", h.live[i].key)
+            o.text("session_key", h.live[i].key)
+            o.flag("running", h.live[i].running)
+            o.num("started_at", h.live[i].started)
+            o.text("status", if waits != "[]" { "waiting" } else if h.live[i].running { "streaming" } else { "idle" })
+            if h.live[i].running {
+                o.num("turn_started_at", h.live[i].turn_at)
+                let x = Obj.new()
+                x.text("user", h.live[i].asked)
+                x.text("assistant", h.live[i].said)
+                x.flag("streaming", true)
+                o.raw("inflight", x.done())
+            }
+            if !h.live[i].queue.is_empty() && h.live[i].running { o.raw("queued", "{\"user\":${std.json.encode<str>(h.live[i].queue[0].text)}}") }
+            if !h.live[i].todos.is_empty() { o.raw("todo_state", "{\"todos\":${h.live[i].todos},\"revision\":${h.live[i].revision}}") }
+        }
+    })
+    o.raw("open_requests", waits)
+    o.done()
+}
+
+priv fn rpc_create(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let c = session_config(w, arg_str(p, "model", ""), arg_str(p, "provider", ""))
+    let cwd = session_cwd(w, c, arg_str(p, "cwd", ""))?
+    let title = clip(arg_str(p, "title", "").trim(), 200)
+    if !title.is_empty() && !find_session(title)?.is_empty() { fail rpc_err(4022, "title already in use: $title") }
+    let key = new_session_id()
+    let source = clip(arg_str(p, "source", "desktop"), 40)
+    let mode = open_mode(c)
+    let seeds: Vec<(str, str)> = []
+    if p.get_view("messages") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(m) = list.at_view(i) else { continue }
+            let role = arg_str(m, "role", "")
+            let text = arg_str(m, "content", arg_str(m, "text", ""))
+            if (role == "user" || role == "assistant") && !text.trim().is_empty() { seeds.push((role, text)) }
+        }
+    }
+    let hidden = arg_bool(p, "hidden", false)
+    if !seeds.is_empty() || hidden {
+        add_session(key, cwd, c.model, title, "")?
+        touch_session(key, source, arg_str(p, "parent_session_id", ""))?
+        if hidden { let _ = sql"UPDATE srv_meta SET hidden = 1 WHERE id = ${key}".exec()? }
+        for s in seeds { let _ = add_message(key, s.0, s.1, text_message(s.0, s.1))? }
+    }
+    let rid = go_live(w, Live { rid: "", key: key.clone(), cfg: c, cwd, mode, source, title, stored: !seeds.is_empty() || hidden, brief: arg_bool(p, "close_on_disconnect", false), effort: arg_str(p, "reasoning_effort", "") })
+    let rows = transcript(timed_messages(key)?)
+    let o = Obj.new()
+    o.text("session_id", rid)
+    o.text("stored_session_id", key)
+    o.num("message_count", rows.len().to_i64())
+    o.raw("messages", json_array(rows))
+    o.raw("info", live_info(rid))
+    o.done()
+}
+
+priv fn rpc_resume(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let name = arg_str(p, "session_id", "")
+    if name.is_empty() { fail rpc_err(4006, "session_id required") }
+    let key = find_session(name)?
+    if key.is_empty() { fail rpc_err(4007, "session not found") }
+    let row = stored_sessions(Find { id: key.clone(), archived: 2, hidden: true, limit: 1 })?
+    if row.is_empty() { fail rpc_err(4007, "session not found") }
+    let c = session_config(w, "", "")
+    let mode = open_mode(c)
+    let cwd = if is_folder(row[0].cwd) { row[0].cwd.clone() } else { w.cwd.clone() }
+    let used = sql"SELECT COALESCE(sum(calls), 0) FROM srv_usage WHERE session = ${key}".scalar<i64>()?
+    let rid = go_live(w, Live { rid: "", key: key.clone(), cfg: c, cwd, mode, source: row[0].source.clone(), title: row[0].title.clone(), stored: true, brief: arg_bool(p, "close_on_disconnect", false), calls: used, tokens_in: row[0].tokens_in, tokens_out: row[0].tokens_out })
+    let now = now_s()
+    let _ = sql"UPDATE srv_meta SET read_at = ${now} WHERE id = ${key}".exec()?
+    attach_result(rid, transcript(timed_messages(key)?), arg_bool(p, "omit_messages", false))
+}
+
+priv fn rpc_activate(w: Caller, p: std.json.Value) -> str needs { Hub, sql.Db } fails { RpcError, sql.Error } {
+    let rid = live_id(p)?
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() && !h.live[i].clients.contains(w.slot) { h.live[i].clients.push(w.slot) } })
+    attach_result(rid, transcript(timed_messages(live_key(rid))?), arg_bool(p, "omit_messages", false))
+}
+
+priv fn rpc_active_list(p: std.json.Value) -> str needs { Hub, sql.Db } fails { sql.Error } {
+    let now = arg_str(p, "current_session_id", "")
+    let rows: Vec<(str, str, str)> = []
+    Hub.edit({ mut h =>
+        for l in h.live {
+            let waits = false
+            for q in h.open { if q.rid == l.rid && q.answer is .None { waits = true } }
+            let o = Obj.new()
+            o.flag("current", l.rid == now)
+            o.text("id", l.rid)
+            o.num("last_active", l.active)
+            o.text("model", l.cfg.model)
+            o.text("session_key", l.key)
+            o.text("source", l.source)
+            o.num("started_at", l.started)
+            o.text("status", if waits { "waiting" } else if l.running { "working" } else { "idle" })
+            o.text("title", l.title)
+            if l.running { o.num("turn_started_at", l.turn_at) }
+            rows.push((l.key.clone(), o.done(), l.asked.clone()))
+        }
+    })
+    let out: Vec<str> = []
+    for r in rows {
+        let s = stored_sessions(Find { id: r.0.clone(), archived: 2, hidden: true, limit: 1 })?
+        let (n, text) = if s.is_empty() { (0i64, r.2.clone()) } else { (s[0].count, s[0].preview.clone()) }
+        out.push("${r.1[0..r.1.len() - 1]},\"message_count\":$n,\"preview\":${std.json.encode<str>(text)}}")
+    }
+    "{\"sessions\":${json_array(out)}}"
+}
+
+/// Takes a session off the live list and ends what it runs.
+pub fn close_live(c: Config, rid: str) needs { Hub, Sys } {
+    let key = ""
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() {
+            key = h.live[i].key.clone()
+            h.live[i].queue = []
+            h.live[i].nudges = []
+            h.live[i].stop = true
+        }
+    })
+    if key.is_empty() { return }
+    // The turn ends within a moment; its shell must not be closed under it.
+    for _i in 0..200 {
+        let busy = false
+        Hub.edit({ mut h => let i = h.at(rid); busy = i < h.live.len() && h.live[i].running })
+        if !busy { break }
+        let on: Option<()> = try std.tasks.sleep(std.time.millis(25))
+        if on is .None { break }
+    }
+    Hub.edit({ mut h =>
+        let left: Vec<Live> = []
+        for l in h.live { if l.rid != rid { left.push(l.clone()) } }
+        h.live = move left
+    })
+    close_shell(c, key)
+}
+
+priv fn rpc_delete(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let key = any_key(p, "session_id")?
+    let busy = false
+    Hub.edit({ mut h => let i = h.by_key(key); busy = i < h.live.len() && h.live[i].running })
+    if busy { fail rpc_err(4023, "cannot delete an active session") }
+    let rid = ""
+    Hub.edit({ mut h => let i = h.by_key(key); if i < h.live.len() { rid = h.live[i].rid.clone() } })
+    if !rid.is_empty() { close_live(w.cfg, rid) }
+    delete_session(key)?
+    Hub.cast("sessions.changed", "{\"full_refresh\":true}")
+    "{\"deleted\":${std.json.encode<str>(key)}}"
+}
+
+/// Removes a stored session, its subagents' sessions and everything about them.
+pub fn delete_session(key: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM messages WHERE session = ${key} OR session IN (SELECT id FROM sessions WHERE parent = ${key})".exec()?
+    let _ = sql"DELETE FROM compactions WHERE session = ${key}".exec()?
+    let _ = sql"DELETE FROM srv_meta WHERE id = ${key}".exec()?
+    let _ = sql"DELETE FROM sessions WHERE id = ${key} OR parent = ${key}".exec()?
+}
+
+priv fn rpc_title(p: std.json.Value) -> str needs { Hub, sql.Db } fails { RpcError, sql.Error } {
+    let key = any_key(p, "session_id")?
+    let o = Obj.new()
+    if opt_text(p, "title") is .Some(t) {
+        let title = clip(t.replace("\n", " ").trim(), 200)
+        if title.is_empty() { fail rpc_err(4021, "title required") }
+        rename_session(key, title)?
+        o.text("title", title)
+        o.text("session_key", key)
+        return o.done()
+    }
+    let title = ""
+    Hub.edit({ mut h => let i = h.by_key(key); if i < h.live.len() { title = h.live[i].title.clone() } })
+    if title.is_empty() { title = sql"SELECT COALESCE((SELECT title FROM sessions WHERE id = ${key}), '')".scalar<str>()? }
+    o.text("title", title)
+    o.text("session_key", key)
+    o.done()
+}
+
+/// Gives a session a new name and tells everyone. Titles are unique, because they name sessions.
+pub fn rename_session(key: str, title: str) needs { Hub, sql.Db } fails { RpcError, sql.Error } {
+    let other = sql"SELECT count(*) FROM sessions WHERE title = ${title} AND id <> ${key} AND parent = ''".scalar<i64>()?
+    if other > 0 { fail rpc_err(4022, "title already in use: $title") }
+    let _ = sql"UPDATE sessions SET title = ${title} WHERE id = ${key}".exec()?
+    let rid = ""
+    Hub.edit({ mut h => let i = h.by_key(key); if i < h.live.len() { h.live[i].title = title.clone(); rid = h.live[i].rid.clone() } })
+    let o = Obj.new()
+    o.text("session_id", key)
+    o.text("title", title)
+    if rid.is_empty() { Hub.cast("session.title", o.done()) } else { Hub.emit(rid, "session.title", o.done()) }
+    Hub.cast("sessions.changed", "{\"full_refresh\":true}")
+}
+
+/// Changes one of the flags of a stored session.
+pub fn flag_session(key: str, flag: str, on: bool) needs { sql.Db } fails { sql.Error } {
+    let v: i64 = if on { 1 } else { 0 }
+    let _ = sql"INSERT OR IGNORE INTO srv_meta(id) VALUES(${key})".exec()?
+    match flag {
+        "archived" => { let _ = sql"UPDATE srv_meta SET archived = ${v} WHERE id = ${key}".exec()? }
+        "hidden" => { let _ = sql"UPDATE srv_meta SET hidden = ${v} WHERE id = ${key}".exec()? }
+        "pinned" => { let _ = sql"UPDATE srv_meta SET pinned = ${v} WHERE id = ${key}".exec()? }
+        _ => {}
+    }
+}
+
+priv fn rpc_events_since(p: std.json.Value) -> str needs { Hub } fails { RpcError } {
+    let rid = live_id(p)?
+    let last = arg_i64(p, "last_seen", 0)
+    let rows: Vec<str> = []
+    let latest: i64 = 0
+    let lost: i64 = 0
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() {
+            latest = h.live[i].seq
+            lost = h.live[i].lost
+            for r in h.live[i].ring { if r.0 > last { rows.push(r.1.clone()) } }
+        }
+    })
+    let o = Obj.new()
+    o.raw("events", json_array(rows))
+    o.num("latest_seq", latest)
+    o.flag("truncated", last < lost)
+    o.num("count", rows.len().to_i64())
+    o.text("epoch", serve_epoch())
+    o.raw("open_requests", open_requests(rid))
+    o.done()
+}
+
+/// Ends the running turn and what waits behind it.
+pub fn stop_turn(rid: str, drop_queue: bool) -> bool needs { Hub } {
+    let was = false
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() && h.live[i].running {
+            h.live[i].stop = true
+            h.live[i].nudges = []
+            if drop_queue { h.live[i].queue = [] }
+            was = true
+        }
+    })
+    was
+}
+
+priv fn rpc_steer(p: std.json.Value, redirect: bool) -> str needs { Hub } fails { RpcError } {
+    let text = arg_str(p, "text", "").trim()
+    if text.is_empty() { fail rpc_err(4002, "text is required") }
+    let rid = live_id(p)?
+    let status = "rejected"
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() && h.live[i].running {
+            status = "queued"
+            if !redirect { h.live[i].nudges.push(text.clone()) }
+        }
+    })
+    if redirect && status == "queued" {
+        let _ = submit_prompt(rid, Prompt { text: text.clone() }, true)
+        let _ = stop_turn(rid, false)
+    }
+    "{\"status\":\"$status\",\"text\":${std.json.encode<str>(text)}}"
+}
+
+/// Cuts the history of a session off before row `from`, in the database and in the agent.
+pub fn cut_history(key: str, from: i64) -> i64 needs { Hub, sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM messages WHERE session = ${key} AND id >= ${from}".scalar<i64>()?
+    let _ = sql"DELETE FROM messages WHERE session = ${key} AND id >= ${from}".exec()?
+    let _ = sql"DELETE FROM compactions WHERE session = ${key} AND upto >= ${from}".exec()?
+    Hub.edit({ mut h => let i = h.by_key(key); if i < h.live.len() { h.live[i].agent = .None } })
+    n
+}
+
+priv fn rpc_submit(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let rid = live_id(p)?
+    let text = arg_str(p, "text", "")
+    let images: Vec<str> = []
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { images = h.live[i].images.clone() } })
+    if text.trim().is_empty() && images.is_empty() { fail rpc_err(4012, "text required") }
+    let key = live_key(rid)
+    let running = false
+    Hub.edit({ mut h => let i = h.at(rid); running = i < h.live.len() && h.live[i].running })
+    let cut: i64 = 0
+    if has_arg(p, "truncate_before_row_id") || has_arg(p, "truncate_before_user_ordinal") {
+        if running { fail rpc_err(4009, "session busy") }
+        cut = arg_i64(p, "truncate_before_row_id", -1)
+        let n = arg_i64(p, "truncate_before_user_ordinal", -1)
+        if cut < 0 && n >= 0 { cut = sql"SELECT COALESCE((SELECT id FROM messages WHERE session = ${key} AND role = 'user' AND content <> '' ORDER BY id LIMIT 1 OFFSET ${n}), -1)".scalar<i64>()? }
+        let have = sql"SELECT count(*) FROM messages WHERE session = ${key} AND id = ${cut} AND role = 'user'".scalar<i64>()?
+        if have == 0 { fail rpc_err(4018, "the message to edit is no longer in the history") }
+        let _ = cut_history(key, cut)?
+    }
+    let next = Prompt { text, hidden: arg_str(p, "display_kind", "") == "hidden" }
+    let model_sees = attached_images(w, mut next, images)
+    if !model_sees.is_empty() { fail rpc_err(4016, model_sees) }
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].images = [] } })
+    if running && !arg_bool(p, "queued", false) && next.images.is_empty() {
+        let mode = w.cfg.reload().at("display.busy_input_mode", "interrupt")
+        if mode == "steer" {
+            let took = false
+            Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() && h.live[i].running { h.live[i].nudges.push(next.text.clone()); took = true } })
+            if took { return "{\"status\":\"steered\"}" }
+        }
+        if mode == "interrupt" {
+            let how = submit_prompt(rid, next, true)
+            if how == "queued" { let _ = stop_turn(rid, false) }
+            return "{\"status\":\"$how\"}"
+        }
+    }
+    let how = submit_prompt(rid, next, false)
+    if how.is_empty() { fail rpc_err(4001, "session not found") }
+    "{\"status\":\"$how\"}"
+}
+
+priv fn rpc_approval_respond(w: Caller, p: std.json.Value) -> str needs { Hub } fails { RpcError } {
+    let rid = live_id(p)?
+    let choice = arg_str(p, "choice", "deny")
+    let want = arg_str(p, "request_id", "")
+    let all = arg_bool(p, "all", false)
+    let ids: Vec<str> = []
+    Hub.edit({ mut h => for o in h.open { if o.rid == rid && o.method == "approval" && o.answer is .None && (want.is_empty() || o.id == want) && (all || ids.is_empty()) { ids.push(o.id.clone()) } } })
+    let n: i64 = 0
+    for id in ids { if settle_request(id, "{\"choice\":${std.json.encode<str>(choice)}}", w.slot) { n += 1 } }
+    "{\"resolved\":$n}"
+}
+
+priv fn rpc_approval_pending(p: std.json.Value) -> str needs { Hub } fails { RpcError } {
+    let rid = live_id(p)?
+    let rows: Vec<str> = []
+    Hub.edit({ mut h => for o in h.open { if o.rid == rid && o.method == "approval" && o.answer is .None { rows.push(o.params.clone()) } } })
+    "{\"approvals\":${json_array(rows)}}"
+}
+
+priv fn rpc_clarify_lock(w: Caller, p: std.json.Value) -> str needs { Hub } {
+    let id = arg_str(p, "request_id", "")
+    let qid = arg_str(p, "question_id", "")
+    let answer = match p.get_view("answer") { .Some(a) => a.encode(), .None => "null" }
+    let ok = false
+    let left: Vec<str> = []
+    Hub.edit({ mut h =>
+        for i in 0..h.open.len() {
+            if h.open[i].id == id && h.open[i].answer is .None && h.open[i].qids.contains(qid) {
+                ok = true
+                h.open[i].locked.push((qid.clone(), answer.clone()))
+                for q in h.open[i].qids {
+                    let done = false
+                    for l in h.open[i].locked { if l.0 == q { done = true } }
+                    if !done { left.push(q.clone()) }
+                }
+            }
+        }
+    })
+    if !ok { return "{\"status\":\"expired\"}" }
+    if left.is_empty() { let _ = settle_request(id, "{}", w.slot) }
+    "{\"status\":\"ok\",\"remaining\":${std.json.encode<Vec<str>>(left)}}"
+}
+
+/// A copy of a stored session under a new id, as far as `count` shown messages (0: all of it).
+priv fn rpc_branch(w: Caller, p: std.json.Value, from: str, live: bool) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let row = stored_sessions(Find { id: from.clone(), archived: 2, hidden: true, limit: 1 })?
+    if row.is_empty() { fail rpc_err(4007, "session not found") }
+    let count = arg_i64(p, "count", 0)
+    let upto: i64 = std.i64.MAX
+    if count > 0 {
+        let shown = sql"SELECT id FROM messages WHERE session = ${from} AND content <> '' AND role <> 'tool' ORDER BY id LIMIT 1 OFFSET ${count}".query_as<IdRowServer>()?
+        if !shown.is_empty() { upto = shown[0].id - 1 }
+    }
+    let base = if row[0].title.is_empty() { "session" } else { row[0].title.clone() }
+    let title = arg_str(p, "name", "").trim()
+    if title.is_empty() {
+        for n in 2..1000 {
+            title = "$base #$n"
+            if find_session(title)?.is_empty() { break }
+        }
+    } else if !find_session(title)?.is_empty() { fail rpc_err(4022, "title already in use: $title") }
+    let key = new_session_id()
+    let now = now_s()
+    add_session(key, row[0].cwd, row[0].model, title, "")?
+    touch_session(key, arg_str(p, "source", row[0].source), from)?
+    let _ = sql"INSERT INTO messages(session, role, content, json, at) SELECT ${key}, role, content, json, at FROM messages WHERE session = ${from} AND id <= ${upto} AND id > COALESCE((SELECT max(upto) FROM compactions WHERE session = ${from}), 0) ORDER BY id".exec()?
+    let past = last_compaction(from)?
+    if past is .Some(c) {
+        // The copy starts from the summary; the messages behind it stay in the original.
+        let first = sql"SELECT COALESCE(min(id), 1) FROM messages WHERE session = ${key}".scalar<i64>()?
+        add_compaction(key, first - 1, c.json)?
+    }
+    let c = session_config(w, "", "")
+    let mode = open_mode(c)
+    let rid = go_live(w, Live { rid: "", key: key.clone(), cfg: c, cwd: row[0].cwd.clone(), mode, source: row[0].source.clone(), title: title.clone(), stored: true, started: now })
+    let rows = transcript(timed_messages(key)?)
+    Hub.cast("sessions.changed", "{\"full_refresh\":true}")
+    let o = Obj.new()
+    o.text("session_id", rid)
+    o.text("stored_session_id", key)
+    o.text("title", title)
+    o.text("parent", from)
+    o.num("message_count", rows.len().to_i64())
+    if live { o.raw("messages", json_array(rows)) } else { o.flag("messages_omitted", true) }
+    o.raw("info", live_info(rid))
+    o.done()
+}
+
+@derive(sql.Row) pub struct IdRowServer { pub id: i64 }
+
+priv fn rpc_undo(p: std.json.Value) -> str needs { Hub, sql.Db } fails { RpcError, sql.Error } {
+    let rid = live_id(p)?
+    let busy = false
+    Hub.edit({ mut h => let i = h.at(rid); busy = i < h.live.len() && h.live[i].running })
+    if busy { fail rpc_err(4009, "session busy") }
+    let key = live_key(rid)
+    let last = sql"SELECT COALESCE((SELECT id FROM messages WHERE session = ${key} AND role = 'user' AND content <> '' ORDER BY id DESC LIMIT 1), 0)".scalar<i64>()?
+    "{\"removed\":${if last == 0 { 0i64 } else { cut_history(key, last)? }}}"
+}
+
+/// Shortens the history of an idle live session.
+pub fn compress_live(w: Caller, rid: str) -> str needs { Hub, Sys, sql.Db, Api, http.Client } fails { RpcError, sql.Error } {
+    let busy = false
+    let c = w.cfg.clone()
+    let cwd = ""
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() {
+            busy = h.live[i].running
+            c = h.live[i].cfg.clone()
+            cwd = h.live[i].cwd.clone()
+            // Keeps a prompt from starting a turn on the history that is being replaced.
+            h.live[i].running = true
+        }
+    })
+    if busy { fail rpc_err(4009, "session busy") }
+    let key = live_key(rid)
+    Hub.emit(rid, "status.update", "{\"kind\":\"compressing\",\"text\":\"Compressing the conversation\"}")
+    let ag = match Hub.take_agent(rid) { .Some(a) => a, .None => Agent.new(c, key, cwd, .Ask, system_prompt(c, cwd)) }
+    if ag.msgs.is_empty() { let _: Option<()> = try ag.load() }
+    let (n, size) = (ag.msgs.len(), estimated_tokens(ag))
+    let did = false
+    provide { Front.Wire(rid), Llm.Router(c) } { did = ag.compact_hard() }
+    let (m, less) = (ag.msgs.len(), estimated_tokens(ag))
+    ag.live = true
+    Hub.give_agent(rid, ag)
+    let more = false
+    let num: u64 = 0
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { more = !h.live[i].queue.is_empty(); h.live[i].running = more; num = h.live[i].num } })
+    if more { Hub.job(num) }
+    Hub.emit(rid, "status.update", "{\"kind\":\"compressed\",\"text\":\"${if did { "Conversation compressed" } else { "Nothing to compress" }}\",\"outcome\":\"${if did { "compacted" } else { "skipped" }}\"}")
+    let s = Obj.new()
+    s.flag("noop", !did)
+    s.text("headline", if did { "Compressed $n messages to $m" } else { "Nothing to compress" })
+    s.text("token_line", "about $size → $less tokens")
+    let o = Obj.new()
+    o.text("status", if did { "compressed" } else { "noop" })
+    o.flag("compressed", did)
+    o.num("removed", n.to_i64() - m.to_i64())
+    o.num("before_messages", n.to_i64())
+    o.num("after_messages", m.to_i64())
+    o.num("before_tokens", size.to_i64())
+    o.num("after_tokens", less.to_i64())
+    o.raw("summary", s.done())
+    o.raw("usage", live_usage(rid))
+    o.raw("info", live_info(rid))
+    o.raw("messages", json_array(transcript(timed_messages(key)?)))
+    o.done()
+}
+
+priv fn rpc_sessions(p: std.json.Value) -> str needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<str> = []
+    let limit = std.num.clamp(arg_i64(p, "limit", 50), 1, 1000)
+    for r in stored_sessions(Find { title: arg_str(p, "title", ""), hidden: arg_bool(p, "include_hidden", false), limit })? { rows.push(stored_json(r)) }
+    "{\"sessions\":${json_array(rows)}}"
+}
+
+priv fn rpc_history(p: std.json.Value) -> str needs { Hub, sql.Db } fails { RpcError, sql.Error } {
+    let rows = transcript(timed_messages(any_key(p, "session_id")?)?)
+    "{\"count\":${rows.len()},\"messages\":${json_array(rows)}}"
+}
+
+priv fn rpc_cwd(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let rid = live_id(p)?
+    if arg_str(p, "cwd", "").trim().is_empty() { fail rpc_err(4016, "cwd required") }
+    let cwd = session_cwd(w, w.cfg, arg_str(p, "cwd", ""))?
+    set_cwd(w, rid, cwd)?
+    live_info(rid)
+}
+
+priv fn set_cwd(w: Caller, rid: str, cwd: str) needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let busy = false
+    Hub.edit({ mut h => let i = h.at(rid); busy = i < h.live.len() && h.live[i].running; if i < h.live.len() && !busy { h.live[i].cwd = cwd.clone(); h.live[i].agent = .None } })
+    if busy { fail rpc_err(4009, "session busy") }
+    let key = live_key(rid)
+    let _ = sql"UPDATE sessions SET cwd = ${cwd} WHERE id = ${key}".exec()?
+    // The shell keeps its own folder, so the next command starts a new one.
+    close_shell(w.cfg, key)
+    Hub.emit(rid, "session.info", live_info(rid))
+}
+
+/// The methods about sessions and turns. `.None` for a method that is not one of them.
+priv fn session_call(w: Caller, method: str, p: std.json.Value) -> Option<str>
+    needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { RpcError, sql.Error } {
+    .Some(match method {
+        "ping" | "gateway.ping" => "{\"pong\":true}"
+        "client.capabilities" => {
+            let on = arg_bool(p, "server_requests", false)
+            Hub.edit({ mut h => if w.slot < h.clients.len() { h.clients[w.slot].answers = on } })
+            "{\"server_requests\":[\"approval\",\"clarify\"],\"declines_not_shown\":true}"
+        }
+        "client.activity" => "{}"
+        "session.create" => rpc_create(w, p)?
+        "session.resume" => rpc_resume(w, p)?
+        "session.activate" => rpc_activate(w, p)?
+        "session.list" => rpc_sessions(p)?
+        "session.active_list" => rpc_active_list(p)?
+        "session.history" => rpc_history(p)?
+        "session.delete" => rpc_delete(w, p)?
+        "session.title" => rpc_title(p)?
+        "session.events.since" => rpc_events_since(p)?
+        "session.close" => {
+            let rid = arg_str(p, "session_id", "")
+            let there = has_live(rid)
+            close_live(w.cfg, rid)
+            "{\"closed\":$there}"
+        }
+        "session.detach" => {
+            let rid = live_id(p)?
+            Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { let left: Vec<u64> = []; for c in h.live[i].clients { if c != w.slot { left.push(c) } }; h.live[i].clients = move left } })
+            "{\"detached\":true}"
+        }
+        "session.archive" => {
+            let key = any_key(p, "session_id")?
+            let on = arg_bool(p, "archived", true)
+            flag_session(key, "archived", on)?
+            Hub.cast("sessions.changed", "{\"full_refresh\":true}")
+            "{\"archived\":$on,\"session_key\":${std.json.encode<str>(key)}}"
+        }
+        "session.set_hidden" => {
+            let key = any_key(p, "session_id")?
+            let on = arg_bool(p, "hidden", true)
+            flag_session(key, "hidden", on)?
+            "{\"hidden\":$on,\"session_key\":${std.json.encode<str>(key)}}"
+        }
+        "session.most_recent" => {
+            let rows = stored_sessions(Find { limit: 1, min_messages: 1 })?
+            if rows.is_empty() { "{\"session_id\":null}" } else {
+                "{\"session_id\":${std.json.encode<str>(rows[0].id)},\"title\":${std.json.encode<str>(rows[0].title)},\"started_at\":${rows[0].started},\"source\":${std.json.encode<str>(rows[0].source)}}"
+            }
+        }
+        "session.usage" => live_usage(live_id(p)?)
+        "session.status" => "{\"output\":${std.json.encode<str>(status_text(live_id(p)?))}}"
+        "session.interrupt" => {
+            let rid = live_id(p)?
+            if stop_turn(rid, true) { "{\"status\":\"interrupted\"}" } else { "{\"status\":\"not_interrupted\",\"interrupted\":false}" }
+        }
+        "session.steer" => rpc_steer(p, false)?
+        "session.redirect" => rpc_steer(p, true)?
+        "session.undo" => rpc_undo(p)?
+        "session.save" => {
+            let key = live_key(live_id(p)?)
+            let rows = timed_messages(key)?
+            if rows.is_empty() { fail rpc_err(4009, "nothing to save yet") }
+            let _: Option<()> = try std.sys.Fs.make_dir_all("${w.cfg.home}/sessions/saved")
+            let file = "${w.cfg.home}/sessions/saved/hermes_conversation_${new_session_id()}.json"
+            let bad = write_private_server(file, "{\"session_id\":${std.json.encode<str>(key)},\"model\":${std.json.encode<str>(w.cfg.reload().model)},\"messages\":${json_array(raw_messages(rows))}}\n")
+            if !bad.is_empty() { fail rpc_err(5011, bad) }
+            "{\"file\":${std.json.encode<str>(file)}}"
+        }
+        "session.compress" => compress_live(w, live_id(p)?)?
+        "session.branch" => rpc_branch(w, p, live_key(live_id(p)?), true)?
+        "session.branch_whole" => rpc_branch(w, p, any_key(p, "session_id")?, false)?
+        "session.branch_stored" => rpc_branch(w, p, any_key(p, "parent_session_id")?, false)?
+        "session.cwd.set" => rpc_cwd(w, p)?
+        "session.workspace.move" => {
+            let key = any_key(p, "session_key")?
+            let cwd = session_cwd(w, w.cfg, arg_str(p, "cwd", ""))?
+            let _ = sql"UPDATE sessions SET cwd = ${cwd} WHERE id = ${key}".exec()?
+            "{\"cwd\":${std.json.encode<str>(cwd)}}"
+        }
+        "prompt.submit" => rpc_submit(w, p)?
+        "prompt.cancel" => {
+            let rid = live_id(p)?
+            let n: u64 = 0
+            Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { n = h.live[i].queue.len(); h.live[i].queue = [] } })
+            "{\"cancelled\":$n}"
+        }
+        "approval.respond" => rpc_approval_respond(w, p)?
+        "approval.pending" => rpc_approval_pending(p)?
+        "approval.received" => {
+            let rid = live_id(p)?
+            let want = arg_str(p, "request_id", "")
+            let there = false
+            Hub.edit({ mut h => for o in h.open { if o.rid == rid && o.id == want && o.answer is .None { there = true } } })
+            "{\"acknowledged\":$there}"
+        }
+        "clarify.lock" => rpc_clarify_lock(w, p)
+        "request.answer" => {
+            let r = match p.get_view("result") { .Some(r) => r.encode(), .None => "{}" }
+            if settle_request(arg_str(p, "id", ""), r, w.slot) { "{\"status\":\"ok\"}" } else { "{\"status\":\"expired\"}" }
+        }
+        _ => return .None
+    })
+}
+
+priv fn status_text(rid: str) -> str needs { Hub } {
+    let out = ""
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() {
+            out = "Session: ${h.live[i].key}\nTitle: ${h.live[i].title}\nModel: ${h.live[i].cfg.model}\nFolder: ${h.live[i].cwd}\nState: ${if h.live[i].running { "working" } else { "idle" }}\nModel calls: ${h.live[i].calls}\nTokens: ${h.live[i].tokens_in} in, ${h.live[i].tokens_out} out"
+        }
+    })
+    out
+}
+
+/// One call, by any method this server has.
+pub fn rpc_call(w: Caller, method: str, p: std.json.Value) -> str
+    needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { RpcError } {
+    try {
+        if session_call(w, method, p)? is .Some(r) { return r }
+        if desk_call(w, method, p)? is .Some(r) { return r }
+        let why = missing_part(method)
+        fail rpc_err(-32601, "unknown method: ${clip(method, 80)}${if why.is_empty() { "" } else { " ($why is not available in this build)" }}")
+    } catch {
+        RpcError { code, why } => fail RpcError { code, why }
+        _ => fail rpc_err(5000, "database error")
+    }
+}
