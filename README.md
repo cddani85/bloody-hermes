@@ -1,5 +1,9 @@
 # Bloody Hermes
 
+<p align="center">
+  <img src="assets/bloody-hermes.jpg" width="360" alt="Ink drawing of a dark-haired woman in a black and white dress, holding two swords that drip red, next to a pile of rusty steel beams">
+</p>
+
 > [!WARNING]
 > **This is an experiment.** It runs shell commands and changes files on your machine, it is young, and
 > it is built on a pre-alpha language. Expect bugs and breaking changes. Do not use it for anything
