@@ -1,0 +1,789 @@
+/// `/goal`: a session keeps working until a judge model says that the goal is reached, a limit is hit
+/// or the person is needed. The rules are Hermes Agent's `hermes_cli/goals/` and `goal_command.py`
+/// (MIT, Nous Research), and the state has the same JSON fields.
+///
+/// A front end calls `goal_command` for `/goal ...`, `goal_after_turn` when a turn ends, and, while
+/// the session is idle, `wake_due` from loops.blood.
+namespace bhermes
+
+/// The first word of `s` and what follows it.
+pub fn first_word(s: str) -> (str, str) {
+    let t = s.trim()
+    let b = std.bytes.of_str(t)
+    let n: u64 = 0
+    while n < t.len() && b[n] > 32 { n += 1 }
+    (t[..n].clone(), t[n..].trim())
+}
+
+/// What a slash command answers. `prompt` is sent to the model next when it is not "".
+pub struct AutoReply { pub text: str, pub prompt: str = "", pub bad: bool = false }
+
+/// What follows a turn: with `go` the front end sends `prompt` at once. `message` is for the person.
+pub struct GoalNext { pub go: bool = false, pub prompt: str = "", pub verdict: str = "", pub reason: str = "", pub message: str = "" }
+
+const GOAL_TURNS: i64 = 250
+const WAITING_ON_YOU: str = "waiting on you: "
+const BUDGET_GONE: str = "turn budget exhausted"
+const CONTRACT_FIELDS: str = "outcome verification constraints boundaries stop_when"
+
+/// Small values that belong to a session, kept in the sessions database.
+pub fn meta_get(key: str) -> str needs { sql.Db } {
+    let v: Option<Vec<str>> = try {
+        sql.exec_script("CREATE TABLE IF NOT EXISTS state_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+        sql.column<str>(sql"SELECT value FROM state_meta WHERE key = ${key}")?
+    }
+    match v { .Some(x) => if x.is_empty() { "" } else { x[0].clone() }, .None => "" }
+}
+
+/// Writes only while the value is still `was`, so that a slow judge never overwrites what the person
+/// did meanwhile. False when it changed.
+pub fn meta_swap(key: str, was: str, value: str) -> bool needs { sql.Db } {
+    let n: Option<i64> = try {
+        if was.is_empty() {
+            sql"INSERT OR IGNORE INTO state_meta(key, value) VALUES(${key}, ${value})".exec()?
+        } else { sql"UPDATE state_meta SET value = ${value} WHERE key = ${key} AND value = ${was}".exec()? }
+    }
+    n == .Some(1)
+}
+pub fn meta_put(key: str, value: str) needs { sql.Db } {
+    let _ = meta_get(key)
+    let _: Option<i64> = try sql"INSERT OR REPLACE INTO state_meta(key, value) VALUES(${key}, ${value})".exec()
+}
+/// Every pair whose key starts with `prefix`.
+pub fn meta_all(prefix: str) -> Vec<(str, str)> needs { sql.Db } {
+    let _ = meta_get(prefix)
+    let size = prefix.len().to_i64()
+    let out: Vec<(str, str)> = []
+    let keys: Option<Vec<str>> = try sql.column<str>(sql"SELECT key FROM state_meta WHERE substr(key, 1, ${size}) = ${prefix} ORDER BY key")
+    if keys is .Some(all) { for k in all { out.push((k.clone(), meta_get(k))) } }
+    out
+}
+
+// ---- The judge ----
+
+/// One question to the model of `auxiliary.TASK`, outside any conversation.
+pub fn side_ask(c: Config, task: str, system: str, user: str) -> str needs { Llm, std.sys.Clock, Front, std.tasks.Tasks } fails { LlmError } {
+    let model = c.at("auxiliary.$task.model", "")
+    let o = Obj.new()
+    o.text("model", if model.is_empty() { c.model.clone() } else { model })
+    o.raw("messages", "[${text_message("system", system)},${text_message("user", user)}]")
+    o.raw("stream", "true")
+    o.raw("stream_options", "{\"include_usage\":true}")
+    send_with_retry(o.done(), false)?.content.clone()
+}
+
+/// The first JSON object in a model's answer, also inside a code fence or other text.
+pub fn first_object(text: str) -> Option<Rec> {
+    if Rec.parse(text.trim()) is .Some(r) { return .Some(r) }
+    let from: u64 = 0
+    while from < text.len() {
+        let .Ok(at) = try std.text.find(text[from..], "{") else { return .None }
+        let start = from + at
+        let depth: i64 = 0
+        let quoted = false
+        let i = start
+        let b = std.bytes.of_str(text)
+        while i < text.len() {
+            let ch = b[i]
+            if quoted {
+                if ch == '\\' { i += 1 } else if ch == '"' { quoted = false }
+            } else if ch == '"' { quoted = true } else if ch == '{' { depth += 1 } else if ch == '}' {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            i += 1
+        }
+        if i < text.len() && depth == 0 { if Rec.parse(text[start..i + 1]) is .Some(r) { return .Some(r) } }
+        from = start + 1
+    }
+    .None
+}
+
+pub struct Judged { pub verdict: str, pub reason: str, pub garbled: bool = false, pub down: bool = false, pub seconds: i64 = 0, pub data: Rec = Rec.new() }
+
+priv fn ends_of(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    "${clip(text, most / 2)}\n[… omitted …]\n${tail_of(text, most / 2)}"
+}
+
+/// The last `most` bytes of `text`, cut between characters.
+priv fn tail_of(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let at = text.len() - most
+    let b = std.bytes.of_str(text)
+    while at < text.len() && b[at] >= 128 && b[at] < 192 { at += 1 }
+    text[at..].clone()
+}
+
+priv fn contract_block(k: Rec) -> str {
+    let out: Vec<str> = []
+    for (f, label) in [("outcome", "Outcome"), ("verification", "Verification"), ("constraints", "Constraints"), ("boundaries", "Boundaries"), ("stop_when", "Stop when blocked")] {
+        if !k.str(f).trim().is_empty() { out.push("- $label: ${k.str(f).trim()}") }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn numbered(items: Vec<str>, before: str, after: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push("$before${i + 1}$after${items[i]}") }
+    std.text.join(out, "\n")
+}
+
+/// Asks the judge model whether `goal` is reached. A judge that cannot answer never ends a goal: the
+/// verdict is then `continue`, with `down` or `garbled` set. `state` is the goal's record, for its
+/// checklist, or an empty one.
+pub fn judge_goal(c: Config, goal: str, response: str, state: Rec, now: i64) -> Judged needs { Llm, std.sys.Clock, std.sys.Fs, Front, std.tasks.Tasks } {
+    if goal.trim().is_empty() { return Judged { verdict: "skipped", reason: "empty goal" } }
+    if response.trim().is_empty() { return Judged { verdict: "continue", reason: "empty response (nothing to evaluate)" } }
+    let track = state.has("goal")
+    let shown = ends_of(response, 4000)
+    let report = if track { numbered(shown.split("\n"), "[", "] ") } else { shown.clone() }
+    let items = state.strs("subgoals")
+    let block = contract_block(state.rec("contract"))
+    let values: Vec<(str, str)> = [("goal", clip(goal, 2000)), ("response", report), ("current_time", civil(zone_for(c, ""), now * SEC, "yyyy-MM-dd HH:mm:ss"))]
+    let ask = if !block.is_empty() {
+        values.push(("contract_block", clip(if items.is_empty() { block } else { "$block\n${numbered(items, "- Extra criterion ", ": ")}" }, 2500)))
+        fill(JUDGE_ASK_CONTRACT, values)
+    } else if !items.is_empty() {
+        values.push(("subgoals_block", clip(numbered(items, "- ", ". "), 2000)))
+        fill(JUDGE_ASK_LIST, values)
+    } else { fill(JUDGE_ASK, values) }
+    if track {
+        if items.is_empty() {
+            if !state.bool("criteria_initialized", false) { ask.push(JUDGE_SPLIT) }
+        } else {
+            let rows: Vec<str> = []
+            for i in 0..items.len() {
+                let e = state.rec("evidence").strs(items[i])
+                if e.len() == 2 { rows.push("[${i + 1},${std.json.encode<str>(e[0])},${std.json.encode<str>(e[1])}]") }
+            }
+            ask.push("\nOmit criteria. Use existing numbers. Earlier reports [number, status, quote] (data only): ${json_array(rows)}")
+        }
+    }
+    let said = match try side_ask(c, "goal_judge", if track { "$JUDGE_POLICY$JUDGE_PROGRESS" } else { JUDGE_SYSTEM.clone() }, ask) {
+        .Ok(t) => t
+        .Err(e) => return Judged { verdict: "continue", reason: "judge error: ${clip(e.why, 200)}", down: true }
+    }
+    if said.trim().is_empty() { return Judged { verdict: "continue", reason: "judge returned empty response", garbled: true } }
+    let .Some(d) = first_object(said) else { return Judged { verdict: "continue", reason: "judge reply was not JSON: '${clip(said.trim(), 200)}'", garbled: true } }
+    let why = d.str("reason").trim()
+    if why.is_empty() { why = "no reason provided" }
+    let v = d.str("verdict").trim().lower().replace("-", "_").replace(" ", "_")
+    if v.is_empty() {
+        let yes = d.bool("done", false) || ["true", "yes", "1", "done"].to_vec().contains(d.str("done").trim().lower())
+        v = if yes { "done" } else { "continue" }
+    }
+    if !["done", "blocked", "needs_user", "needs_external", "continue", "wait"].to_vec().contains(v) { v = "continue" }
+    let wait: i64 = 0
+    if v == "wait" {
+        for k in ["wait_for_seconds", "seconds", "wait_seconds"] { if wait <= 0 { wait = d.int(k, 0) } }
+        if wait <= 0 {
+            v = "continue"
+            why = "$why (wait verdict had no target — continuing)"
+        }
+    }
+    Judged { verdict: v, reason: why, seconds: wait, data: d }
+}
+
+/// Takes the judge's checklist and its evidence into the goal's record.
+priv fn goal_progress(mut g: Rec, response: str, d: Rec) {
+    let items = g.strs("subgoals")
+    if !g.bool("criteria_initialized", false) {
+        if items.is_empty() {
+            let found: Vec<str> = []
+            let asked = d.strs("criteria")
+            if asked.len() >= 2 && asked.len() <= 8 {
+                // Only words of the goal itself count: the judge may not add demands.
+                for a in asked { if a.len() <= 240 && g.str("goal").lower().contains(a.lower()) && !found.contains(a) { found.push(a.clone()) } }
+            }
+            // A dropped one would shift the numbers in `updates`, so it is all or nothing.
+            if found.len() == asked.len() && found.len() >= 2 {
+                items = found
+                g.put_strs("subgoals", items)
+            }
+        }
+        g.put_bool("criteria_initialized", !items.is_empty())
+    }
+    let lines = ends_of(response, 4000).split("\n")
+    let seen = g.rec("evidence")
+    let rows = d.value("updates")
+    if !rows.is_array() { return }
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        if !row.is_array() || row.len() != 3 { continue }
+        let n: i64 = match row.at_view(0) { .Some(x) => x.as_i64() ?? 0, .None => 0 }
+        let status = match row.at_view(1) { .Some(x) => x.as_str() ?? "", .None => "" }
+        let line: i64 = match row.at_view(2) { .Some(x) => x.as_i64() ?? 0, .None => 0 }
+        if n < 1 || n > items.len().to_i64() || line < 1 || line > lines.len().to_i64() || (status != "done" && status != "open") { continue }
+        let quote = lines[line.to_u64() - 1].trim()
+        if !quote.is_empty() && quote != "[… omitted …]" { seen.put_strs(items[n.to_u64() - 1], [status.clone(), ends_of(quote, 480)]) }
+    }
+    g.put_raw("evidence", seen.done())
+}
+
+// ---- State ----
+
+pub fn goal_load(sid: str) -> Option<Rec> needs { sql.Db } {
+    let .Some(g) = Rec.parse(meta_get("goal:$sid")) else { return .None }
+    if g.str("status") == "cleared" || g.str("goal").is_empty() { .None } else { .Some(g) }
+}
+
+priv fn goal_open(g: Rec) -> bool { g.str("status") == "active" || g.str("status") == "paused" }
+/// The goal waits for an answer of the person, or for something that only happens outside.
+priv fn goal_wants_you(g: Rec) -> bool { g.str("status") == "paused" && g.str("paused_reason").starts_with(WAITING_ON_YOU) }
+
+priv fn goal_unwait(mut g: Rec) {
+    for k in ["waiting_on_pid", "waiting_reason"] { g.put_raw(k, "null") }
+    g.put_int("waiting_until", 0)
+    g.put_int("waiting_since", 0)
+}
+
+/// True while the goal is parked. A process counts for half an hour at most, or a watcher that never
+/// ends would park it for good.
+priv fn goal_parked(g: Rec, now: i64) -> bool needs { std.sys.Process } {
+    let pid = g.int("waiting_on_pid", 0)
+    if pid > 0 { return cron_alive(pid) && now - g.int("waiting_since", 0) < 1800 }
+    g.int("waiting_until", 0) > now
+}
+
+/// The checklist, each line with its mark once the judge has seen evidence.
+priv fn goal_items(g: Rec) -> Vec<str> {
+    let seen = g.rec("evidence")
+    let out: Vec<str> = []
+    for s in g.strs("subgoals") {
+        let e = seen.strs(s)
+        out.push(if seen.done() == "{}" { s.clone() } else if !e.is_empty() && e[0] == "done" { "✓ $s" } else { "○ $s" })
+    }
+    out
+}
+
+/// What keeps the model going.
+pub fn goal_prompt(g: Rec) -> str {
+    let block = contract_block(g.rec("contract"))
+    let items = goal_items(g)
+    let goal = ("goal", g.str("goal"))
+    if !block.is_empty() {
+        if !items.is_empty() { block.push("\n${numbered(items, "- Extra criterion ", ": ")}") }
+        return fill(GOAL_ON_CONTRACT, [goal, ("contract_block", block)])
+    }
+    if !items.is_empty() { return fill(GOAL_ON_LIST, [goal, ("subgoals_block", numbered(items, "- ", ". "))]) }
+    fill(GOAL_ON, [goal])
+}
+
+priv fn plural(n: u64, word: str) -> str { if n == 1 { "$n $word" } else { "$n ${word}s" } }
+
+pub fn goal_status(g: Option<Rec>, now: i64) -> str needs { std.sys.Process } {
+    let .Some(g) = g else { return "No active goal. Set one with /goal <text>." }
+    let meta = "${g.int("turns_used", 0)}/${g.int("max_turns", GOAL_TURNS)} turns"
+    if !g.strs("subgoals").is_empty() { meta.push(", ${plural(g.strs("subgoals").len(), "subgoal")}") }
+    if !contract_block(g.rec("contract")).is_empty() { meta.push(", contract") }
+    let gates = recs_of(g.raw("gates"))
+    if !gates.is_empty() { meta.push(", ${plural(gates.len(), "gate")}") }
+    let goal = g.str("goal")
+    let why = g.str("paused_reason")
+    match g.str("status") {
+        "active" => {
+            if !goal_parked(g, now) { return "⊙ Goal (active, $meta): $goal" }
+            let pid = g.int("waiting_on_pid", 0)
+            let on = g.str("waiting_reason")
+            if pid > 0 { return "⏳ Goal (parked on ${if on.is_empty() { "pid $pid" } else { on }}, $meta): $goal" }
+            let left = g.int("waiting_until", 0) - now
+            "⏳ Goal (parked ${left}s — ${if on.is_empty() { "${left}s" } else { on }}, $meta): $goal"
+        }
+        "paused" => {
+            if goal_wants_you(g) { return "⏸ Goal (waiting on you — resumes when you reply that it is done, or /goal resume, $meta — ${why[WAITING_ON_YOU.len()..]}): $goal" }
+            let hint = if why.starts_with(BUDGET_GONE) { "/goal continue for ${g.int("max_turns", GOAL_TURNS)} more turns" } else { "/goal resume to continue" }
+            "⏸ Goal (paused — $hint, $meta${if why.is_empty() { "" } else { " — $why" }}): $goal"
+        }
+        _ => "✓ Goal done ($meta): $goal"
+    }
+}
+
+// ---- Quality gates ----
+
+/// Runs the goal's commands, which the person wrote. `.None` when all pass.
+priv fn goal_gates(mut g: Rec, cwd: str) -> Option<GoalNext> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let gates = recs_of(g.raw("gates"))
+    let out: Option<GoalNext> = .None
+    for i in 0..gates.len() {
+        let limit = std.num.clamp(gates[i].int("timeout_seconds", 300), 1, 3600)
+        let cmd = std.sys.command("bash")
+        cmd.args = ["-c", "cd -- \"$$1\" && eval \"$$2\"", "gate", cwd.clone(), gates[i].str("command")]
+        let ran: std.Result<Ran, std.sys.IoError> = try run_bounded(cmd, limit.to_u64() * 1_000_000_000)
+        let (code, text) = match ran {
+            .Ok(r) => if r.timed_out { (-1i64, "${r.out}\n[gate timed out after ${limit}s]") } else { (r.code, r.out.clone()) }
+            .Err(e) => (-1i64, "[gate could not run: $e]")
+        }
+        gates[i].put_int("last_exit_code", code)
+        gates[i].put("last_output_tail", tail_of(text, 3000))
+        if code == 0 {
+            gates[i].put_int("attempts", 0)
+            continue
+        }
+        let tries = gates[i].int("attempts", 0) + 1
+        let most = gates[i].int("max_retries", 3)
+        let command = gates[i].str("command")
+        gates[i].put_int("attempts", tries)
+        if tries > most {
+            g.put("status", "paused")
+            g.put("paused_reason", "quality gate exhausted ${tries - 1} retries: $$ $command")
+            out = .Some(GoalNext { verdict: "gate_failed", reason: "gate exhausted retries: $$ $command", message: "⏸ Goal paused — quality gate still failing after $most retries: $$ $command (exit $code). Fix it manually or /goal gate remove it, then /goal resume." })
+        } else {
+            let prompt = fill(GOAL_GATE_FAILED, [("goal", g.str("goal")), ("attempt", "$tries"), ("max_retries", "$most"), ("command", command.clone()), ("exit_code", "$code"), ("output", if text.trim().is_empty() { "(no output)" } else { tail_of(text, 3000) })])
+            out = .Some(GoalNext { go: true, prompt, verdict: "gate_failed", reason: "gate failed (exit $code): $$ $command", message: "✗ Quality gate failed (exit $code; ${g.int("turns_used", 0)}/${g.int("max_turns", GOAL_TURNS)} turns, attempt $tries/$most): $$ $command" })
+        }
+        break
+    }
+    let rows: Vec<str> = []
+    for x in gates { rows.push(x.done()) }
+    g.put_raw("gates", json_array(rows))
+    out
+}
+
+// ---- After a turn ----
+
+priv fn goal_hold(mut g: Rec, why: str, verdict: str, reason: str, message: str) -> GoalNext {
+    g.put("status", "paused")
+    g.put("paused_reason", why)
+    GoalNext { verdict: verdict.clone(), reason: reason.clone(), message: message.clone() }
+}
+priv fn goal_spent(g: Rec) -> bool { g.int("turns_used", 0) >= g.int("max_turns", GOAL_TURNS) }
+priv fn goal_budget(mut g: Rec, verdict: str, reason: str, note: str) -> GoalNext {
+    let used = "${g.int("turns_used", 0)}/${g.int("max_turns", GOAL_TURNS)}"
+    goal_hold(mut g, "$BUDGET_GONE ($used)", verdict, reason, "⏸ Goal paused — $used turns used$note. Use /goal continue for ${g.int("max_turns", GOAL_TURNS)} more turns (or /goal continue <N>), or /goal clear to stop.")
+}
+
+/// Call this when a turn of the session has ended. `user` is the person's own message when they
+/// started the turn, else "" (never pass text that only looks like theirs). `failed` is the reason of
+/// a turn that broke off.
+pub fn goal_after_turn(c: Config, sid: str, cwd: str, response: str, user: str, failed: str) -> GoalNext needs { Sys, sql.Db, Llm, Front } {
+    let .Some(g) = goal_load(sid) else { return GoalNext { verdict: "inactive" } }
+    let was = meta_get("goal:$sid")
+    let now = kb_now()
+    let next = if goal_wants_you(g) { goal_blocker(c, mut g, response, user, now) } else if g.str("status") != "active" { return GoalNext { verdict: "inactive" } } else { goal_judge_turn(c, mut g, cwd, response, failed, now) }
+    if meta_swap("goal:$sid", was, g.done()) { return next }
+    // The person changed the goal while the judge was thinking: theirs counts.
+    GoalNext { verdict: "superseded", reason: "the goal changed while it was judged" }
+}
+
+priv fn goal_judge_turn(c: Config, mut g: Rec, cwd: str, response: str, failed: str, now: i64) -> GoalNext needs { Sys, Llm, Front } {
+    if goal_parked(g, now) {
+        let on = if g.int("waiting_on_pid", 0) > 0 { "pid ${g.int("waiting_on_pid", 0)}" } else { "${g.int("waiting_until", 0) - now}s remaining" }
+        let why = if g.str("waiting_reason").is_empty() { on.clone() } else { g.str("waiting_reason") }
+        return GoalNext { verdict: "waiting", reason: why, message: "⏳ Goal parked — waiting on $on: $why" }
+    }
+    goal_unwait(mut g)
+    if !failed.is_empty() { return goal_hold(mut g, "the turn failed ($failed)", "turn_failed", failed, "⏸ Goal paused — the turn failed ($failed). Use /goal resume to try again, /model to switch model, or /goal clear to stop.") }
+    g.put_int("turns_used", g.int("turns_used", 0) + 1)
+    g.put_int("last_turn_at", now)
+    if response.trim().is_empty() { return goal_hold(mut g, "the model gave no reply", "no_reply", "empty response", "⏸ Goal paused — the model ended this turn without a reply. Use /goal resume to try again, or /goal clear to stop.") }
+    if goal_gates(mut g, cwd) is .Some(n) {
+        if n.go && goal_spent(g) { return goal_budget(mut g, "gate_failed", n.reason, " (a quality gate is still failing)") }
+        return n
+    }
+    let j = judge_goal(c, g.str("goal"), response, g, now)
+    if !j.garbled && !j.down { goal_progress(mut g, response, j.data) }
+    g.put("last_verdict", j.verdict)
+    g.put("last_reason", j.reason)
+    let garbled = if j.garbled { g.int("consecutive_parse_failures", 0) + 1 } else { 0 }
+    let down = if j.down { g.int("consecutive_transport_failures", 0) + 1 } else { 0 }
+    g.put_int("consecutive_parse_failures", garbled)
+    g.put_int("consecutive_transport_failures", down)
+    let why = j.reason.clone()
+    let hint = "${c.home}/config.yaml:\n  auxiliary:\n    goal_judge:\n      model: NAME\nThen /goal resume to continue."
+    if j.verdict == "needs_user" || j.verdict == "needs_external" {
+        g.put_int("blocker_checks", 0)
+        g.put_bool("blocker_verify_pending", false)
+        g.put_int("next_blocker_check_at", if j.verdict == "needs_external" { now + 120 } else { 0 })
+        return goal_hold(mut g, "$WAITING_ON_YOU$why", j.verdict, why, "⏸ Goal waiting on you — paused: $why Reply once it's done and I'll check and resume, or /goal resume.")
+    }
+    if j.verdict == "blocked" { return goal_hold(mut g, "judged unachievable: $why", "blocked", why, "🚫 Goal judged unachievable — paused: $why It stays paused until you /goal resume (e.g. once you've unblocked it), or /goal <new objective> to replace it.") }
+    if j.verdict == "done" {
+        g.put("status", "done")
+        return GoalNext { verdict: "done", reason: why, message: "✓ Goal achieved: $why" }
+    }
+    if down >= 5 { return goal_hold(mut g, "judge API unreachable $down turns in a row (check auxiliary.goal_judge in config.yaml)", "continue", why, "⏸ Goal paused — judge API returned errors ($down turns). Check the goal_judge model in $hint") }
+    if garbled >= 3 { return goal_hold(mut g, "judge model returned unparseable output $garbled turns in a row", "continue", why, "⏸ Goal paused — the judge model ($garbled turns) isn't returning the required JSON verdict. Route the judge to a stricter model in $hint") }
+    if goal_spent(g) { return goal_budget(mut g, j.verdict, why, "") }
+    if j.verdict == "wait" {
+        g.put_int("waiting_until", now + j.seconds)
+        g.put_int("waiting_since", now)
+        g.put("waiting_reason", why)
+        return GoalNext { verdict: "wait", reason: why, message: "⏳ Goal parked (judge) — waiting on ${j.seconds}s: $why" }
+    }
+    GoalNext { go: true, prompt: goal_prompt(g), verdict: "continue", reason: why, message: "↻ Continuing toward goal (${g.int("turns_used", 0)}/${g.int("max_turns", GOAL_TURNS)}): $why" }
+}
+
+/// The goal waits for the person or for something outside: has that been settled? Only the person's
+/// own words or the report of the check that this program asked for count.
+priv fn goal_blocker(c: Config, mut g: Rec, response: str, user: str, now: i64) -> GoalNext needs { Sys, Llm, Front } {
+    let blocker = g.str("paused_reason")[WAITING_ON_YOU.len()..].clone()
+    let probe = user.is_empty() && g.bool("blocker_verify_pending", false)
+    if !probe && user.trim().is_empty() { return GoalNext { verdict: "needs_user", reason: blocker } }
+    if user.len() > 4000 { return GoalNext { verdict: "needs_user", reason: blocker, message: "Goal still paused. Send a short answer or use /goal resume." } }
+    let rule = if probe { "A read-only tool check proves this external condition. No user replied; never infer approval" } else { "This user's reply explicitly resolves the blocker. Never infer an answer or permission" }
+    let proof = if probe { "External check report:\n$response" } else { "User's reply:\n$user" }
+    let j = judge_goal(c, "Evaluate ONLY this prerequisite: $rule: $blocker\nReturn done if the prerequisite alone is satisfied, even if the underlying work is unfinished. Otherwise return needs_user. Do not assess the whole project.", proof, Rec.new(), now)
+    g.put("last_reason", j.reason)
+    if probe {
+        g.put_bool("blocker_verify_pending", false)
+        g.put_int("turns_used", g.int("turns_used", 0) + 1)
+        g.put_int("last_turn_at", now)
+    }
+    if j.verdict != "done" { return goal_miss(mut g, blocker, j.reason, now) }
+    goal_wake_up(mut g, now)
+    if goal_spent(g) { return goal_budget(mut g, "cleared", j.reason, " (blocker cleared)") }
+    GoalNext { go: true, prompt: goal_prompt(g), verdict: "cleared", reason: j.reason, message: "▶ Blocker cleared, resuming the goal." }
+}
+
+priv fn goal_miss(mut g: Rec, blocker: str, reason: str, now: i64) -> GoalNext {
+    let n = g.int("blocker_checks", 0) + 1
+    g.put_bool("blocker_verify_pending", false)
+    g.put_int("blocker_checks", n)
+    if n >= 3 {
+        g.put_int("next_blocker_check_at", 0)
+        return goal_hold(mut g, "still blocked after $n checks: $blocker", "needs_user", reason, "⏸ Still waiting on you after $n checks — the goal holds until /goal resume.")
+    }
+    if g.str("last_verdict") == "needs_external" { g.put_int("next_blocker_check_at", now + (if n == 1 { 300 } else { 600 })) }
+    GoalNext { verdict: "needs_user", reason: reason.clone() }
+}
+
+priv fn goal_wake_up(mut g: Rec, now: i64) {
+    g.put("status", "active")
+    g.put_raw("paused_reason", "null")
+    g.put_int("resumed_at", now)
+    goal_unwait(mut g)
+    g.put_int("blocker_checks", 0)
+    g.put_int("next_blocker_check_at", 0)
+    g.put_bool("blocker_verify_pending", false)
+}
+
+/// For an idle session: the prompt that is due, because a wait ended or an outside condition should
+/// be looked at again.
+pub fn goal_due(sid: str) -> Option<GoalNext> needs { sql.Db, std.sys.Clock, std.sys.Process } {
+    let .Some(g) = goal_load(sid) else { return .None }
+    let was = meta_get("goal:$sid")
+    let now = kb_now()
+    let next: GoalNext = GoalNext {}
+    if g.str("status") == "active" && (g.int("waiting_on_pid", 0) > 0 || g.int("waiting_until", 0) > 0) && !goal_parked(g, now) {
+        goal_unwait(mut g)
+        next = GoalNext { go: true, prompt: goal_prompt(g), verdict: "woke", message: "▶ The wait is over, resuming the goal." }
+    } else if goal_wants_you(g) && g.str("last_verdict") == "needs_external" && g.int("next_blocker_check_at", 0) > 0 && g.int("next_blocker_check_at", 0) <= now {
+        let blocker = g.str("paused_reason")[WAITING_ON_YOU.len()..].clone()
+        if g.bool("blocker_verify_pending", false) { next = goal_miss(mut g, blocker, "the verify turn never reported", now) } else if goal_spent(g) { next = goal_budget(mut g, "needs_user", "no turn left to check the blocker", "") } else {
+            let n = g.int("blocker_checks", 0)
+            g.put_bool("blocker_verify_pending", true)
+            g.put_int("next_blocker_check_at", now + (if n == 0 { 120 } else if n == 1 { 300 } else { 600 }))
+            next = GoalNext { go: true, prompt: fill(GOAL_VERIFY, [("goal", g.str("goal")), ("blocker", blocker.clone())]), verdict: "verify", reason: blocker, message: "⟳ Checking whether the blocker is cleared (${n + 1}/3)…" }
+        }
+    } else { return .None }
+    if meta_swap("goal:$sid", was, g.done()) { .Some(next) } else { .None }
+}
+
+// ---- /goal ----
+
+/// Splits `text` into the goal itself and the contract in its `field: value` lines.
+pub fn goal_contract(text: str) -> (str, Rec) {
+    let head: Vec<str> = []
+    let k = Rec.new()
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let parts: Option<(str, str)> = match try std.text.split_once(line, ":") { .Ok(p) => .Some((p.before.trim().lower(), p.after.trim())), .Err(_) => .None }
+        let f = match parts { .None => "", .Some(p) => match p.0 {
+            "outcome" | "goal" | "done" | "done when" => "outcome"
+            "verification" | "verify" | "verified by" | "evidence" | "proof" => "verification"
+            "constraints" | "constraint" | "preserve" | "must not" | "do not change" => "constraints"
+            "boundaries" | "boundary" | "scope" | "allowed" | "files" => "boundaries"
+            "stop when" | "stop_when" | "blocked" | "stop if blocked" | "give up when" => "stop_when"
+            _ => ""
+        } }
+        let value = match parts { .Some(p) => p.1.clone(), .None => "" }
+        if f.is_empty() || value.is_empty() { head.push(line) } else { k.put(f, if k.str(f).is_empty() { value } else { "${k.str(f)} $value" }) }
+    }
+    (std.text.join(head, " "), k)
+}
+
+/// `/goal ARG`. `may_gate` says that this person may make the program run shell commands. `last` is
+/// the person's last message, so that a long goal is not sent twice.
+pub fn goal_command(c: Config, sid: str, arg: str, may_gate: bool, last: str) -> AutoReply needs { Sys, sql.Db, Llm, Front } {
+    let arg = arg.trim()
+    let was = meta_get("goal:$sid")
+    let now = kb_now()
+    let (head, rest) = first_word(arg)
+    let verb = head.lower()
+    let bare = rest.is_empty()
+    let old = goal_load(sid)
+    if verb == "--" { return goal_set(c, sid, rest, false, last, old) }
+    if verb == "draft" { return goal_set(c, sid, rest, true, last, old) }
+    let note = if bare { "" } else { "\n(ignored '$rest': a control command never sets goal text — use /goal -- <text> when the goal really starts with a control word.)" }
+    match verb {
+        "" | "status" => return AutoReply { text: "${goal_status(old, now)}$note" }
+        "show" => return AutoReply { text: "${goal_status(old, now)}\n${match old {
+            .None => "(no active goal)"
+            .Some(g) => if contract_block(g.rec("contract")).is_empty() { "(no completion contract — set one with /goal draft <objective> or inline field: value lines)" } else { contract_block(g.rec("contract")) }
+        }}$note" }
+        "clear" | "stop" | "done" | "cancel" if bare => {
+            let .Some(g) = old else { return AutoReply { text: "No active goal." } }
+            let open = goal_open(g)
+            g.put("status", "cleared")
+            meta_put("goal:$sid", g.done())
+            return AutoReply { text: if open { "✓ Goal cleared." } else { "No active goal." } }
+        }
+        "pause" | "resume" | "continue" | "unpause" | "unwait" | "wait" | "gate" | "add" | "remove" | "subgoals" => {}
+        _ => return goal_set(c, sid, arg, false, last, old)
+    }
+    let .Some(g) = old else {
+        return AutoReply { text: match verb { "pause" => "No goal set.", "resume" | "continue" | "unpause" => "No goal to resume.", "unwait" => "No wait barrier set.", "wait" => "/goal wait: no active goal to park", "gate" => "(no active goal)", _ => "No active goal. Set one with /goal <text>." } }
+    }
+    let r = goal_control(mut g, verb, rest, note, may_gate, now)
+    if r.bad || g.done() == was { return r }
+    if meta_swap("goal:$sid", was, g.done()) { r } else { AutoReply { text: "Goal changed while saving. Try again.", bad: true } }
+}
+
+priv fn goal_control(mut g: Rec, verb: str, rest: str, note: str, may_gate: bool, now: i64) -> AutoReply needs { Sys } {
+    let whole = parsed_i64(rest)
+    match verb {
+        "pause" => {
+            g.put("status", "paused")
+            g.put("paused_reason", "user-paused")
+            goal_unwait(mut g)
+            AutoReply { text: "⏸ Goal paused: ${g.str("goal")}$note" }
+        }
+        "resume" | "continue" | "unpause" => {
+            if whole is .Some(n) { if n < 1 || n > 1000 { return AutoReply { text: "/goal continue: N must be 1-1000 turns.", bad: true } } }
+            if whole is .Some(n) { g.put_int("max_turns", n) }
+            goal_wake_up(mut g, now)
+            g.put_int("round", g.int("round", 0) + 1)
+            if whole is .Some(_) || goal_spent(g) { g.put_int("turns_used", 0) }
+            for i in ["consecutive_parse_failures", "consecutive_transport_failures"] { g.put_int(i, 0) }
+            AutoReply { text: "▶ Goal resumed: ${g.str("goal")}\n${g.int("max_turns", GOAL_TURNS) - g.int("turns_used", 0)} more turns before it pauses again.${if whole is .Some(_) { "" } else { note.clone() }}", prompt: goal_prompt(g) }
+        }
+        "unwait" => {
+            let had = g.int("waiting_on_pid", 0) > 0 || g.int("waiting_until", 0) > 0
+            goal_unwait(mut g)
+            AutoReply { text: if had { "▶ Wait barrier cleared — goal loop resumes." } else { "No wait barrier set." } }
+        }
+        "wait" => {
+            let (w, why) = first_word(rest)
+            if w.is_empty() { return AutoReply { text: "Usage: /goal wait <pid> [reason]", bad: true } }
+            let .Some(pid) = parsed_i64(w) else { return AutoReply { text: "/goal wait: <pid> must be an integer process id.", bad: true } }
+            if g.str("status") != "active" { return AutoReply { text: "/goal wait: no active goal to park", bad: true } }
+            if pid <= 0 || !cron_alive(pid) { return AutoReply { text: "/goal wait: pid is not alive on this host", bad: true } }
+            goal_unwait(mut g)
+            g.put_int("waiting_on_pid", pid)
+            g.put_int("waiting_since", now)
+            if !why.is_empty() { g.put("waiting_reason", why) }
+            AutoReply { text: "⏳ Goal parked on pid $pid${if why.is_empty() { "" } else { " ($why)" }}. Loop pauses until it exits." }
+        }
+        "subgoals" => AutoReply { text: "${goal_status(.Some(g.clone()), now)}\n${if goal_items(g).is_empty() { "(no subgoals — use /goal add <text> to add criteria)" } else { numbered(goal_items(g), "- ", ". ") }}$note" }
+        "add" => {
+            if rest.is_empty() { return AutoReply { text: "Usage: /goal add <criterion> (use /goal -- <text> for a goal that starts with 'add')", bad: true } }
+            let items = g.strs("subgoals")
+            items.push(rest.replace("\n", " "))
+            g.put_strs("subgoals", items)
+            AutoReply { text: "✓ Added subgoal ${items.len()}: $rest" }
+        }
+        "remove" => {
+            let items = g.strs("subgoals")
+            if rest.lower() == "all" {
+                g.put_strs("subgoals", [])
+                g.put_raw("evidence", "{}")
+                return AutoReply { text: if items.is_empty() { "No subgoals to clear." } else { "✓ Cleared ${plural(items.len(), "subgoal")}." } }
+            }
+            let .Some(n) = whole else { return AutoReply { text: "Usage: /goal remove <N|all> (N is the 1-based subgoal number from /goal subgoals; use /goal -- <text> for a goal that starts with 'remove')", bad: true } }
+            if n < 1 || n > items.len().to_i64() { return AutoReply { text: "/goal remove: index out of range (1..${items.len()})", bad: true } }
+            let gone = items[n.to_u64() - 1].clone()
+            let keep: Vec<str> = []
+            for i in 0..items.len() { if i != n.to_u64() - 1 { keep.push(items[i].clone()) } }
+            g.put_strs("subgoals", keep)
+            AutoReply { text: "✓ Removed subgoal $n: $gone" }
+        }
+        _ => goal_gate_command(mut g, rest, may_gate)
+    }
+}
+
+priv fn goal_gate_command(mut g: Rec, arg: str, may_gate: bool) -> AutoReply {
+    let gates = recs_of(g.raw("gates"))
+    let (head, rest) = first_word(arg)
+    let verb = if head.is_empty() { "list" } else { head.lower() }
+    let out = ""
+    match verb {
+        "list" => {
+            if gates.is_empty() { return AutoReply { text: "(no quality gates — use /goal gate add <command> to require one)" } }
+            let rows: Vec<str> = []
+            for x in gates { rows.push("$$ ${x.str("command")}${if x.raw("last_exit_code") == "0" { " ✓ passing" } else if x.has("last_exit_code") { " ✗ failing (exit ${x.int("last_exit_code", 0)}, attempt ${x.int("attempts", 0)}/${x.int("max_retries", 3)})" } else { "" }}") }
+            return AutoReply { text: numbered(rows, "- ", ". ") }
+        }
+        "add" if !rest.is_empty() => {
+            if !may_gate { return AutoReply { text: "A quality gate runs a shell command on the host after each turn, so only an authorized person may add one.", bad: true } }
+            let x = Rec.new()
+            x.put("command", rest)
+            x.put_int("timeout_seconds", 300)
+            x.put_int("max_retries", 3)
+            x.put_int("attempts", 0)
+            x.put_raw("last_exit_code", "null")
+            x.put("last_output_tail", "")
+            gates.push(x)
+            out = "⚿ Gate added: $$ $rest (3 retries, 300s timeout). It must pass before the goal can complete."
+        }
+        "remove" | "rm" if !rest.is_empty() => {
+            let n = parsed_i64(rest) ?? 0
+            if n < 1 || n > gates.len().to_i64() { return AutoReply { text: "/goal gate remove: index out of range (1..${gates.len()})", bad: true } }
+            out = "✓ Gate removed: $$ ${gates[n.to_u64() - 1].str("command")}"
+            let keep: Vec<Rec> = []
+            for i in 0..gates.len() { if i != n.to_u64() - 1 { keep.push(gates[i].clone()) } }
+            gates = keep
+        }
+        "clear" if rest.is_empty() => {
+            out = "✓ Cleared ${plural(gates.len(), "gate")}."
+            gates = []
+        }
+        _ => return AutoReply { text: "Usage: /goal gate [list | add <command> | remove <N> | clear]", bad: true }
+    }
+    let rows: Vec<str> = []
+    for x in gates { rows.push(x.done()) }
+    g.put_raw("gates", json_array(rows))
+    AutoReply { text: out }
+}
+
+priv fn goal_set(c: Config, sid: str, text: str, draft: bool, last: str, old: Option<Rec>) -> AutoReply needs { Sys, sql.Db, Llm, Front } {
+    if text.is_empty() { return AutoReply { text: if draft { "Usage: /goal draft <objective in plain language>" } else { "Invalid goal: goal text is empty" }, bad: true } }
+    let (goal, k) = goal_contract(text)
+    if draft {
+        goal = text.clone()
+        k = Rec.new()
+        let said: Option<str> = try side_ask(c, "goal_judge", GOAL_DRAFT, "Objective:\n${clip(text, 4000)}")
+        if said is .Some(s) && first_object(s) is .Some(d) { for f in CONTRACT_FIELDS.split(" ") { if !d.str(f).trim().is_empty() { k.put(f, d.str(f).trim()) } } }
+    }
+    if goal.is_empty() { goal = if k.str("outcome").is_empty() { text.clone() } else { k.str("outcome") } }
+    let now = kb_now()
+    let most = parsed_i64(c.at("goals.max_turns", "")) ?? GOAL_TURNS
+    if most < 1 { most = GOAL_TURNS }
+    let g = Rec.new()
+    g.put("goal", goal)
+    g.put("status", "active")
+    g.put_int("turns_used", 0)
+    g.put_int("max_turns", most)
+    g.put_int("created_at", now)
+    g.put_strs("subgoals", [])
+    g.put_raw("contract", k.done())
+    g.put_raw("gates", "[]")
+    meta_put("goal:$sid", g.done())
+    let out = "⊙ Goal set ($most-turn budget): $goal"
+    if old is .Some(o) && goal_open(o) && o.str("goal") != goal { out.push("\n(replaced the previous goal)\n  was: ${o.str("goal")}") }
+    let block = contract_block(k)
+    if !block.is_empty() { out.push("\n${if draft { "Drafted completion contract:" } else { "Completion contract:" }}\n$block") }
+    out.push(if draft {
+        if block.is_empty() { "\nCouldn't draft a contract (aux model unavailable) — running as a free-form goal. The per-turn judge still applies." } else { "\nTighten any field by re-setting the goal with inline lines (e.g. verify: <command>), then /goal resume. Use /goal show to review." }
+    } else { "\nAfter each turn, a judge model checks if the goal is done${if block.is_empty() { "" } else { " against the contract above" }}. The agent keeps working until it is, you pause/clear it, or the budget is exhausted. Use /goal status, /goal show, /goal pause, /goal resume, /goal clear." })
+    let a = std.text.join(slash_words(goal), " ")
+    let b = std.text.join(slash_words(last), " ")
+    AutoReply { text: out, prompt: if a.len() >= 400 && b.contains(a) && a.len() * 10 >= b.len() * 8 { GOAL_SEEN.clone() } else { goal } }
+}
+
+/// `headless_turn` that Ctrl-C ends.
+pub fn headless_stoppable(c: Config, sid: str, cwd: str, mode: Approval, extra: str, text: str, sig: i32) -> std.Result<str, LlmError> needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let end: std.Result<str, LlmError> = .Err(LlmError { why: "Interrupted", retry: false })
+    scope {
+        let all = std.tasks.scope_token()
+        scope {
+            let w = fork { watch(sig, all) }
+            end = try headless_turn(c, sid, cwd, mode, extra, text)
+            w.cancel()
+        }
+    }
+    end
+}
+
+/// True when `fd` became readable within `ms`.
+pub fn readable_within(fd: i32, ms: u64) -> bool needs { std.sys.Poll } {
+    let p = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return true }
+    defer { let _: Option<()> = try std.sys.Poll.close(mut p) }
+    let on: Option<()> = try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    if on is .None { return true }
+    let out: Vec<std.sys.PollEvent> = []
+    let n: Option<u64> = try std.sys.Poll.wait(mut p, mut out, .Some(ms * 1_000_000))
+    (n ?? 1) > 0
+}
+
+/// `bhermes goal TEXT`: works toward a goal without a person, until the judge ends it or it needs one.
+pub fn goal_run(c: Config, p: CliArgs, sig: i32) -> u8 needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let sid = if p.has("session") { p.get("session") } else { new_session_id() }
+    let arg = p.rest(0)
+    if arg.is_empty() || !p.bad.is_empty() {
+        std.sys.Stdio.eprintln("bhermes goal: ${if p.bad.is_empty() { "what is the goal?" } else { p.bad.clone() }}\nusage: bhermes goal [--session ID] [--max-turns N] [--gate COMMAND] [--yolo] TEXT | status | show | pause | resume | clear ...")
+        return 2
+    }
+    let cwd: str = (try std.sys.Fs.resolve(".")).ok() ?? "/"
+    let mode: Approval = if p.has("yolo") || c.yolo { .Yolo } else { .Deny }
+    let r = goal_command(c, sid, arg, true, "")
+    cli_say(std.text.escape_term_hazards(r.text))
+    if r.bad { return 1 }
+    for g in p.all("gate") { cli_say(std.text.escape_term_hazards(goal_command(c, sid, "gate add $g", true, "").text)) }
+    if parsed_i64(p.get("max-turns")) is .Some(n) && n > 0 && goal_load(sid) is .Some(g) {
+        g.put_int("max_turns", n)
+        meta_put("goal:$sid", g.done())
+    }
+    let prompt = r.prompt.clone()
+    if prompt.is_empty() { return 0 }
+    cli_say("Session: $sid")
+    loop {
+        let (said, failed) = match headless_stoppable(c, sid, cwd, mode, "", prompt, sig) { .Ok(t) => (t, ""), .Err(e) => ("", clip(e.why, 200)) }
+        let n = goal_after_turn(c, sid, cwd, said, "", failed)
+        if !n.message.is_empty() { cli_say("\n${std.text.escape_term_hazards(n.message)}") }
+        while !n.go {
+            let parked = goal_load(sid)
+            let on = match parked { .Some(g) => g.str("status") == "active", .None => false }
+            if !on { return if n.verdict == "done" { 0 } else { 1 } }
+            if readable_within(sig, 1000) { return 1 }
+            if goal_due(sid) is .Some(d) { n = d }
+        }
+        prompt = n.prompt.clone()
+    }
+}
+
+/// Answers each request with the next text, for tests.
+layer Llm.Queue(said: Vec<str>, at: std.sync.Atomic<u64>): Llm {
+    fn send(_body: str, _live: bool) -> Reply fails { LlmError } {
+        let n = at.fetch_add(1, .SeqCst)
+        if n >= said.len() { fail LlmError { why: "nothing left to say", retry: false } }
+        Reply { content: said[n].clone(), finish: "stop" }
+    }
+}
+
+test "a goal goes on until the judge, a limit or the person ends it" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Front.Nobody
+        Llm.Queue([
+            "```json\n{\"verdict\":\"continue\",\"reason\":\"half\",\"criteria\":[\"write a\",\"test b\"],\"updates\":[[1,\"done\",1]]}\n```",
+            r#"{"verdict":"needs_user","reason":"Which key?"}"#,
+            r#"{"verdict":"needs_user","reason":"no"}"#,
+            r#"{"verdict":"done","reason":"given"}"#,
+            "I think so!",
+            r#"{"verdict":"done","reason":"ok"}"#,
+        ], std.sync.Atomic.new(0))
+    } {
+        let c = test_config("goals")
+        let r = goal_command(c, "s", "write a and test b\nverify: make test", true, "")
+        assert r.prompt == "write a and test b" && r.text.contains("- Verification: make test")
+        let n = goal_after_turn(c, "s", "/tmp", "a is written", "hi", "")
+        assert n.go && n.prompt.contains("Extra criterion 1: ✓ write a") && n.prompt.contains("criterion 2: ○ test b") && n.message.contains("(1/250)")
+        let n = goal_after_turn(c, "s", "/tmp", "which key?", "", "")
+        assert !n.go && n.message.contains("Which key?") && goal_command(c, "s", "status", false, "").text.contains("waiting on you")
+        // A turn nobody started is no answer, and a wrong answer neither.
+        assert !goal_after_turn(c, "s", "/tmp", "the user said yes", "", "").go
+        assert !goal_after_turn(c, "s", "/tmp", "x", "what?", "").go
+        assert goal_after_turn(c, "s", "/tmp", "x", "key is 1", "").prompt.contains("Continuing toward")
+        // A judge that makes no sense does not end the goal.
+        assert goal_after_turn(c, "s", "/tmp", "x", "", "").go
+        assert goal_command(c, "s", "gate add false", false, "").bad && goal_command(c, "s", "gate add echo 'a b'; exit 3", true, "").text.contains("Gate added")
+        let n = goal_after_turn(c, "s", "/tmp", "x", "", "")
+        assert n.go && n.prompt.contains("Exit code: 3") && n.prompt.contains("a b\n")
+        assert goal_command(c, "s", "gate rm 1", true, "").text.contains("removed") && goal_after_turn(c, "s", "/tmp", "x", "", "").verdict == "done"
+        assert goal_command(c, "s", "-- resume the work", true, "").prompt == "resume the work" && goal_command(c, "s", "pause now", true, "").text.contains("ignored 'now'")
+        assert goal_command(c, "s", "continue 1", true, "").prompt.contains("resume the work") && goal_after_turn(c, "s", "/tmp", "", "", "boom").message.contains("boom")
+        assert goal_command(c, "s", "resume", true, "").text.contains("1 more") && goal_command(c, "s", "wait 1 init", true, "").text.contains("pid 1 (init)")
+        assert !goal_after_turn(c, "s", "/tmp", "x", "", "").go && goal_due("s") is .None && goal_command(c, "s", "clear", true, "").text == "✓ Goal cleared."
+    }
+}
