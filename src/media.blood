@@ -1,0 +1,488 @@
+/// Shared pieces of the image, speech and video tools: ordered request fields, media files, uploads,
+/// downloads from addresses a provider or a model chose, and the FAL queue.
+namespace bhermes
+
+pub struct MediaError { pub why: str, pub kind: str = "provider_error" }
+
+impl std.Show for MediaError {
+    fn show(x: Self, mut s: str) { s.push(x.why) }
+}
+
+/// JSON object fields in order; the values are already encoded.
+pub struct Fields { pub keys: Vec<str>, pub vals: Vec<str> }
+
+pub fn Fields.new() -> Fields { Fields { keys: [], vals: [] } }
+
+pub fn Fields.set(mut f: Fields, k: str, v: str) {
+    for i in 0..f.keys.len() {
+        if f.keys[i] == k {
+            f.vals[i] = v.clone()
+            return
+        }
+    }
+    f.keys.push(k.clone())
+    f.vals.push(v.clone())
+}
+
+pub fn Fields.text(mut f: Fields, k: str, v: str) { f.set(k, std.json.encode<str>(v)) }
+
+/// Sets a text field unless the value is empty.
+pub fn Fields.some(mut f: Fields, k: str, v: str) { if !v.is_empty() { f.text(k, v) } }
+
+pub fn Fields.has(f: Fields, k: str) -> bool {
+    for x in f.keys { if x == k { return true } }
+    false
+}
+
+/// Keeps the fields `keep` accepts.
+pub fn Fields.only(mut f: Fields, keep: Vec<str>) {
+    let out = Fields.new()
+    for i in 0..f.keys.len() { if text_in(f.keys[i], keep) { out.set(f.keys[i], f.vals[i]) } }
+    f = out
+}
+
+pub fn Fields.drop(mut f: Fields, gone: Vec<str>) {
+    let out = Fields.new()
+    for i in 0..f.keys.len() { if !text_in(f.keys[i], gone) { out.set(f.keys[i], f.vals[i]) } }
+    f = out
+}
+
+/// Adds every member of a JSON object.
+pub fn Fields.merge(mut f: Fields, v: std.json.Value) {
+    for k in json_keys(v) { if v.get_view(k) is .Some(x) { f.set(k, x.encode()) } }
+}
+
+pub fn Fields.done(f: Fields) -> str {
+    let o = Obj.new()
+    for i in 0..f.keys.len() { o.raw(f.keys[i], f.vals[i]) }
+    o.done()
+}
+
+pub fn json_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+/// A copy of one member, or null.
+pub fn json_field(v: std.json.Value, k: str) -> std.json.Value {
+    match v.get_view(k) {
+        .Some(x) => return x.to_owned()
+        .None => {}
+    }
+    .Null
+}
+
+/// A copy of what is at a path such as `"data.0.url"`, or null.
+pub fn json_at(v: std.json.Value, path: str) -> std.json.Value {
+    let cur = v.clone()
+    for k in path.split(".") {
+        let next = std.json.Value.Null
+        if cur.is_array() { if parsed_u64(k) is .Some(i) { if cur.at_view(i) is .Some(x) { next = x.to_owned() } } } else { next = json_field(cur, k) }
+        cur = next
+    }
+    cur
+}
+
+pub fn text_in(s: str, list: Vec<str>) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+/// The strings of the list `k`, trimmed and without empty ones. A lone string counts as a list of one.
+pub fn arg_list(v: std.json.Value, k: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v.get_view(k) else { return out }
+    if x.as_str() is .Some(s) { if !s.trim().is_empty() { out.push(s.trim()) } }
+    if x.is_array() {
+        for i in 0..x.len() {
+            if x.at_view(i) is .Some(y) { if y.as_str() is .Some(s) { if !s.trim().is_empty() { out.push(s.trim()) } } }
+        }
+    }
+    out
+}
+
+pub fn text_array(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in items { out.push(std.json.encode<str>(s)) }
+    json_array(out)
+}
+
+/// The first text that is not empty.
+pub fn first_text(items: Vec<str>) -> str {
+    for s in items { if !s.trim().is_empty() { return s.trim() } }
+    ""
+}
+
+/// A base address without the slash at its end.
+pub fn bare_url(s: str) -> str {
+    let t = s.trim()
+    while t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    t
+}
+
+pub fn is_web_url(s: str) -> bool {
+    let l = std.text.ascii_lower_str(clip(s, 8))
+    l.starts_with("http://") || l.starts_with("https://")
+}
+
+pub fn url_part(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+/// `20270131_235959`, in UTC.
+pub fn stamp_text() -> str needs { std.sys.Clock } {
+    let t = std.time.format_rfc3339(std.sys.Clock.wall())
+    "${t[0..10].clone().replace("-", "")}_${t[11..19].clone().replace(":", "")}"
+}
+
+pub fn media_id() -> str needs { std.sys.Random } {
+    let b: Option<Vec<u8>> = try std.sys.Random.bytes(16)
+    match b { .Some(v) => std.enc.hex_str(v.view_of()), .None => "0" }
+}
+
+priv fn bytes_at(b: [u8], at: u64, want: str) -> bool {
+    let w = std.bytes.of_str(want)
+    if b.len() < at + w.len() { return false }
+    for i in 0..w.len() { if b[at + i] != w[i] { return false } }
+    true
+}
+
+/// The type of a media file from its first bytes, or "".
+pub fn sniff_mime(b: [u8]) -> str {
+    if b.len() < 4 { return "" }
+    if b[0] == 0x89 && bytes_at(b, 1, "PNG") { return "image/png" }
+    if b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff { return "image/jpeg" }
+    if bytes_at(b, 0, "GIF8") { return "image/gif" }
+    if bytes_at(b, 0, "RIFF") && bytes_at(b, 8, "WEBP") { return "image/webp" }
+    if bytes_at(b, 0, "RIFF") && bytes_at(b, 8, "WAVE") { return "audio/wav" }
+    if bytes_at(b, 0, "RIFF") && bytes_at(b, 8, "AVI ") { return "video/mp4" }
+    if bytes_at(b, 0, "BM") { return "image/bmp" }
+    if bytes_at(b, 0, "OggS") { return "audio/ogg" }
+    if bytes_at(b, 0, "fLaC") { return "audio/flac" }
+    if bytes_at(b, 0, "ID3") { return "audio/mpeg" }
+    if b[0] == 0xff && (b[1] & 0xf6) == 0xf0 { return "audio/aac" }
+    if b[0] == 0xff && (b[1] & 0xe0) == 0xe0 { return "audio/mpeg" }
+    if b[0] == 0x1a && b[1] == 0x45 && b[2] == 0xdf && b[3] == 0xa3 { return "video/webm" }
+    if bytes_at(b, 4, "ftyp") {
+        if bytes_at(b, 8, "M4A") || bytes_at(b, 8, "M4B") { return "audio/mp4" }
+        if bytes_at(b, 8, "qt") { return "video/quicktime" }
+        if bytes_at(b, 8, "avif") { return "image/avif" }
+        if bytes_at(b, 8, "heic") || bytes_at(b, 8, "heix") || bytes_at(b, 8, "mif1") { return "image/heic" }
+        return "video/mp4"
+    }
+    if b[0] == 0 && b[1] == 0 && b[2] == 1 && (b[3] == 0xba || b[3] == 0xb3) { return "video/mpeg" }
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(b[0..std.num.min(b.len(), 300)])).trim()
+    if head.starts_with("<svg") || head.starts_with("<?xml") && head.contains("<svg") { return "image/svg+xml" }
+    ""
+}
+
+pub fn mime_ext(mime: str, fallback: str) -> str {
+    match mime {
+        "image/png" => "png"
+        "image/jpeg" => "jpg"
+        "image/gif" => "gif"
+        "image/webp" => "webp"
+        "image/bmp" => "bmp"
+        "image/avif" => "avif"
+        "image/heic" => "heic"
+        "image/svg+xml" => "svg"
+        "audio/wav" => "wav"
+        "audio/ogg" => "ogg"
+        "audio/flac" => "flac"
+        "audio/mpeg" => "mp3"
+        "audio/aac" => "aac"
+        "audio/mp4" => "m4a"
+        "video/mp4" => "mp4"
+        "video/webm" => "webm"
+        "video/quicktime" => "mov"
+        "video/mpeg" => "mpeg"
+        _ => fallback.clone()
+    }
+}
+
+/// `data:` text of some bytes.
+pub fn data_url(mime: str, b: [u8]) -> str { "data:$mime;base64,${std.enc.base64_str(b, .Standard)}" }
+
+pub fn base64_bytes(text: str) -> Option<Vec<u8>> {
+    let t = text.trim()
+    let clean = if t.contains("\n") || t.contains(" ") || t.contains("\r") { t.replace("\n", "").replace("\r", "").replace(" ", "") } else { t }
+    let got: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(clean).view_of(), .Standard)
+    if got is .Some(_) { return got }
+    let bare: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(clean).view_of(), .StandardNoPad)
+    bare
+}
+
+/// Writes generated media to `<home>/cache/generated/<kind>` and answers its path.
+pub fn save_media(c: Config, kind: str, prefix: str, b: [u8], fallback: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MediaError } {
+    if b.is_empty() { fail MediaError { why: "The provider returned an empty file", kind: "empty_response" } }
+    let dir = "${c.home}/cache/generated/$kind"
+    let path = "$dir/${prefix}_${stamp_text()}_${clip(media_id(), 8)}.${mime_ext(sniff_mime(b), fallback)}"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, b.to_vec())?
+    } catch { e => fail MediaError { why: "Could not save the file: $e", kind: "io_error" } }
+    path
+}
+
+/// GET for an address a provider, a page or a model chose: private addresses are refused after DNS
+/// and on every redirect unless `security.allow_private_urls` is on.
+pub fn public_get(url: str, headers: Vec<(str, str)>, most: u64) -> ApiReply needs { Api } fails { ApiError } {
+    if !is_web_url(url) { fail ApiError { why: "Only http and https addresses can be fetched" } }
+    Api.call(ApiCall { url: url.clone(), headers: headers.clone(), max_bytes: most, timeout_ms: 600_000, public: true })?
+}
+
+/// Downloads a generated file into the cache.
+pub fn save_media_url(c: Config, kind: str, prefix: str, url: str, headers: Vec<(str, str)>, most: u64, fallback: str) -> str
+    needs { Sys, Api } fails { MediaError } {
+    if url.starts_with("data:") { return save_media(c, kind, prefix, load_data_url(url, most)?.data.view_of(), fallback)? }
+    let r = match try public_get(url, headers, most) { .Ok(r) => r, .Err(e) => fail MediaError { why: "Could not download the result: ${e.why}", kind: "network_error" } }
+    if r.status != 200 { fail MediaError { why: "Could not download the result: HTTP ${r.status}", kind: "network_error" } }
+    save_media(c, kind, prefix, r.body.view_of(), fallback)?
+}
+
+/// A picture, sound or clip that is now in memory.
+pub struct Loaded { pub data: Vec<u8>, pub mime: str, pub origin: str }
+
+priv fn load_data_url(s: str, most: u64) -> Loaded fails { MediaError } {
+    let comma = match try s.find(",") { .Ok(i) => i, .Err(_) => fail MediaError { why: "Malformed data: URL", kind: "invalid_argument" } }
+    let head = s[5..comma].clone()
+    if !head.ends_with(";base64") { fail MediaError { why: "Only base64 data: URLs are supported", kind: "invalid_argument" } }
+    if (s.len() - comma) / 4 * 3 > most { fail MediaError { why: "The data: URL is larger than ${most / 1_048_576} MB", kind: "too_large" } }
+    let .Some(b) = base64_bytes(s[comma + 1..]) else { fail MediaError { why: "The data: URL does not hold valid base64", kind: "invalid_argument" } }
+    Loaded { data: b, mime: head.split(";")[0].clone(), origin: "data" }
+}
+
+/// Loads `src` (a path, `file://`, `data:` or web address) and checks by content that it is one of
+/// `kinds` ("image", "video", "audio"). Credential files and private addresses are refused.
+pub fn load_media(c: Config, cwd: str, src: str, kinds: Vec<str>, most: u64) -> Loaded needs { Sys, Api } fails { MediaError } {
+    let s = src.trim()
+    if s.is_empty() { fail MediaError { why: "${kinds[0]}_url is required", kind: "invalid_argument" } }
+    let got = if s.starts_with("data:") {
+        load_data_url(s, most)?
+    } else if is_web_url(s) {
+        match try public_get(s, [("User-Agent", "Mozilla/5.0 (compatible; bhermes/0.1)")], most) {
+            .Ok(r) => {
+                if r.status != 200 { fail MediaError { why: "Fetching $s answered HTTP ${r.status}", kind: "network_error" } }
+                Loaded { mime: r.header("content-type").split(";")[0].trim(), data: r.body, origin: "http" }
+            }
+            .Err(e) => fail MediaError { why: "Could not fetch $s: ${e.why}", kind: "network_error" }
+        }
+    } else {
+        let p = if s.starts_with("file://") { s[7..].clone() } else { s.clone() }
+        if p.contains("://") { fail MediaError { why: "Unsupported address: $s. Use http, https, data: or a file path.", kind: "invalid_argument" } }
+        load_file(c, full_path(c, cwd, p), most)?
+    }
+    let real = sniff_mime(got.data.view_of())
+    if real == "image/svg+xml" && !text_in("svg", kinds) { fail MediaError { why: "SVG pictures are not supported; convert it to PNG first", kind: "invalid_argument" } }
+    if !real.is_empty() { got.mime = real.clone() }
+    let fam = got.mime.split("/")[0].clone()
+    // A browser recording is WebM whether it holds sound only or a picture too.
+    let fits = text_in(fam, kinds) && !(real.is_empty() && fam == "image") || text_in("audio", kinds) && (real == "video/webm" || real == "video/mp4")
+    if !fits { fail MediaError { why: "${clip(s, 200)} is not ${if kinds[0] == "video" { "a" } else { "an" }} ${kinds[0]} file", kind: "invalid_argument" } }
+    got
+}
+
+priv fn load_file(c: Config, path: str, most: u64) -> Loaded needs { std.sys.Fs } fails { MediaError } {
+    let no = read_refusal(c, path)
+    if !no.is_empty() { fail MediaError { why: no, kind: "invalid_argument" } }
+    match try std.sys.Fs.read_regular_bounded(path, most) {
+        .Ok(b) => Loaded { mime: ext_mime(path), data: b.view_of().to_vec(), origin: "file" }
+        .Err(e) => fail MediaError { why: "Could not read $path: $e", kind: "invalid_argument" }
+    }
+}
+
+priv fn path_ext(path: str) -> str {
+    let parts = path.split(".")
+    let e = if parts.len() < 2 { "" } else { parts[parts.len() - 1].clone() }
+    if e.contains("/") { "" } else { std.text.ascii_lower_str(e) }
+}
+
+pub fn ext_mime(path: str) -> str {
+    match path_ext(path) {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "mp3" | "mpga" => "audio/mpeg"
+        "wav" => "audio/wav"
+        "ogg" | "oga" | "opus" => "audio/ogg"
+        "flac" => "audio/flac"
+        "m4a" => "audio/mp4"
+        "aac" => "audio/aac"
+        "mp4" | "avi" | "mkv" => "video/mp4"
+        "webm" => "video/webm"
+        "mov" => "video/mov"
+        "mpeg" | "mpg" => "video/mpeg"
+        _ => "application/octet-stream"
+    }
+}
+
+/// What a provider gets for one input: a web address as it is, anything else as a `data:` URL.
+pub fn media_ref(c: Config, cwd: str, src: str, kinds: Vec<str>, most: u64) -> str needs { Sys, Api } fails { MediaError } {
+    if is_web_url(src.trim()) { return src.trim() }
+    let m = load_media(c, cwd, src, kinds, most)?
+    data_url(m.mime, m.data.view_of())
+}
+
+/// A `multipart/form-data` body.
+pub struct Form { priv mark: str, priv b: std.bytes.Bytes }
+
+pub fn Form.new() -> Form needs { std.sys.Random } { Form { mark: "bhermes${media_id()}", b: std.bytes.Bytes.new() } }
+
+priv fn form_name(s: str) -> str { s.replace("\"", "_").replace("\r", "_").replace("\n", "_") }
+
+pub fn Form.field(mut f: Form, name: str, value: str) {
+    f.b.push_bytes(std.bytes.of_str("--${f.mark}\r\nContent-Disposition: form-data; name=\"${form_name(name)}\"\r\n\r\n$value\r\n").view_of())
+}
+
+pub fn Form.file(mut f: Form, name: str, filename: str, mime: str, data: [u8]) {
+    f.b.push_bytes(std.bytes.of_str("--${f.mark}\r\nContent-Disposition: form-data; name=\"${form_name(name)}\"; filename=\"${form_name(filename)}\"\r\nContent-Type: $mime\r\n\r\n").view_of())
+    f.b.push_bytes(data)
+    f.b.push_bytes(std.bytes.of_str("\r\n").view_of())
+}
+
+pub fn Form.call(mut f: Form, url: str, key: str) -> ApiCall {
+    f.b.push_bytes(std.bytes.of_str("--${f.mark}--\r\n").view_of())
+    let c = ApiCall { method: "POST", url: url.clone(), body: f.b.view_of().to_vec(), headers: [("Content-Type", "multipart/form-data; boundary=${f.mark}")] }
+    if !key.is_empty() { c.headers.push(("Authorization", "Bearer $key")) }
+    c
+}
+
+/// The reason a provider gives in an error body.
+pub fn reply_reason(r: ApiReply) -> str {
+    let v = r.json()
+    for k in ["error", "detail", "message", "base_resp"] {
+        let .Some(x) = v.get_view(k) else { continue }
+        if x.as_str() is .Some(s) { if !s.is_empty() { return clip(s, 500) } }
+        if x.is_array() { if x.at_view(0) is .Some(y) { return clip(first_text([arg_str(y, "msg", ""), y.encode()]), 500) } }
+        let inner = first_text([arg_str(x, "message", ""), arg_str(x, "detail", ""), arg_str(x, "status_msg", "")])
+        if !inner.is_empty() { return clip(inner, 500) }
+    }
+    clip(r.text().trim(), 300)
+}
+
+/// Sends a call and answers its reply if the status is 2xx.
+pub fn media_call(what: str, call: ApiCall) -> ApiReply needs { Api } fails { MediaError } {
+    let r = match try Api.call(call) { .Ok(r) => r, .Err(e) => fail MediaError { why: "$what request failed: ${e.why}", kind: "network_error" } }
+    if r.status < 200 || r.status > 299 { fail MediaError { why: "$what request failed (HTTP ${r.status}): ${reply_reason(r)}", kind: if r.status == 401 || r.status == 403 { "auth_error" } else { "api_error" } } }
+    r
+}
+
+pub fn nap(ms: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let _: Option<()> = try std.tasks.sleep(std.time.millis(ms.to_i64()))
+    !std.tasks.scope_cancelled()
+}
+
+pub struct FalDone { pub value: std.json.Value, pub request: str }
+
+/// Queues a job at FAL and waits for it. `FAL_QUEUE_RUN_HOST` names another queue, as in FAL's client.
+pub fn fal_run(c: Config, endpoint: str, payload: str, secs: u64) -> FalDone needs { Sys, Api } fails { MediaError } {
+    let key = c.secret("FAL_KEY")
+    if key.is_empty() { fail MediaError { why: "FAL_KEY environment variable not set", kind: "auth_required" } }
+    let host = first_text([c.secret("FAL_QUEUE_RUN_HOST"), "queue.fal.run"])
+    let base = bare_url(if is_web_url(host) { host } else { "https://$host" })
+    let signed: (str, str) = ("Authorization", "Key $key")
+    let first = json_call("POST", "$base/$endpoint", "", payload)
+    first.headers.push(signed.clone())
+    first.headers.push(("x-idempotency-key", media_id()))
+    first.timeout_ms = 120_000
+    let queued = media_call("FAL", first)?.json()
+    let id = arg_str(queued, "request_id", "")
+    let status = arg_str(queued, "status_url", "")
+    let result = arg_str(queued, "response_url", "")
+    // The key goes along with every poll, so only the queue itself may be asked.
+    if id.is_empty() || !status.starts_with("$base/") || !result.starts_with("$base/") { fail MediaError { why: "FAL answered without a usable queue entry", kind: "invalid_response" } }
+    let end = std.sys.Clock.now() + secs * 1_000_000_000
+    let lost: u64 = 0
+    loop {
+        let r: std.Result<ApiReply, MediaError> = try media_call("FAL", ApiCall { url: status.clone(), headers: [signed.clone()] })
+        match r {
+            .Ok(r) => {
+                lost = 0
+                if arg_str(r.json(), "status", "") == "COMPLETED" { break }
+            }
+            .Err(e) => {
+                lost += 1
+                if lost > 4 || e.kind == "auth_error" { fail e }
+            }
+        }
+        if std.sys.Clock.now() > end { fail MediaError { why: "FAL did not finish within $secs seconds (request $id)", kind: "timeout" } }
+        if !nap(c.poll_ms(2000)) { fail MediaError { why: "Interrupted", kind: "interrupted" } }
+    }
+    FalDone { value: media_call("FAL", ApiCall { url: result, headers: [signed] })?.json(), request: id }
+}
+
+/// How long to wait between two looks at a job. Tests shorten it with `BHERMES_POLL_MS`.
+pub fn Config.poll_ms(c: Config, usual: u64) -> u64 { parsed_u64(c.secret("BHERMES_POLL_MS")) ?? usual }
+
+/// A setting that is on only when it says so, or off only when it says so.
+pub fn Config.flag_at(c: Config, path: str, fallback: bool) -> bool {
+    match std.text.ascii_lower_str(c.at(path, "")) {
+        "true" | "yes" | "on" | "1" => true
+        "false" | "no" | "off" | "0" => false
+        _ => fallback
+    }
+}
+
+/// Looks for a program in `PATH`.
+pub fn find_program(c: Config, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.contains("/") {
+        let p = full_path(c, "/", name)
+        return if std.sys.Fs.exists(p) ?? false { .Some(p) } else { .None }
+    }
+    for dir in first_text([c.secret("PATH"), "/usr/local/bin:/usr/bin:/bin"]).split(":") {
+        if dir.starts_with("/") && (std.sys.Fs.exists("$dir/$name") ?? false) { return .Some("$dir/$name") }
+    }
+    .None
+}
+
+/// Runs a program with at most `secs` seconds. `.Err` says what it printed when it fails.
+pub fn run_program(argv: Vec<str>, secs: u64) -> str needs { Sys } fails { MediaError } {
+    let r = match try run_bounded(std.sys.argv_command(argv), secs * 1_000_000_000) { .Ok(r) => r, .Err(e) => fail MediaError { why: "Could not start ${argv[0]}: $e", kind: "missing_dependency" } }
+    if r.timed_out { fail MediaError { why: "${argv[0]} did not finish within $secs seconds", kind: "timeout" } }
+    if r.code != 0 { fail MediaError { why: "${argv[0]} failed (exit ${r.code}): ${clip_tail(r.out.trim(), 500)}", kind: "provider_error" } }
+    r.out
+}
+
+pub fn clip_tail(s: str, cap: u64) -> str {
+    if s.len() <= cap { return s.clone() }
+    s[s.floor_char_boundary(s.len() - cap)..].clone()
+}
+
+test "fields keep their order and can be filtered" {
+    let f = Fields.new()
+    f.text("a", "x")
+    f.set("b", "1")
+    f.set("a", "2")
+    f.merge(cmd_arg(r#"{"c":[1],"b":3}"#))
+    assert f.done() == r#"{"a":2,"b":3,"c":[1]}"#
+    f.only(["b", "c"])
+    f.drop(["c"])
+    assert f.done() == r#"{"b":3}"#
+}
+
+test "files are known by their first bytes" {
+    assert sniff_mime(std.bytes.of_str("RIFF0000WAVE").view_of()) == "audio/wav"
+    assert sniff_mime(std.bytes.of_str("0000ftypisom").view_of()) == "video/mp4"
+    assert sniff_mime([0x89, 0x50, 0x4e, 0x47]) == "image/png"
+    assert sniff_mime(std.bytes.of_str("hello there").view_of()) == ""
+}
+
+test "media loading refuses secrets and wrong kinds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Api.Off } {
+        let c = test_config("mediaload")
+        std.sys.Fs.make_dir_all(c.home)?
+        std.sys.Fs.write_atomic("${c.home}/.env", "K=1")?
+        std.sys.Fs.write_atomic("${c.home}/a.png", "not a picture")?
+        for bad in ["${c.home}/.env", "${c.home}/a.png", "ftp://x/y.png", "data:image/png,abc", "http://127.0.0.1:9/a.png"] {
+            let r: std.Result<Loaded, MediaError> = try load_media(c, "/", bad, ["image"], 1000)
+            assert r is .Err(_)
+        }
+        let ok = load_media(c, "/", "data:image/png;base64,iVBORw0KGgo=", ["image"], 1000)?
+        assert ok.mime == "image/png" && ok.data.len() == 8
+    }
+}

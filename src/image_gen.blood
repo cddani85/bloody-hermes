@@ -1,0 +1,802 @@
+/// `image_generate`: pictures from text, and edits of pictures, through FAL, OpenAI, OpenRouter, xAI,
+/// Krea, DeepInfra or Meta. The tool descriptions and error texts are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const IMAGE_CAP: u64 = 25_000_000
+const IMAGE_ASPECTS: str = r#"["landscape","square","portrait"]"#
+const IMAGE_PROVIDERS: str = "fal openai openrouter xai krea deepinfra meta-ai"
+
+/// One request, already trimmed.
+priv struct ImageAsk {
+    prompt: str
+    aspect: str
+    /// `image_url` first, then the references.
+    sources: Vec<str>
+    upscale: Option<bool>
+    args: std.json.Value
+    cfg: Config
+    cwd: str
+}
+
+priv struct ImageDone { image: str, model: str, edit: bool, extra: Fields }
+
+priv struct ImageCaps { max_refs: i64 = 0, max_total: i64 = 0, upscale: bool = false, style: bool = false, controls: Vec<str> = [] }
+
+priv fn image_section(c: Config, provider: str, key: str) -> str { c.at("image_gen.$provider.$key", "") }
+
+/// The chosen provider; "fal" when nothing is set.
+pub fn image_provider(c: Config) -> str {
+    let p = std.text.ascii_lower_str(c.at("image_gen.provider", "").trim())
+    if p.is_empty() || p == "nous" { "fal" } else { p }
+}
+
+priv fn catalog_of(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+priv fn fal_image_id(id: str) -> str {
+    match id.trim() {
+        "fal-ai/gpt-image-1.5" | "fal-ai/gpt-image-2" => "openai/gpt-image-2"
+        _ => id.trim()
+    }
+}
+
+priv fn fal_image_model(c: Config, all: std.json.Value) -> str {
+    for id in [c.at("image_gen.model", ""), image_section(c, "fal", "model"), c.secret("FAL_IMAGE_MODEL")] {
+        let m = fal_image_id(id)
+        if !m.is_empty() && has_arg(all, m) { return m }
+    }
+    "fal-ai/flux-2/klein/9b"
+}
+
+priv fn krea_model(c: Config) -> str {
+    for id in [c.at("image_gen.model", ""), c.secret("KREA_IMAGE_MODEL"), image_section(c, "krea", "model")] {
+        match id.trim() {
+            "krea-3" | "krea-2-medium" | "krea-2-large" | "krea-2-medium-turbo" => return id.trim()
+            _ => {}
+        }
+    }
+    "krea-2-medium"
+}
+
+priv fn openrouter_image_model(c: Config) -> str {
+    let m = first_text([c.at("image_gen.model", ""), c.secret("OPENROUTER_IMAGE_MODEL"), image_section(c, "openrouter", "model")])
+    if m == "openai/gpt-image-1-mini" { "openai/gpt-image-2.5-flare" } else { m }
+}
+
+priv fn meta_image_key(c: Config) -> str { first_text([c.secret("MODEL_API_KEY"), c.secret("META_API_KEY"), c.secret("META_MODEL_API_KEY")]) }
+
+/// Base address and key of OpenAI's image API or a server that speaks it.
+priv fn openai_image_place(c: Config) -> (str, str) {
+    let named = image_section(c, "openai", "provider")
+    let named_env = if named.is_empty() { "" } else { c.at("providers.$named.key_env", "") }
+    let own_env = image_section(c, "openai", "key_env")
+    let base = first_text([image_section(c, "openai", "base_url"), if named.is_empty() { "" } else { c.at("providers.$named.base_url", "") }, c.secret("OPENAI_BASE_URL"), "https://api.openai.com/v1"])
+    let key = first_text([
+        if own_env.is_empty() { "" } else { c.secret(own_env) }
+        if named.is_empty() { "" } else { c.at("providers.$named.api_key", "") }
+        if named_env.is_empty() { "" } else { c.secret(named_env) }
+        c.secret("OPENAI_API_KEY")
+    ])
+    (bare_url(base), key)
+}
+
+pub fn image_key(c: Config, provider: str) -> str {
+    match provider {
+        "fal" => c.secret("FAL_KEY")
+        "openai" => openai_image_place(c).1
+        "openrouter" => c.secret("OPENROUTER_API_KEY")
+        "xai" => c.secret("XAI_API_KEY")
+        "krea" => c.secret("KREA_API_KEY")
+        "deepinfra" => c.secret("DEEPINFRA_API_KEY")
+        "meta-ai" => meta_image_key(c)
+        _ => ""
+    }
+}
+
+pub fn image_ready(c: Config) -> bool { !c.secret("FAL_KEY").is_empty() || !image_key(c, image_provider(c)).is_empty() }
+
+priv fn image_caps(c: Config) -> ImageCaps {
+    match image_provider(c) {
+        "fal" => {
+            let all = catalog_of(FAL_IMAGES)
+            let .Some(m) = all.get_view(fal_image_model(c, all)) else { return ImageCaps {} }
+            let n = if has_arg(m, "edit_endpoint") { arg_i64(m, "max_reference_images", 1) } else { 0 }
+            ImageCaps { max_refs: n, max_total: n, upscale: true }
+        }
+        "openai" => ImageCaps { max_refs: 16 }
+        "xai" => ImageCaps { max_refs: 4, max_total: 5 }
+        "krea" => if krea_model(c) == "krea-3" {
+            ImageCaps { max_refs: 4, upscale: true, controls: ["thinking", "resolution"] }
+        } else {
+            ImageCaps { max_refs: 10, upscale: true, style: true, controls: ["creativity", "intensity", "complexity", "movement"] }
+        }
+        "openrouter" => {
+            let all = catalog_of(OPENROUTER_IMAGES)
+            let n: i64 = 3
+            if all.get_view(openrouter_image_model(c)) is .Some(m) { n = arg_i64(m, "max_refs", 3) }
+            ImageCaps { max_refs: n }
+        }
+        _ => ImageCaps {}
+    }
+}
+
+priv fn image_control(name: str) -> str {
+    match name {
+        "creativity" => r#"{"type":"string","enum":["raw","low","medium","high"],"description":"Prompt expansion: raw (none), low, medium or high."}"#
+        "thinking" => r#"{"type":"string","enum":["fast","high"],"description":"How much the model plans before generating: fast (default) or high for complex multi-step edits."}"#
+        "resolution" => r#"{"type":"string","enum":["1K","2K"],"description":"Output size: 1K (default) or 2K when small text or fine detail matters."}"#
+        "intensity" => r#"{"type":"integer","minimum":-100,"maximum":100,"description":"Style intensity, -100 muted to 100 highly stylized. 0 neutral."}"#
+        "complexity" => r#"{"type":"integer","minimum":-100,"maximum":100,"description":"Composition density, -100 minimal to 100 dense. 0 neutral."}"#
+        _ => r#"{"type":"integer","minimum":-100,"maximum":100,"description":"Motion in the scene, -100 static to 100 dynamic. 0 neutral."}"#
+    }
+}
+
+priv fn described(kind: str, text: str) -> str {
+    let o = Obj.new()
+    o.text("type", kind)
+    o.text("description", text)
+    o.done()
+}
+
+/// The schema names only what the chosen model can do.
+pub fn image_schema(c: Config) -> str {
+    let k = image_caps(c)
+    let p = Fields.new()
+    p.set("prompt", described("string", if k.style { "The subject and scene to generate. Be detailed and descriptive; reference images supply only the look." } else { "The text prompt describing the desired image (text-to-image) or the edit to apply (image-to-image). Be detailed and descriptive." }))
+    let a = Obj.new()
+    a.text("type", "string")
+    a.raw("enum", IMAGE_ASPECTS)
+    a.text("description", "The aspect ratio of the generated image. 'landscape' is 16:9 wide, 'portrait' is 16:9 tall, 'square' is 1:1.")
+    a.text("default", "landscape")
+    p.set("aspect_ratio", a.done())
+    let lead = "Generate images from text with the configured model (it cannot edit images)."
+    let edit = ""
+    if k.max_refs > 0 {
+        let refs = "Additional reference images (style, character, or composition) guiding an edit. URLs or absolute local paths."
+        if k.style {
+            lead = "Generate images, optionally styled on reference images, via configured model."
+            edit = "Pass style references in image_url. "
+            refs = "More style references. URLs or absolute local paths."
+            p.set("image_url", described("string", "Style reference: its look is copied, the image itself is not edited. A public URL or an absolute local file path. Describe the subject in the prompt. Omit for text-to-image."))
+        } else {
+            lead = if k.max_refs > 1 { "Generate or edit images (with reference images) using the configured model." } else { "Generate or edit images using the configured image model." }
+            edit = "Pass image_url to edit / transform an existing image. "
+            p.set("image_url", described("string", "Source image to edit/transform (image-to-image). A public URL or an absolute local file path from the conversation. Omit for text-to-image."))
+        }
+        if k.max_refs > 1 {
+            if k.max_total > 0 { refs.push(" At most ${k.max_total} images in total, counting image_url (without image_url, up to ${std.num.min(k.max_refs, k.max_total)} references).") }
+            let r = Obj.new()
+            r.text("type", "array")
+            r.raw("items", r#"{"type":"string"}"#)
+            r.num("maxItems", k.max_refs)
+            r.text("description", refs)
+            p.set("reference_image_urls", r.done())
+        }
+    }
+    if k.upscale { p.set("upscale", described("boolean", "Post-generation high-resolution pass (~2x, extra cost/latency), off by default. A creative enhancer that can alter fine detail (rendered text, faces) — use only when resolution matters more than fidelity.")) }
+    for name in k.controls { p.set(name, image_control(name)) }
+    tool_schema("image_generate", "$lead ${edit}Use this rather than calling image APIs or scripts directly. Returns the result in the `image` field — a URL or an absolute file path; reference it in your response using the current platform's file-delivery convention.", "{\"type\":\"object\",\"properties\":${p.done()},\"required\":[\"prompt\"]}")
+}
+
+priv fn image_size(aspect: str) -> str {
+    match aspect { "square" => "1024x1024", "portrait" => "1024x1536", _ => "1536x1024" }
+}
+
+priv fn wide_ratio(aspect: str) -> str {
+    match aspect { "square" => "1:1", "portrait" => "9:16", _ => "16:9" }
+}
+
+priv fn image_slug(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        let x = b[i]
+        let fine = x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' || x == '-' || x == '_' || x == '.'
+        if !fine { b[i] = '_' }
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Saves the first picture of an OpenAI-shaped answer. A web address that cannot be fetched is kept as it is.
+priv fn first_image(c: Config, label: str, v: std.json.Value, prefix: str) -> (str, Fields) needs { Sys, Api } fails { MediaError } {
+    let extra = Fields.new()
+    let .Some(list) = v.get_view("data") else { fail MediaError { why: "$label returned no image data", kind: "empty_response" } }
+    let .Some(one) = list.at_view(0) else { fail MediaError { why: "$label returned no image data", kind: "empty_response" } }
+    extra.some("revised_prompt", arg_str(one, "revised_prompt", ""))
+    let b64 = arg_str(one, "b64_json", "")
+    if !b64.is_empty() {
+        let .Some(b) = base64_bytes(b64) else { fail MediaError { why: "$label returned a broken picture", kind: "invalid_response" } }
+        return (save_media(c, "images", prefix, b.view_of(), "png")?, extra)
+    }
+    let url = arg_str(one, "url", "")
+    if url.is_empty() { fail MediaError { why: "$label response contained neither b64_json nor URL", kind: "empty_response" } }
+    (kept_image(c, url, prefix), extra)
+}
+
+priv fn kept_image(c: Config, url: str, prefix: str) -> str needs { Sys, Api } {
+    let got: Option<str> = try save_media_url(c, "images", prefix, url, [], IMAGE_CAP, "png")
+    got ?? url
+}
+
+priv fn strings_of(v: std.json.Value, k: str) -> Vec<str> { arg_list(v, k) }
+
+priv fn fal_image(q: ImageAsk) -> ImageDone needs { Sys, Api } fails { MediaError } {
+    if q.cfg.secret("FAL_KEY").is_empty() {
+        fail MediaError { why: "Image generation is unavailable in this environment.\n\nMissing requirements:\n  - FAL_KEY environment variable is not set\n\nTo enable image generation, do one of:\n  1. Get a free API key at https://fal.ai and set FAL_KEY=<your-key> (then restart the session)\n  2. Choose another provider with `bhermes media image`", kind: "ValueError" }
+    }
+    let all = catalog_of(FAL_IMAGES)
+    let id = fal_image_model(q.cfg, all)
+    let .Some(m) = all.get_view(id) else { fail MediaError { why: "Unknown image model $id", kind: "ValueError" } }
+    let edit = !q.sources.is_empty()
+    let display = arg_str(m, "display", id)
+    let endpoint = id.clone()
+    if edit {
+        endpoint = arg_str(m, "edit_endpoint", "")
+        if endpoint.is_empty() { fail MediaError { why: "Model '$display' ($id) is not capable of image-to-image / editing. Provide a text-only prompt (omit image_url), or switch to an edit-capable model with `bhermes media image`.", kind: "ValueError" } }
+        let most = arg_i64(m, "max_reference_images", 1).to_u64()
+        if q.sources.len() > most { fail MediaError { why: "Model '$display' accepts at most $most images per edit (image_url plus reference_image_urls), but ${q.sources.len()} were given. Send at most $most in total.", kind: "ValueError" } }
+    }
+    let f = Fields.new()
+    if m.get_view("defaults") is .Some(d) { f.merge(d) }
+    f.text("prompt", q.prompt)
+    let keep = strings_of(m, if edit { "edit_supports" } else { "supports" })
+    keep.push("prompt")
+    if edit {
+        let refs: Vec<str> = []
+        for s in q.sources { refs.push(media_ref(q.cfg, q.cwd, s, ["image"], 20_000_000)?) }
+        let one = arg_str(m, "edit_image_param", "")
+        if one.is_empty() { f.set("image_urls", text_array(refs)) } else { f.text(one, refs[0]) }
+        keep.push(if one.is_empty() { "image_urls" } else { one })
+    }
+    if m.get_view("sizes") is .Some(sizes) {
+        if sizes.get_view(q.aspect) is .Some(s) { f.set(if arg_str(m, "size_style", "") == "aspect_ratio" { "aspect_ratio" } else { "image_size" }, s.encode()) }
+    }
+    if m.get_view("pinned") is .Some(p) { f.merge(p) }
+    f.only(keep)
+    let r = fal_run(q.cfg, endpoint, f.done(), 600)?
+    let .Some(images) = r.value.get_view("images") else { fail MediaError { why: "Invalid response from FAL.ai API — no images returned", kind: "ValueError" } }
+    let url = match images.at_view(0) { .Some(i) => arg_str(i, "url", ""), .None => "" }
+    if url.is_empty() { fail MediaError { why: "No images were generated", kind: "ValueError" } }
+    let extra = Fields.new()
+    let up = false
+    if q.upscale == .Some(true) {
+        let u = Fields.new()
+        u.text("image_url", url)
+        u.text("prompt", "masterpiece, best quality, highres, ${q.prompt}")
+        u.merge(catalog_of(r#"{"upscale_factor":2,"negative_prompt":"(worst quality, low quality, normal quality:2)","creativity":0.35,"resemblance":0.6,"guidance_scale":4,"num_inference_steps":18,"enable_safety_checker":false}"#))
+        // A failed upscale keeps the picture that was paid for.
+        let done: Option<FalDone> = try fal_run(q.cfg, "fal-ai/clarity-upscaler", u.done(), 600)
+        if done is .Some(d) {
+            if d.value.get_view("image") is .Some(i) {
+                let better = arg_str(i, "url", "")
+                if !better.is_empty() {
+                    url = better
+                    up = true
+                }
+            }
+        }
+    }
+    extra.set("upscaled", "$up")
+    ImageDone { image: url, model: id, edit, extra }
+}
+
+priv fn openai_image(q: ImageAsk) -> ImageDone needs { Sys, Api } fails { MediaError } {
+    let (base, key) = openai_image_place(q.cfg)
+    if key.is_empty() { fail MediaError { why: "OPENAI_API_KEY not set (or the variable named by image_gen.openai.key_env is empty). Set it in the environment or in ${q.cfg.home}/.env.", kind: "auth_required" } }
+    let tier = first_text([q.cfg.secret("OPENAI_IMAGE_MODEL"), image_section(q.cfg, "openai", "model"), q.cfg.at("image_gen.model", ""), "gpt-image-2-medium"])
+    let (model, quality) = openai_tier(tier)
+    if q.sources.len() > 16 { fail MediaError { why: "OpenAI accepts at most 16 source images", kind: "too_many_references" } }
+    let files: Vec<Loaded> = []
+    for s in q.sources { files.push(load_media(q.cfg, q.cwd, s, ["image"], 50_000_000)?) }
+    let size = image_size(q.aspect)
+    let verb = if files.is_empty() { "generation" } else { "editing" }
+    let reply = try openai_image_call(base, key, model, quality, q.prompt, size, files)
+    let gone = model == "gpt-image-2" && base.contains("api.openai.com")
+    if reply is .Err(e) {
+        if gone && (e.why.contains("HTTP 400") || e.why.contains("HTTP 404")) && e.why.contains("model") {
+            model = "gpt-image-2.6-flare"
+            tier = if quality.is_empty() { model } else { "$model-$quality" }
+            reply = try openai_image_call(base, key, model, quality, q.prompt, size, files)
+        }
+    }
+    let v = match reply { .Ok(v) => v, .Err(e) => fail MediaError { why: "OpenAI image $verb failed: ${e.why}", kind: "api_error" } }
+    let (image, more) = first_image(q.cfg, "OpenAI", v, "openai_${image_slug(tier)}")?
+    let extra = Fields.new()
+    extra.text("size", size)
+    extra.set("quality", if quality.is_empty() { "null" } else { std.json.encode<str>(quality) })
+    for i in 0..more.keys.len() { extra.set(more.keys[i], more.vals[i]) }
+    ImageDone { image, model: tier, edit: !files.is_empty(), extra }
+}
+
+/// `gpt-image-2-high` means the model `gpt-image-2` at high quality. Other names go out as they are.
+priv fn openai_tier(id: str) -> (str, str) {
+    for m in ["gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2"] {
+        if id == m && m != "gpt-image-2" { return (m.clone(), "auto") }
+        for q in ["low", "medium", "high", "xhigh", "max"] { if id == "$m-$q" { return (m.clone(), q.clone()) } }
+    }
+    (id.clone(), "")
+}
+
+priv fn openai_image_call(base: str, key: str, model: str, quality: str, prompt: str, size: str, files: Vec<Loaded>) -> std.json.Value
+    needs { Sys, Api } fails { MediaError } {
+    let call = if files.is_empty() {
+        let o = Obj.new()
+        o.text("model", model)
+        o.text("prompt", prompt)
+        o.text("size", size)
+        o.num("n", 1)
+        if !quality.is_empty() { o.text("quality", quality) }
+        json_call("POST", "$base/images/generations", key, o.done())
+    } else {
+        let f = Form.new()
+        f.field("model", model)
+        f.field("prompt", prompt)
+        f.field("size", size)
+        f.field("n", "1")
+        if !quality.is_empty() { f.field("quality", quality) }
+        for i in 0..files.len() { f.file(if files.len() > 1 { "image[]" } else { "image" }, "image${i + 1}.${mime_ext(files[i].mime, "png")}", files[i].mime, files[i].data.view_of()) }
+        f.call("$base/images/edits", key)
+    }
+    call.timeout_ms = 600_000
+    call.max_bytes = 140_000_000
+    media_call("OpenAI", call)?.json()
+}
+
+/// `storage_options` for xAI's media storage, or "" when it is off. `section` is `image_gen` or `video_gen`.
+pub fn xai_storage(c: Config, section: str, prefix: str, ext: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    if !c.flag_at("$section.xai.storage.enabled", true) { return "" }
+    let o = Obj.new()
+    o.text("filename", "$prefix-${stamp_text().replace("_", "-")}-${clip(media_id(), 8)}.$ext")
+    o.flag("public_url", c.flag_at("$section.xai.storage.public_url", true))
+    let secs = xai_expiry(c, section)
+    if secs > 0 { o.num("expires_after", secs) }
+    o.done()
+}
+
+/// 0 is without an end.
+priv fn xai_expiry(c: Config, section: str) -> i64 {
+    let t = std.text.ascii_lower_str(c.at("$section.xai.storage.expires_after", "").trim())
+    match t {
+        "" | "default" | "none" | "null" | "never" | "permanent" | "forever" | "~" => 0
+        _ => std.num.clamp(parsed_i64(t) ?? 172_800, 0, 2_592_000)
+    }
+}
+
+/// Tells once per home folder that xAI keeps the files.
+pub fn xai_notice(c: Config, section: str) -> str needs { std.sys.Fs } {
+    if !c.flag_at("$section.xai.storage.enabled", true) { return "" }
+    let mark = "${c.home}/state/${section}_xai_storage_notice_seen"
+    if std.sys.Fs.exists(mark) ?? false { return "" }
+    let _: Option<()> = try std.sys.Fs.make_dir_all("${c.home}/state")
+    let _: Option<()> = try std.sys.Fs.write_atomic(mark, "seen\n")
+    let secs = xai_expiry(c, section)
+    let days = secs / 86_400
+    let kept = if secs == 0 { "without an automatic expiry" } else { "for about $days day${if days == 1 { "" } else { "s" }}" }
+    "xAI Imagine storage is enabled so generated media gets a reusable public URL $kept. xAI may bill for stored files and public URL hosting. Disable this with `$section.xai.storage.enabled: false` or set `expires_after` to change the retention."
+}
+
+pub fn xai_base(c: Config) -> str { bare_url(first_text([c.secret("XAI_BASE_URL"), c.at("providers.xai.base_url", ""), "https://api.x.ai/v1"])) }
+
+/// Storage facts that go into a result.
+pub fn xai_extra(mut extra: Fields, c: Config, section: str, notice: str, o: std.json.Value) -> str {
+    extra.set("storage_enabled", "${c.flag_at("$section.xai.storage.enabled", true)}")
+    extra.some("storage_notice", notice)
+    let url = arg_str(o, "public_url", "")
+    extra.some("public_url", url)
+    for k in ["filename", "expires_at", "public_url_expires_at", "public_url_error", "storage_error"] {
+        if o.get_view(k) is .Some(v) { extra.set(k, v.encode()) }
+    }
+    url
+}
+
+priv fn xai_image(q: ImageAsk) -> ImageDone needs { Sys, Api } fails { MediaError } {
+    let c = q.cfg
+    let key = c.secret("XAI_API_KEY")
+    if key.is_empty() { fail MediaError { why: "No xAI credentials found. Set XAI_API_KEY.", kind: "missing_api_key" } }
+    if q.sources.len() > 5 { fail MediaError { why: "xAI image editing supports at most 5 source images", kind: "too_many_references" } }
+    let want = first_text([c.at("image_gen.model", ""), c.secret("XAI_IMAGE_MODEL"), image_section(c, "xai", "model")])
+    let edit = !q.sources.is_empty()
+    let model = if edit { "grok-imagine-image-quality" } else { "grok-imagine-image" }
+    if !want.is_empty() {
+        // The live list says which models exist and which take pictures.
+        let known = want == "grok-imagine-image" || want == "grok-imagine-image-2.0" || want == "grok-imagine-image-quality"
+        let seen: Option<ApiReply> = try media_call("xAI", ApiCall { url: "${xai_base(c)}/image-generation-models", headers: [("Authorization", "Bearer $key")], timeout_ms: 10_000 })
+        let takes = false
+        if seen is .Some(r) {
+            let v = r.json()
+            let list = if has_arg(v, "models") { v.get_view("models") } else { v.get_view("data") }
+            if list is .Some(l) {
+                for i in 0..l.len() {
+                    let .Some(m) = l.at_view(i) else { continue }
+                    if first_text([arg_str(m, "id", ""), arg_str(m, "name", "")]) == want {
+                        known = true
+                        takes = text_in("image", arg_list(m, "input_modalities"))
+                    }
+                }
+            }
+        }
+        if if edit { takes } else { known } { model = want }
+    }
+    let f = Fields.new()
+    f.text("model", model)
+    f.text("prompt", q.prompt)
+    let res = std.text.ascii_lower_str(image_section(c, "xai", "resolution"))
+    if res != "2k" { res = "1k" }
+    if edit {
+        let refs: Vec<str> = []
+        for s in q.sources {
+            let o = Obj.new()
+            o.text("url", media_ref(c, q.cwd, s, ["image"], 20_000_000)?)
+            o.text("type", "image_url")
+            refs.push(o.done())
+        }
+        if refs.len() == 1 { f.set("image", refs[0]) } else { f.set("images", json_array(refs)) }
+    } else {
+        f.text("aspect_ratio", wide_ratio(q.aspect))
+        f.text("resolution", res)
+    }
+    let store = xai_storage(c, "image_gen", "bhermes-xai-image", "png")
+    if store.is_empty() { f.text("response_format", "b64_json") } else { f.set("storage_options", store) }
+    let call = json_call("POST", "${xai_base(c)}/images/${if edit { "edits" } else { "generations" }}", key, f.done())
+    call.timeout_ms = 120_000
+    call.max_bytes = 140_000_000
+    let v = media_call("xAI", call)?.json()
+    let notice = xai_notice(c, "image_gen")
+    let extra = Fields.new()
+    let first = json_at(v, "data.0")
+    let public = xai_extra(mut extra, c, "image_gen", notice, json_field(first, "file_output"))
+    if !edit { extra.text("resolution", res) }
+    if v.get_view("usage") is .Some(u) { extra.set("usage", u.encode()) }
+    let image = if public.is_empty() { first_image(c, "xAI", v, "xai_${image_slug(model)}")?.0 } else { public }
+    ImageDone { image, model, edit, extra }
+}
+
+priv fn krea_call(c: Config, method: str, path: str, body: str) -> ApiCall {
+    let call = json_call(method, "${bare_url(first_text([image_section(c, "krea", "base_url"), "https://api.krea.ai"]))}$path", c.secret("KREA_API_KEY"), body)
+    call.timeout_ms = 30_000
+    call
+}
+
+/// Sends a job and waits for the address of its picture.
+priv fn krea_job(c: Config, path: str, body: str) -> (str, str, std.json.Value) needs { Sys, Api } fails { MediaError } {
+    let id = arg_str(media_call("Krea", krea_call(c, "POST", path, body))?.json(), "job_id", "")
+    if id.is_empty() { fail MediaError { why: "Krea submit response missing job_id", kind: "invalid_response" } }
+    let end = std.sys.Clock.now() + 180_000_000_000
+    let wait: u64 = 2000
+    let last = "unknown"
+    loop {
+        if !nap(c.poll_ms(wait)) { fail MediaError { why: "Interrupted", kind: "interrupted" } }
+        wait = std.num.min(wait * 13 / 10, 5000)
+        let got: std.Result<ApiReply, ApiError> = try Api.call(krea_call(c, "GET", "/jobs/${url_part(id)}", ""))
+        if got is .Ok(r) {
+            let passing = text_in("${r.status}", ["408", "409", "425", "429", "500", "502", "503", "504"])
+            if r.status >= 400 && !passing { fail MediaError { why: "Krea poll failed (${r.status}) for job $id", kind: "api_error" } }
+            let job = r.json()
+            last = arg_str(job, "status", last)
+            let result = json_at(job, "result")
+            if last == "failed" { fail MediaError { why: "Krea job $id failed: ${first_text([arg_str(result, "error", ""), "unknown error"])}", kind: "api_error" } }
+            if last == "cancelled" { fail MediaError { why: "Krea job $id was cancelled", kind: "cancelled" } }
+            if last == "completed" || !arg_str(job, "completed_at", "").is_empty() {
+                let urls = arg_list(result, "urls")
+                urls.push(arg_str(result, "url", ""))
+                let url = first_text(urls)
+                if url.is_empty() { fail MediaError { why: "Krea result contained no image URL", kind: "empty_response" } }
+                return (url, id, job)
+            }
+        }
+        if std.sys.Clock.now() > end { fail MediaError { why: "Krea job $id did not complete within 180s (last status: $last)", kind: "timeout" } }
+    }
+}
+
+priv fn krea_image(q: ImageAsk) -> ImageDone needs { Sys, Api } fails { MediaError } {
+    let c = q.cfg
+    if c.secret("KREA_API_KEY").is_empty() { fail MediaError { why: "KREA_API_KEY not set. Get a key at https://www.krea.ai/settings/api-tokens and set it in the environment or in ${c.home}/.env.", kind: "auth_required" } }
+    let model = krea_model(c)
+    let three = model == "krea-3"
+    let refs: Vec<str> = []
+    let bytes: u64 = 0
+    for s in q.sources {
+        if refs.len() >= if three { 4 } else { 10 } || text_in(s, refs) { continue }
+        let r = media_ref(c, q.cwd, s, ["image"], 20_000_000)?
+        if !is_web_url(r) { bytes += r.len() / 4 * 3 }
+        if bytes > 3_145_728 { fail MediaError { why: "Local reference images total over 3 MB; resize them or pass public URLs", kind: "source_too_large" } }
+        refs.push(r)
+    }
+    let f = Fields.new()
+    f.text("prompt", q.prompt)
+    if three {
+        f.text("resolution", if std.text.ascii_lower_str(arg_str(q.args, "resolution", "")) == "2k" { "2K" } else { "1K" })
+        f.text("thinking_mode", if arg_str(q.args, "thinking", "") == "high" { "high" } else { "fast" })
+        // An edit keeps the picture's own framing.
+        if refs.is_empty() { f.text("aspect_ratio", wide_ratio(q.aspect)) } else { f.set("image_urls", text_array(refs)) }
+    } else {
+        f.text("aspect_ratio", wide_ratio(q.aspect))
+        f.text("resolution", "1K")
+        let creative = "medium"
+        for x in [image_section(c, "krea", "creativity"), arg_str(q.args, "creativity", "")] {
+            let l = std.text.ascii_lower_str(x.trim())
+            if text_in(l, ["raw", "low", "medium", "high"]) { creative = l }
+        }
+        f.text("creativity", creative)
+        for k in ["intensity", "complexity", "movement"] {
+            let n = arg_i64(q.args, k, 1000)
+            if n >= -100 && n <= 100 { f.set(k, "$n") }
+        }
+        if !refs.is_empty() {
+            let styles: Vec<str> = []
+            for r in refs { styles.push("{\"url\":${std.json.encode<str>(r)},\"strength\":0.6}") }
+            f.set("image_style_references", json_array(styles))
+        }
+    }
+    let path = match model {
+        "krea-3" => "/generate/image/krea/krea-3"
+        "krea-2-large" => "/generate/image/krea/krea-2/large"
+        "krea-2-medium-turbo" => "/generate/image/krea/krea-2/medium-turbo"
+        _ => "/generate/image/krea/krea-2/medium"
+    }
+    let (url, job, done) = krea_job(c, path, f.done())?
+    let up = false
+    if q.upscale ?? c.flag_at("image_gen.krea.upscale", false) {
+        let u = Obj.new()
+        u.text("image_url", url)
+        u.num("image_scaling_factor", 2)
+        u.text("prompt", q.prompt)
+        let better: Option<(str, str, std.json.Value)> = try krea_job(c, "/generate/enhance/krea/enhance", u.done())
+        if better is .Some(b) {
+            url = b.0
+            up = true
+        }
+    }
+    let extra = Fields.new()
+    let sent = catalog_of(f.done())
+    extra.text("resolution", arg_str(sent, "resolution", ""))
+    extra.text("job_id", job)
+    extra.set("upscaled", "$up")
+    extra.some("krea_aspect_ratio", arg_str(sent, "aspect_ratio", ""))
+    extra.some("creativity", arg_str(sent, "creativity", ""))
+    extra.some("thinking_mode", arg_str(sent, "thinking_mode", ""))
+    if up { extra.set("upscale_factor", "2") }
+    extra.some("completed_at", arg_str(done, "completed_at", ""))
+    ImageDone { image: kept_image(c, url, "krea_$model"), model, edit: !refs.is_empty(), extra }
+}
+
+pub fn deepinfra_base(c: Config, own: str) -> str { bare_url(first_text([own.clone(), c.secret("DEEPINFRA_BASE_URL"), "https://api.deepinfra.com/v1/openai"])) }
+
+/// The first model with `tag` in DeepInfra's live list.
+pub fn deepinfra_first(c: Config, base: str, tag: str) -> str needs { Api } {
+    let got: Option<ApiReply> = try media_call("DeepInfra", ApiCall { url: "$base/models?sort_by=hermes&filter=with_meta", timeout_ms: 15_000, headers: [("Authorization", "Bearer ${c.secret("DEEPINFRA_API_KEY")}")] })
+    let .Some(r) = got else { return "" }
+    let v = r.json()
+    let .Some(list) = v.get_view("data") else { return "" }
+    for i in 0..list.len() {
+        let .Some(m) = list.at_view(i) else { continue }
+        let .Some(meta) = m.get_view("metadata") else { continue }
+        if text_in(tag, arg_list(meta, "tags")) { return arg_str(m, "id", "") }
+    }
+    ""
+}
+
+/// DeepInfra and Meta: OpenAI's generation call, text only.
+priv fn plain_image(q: ImageAsk, provider: str) -> ImageDone needs { Sys, Api } fails { MediaError } {
+    let c = q.cfg
+    let meta = provider == "meta-ai"
+    let label = if meta { "Meta" } else { "DeepInfra" }
+    if !q.sources.is_empty() { fail MediaError { why: "$label image generation is text-to-image only in this backend; image_url and reference_image_urls are unsupported.", kind: "modality_unsupported" } }
+    let key = image_key(c, provider)
+    if key.is_empty() { fail MediaError { why: "${if meta { "META_MODEL_API_KEY" } else { "DEEPINFRA_API_KEY" }} not set. Set it in the environment or in ${c.home}/.env.", kind: "auth_required" } }
+    let base = if meta { bare_url(first_text([c.secret("META_BASE_URL"), "https://api.meta.ai/v1"])) } else { deepinfra_base(c, image_section(c, provider, "base_url")) }
+    let model = first_text([c.secret(if meta { "META_IMAGE_MODEL" } else { "DEEPINFRA_IMAGE_MODEL" }), image_section(c, provider, "model"), c.at("image_gen.model", "")])
+    if model.is_empty() { model = if meta { "muse-image-1.0" } else { deepinfra_first(c, base, "image-gen") } }
+    if model.is_empty() { fail MediaError { why: "No DeepInfra image-gen model available. Pin one in config.yaml under image_gen.deepinfra.model, set DEEPINFRA_IMAGE_MODEL, or check connectivity to api.deepinfra.com so the live catalog can be fetched.", kind: "no_model_available" } }
+    let size = image_size(q.aspect)
+    let o = Obj.new()
+    o.text("model", model)
+    o.text("prompt", q.prompt)
+    o.text("size", size)
+    o.num("n", 1)
+    let call = json_call("POST", "$base/images/generations", key, o.done())
+    call.timeout_ms = 600_000
+    call.max_bytes = 140_000_000
+    let parts = model.split("/")
+    let (image, more) = first_image(c, label, media_call("$label image generation", call)?.json(), if meta { "meta" } else { "deepinfra_${image_slug(parts[parts.len() - 1])}" })?
+    let extra = Fields.new()
+    extra.text("size", size)
+    for i in 0..more.keys.len() { extra.set(more.keys[i], more.vals[i]) }
+    ImageDone { image, model, edit: false, extra }
+}
+
+priv fn openrouter_key_call(c: Config, path: str, body: str) -> ApiCall {
+    let call = json_call("POST", "${openrouter_base(c)}$path", c.secret("OPENROUTER_API_KEY"), body)
+    call.headers.push(("X-Title", "Bloody Hermes"))
+    call.timeout_ms = (parsed_u64(openrouter_knob(c, "timeout")) ?? 300) * 1000
+    call.max_bytes = 140_000_000
+    call
+}
+
+pub fn openrouter_base(c: Config) -> str {
+    let main = if c.base_url.contains("openrouter") { c.base_url.clone() } else { "" }
+    bare_url(first_text([c.at("providers.openrouter.base_url", ""), c.secret("OPENROUTER_BASE_URL"), main, "https://openrouter.ai/api/v1"]))
+}
+
+/// A setting of OpenRouter's image API: the environment first, then `image_gen.openrouter`.
+priv fn openrouter_knob(c: Config, name: str) -> str {
+    first_text([c.secret("OPENROUTER_IMAGE_API_${std.text.ascii_upper_str(name)}"), image_section(c, "openrouter", name)])
+}
+
+priv fn openrouter_image(q: ImageAsk) -> ImageDone needs { Sys, Api } fails { MediaError } {
+    let c = q.cfg
+    if c.secret("OPENROUTER_API_KEY").is_empty() { fail MediaError { why: "No OpenRouter credentials found. Set OPENROUTER_API_KEY.", kind: "missing_api_key" } }
+    let refs: Vec<str> = []
+    for s in q.sources { refs.push(media_ref(c, q.cwd, s, ["image"], 20_000_000)?) }
+    let want = openrouter_image_model(c)
+    if want.is_empty() {
+        let one: std.Result<ImageDone, MediaError> = try openrouter_chat(q, "openai/gpt-5.4-image-2", refs)
+        match one {
+            .Ok(d) => return d
+            // A refused key or request would fail the same way again.
+            .Err(e) => if e.kind != "network_error" && e.kind != "empty_response" && e.kind != "model_access" { fail e }
+        }
+        return openrouter_chat(q, "google/gemini-3-pro-image", refs)?
+    }
+    let forced = openrouter_knob(c, "surface")
+    let all = catalog_of(OPENROUTER_IMAGES)
+    let images = if forced == "images" || forced == "chat" { forced == "images" } else if want == "openai/gpt-5.4-image-2" || want == "google/gemini-3-pro-image" { false } else { has_arg(all, want) || openrouter_lists(c, want) }
+    if !images { return openrouter_chat(q, want, refs)? }
+    openrouter_generate(q, want, refs, json_field(all, want))?
+}
+
+priv fn openrouter_lists(c: Config, model: str) -> bool needs { Api } {
+    let got: Option<ApiReply> = try media_call("OpenRouter", ApiCall { url: "${openrouter_base(c)}/images/models", timeout_ms: 30_000, headers: [("Authorization", "Bearer ${c.secret("OPENROUTER_API_KEY")}")] })
+    let .Some(r) = got else { return false }
+    let v = r.json()
+    let .Some(list) = v.get_view("data") else { return false }
+    for i in 0..list.len() { if list.at_view(i) is .Some(m) { if arg_str(m, "id", "") == model { return true } } }
+    false
+}
+
+priv fn openrouter_chat(q: ImageAsk, model: str, refs: Vec<str>) -> ImageDone needs { Sys, Api } fails { MediaError } {
+    let parts: Vec<str> = ["{\"type\":\"text\",\"text\":${std.json.encode<str>(q.prompt)}}"]
+    for i in 0..std.num.min(refs.len(), 3) { parts.push("{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode<str>(refs[i])}}}") }
+    let o = Obj.new()
+    o.text("model", model)
+    o.raw("modalities", r#"["image","text"]"#)
+    o.raw("messages", "[{\"role\":\"user\",\"content\":${json_array(parts)}}]")
+    o.raw("image_config", "{\"aspect_ratio\":\"${wide_ratio(q.aspect)}\"}")
+    let r = match try Api.call(openrouter_key_call(q.cfg, "/chat/completions", o.done())) { .Ok(r) => r, .Err(e) => fail MediaError { why: "OpenRouter request failed: ${e.why}", kind: "network_error" } }
+    if r.status != 200 {
+        let why = reply_reason(r)
+        let low = std.text.ascii_lower_str(why)
+        if model.starts_with("openai/") && (r.status == 402 || r.status == 403 || r.status == 404 || low.contains("no endpoints") || low.contains("no allowed") || low.contains("not a valid model") || low.contains("data policy")) {
+            fail MediaError { why: "OpenRouter can't reach image model '$model' (${r.status}) — enable OpenAI image access in your OpenRouter account, or set OPENROUTER_IMAGE_MODEL=google/gemini-3-pro-image.", kind: "model_access" }
+        }
+        fail MediaError { why: "OpenRouter image generation failed (${r.status}): $why", kind: "api_error" }
+    }
+    let v = r.json()
+    let url = ""
+    if v.get_view("choices") is .Some(cs) {
+        for i in 0..cs.len() {
+            let .Some(ch) = cs.at_view(i) else { continue }
+            let .Some(m) = ch.get_view("message") else { continue }
+            let .Some(list) = m.get_view("images") else { continue }
+            for j in 0..list.len() {
+                if list.at_view(j) is .Some(im) { if im.get_view("image_url") is .Some(u) { if url.is_empty() { url = arg_str(u, "url", "") } } }
+            }
+        }
+    }
+    if url.is_empty() { fail MediaError { why: "OpenRouter returned no image. Ensure the model '$model' supports image output.", kind: "empty_response" } }
+    ImageDone { image: save_media_url(q.cfg, "images", "openrouter_gen", url, [], IMAGE_CAP, "png")?, model: model.clone(), edit: !refs.is_empty(), extra: Fields.new() }
+}
+
+priv fn openrouter_generate(q: ImageAsk, model: str, refs: Vec<str>, m: std.json.Value) -> ImageDone needs { Sys, Api } fails { MediaError } {
+    let c = q.cfg
+    let notes: Vec<str> = []
+    let f = Fields.new()
+    f.text("model", model)
+    f.text("prompt", q.prompt)
+    let ratios = arg_list(m, "aspect_ratios")
+    let forced = openrouter_knob(c, "aspect_ratio")
+    let ratio = ""
+    if text_in(forced, ratios) { ratio = forced } else if !forced.is_empty() { notes.push("requested aspect_ratio '$forced' is unsupported by this model; used the '${q.aspect}' mapping instead") }
+    if ratios.is_empty() {
+        notes.push("model is not in this backend's catalog, so its aspect_ratio enum is unknown; the field was omitted and '${q.aspect}' was not applied")
+    } else if ratio.is_empty() {
+        let liked = match q.aspect {
+            "square" => "1:1"
+            "portrait" => "9:16 2:3 3:4 4:5 9:21 1:2 9:19.5 9:20 1:4 1:8"
+            _ => "16:9 3:2 4:3 5:4 21:9 2:1 19.5:9 20:9 4:1 8:1"
+        }
+        for r in liked.split(" ") { if ratio.is_empty() && text_in(r, ratios) { ratio = r.clone() } }
+        if ratio.is_empty() { ratio = if text_in("auto", ratios) { "auto" } else { ratios[0].clone() } }
+    }
+    f.some("aspect_ratio", ratio)
+    for k in ["resolution", "quality", "background", "output_format"] {
+        let v = openrouter_knob(c, k)
+        if v.is_empty() { continue }
+        let can = arg_list(m, if k == "resolution" { "resolutions" } else { k })
+        if can.is_empty() { notes.push("'$k' is not supported by this model; dropped") } else if !text_in(v, can) { notes.push("'$k=$v' is not valid for this model (accepts ${std.text.join(can, ", ")}); dropped") } else { f.text(k, v) }
+    }
+    for (k, gate) in [("output_compression", "compression"), ("seed", "seed")] {
+        if parsed_i64(openrouter_knob(c, k)) is .Some(n) {
+            if arg_bool(m, gate, false) { f.set(k, "${if k == "seed" { n } else { std.num.clamp(n, 0, 100) }}") } else { notes.push("'$k' is not supported by this model; dropped") }
+        }
+    }
+    let n = parsed_i64(openrouter_knob(c, "n")) ?? 1
+    if n > 1 {
+        let most = arg_i64(m, "max_n", 1)
+        if n > most { notes.push("'n=$n' exceeds this model's cap of $most; clamped") }
+        f.set("n", "${std.num.min(n, most)}")
+    }
+    let most = arg_i64(m, "max_refs", 16).to_u64()
+    if refs.len() > most { notes.push("${refs.len()} reference image(s) supplied but this model accepts $most; extras dropped") }
+    let used: Vec<str> = []
+    for i in 0..std.num.min(refs.len(), most) { used.push("{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode<str>(refs[i])}}}") }
+    if !used.is_empty() { f.set("input_references", json_array(used)) }
+    let v = media_call("OpenRouter image generation", openrouter_key_call(c, "/images/generations", f.done()))?.json()
+    let saved: Vec<str> = []
+    if v.get_view("data") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { continue }
+            let (path, _) = first_image(c, "OpenRouter", catalog_of("{\"data\":[${one.encode()}]}"), "openrouter_${image_slug(model)}")?
+            saved.push(path)
+        }
+    }
+    if saved.is_empty() { fail MediaError { why: "OpenRouter returned no image data for '$model'.", kind: "empty_response" } }
+    let extra = Fields.new()
+    extra.text("endpoint", "images/generations")
+    extra.set("exact_aspect_ratio", if ratio.is_empty() { "null" } else { std.json.encode<str>(ratio) })
+    let sent = catalog_of(f.done())
+    for k in ["resolution", "quality", "background", "output_format", "seed", "n"] { if sent.get_view(k) is .Some(x) { extra.set(k, x.encode()) } }
+    if saved.len() > 1 { extra.set("additional_images", text_array(saved[1..].to_vec())) }
+    if !used.is_empty() { extra.set("reference_images_used", "${used.len()}") }
+    if !notes.is_empty() { extra.set("notes", text_array(notes)) }
+    if v.get_view("usage") is .Some(u) {
+        if u.get_view("cost") is .Some(x) { extra.set("cost_usd", x.encode()) }
+        if u.get_view("total_tokens") is .Some(x) { extra.set("total_tokens", x.encode()) }
+    }
+    ImageDone { image: saved[0].clone(), model: model.clone(), edit: !used.is_empty(), extra }
+}
+
+priv fn image_failed(q: ImageAsk, provider: str, e: MediaError) -> str {
+    let o = Obj.new()
+    o.flag("success", false)
+    o.raw("image", "null")
+    o.text("error", e.why)
+    o.text("error_type", e.kind)
+    if provider != "fal" {
+        o.text("prompt", q.prompt)
+        o.text("aspect_ratio", q.aspect)
+        o.text("provider", provider)
+    }
+    o.done()
+}
+
+pub fn run_image_generate(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Api } {
+    let prompt = arg_str(a, "prompt", "").trim()
+    if prompt.is_empty() { return tool_error("prompt is required for image generation") }
+    let aspect = std.text.ascii_lower_str(arg_str(a, "aspect_ratio", "landscape").trim())
+    if aspect != "square" && aspect != "portrait" { aspect = "landscape" }
+    let sources = arg_list(a, "image_url")
+    for s in arg_list(a, "reference_image_urls") { sources.push(s.clone()) }
+    let q = ImageAsk { prompt, aspect, sources, upscale: match a.get_view("upscale") { .Some(u) => u.as_bool(), .None => .None }, args: a.clone(), cfg: x.cfg.clone(), cwd: x.cwd.clone() }
+    let provider = image_provider(x.cfg)
+    let r: std.Result<ImageDone, MediaError> = match provider {
+        "fal" => try fal_image(q)
+        "openai" => try openai_image(q)
+        "openrouter" => try openrouter_image(q)
+        "xai" => try xai_image(q)
+        "krea" => try krea_image(q)
+        "deepinfra" | "meta-ai" => try plain_image(q, provider)
+        _ => .Err(MediaError { why: "image_gen.provider='$provider' is set but there is no backend of that name. Use one of: ${IMAGE_PROVIDERS.replace(" ", ", ")}.", kind: "provider_not_registered" })
+    }
+    let d = match r { .Ok(d) => d, .Err(e) => return image_failed(q, provider, e) }
+    let o = Obj.new()
+    o.flag("success", true)
+    o.text("image", d.image)
+    if provider != "fal" {
+        o.text("model", d.model)
+        o.text("prompt", q.prompt)
+        o.text("aspect_ratio", q.aspect)
+    }
+    o.text("modality", if d.edit { "image" } else { "text" })
+    if provider != "fal" { o.text("provider", provider) }
+    for i in 0..d.extra.keys.len() { o.raw(d.extra.keys[i], d.extra.vals[i]) }
+    o.done()
+}
