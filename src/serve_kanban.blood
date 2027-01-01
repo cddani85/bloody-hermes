@@ -1,0 +1,664 @@
+/// The task board for the desktop app, under `/api/plugins/kanban/`. Routes and shapes, and the two
+/// prompts below, are Hermes Agent's `plugins/kanban/dashboard/plugin_api.py` and
+/// `profile_describer.py` (MIT, Nous Research). Everything that changes a board goes through the same
+/// functions as `bhermes kanban`.
+namespace bhermes
+
+const KB_ESTIMATE_ASK: str = r#"You estimate how much work an autonomous coding agent will spend on a kanban task. Given the task title and description, respond with STRICT JSON only (no prose, no code fence):
+{"est_tokens": <integer total tokens across the whole run>, "complexity": "S"|"M"|"L", "rationale": "<one short sentence>"}
+Base the token figure on a realistic multi-turn agent run (reading files, tool calls, edits, retries) — not a single reply. S≈small/localized, M≈multi-file, L≈broad or ambiguous. Be honest that this is a rough guess."#
+
+const KB_DESCRIBE_ASK: str = r#"You are a profile-describer for the Hermes Agent kanban board.
+
+A user runs multiple "profiles" — distinct agent identities, each with their own skills, model, and configuration. The kanban board's orchestrator routes work to whichever profile best fits each task. To do that well, every profile needs a short, concrete description of what it's good at.
+
+Produce a single JSON object with exactly one key: {"description": "<1-2 sentence description, plain prose, no preamble>"}
+
+Rules:
+  - Lead with the profile's strongest capability; stay concrete.
+  - 1-2 sentences, <= 280 characters total.
+  - Never invent capabilities the skills don't suggest.
+  - Never write "Hermes Agent profile" or other meta-narration.
+  - No code fences, no preamble, no closing remarks. Output only JSON."#
+
+const KB_CARD: str = "id title status assignee priority tenant created_at started_at last_heartbeat_at block_kind latest_summary current_run_started_at link_counts comment_count progress warnings"
+
+/// What a card shows besides the task's own fields, in one query for all of them.
+const KB_EXTRA: str = "json_object('id', t.id, 'summary', (SELECT summary FROM task_runs WHERE task_id = t.id AND summary IS NOT NULL ORDER BY id DESC LIMIT 1), 'run_at', (SELECT started_at FROM task_runs WHERE id = t.current_run_id), 'up', (SELECT count(*) FROM task_links WHERE child_id = t.id), 'down', (SELECT count(*) FROM task_links WHERE parent_id = t.id), 'done', (SELECT count(*) FROM task_links l JOIN tasks k ON k.id = l.child_id WHERE l.parent_id = t.id AND k.status = 'done'), 'notes', (SELECT count(*) FROM task_comments WHERE task_id = t.id))"
+
+/// Does one step on a board, and answers its text. What it changes is one transaction.
+priv fn on_board(c: Config, b: Board, what: str, id: str, v: std.json.Value, r: Req) -> str needs { Sys } fails { CronError } {
+    board_ready(b)?
+    let r0: std.Result<str, CronError> = .Err(CronError { why: "the board did not open" })
+    let opened: Option<()> = try {
+        provide { sql.sqlite.Open(b.db, .{ trusted: true }) } {
+            kb_tables()?
+            let tx = cron_ok(try sql.Db.begin(sql.TxMode.Immediate))?
+            let got = provide { sql.InTx(tx) } { try board_step(c, b, what, id, v, r, kb_now()) }
+            r0 = try kb_close(tx, move got)
+        }
+    }
+    if opened is .None { fail cron_bad("Could not open the board ${b.db}") }
+    match move r0 { .Ok(x) => x, .Err(e) => fail e }
+}
+
+/// `id` is a task, or the number of an attachment.
+priv fn board_step(c: Config, b: Board, what: str, id: str, v: std.json.Value, r: Req, now: i64) -> str needs { Sys, sql.Db } fails { CronError } {
+    let num = parsed_i64(id) ?? 0
+    let cli = CliArgs { plain: [what.clone()], opts: [("json", ""), ("severity", r.param("severity"))] }
+    match what {
+        "counts" => recs_json(kanban_count("*")?)
+        "board" => board_json(c, r, now)?
+        "stats" | "assignees" => kanban_stats(c, cli, now)?.text
+        "diagnostics" => kanban_diag(c, cli, now)?.text
+        "subs" => recs_json(kb_subs(id)?)
+        "task" => kb_need(id)?.done()
+        "page" => task_page(c, id, now)?
+        "new" => new_card(c, b, v, now)?
+        "bulk" => {
+            if arg_bool(v, "reclaim_first", false) { let _ = kb_release(id, "reclaimed", "reassigned on the board", Rec.new(), now)? }
+            patch_card(c, b, id, v, now)?
+            ""
+        }
+        "patch" => {
+            patch_card(c, b, id, v, now)?
+            "{\"task\":${card_by_id(c, id, now)?.done()}}"
+        }
+        "delete" => {
+            if kb_need(id)?.str("status") != "archived" { let _ = kb_archive(b, id, now)? }
+            if !kb_delete(b, id)? { fail cron_bad("no such task: $id") }
+            "{\"deleted\":true,\"task_id\":${js(id)}}"
+        }
+        "subscribe" | "unsubscribe" => {
+            let _ = kb_need(id)?
+            let (to, chat) = (arg_str(v, "platform", ""), arg_str(v, "chat_id", ""))
+            if what == "subscribe" { kb_subscribe(id, to, chat, "", "", "notify", now)? } else { let _ = kb_unsubscribe(id, to, chat, "")? }
+            "{\"ok\":true,\"task_id\":${js(id)},\"home_channel\":${(Rec.from_value(v) ?? Rec.new()).done()}}"
+        }
+        "files" => {
+            let _ = kb_need(id)?
+            "{\"attachments\":${recs_json(kb_files(id)?)}}"
+        }
+        "attach" => {
+            let .Some(f) = first_part(r) else { fail cron_bad("a file is required") }
+            let n = kb_attach(b, id, f.0, f.1.view_of(), mime_of(f.0), "dashboard", now)?
+            "{\"attachment\":${kb_rows(sql"SELECT ${sql.unsafe_raw(KB_FILE)} FROM task_attachments WHERE id = ${n}")?[0].done()}}"
+        }
+        "file" => recs_json(kb_rows(sql"SELECT ${sql.unsafe_raw(KB_FILE)} FROM task_attachments WHERE id = ${num}")?)
+        "detach" => if kb_detach(b, num, now)? is .Some(_) { "{\"ok\":true,\"id\":$num}" } else { fail cron_bad("no such attachment: $num") }
+        "comment" => {
+            let _ = kb_comment(id, "user", arg_str(v, "body", "").trim(), now)?
+            "{\"ok\":true}"
+        }
+        "link" => "{\"ok\":true,\"gated\":${kb_link(arg_str(v, "parent_id", ""), arg_str(v, "child_id", ""), 0, now)?}}"
+        "unlink" => "{\"ok\":${kb_unlink(r.param("parent_id"), r.param("child_id"), now)?}}"
+        _ => fail cron_bad("unknown step $what")
+    }
+}
+
+priv fn card_troubles(c: Config, t: Rec, now: i64) -> Vec<Rec> needs { Sys, sql.Db } fails { CronError } {
+    let out: Vec<Rec> = []
+    for d in kanban_troubles(c, t, now)? {
+        let x = kb_pick(d, "kind severity title")
+        x.put("detail", d.str("action"))
+        x.put_raw("actions", "[{\"kind\":\"cli_hint\",\"label\":${js(d.str("action"))},\"payload\":{\"command\":${js(d.str("action"))}}}]")
+        x.put_int("count", 1)
+        x.put_int("last_seen_at", now)
+        x.put_raw("data", "{}")
+        out.push(x)
+    }
+    out
+}
+
+/// A task with what the board shows around it. `whole` leaves its texts as they are.
+priv fn card_of(c: Config, t: Rec, x: Rec, whole: bool, now: i64) -> Rec needs { Sys, sql.Db } fails { CronError } {
+    let o = t.clone()
+    let said = x.str("summary")
+    o.put_raw("latest_summary", if said.is_empty() { "null" } else { js(if whole { said } else { clip(said, 200) }) })
+    o.put_raw("current_run_started_at", if x.has("run_at") { x.raw("run_at") } else { "null" })
+    o.put_raw("link_counts", "{\"parents\":${x.int("up", 0)},\"children\":${x.int("down", 0)}}")
+    o.put_int("comment_count", x.int("notes", 0))
+    o.put_raw("progress", if x.int("down", 0) == 0 { "null" } else { "{\"done\":${x.int("done", 0)},\"total\":${x.int("down", 0)}}" })
+    let bad = card_troubles(c, t, now)?
+    if !bad.is_empty() {
+        let worst = "warning"
+        let rows: Vec<str> = []
+        for d in bad {
+            let s = d.str("severity")
+            if s == "critical" || s == "error" && worst != "critical" { worst = s }
+            rows.push(d.done())
+        }
+        o.put_raw("diagnostics", json_array(rows))
+        o.put_raw("warnings", "{\"count\":${bad.len()},\"highest_severity\":${js(worst)}}")
+    }
+    o
+}
+
+priv fn card_by_id(c: Config, id: str, now: i64) -> Rec needs { Sys, sql.Db } fails { CronError } {
+    let t = kb_need(id)?
+    let x = kb_rows(sql"SELECT ${sql.unsafe_raw(KB_EXTRA)} FROM tasks t WHERE t.id = ${id}")?
+    card_of(c, t, if x.is_empty() { Rec.new() } else { x[0].clone() }, true, now)?
+}
+
+priv fn board_json(c: Config, r: Req, now: i64) -> str needs { Sys, sql.Db } fails { CronError } {
+    let gone = is_yes(r.param("include_archived"))
+    let small = r.param("cards") == "compact"
+    let more: Map<str, Rec> = Map.new()
+    for x in kb_rows(sql"SELECT ${sql.unsafe_raw(KB_EXTRA)} FROM tasks t")? { more.insert(x.str("id"), x.clone()) }
+    let lanes: Map<str, Vec<str>> = Map.new()
+    let ended = kb_list("", "done", r.param("tenant"), "", false, "", 10_000)?
+    ended.sort_by { a, b => b.int("completed_at", 0).cmp(a.int("completed_at", 0)) }
+    let all = kb_list("", "", r.param("tenant"), "", gone, "", 10_000)?
+    for t in ended { all.push(t.clone()) }
+    for i in 0..all.len() {
+        let t = all[i].clone()
+        // The finished ones come a second time at the end, newest first.
+        if t.str("status") == "done" && i < all.len() - ended.len() { continue }
+        let card = card_of(c, t, more.get(t.str("id")) ?? Rec.new(), false, now)?
+        if small {
+            let thin = Rec.new()
+            for k in KB_CARD.split(" ") { let v = card.raw(k); if !v.is_empty() && v != "null" && v != "0" && v != "\"\"" { thin.put_raw(k, v) } }
+            if !thin.has("latest_summary") && !t.str("body").trim().is_empty() { thin.put("body", clip(t.str("body").trim(), 200)) }
+            card = thin
+        }
+        let at = t.str("status")
+        let have = lanes.get(at) ?? []
+        have.push(card.done())
+        lanes.insert(at, have)
+    }
+    let cols: Vec<str> = []
+    for s in KB_STATUSES.split(" ") { if s != "archived" || gone { cols.push("{\"name\":\"$s\",\"tasks\":${json_array(lanes.get(s) ?? [])}}") } }
+    let who = kb_strs(sql"SELECT DISTINCT assignee FROM tasks WHERE assignee IS NOT NULL AND status <> 'archived' ORDER BY assignee")?
+    for n in profile_names(c) { if !who.contains(n) { who.push(n.clone()) } }
+    "{\"columns\":${json_array(cols)},\"tenants\":${std.json.encode<Vec<str>>(kb_strs(sql"SELECT DISTINCT tenant FROM tasks WHERE tenant IS NOT NULL ORDER BY tenant")?)},\"assignees\":${std.json.encode<Vec<str>>(who)},\"latest_event_id\":${kb_num(sql"SELECT coalesce(max(id), 0) FROM task_events")?},\"now\":$now${if small { ",\"cards\":\"compact\"" } else { "" }}}"
+}
+
+priv fn recs_json(all: Vec<Rec>) -> str {
+    let rows: Vec<str> = []
+    for r in all { rows.push(r.done()) }
+    json_array(rows)
+}
+
+priv fn task_page(c: Config, id: str, now: i64) -> str needs { Sys, sql.Db } fails { CronError } {
+    let card = card_by_id(c, id, now)?
+    let (up, down) = (kb_parents(id)?, kb_children(id)?)
+    let around: Vec<Rec> = []
+    for list in [up.clone(), down.clone()] { for x in list { if kb_task(x)? is .Some(t) { around.push(kb_pick(t, "id title status")) } } }
+    "{\"task\":${card.done()},\"comments\":${recs_json(kb_comments(id)?)},\"events\":${recs_json(kb_events(id)?)},\"attachments\":${recs_json(kb_files(id)?)},\"links\":{\"parents\":${std.json.encode<Vec<str>>(up)},\"children\":${std.json.encode<Vec<str>>(down)}},\"link_tasks\":${recs_json(around)},\"runs\":${recs_json(kb_runs(id)?)}}"
+}
+
+/// Moves a card as a person who drags it: to a lane where it can wait or start.
+priv fn drag_card(id: str, to: str, now: i64) needs { Sys, sql.Db } fails { CronError } {
+    let was = kb_need(id)?.str("status")
+    if was == to { return }
+    if to == "ready" && !kb_free(id)? {
+        let names: Vec<str> = []
+        for p in kb_open_parents(id)? { names.push("'${p.str("title")}' (${p.str("id")}, status=${p.str("status")})") }
+        fail cron_bad("Cannot move to 'ready': blocked by parent(s) not done — ${std.text.join(names, ", ")}")
+    }
+    if was == "running" { let _ = kb_release(id, "reclaimed", "status changed to $to on the board", Rec.new(), now)? }
+    if was == "review" && to != "triage" { let _ = kb_reopen_review(id, now)? }
+    if to == "ready" && (was == "blocked" || was == "scheduled") { let _ = kb_unblock(id, true, now)? }
+    if kb_need(id)?.str("status") == to { return }
+    let _ = kb_do(sql"UPDATE tasks SET status = ${to}, completed_at = NULL, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL WHERE id = ${id}")?
+    let p = Rec.new()
+    p.put("status", to)
+    kb_event(id, 0, "status", p, now)?
+    // What waited for this task waits again.
+    if was == "done" || was == "archived" {
+        for k in kb_children(id)? { if kb_do(sql"UPDATE tasks SET status = 'todo' WHERE id = ${k} AND status = 'ready'")? == 1 { kb_wait_on(k, id, true, now)? } }
+    }
+}
+
+priv fn move_card(c: Config, b: Board, id: str, to: str, v: std.json.Value, now: i64) needs { Sys, sql.Db } fails { CronError } {
+    let said = arg_str(v, "summary", "").trim()
+    let meta = Rec.from_value(json_member(v, "metadata")) ?? Rec.new()
+    let no: Option<str> = match to {
+        "done" => kb_complete(b, id, arg_str(v, "result", ""), said, meta, [], "dashboard", 0, true, now)?
+        "review" => kb_request_review(b, id, said, meta, arg_str(v, "assignee", ""), 0, true, now)?
+        "blocked" => if kb_block(id, arg_str(v, "block_reason", ""), "", 0, now)? { .None } else { .Some("it is $to already, or finished") }
+        "scheduled" => if kb_schedule(zone_for(c, ""), id, arg_str(v, "block_reason", ""), "", 0, now)? { .None } else { .Some("it cannot wait from here") }
+        "archived" => if kb_archive(b, id, now)? { .None } else { .Some("it is archived already") }
+        "ready" | "todo" | "triage" => { drag_card(id, to, now)?; .None }
+        "running" => .Some("only the dispatcher starts a task; move it to 'ready'")
+        _ => .Some("unknown status")
+    }
+    if no is .Some(why) { fail cron_bad("Cannot move $id to '$to': $why") }
+}
+
+/// Changes one task. A field that is not there stays as it is.
+priv fn patch_card(c: Config, b: Board, id: str, v: std.json.Value, now: i64) needs { Sys, sql.Db } fails { CronError } {
+    let _ = kb_need(id)?
+    let to = arg_str(v, "status", "")
+    let who = opt_text(v, "assignee")
+    if who is .Some(w) && to != "review" { kb_assign(id, kanban_who(c, if w.is_empty() { "none" } else { w })?, now)? }
+    if !to.is_empty() { move_card(c, b, id, to, v, now)? }
+    if arg_bool(v, "clear_model_override", false) { kb_set_model(id, "", "", now)? } else if opt_text(v, "model_override") is .Some(m) { kb_set_model(id, m.trim(), if m.trim().is_empty() { "" } else { arg_str(v, "provider_override", "") }, now)? }
+    let depth = opt_text(v, "reasoning_effort")
+    if arg_bool(v, "clear_reasoning_effort", false) || depth is .Some(_) {
+        let d = if arg_bool(v, "clear_reasoning_effort", false) { "" } else { depth ?? "" }
+        if !",,none,minimal,low,medium,high,xhigh,max,ultra,".contains(",$d,") { fail cron_bad("unknown reasoning effort: ${clip(d, 40)}") }
+        let _ = kb_do(sql"UPDATE tasks SET reasoning_effort = nullif(${d}, '') WHERE id = ${id}")?
+    }
+    let w = Rec.new()
+    for k in ["title", "body"] { if opt_text(v, k) is .Some(s) { w.put(k, s) } }
+    if has_arg(v, "priority") { w.put_int("priority", arg_i64(v, "priority", 0)) }
+    if w.done() != "{}" { kb_edit(id, w, now)? }
+}
+
+priv fn new_card(c: Config, b: Board, v: std.json.Value, now: i64) -> str needs { Sys, sql.Db } fails { CronError } {
+    let w = Rec.from_value(v) ?? Rec.new()
+    for k in ["created_by", "initial_status", "completion_contract", "session_id"] { w.drop(k) }
+    for k in ["skills", "workspace_path", "workspace_kind"] { if w.raw(k) == "null" { w.drop(k) } }
+    if !w.str("workspace_path").is_empty() { w.put("workspace_path", full_path(c, c.home, w.str("workspace_path"))) }
+    let id = kb_create(b, w, "dashboard", "", now)?
+    let depth = arg_str(v, "reasoning_effort", "")
+    if !depth.is_empty() { patch_card(c, b, id, json_of("{\"reasoning_effort\":${js(depth)}}"), now)? }
+    let t = card_by_id(c, id, now)?
+    let idle = t.str("status") == "ready" && t.has("assignee") && profile_home(c, t.str("assignee")) is .None
+    "{\"task\":${t.done()}${if idle { ",\"warning\":${js("There is no profile '${t.str("assignee")}' here, so no worker will start.")}" } else { "" }}}"
+}
+
+priv fn bulk_cards(c: Config, b: Board, v: std.json.Value, q: Req) -> str needs { Sys } fails { CronError } {
+    let ids = json_strings(json_member(v, "ids"))
+    if ids.is_empty() { fail cron_bad("ids is required") }
+    let w = Rec.from_value(v) ?? Rec.new()
+    if arg_bool(v, "archive", false) { w.put("status", "archived") }
+    let rows: Vec<str> = []
+    for id in ids {
+        if arg_bool(v, "reclaim_first", false) { end_worker(b, id) }
+        // One that fails leaves the others alone.
+        let r = try on_board(c, b, "bulk", id, json_of(w.done()), q)
+        rows.push(match r { .Ok(_) => "{\"id\":${js(id)},\"ok\":true}", .Err(e) => "{\"id\":${js(id)},\"ok\":false,\"error\":${js(e.why)}}" })
+    }
+    "{\"results\":${json_array(rows)}}"
+}
+
+/// Stops the worker that runs a task, when it runs on this computer.
+priv fn end_worker(b: Board, id: str) needs { Sys } {
+    if kb_peek(b, id) is .Some(t) { if t.str("status") == "running" && t.str("claim_lock").starts_with("${kb_host()}:") { kb_kill(t.int("worker_pid", 0), t.int("worker_started_at", 0)) } }
+}
+
+// ── Boards ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn no_req() -> Req { Req { method: "GET", path: "", query: "", headers: [], body: [], upgrade: false, keep: false } }
+
+priv fn board_row(c: Config, b: Board, now: str) -> Rec needs { Sys } {
+    let m = board_meta(b)
+    m.put("slug", b.slug)
+    m.put("name", board_name(b))
+    m.put_bool("is_current", b.slug == now)
+    let counts: Option<Vec<Rec>> = if std.sys.Fs.exists(b.db) ?? false { try { recs_of(on_board(c, b, "counts", "", std.json.Value.Null, no_req())?) } } else { .None }
+    let (k, total) = (Rec.new(), 0i64)
+    for x in counts ?? [] { k.put_int(x.str("status"), x.int("n", 0)); total += x.int("n", 0) }
+    m.put_raw("counts", k.done())
+    m.put_int("total", total)
+    let dir = m.str("default_workdir")
+    m.put("default_workspace_kind", if dir.is_empty() { "scratch" } else if git_root(dir).is_empty() { "dir" } else { "worktree" })
+    let id = m.str("project_id")
+    let name = ""
+    if !id.is_empty() { for p in live_projects(profile_config(c, m.str("project_profile")) ?? c.clone()) { if p.str("id") == id { name = p.str("name") } } }
+    m.put_raw("project_id", null_or(id))
+    m.put_raw("project_name", null_or(name))
+    m.put_bool("project_owner_missing", !id.is_empty() && name.is_empty())
+    m
+}
+
+/// The names, folder and project of a board, from what the app sends. An empty one is taken away.
+priv fn board_fields(c: Config, b: Board, v: std.json.Value) needs { Sys } fails { CronError } {
+    let m = board_meta(b)
+    for k in ["name", "description", "icon", "color", "default_workdir", "project_id"] {
+        let .Some(s) = opt_text(v, k) else { continue }
+        let s = s.trim()
+        if s.is_empty() { m.drop(k); continue }
+        if k == "default_workdir" && (!s.starts_with("/") || !is_folder(s)) { fail cron_bad("Project directory must be an existing directory, as an absolute path.") }
+        if k == "project_id" {
+            let found = false
+            for p in live_projects(profile_config(c, arg_str(v, "project_profile", "")) ?? c.clone()) { if p.str("id") == s {
+                found = true
+                if arg_str(v, "default_workdir", "").is_empty() && !p.str("primary_path").is_empty() { m.put("default_workdir", p.str("primary_path")) }
+            } }
+            if !found { fail cron_bad("project '$s' does not exist") }
+            m.put_opt("project_profile", arg_str(v, "project_profile", ""))
+        }
+        m.put(k, s)
+    }
+    board_save(b, m)?
+}
+
+priv fn kb_cli(c: Config, words: Vec<str>) -> str needs { Sys, sql.Db, Web, Api, http.Client } fails { CronError } {
+    let (out, code) = cli_run(c, "kanban", words)
+    if code != 0 { fail cron_bad(if out.is_empty() { "It did not work" } else { clip(out.trim().replace("bhermes kanban: ", ""), 2000) }) }
+    out
+}
+
+priv fn boards_rest(c: Config, r: Req, parts: Vec<str>) -> Option<str> needs { Sys, sql.Db, Web, Api, http.Client } fails { CronError } {
+    let v = if r.method == "GET" { std.json.Value.Null } else { r.json() }
+    let slug = if parts.len() > 1 { parts[1].lower() } else { arg_str(v, "slug", "").trim().lower() }
+    let what = if parts.len() > 2 { parts[2].clone() } else { "" }
+    if parts.len() == 1 && r.method == "GET" {
+        let (rows, now) = (Vec<str>.new(), board_for(c, "")?.slug)
+        for s in board_slugs(c) { rows.push(board_row(c, board_of(c, s), now).done()) }
+        return .Some("{\"boards\":${json_array(rows)},\"current\":${js(now)}}")
+    }
+    if slug == "import" && r.method == "POST" {
+        let from = arg_str(v, "archive", "").trim()
+        if from.is_empty() { fail cron_bad("archive path is required") }
+        let words: Vec<str> = ["boards", "import", full_path(c, c.home, from), "--json"]
+        if !arg_str(v, "slug", "").is_empty() { words.push("--as=${arg_str(v, "slug", "")}") }
+        if arg_bool(v, "switch", false) { words.push("--switch") }
+        let b = board_of(c, arg_str(last_json(kb_cli(c, words)?), "board", "default"))
+        return .Some("{\"board\":${js(b.slug)},\"name\":${js(board_name(b))},\"renamed\":false,\"requested_board\":${js(b.slug)},\"counts\":${board_row(c, b, "").raw("counts")},\"warnings\":[],\"current\":${js(board_for(c, "")?.slug)}}")
+    }
+    if !kb_slug_ok(slug) { fail cron_bad("invalid board slug '${clip(slug, 80)}'") }
+    let b = board_of(c, slug)
+    let fresh = parts.len() == 1 && r.method == "POST"
+    if !fresh && !board_exists(c, slug) { fail cron_bad("no such board: $slug") }
+    if fresh || parts.len() == 2 && r.method == "PATCH" {
+        if fresh { let _ = kb_cli(c, ["boards", "create", slug.clone()])? }
+        board_fields(c, b, v)?
+        if arg_bool(v, "switch", false) { let _ = kb_cli(c, ["boards", "switch", slug.clone()])? }
+        let now = board_for(c, "")?.slug
+        return .Some("{\"board\":${board_row(c, b, now).done()},\"current\":${js(now)}}")
+    }
+    if parts.len() == 2 && r.method == "DELETE" {
+        let hard = is_yes(r.param("delete"))
+        let words: Vec<str> = ["boards", "rm", slug.clone()]
+        if hard { words.push("--delete") }
+        let said = kb_cli(c, words)?
+        let to = match try said.find("→ ") { .Ok(i) => said[i + "→ ".len()..].clone().trim(), .Err(_) => "" }
+        return .Some("{\"result\":{\"action\":\"${if hard { "deleted" } else { "archived" }}\",\"new_path\":${js(to)}},\"current\":${js(board_for(c, "")?.slug)}}")
+    }
+    if what == "switch" && r.method == "POST" {
+        let _ = kb_cli(c, ["boards", "switch", slug.clone()])?
+        return .Some("{\"current\":${js(slug)}}")
+    }
+    if what == "export" && r.method == "POST" {
+        let to = arg_str(v, "output", "").trim()
+        if to.is_empty() {
+            let _: Option<()> = try make_private_dir("${kb_root(c)}/kanban/board-exports")
+            to = "${kb_root(c)}/kanban/board-exports/$slug-${kb_now()}.tar.gz"
+        }
+        let at = full_path(c, c.home, to)
+        let no = write_refusal(c, at)
+        if !no.is_empty() { fail cron_bad(no) }
+        let words: Vec<str> = ["boards", "export", slug.clone(), "--output=$at"]
+        if !arg_bool(v, "attachments", true) { words.push("--no-attachments") }
+        if arg_bool(v, "logs", false) { words.push("--include-logs") }
+        let _ = kb_cli(c, words)?
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(at)
+        return .Some("{\"board\":${js(slug)},\"archive\":${js(at)},\"size\":${match st { .Some(s) => s.len, .None => 0 }}}")
+    }
+    .None
+}
+
+// ── Settings of the board, and the profiles that work on it ─────────────────────────────────────
+
+priv fn real_person(c: Config, n: str) -> str needs { std.sys.Fs } { if n.is_empty() || profile_home(c, n) is .None { profile_name(c) } else { n.clone() } }
+
+priv fn orchestration_json(c: Config) -> str needs { std.sys.Fs } {
+    let (lead, usual) = (c.at("kanban.orchestrator_profile", "").trim(), c.at("kanban.default_assignee", "").trim())
+    let me = profile_name(c)
+    "{\"orchestrator_profile\":${js(lead)},\"default_assignee\":${js(usual)},\"auto_decompose\":${c.at("kanban.auto_decompose", "true") != "false"},\"auto_promote_children\":${c.at("kanban.auto_promote_children", "true") != "false"},\"resolved_orchestrator_profile\":${js(real_person(c, lead))},\"resolved_default_assignee\":${js(real_person(c, usual))},\"active_profile\":${js(me)}}"
+}
+
+priv fn orchestration_set(c: Config, v: std.json.Value) needs { std.sys.Fs } fails { CronError } {
+    for k in ["orchestrator_profile", "default_assignee"] {
+        let .Some(n) = opt_text(v, k) else { continue }
+        if !n.trim().is_empty() && profile_home(c, n.trim()) is .None { fail cron_bad("profile '${clip(n, 80)}' does not exist") }
+        let bad = save_setting_server(c, "kanban.$k", js(n.trim()))
+        if !bad.is_empty() { fail cron_bad(bad) }
+    }
+    for k in ["auto_decompose", "auto_promote_children"] { if has_arg(v, k) {
+        let bad = save_setting_server(c, "kanban.$k", if arg_bool(v, k, true) { "true" } else { "false" })
+        if !bad.is_empty() { fail cron_bad(bad) }
+    } }
+}
+
+priv fn people_json(c: Config) -> str needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    for x in profile_configs(c) {
+        let m = profile_meta(x)
+        let n = profile_name(x)
+        let (from, model) = model_parts(x)
+        rows.push("{\"name\":${js(n)},\"is_default\":${n == "default"},\"model\":${js(model)},\"provider\":${js(from)},\"description\":${js(arg_str(m, "description", ""))},\"description_auto\":${arg_bool(m, "description_auto", false)},\"skill_count\":${all_skills(x).len()}}")
+    }
+    "{\"profiles\":${json_array(rows)}}"
+}
+
+/// The object in a model's answer, also with words or a code fence around it.
+priv fn json_within(s: str) -> std.json.Value {
+    let (a, b) = (try s.find("{"), try std.text.rfind(s, "}"))
+    match (a, b) { (.Ok(i), .Ok(j)) if i < j => json_of(s[i..j + 1].clone()), _ => std.json.Value.Null }
+}
+
+priv fn estimate_json(c: Config, title: str, body: str) -> str needs { Sys, Web, Api, http.Client } {
+    if title.trim().is_empty() { return "{\"ok\":false,\"reason\":\"a title is required to estimate\"}" }
+    let said = provide { Front.Nobody, Llm.Router(c) } { try kb_ask(c, "kanban_estimator", KB_ESTIMATE_ASK, "Title: ${clip(title.trim(), 400)}\n\nDescription:\n${if body.trim().is_empty() { "(none)" } else { clip(body.trim(), 4000) }}") }
+    match said {
+        .Err(e) => "{\"ok\":false,\"reason\":${js(e.why)}}"
+        .Ok(s) => {
+            let v = json_within(s)
+            let size = arg_str(v, "complexity", "").upper()
+            if !has_arg(v, "est_tokens") { "{\"ok\":false,\"reason\":\"could not parse an estimate from the model\"}" } else { "{\"ok\":true,\"est_tokens\":${arg_i64(v, "est_tokens", 0)},\"complexity\":${if size == "S" || size == "M" || size == "L" { js(size) } else { "null" }},\"rationale\":${null_or(arg_str(v, "rationale", "").trim())},\"model\":${js(c.model)}}" }
+        }
+    }
+}
+
+/// Writes a profile's description from its skills.
+priv fn not_described(n: str, why: str) -> str { "{\"ok\":false,\"profile\":${js(n)},\"reason\":${js(why)},\"description\":null}" }
+
+priv fn describe_json(x: Config, over: bool) -> str needs { Sys, Web, Api, http.Client } {
+    let n = profile_name(x)
+    let m = profile_meta(x)
+    if !over && !arg_str(m, "description", "").is_empty() && !arg_bool(m, "description_auto", false) { return not_described(n, "profile already has a user-authored description") }
+    let names: Vec<str> = []
+    for k in all_skills(x) { if names.len() < 60 { names.push("  - ${k.name}") } }
+    let (from, model) = model_parts(x)
+    let said = provide { Front.Nobody, Llm.Router(x) } { try kb_ask(x, "profile_describer", KB_DESCRIBE_ASK, "Name: $n\nModel: $model ($from)\nInstalled skills:\n${if names.is_empty() { "  (no skills installed)" } else { std.text.join(names, "\n") }}") }
+    let text = match said { .Ok(s) => clip(arg_str(json_within(s), "description", "").trim(), 280), .Err(e) => return not_described(n, e.why) }
+    if text.is_empty() { return not_described(n, "the model gave no description") }
+    let bad = save_profile_meta(x, [(["description"], .Some(js(text))), (["description_auto"], .Some("true"))])
+    if !bad.is_empty() { return not_described(n, bad) }
+    "{\"ok\":true,\"profile\":${js(n)},\"reason\":\"described\",\"description\":${js(text)}}"
+}
+
+// ── Routes ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn kept_file(c: Config, b: Board, num: str) -> Option<Res> needs { Sys } fails { CronError } {
+    let rows = recs_of(on_board(c, b, "file", num, std.json.Value.Null, no_req())?)
+    if rows.is_empty() { return .None }
+    // The path comes from the database: only a file that really is in the board's own folder.
+    let (real, base) = (std.sys.Fs.resolve(rows[0].str("stored_path")) ?? "", std.sys.Fs.resolve("${b.dir}/attachments") ?? "-")
+    if !real.starts_with("$base/") { return .None }
+    let data: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(real, KB_FILE_MAX)
+    let .Some(d) = data else { return .None }
+    .Some(Res { status: 200, kind: "application/octet-stream", extra: "Content-Disposition: attachment; filename=\"${plain_name(real)}\"\r\n", body: d.view_of().to_vec() })
+}
+
+priv fn task_rest(c: Config, b: Board, r: Req, parts: Vec<str>) -> Option<str> needs { Sys, sql.Db, Web, Api, http.Client } fails { CronError } {
+    let (get, post) = (r.method == "GET", r.method == "POST")
+    let v = if get || r.method == "DELETE" || parts.len() > 2 && parts[2] == "attachments" { std.json.Value.Null } else { r.json() }
+    if parts.len() == 1 { return if post { .Some(on_board(c, b, "new", "", v, r)?) } else { .None } }
+    let id = parts[1].clone()
+    if id == "bulk" && post { return .Some(bulk_cards(c, b, v, r)?) }
+    if parts.len() == 2 {
+        return match r.method {
+            "GET" => .Some(on_board(c, b, "page", id, v, r)?)
+            "PATCH" => {
+                let to = arg_str(v, "status", "")
+                if !to.is_empty() && to != "running" { end_worker(b, id) }
+                .Some(on_board(c, b, "patch", id, v, r)?)
+            }
+            "DELETE" => {
+                end_worker(b, id)
+                .Some(on_board(c, b, "delete", id, v, r)?)
+            }
+            _ => .None
+        }
+    }
+    let what = parts[2].clone()
+    if parts.len() == 4 && what == "home-subscribe" && !get {
+        let to = parts[3].clone()
+        let chat = if chat_platforms().contains(to) { home_chat(c, to) } else { "" }
+        if chat.is_empty() { fail cron_bad("no such home channel: $to") }
+        let home = json_of("{\"platform\":${js(to)},\"chat_id\":${js(chat)},\"thread_id\":\"\",\"name\":\"Home\"}")
+        return .Some(on_board(c, b, if post { "subscribe" } else { "unsubscribe" }, id, home, r)?)
+    }
+    if parts.len() != 3 { return .None }
+    if get && what == "log" {
+        let _ = on_board(c, b, "task", id, v, r)?
+        let all: Option<Vec<u8>> = if kb_task_name_ok(id) { try std.sys.Fs.read(kb_log(b, id)) } else { .None }
+        let there = all is .Some(_)
+        let raw = all ?? []
+        let (size, most) = (raw.len(), parsed_u64(r.param("tail")) ?? 2_000_000)
+        return .Some("{\"task_id\":${js(id)},\"path\":${js(kb_log(b, id))},\"exists\":$there,\"size_bytes\":$size,\"content\":${js(std.text.from_utf8_lossy(raw.view_of()[if size > most { size - most } else { 0 }..]))},\"truncated\":${size > most}}")
+    }
+    if what == "attachments" {
+        return .Some(on_board(c, b, if get { "files" } else { "attach" }, id, v, r)?)
+    }
+    if !post { return .None }
+    .Some(match what {
+        "comments" => {
+            if arg_str(v, "body", "").trim().is_empty() { fail cron_bad("body is required") }
+            on_board(c, b, "comment", id, v, r)?
+        }
+        "reclaim" | "reassign" => {
+            let why = if arg_str(v, "reason", "").is_empty() { "$what on the board" } else { arg_str(v, "reason", "") }
+            let words: Vec<str> = ["--board=${b.slug}", what.clone(), "--reason=$why"]
+            if arg_bool(v, "reclaim_first", false) && what == "reassign" { words.push("--reclaim") }
+            for x in ["--", id.clone()] { words.push(x.clone()) }
+            if what == "reassign" {
+                words.push(if arg_str(v, "profile", "").is_empty() { "none" } else { arg_str(v, "profile", "") })
+            }
+            let _ = kb_cli(c, words)?
+            "{\"ok\":true,\"task_id\":${js(id)},\"assignee\":${null_or(arg_str(v, "profile", ""))}}"
+        }
+        "specify" | "decompose" => {
+            // The model is asked between the steps, so the board is not held meanwhile.
+            let p: std.Result<KbPlan, CronError> = .Err(CronError { why: "the board did not open" })
+            board_ready(b)?
+            let _: Option<()> = try { provide { Front.Nobody, Llm.Router(c), sql.sqlite.Open(b.db, .{ trusted: true }) } { kb_tables()?; p = try { if what == "specify" { kb_specify(c, id, "dashboard")? } else { kb_decompose(c, b, id, "dashboard")? } } } }
+            match p {
+                .Ok(x) => "{\"ok\":${x.ok},\"task_id\":${js(id)},\"reason\":${js(x.reason)},\"fanout\":${x.fanout},\"child_ids\":${std.json.encode<Vec<str>>(x.ids)},\"new_title\":${null_or(x.title)}}"
+                .Err(e) => "{\"ok\":false,\"task_id\":${js(id)},\"reason\":${js(e.why)},\"fanout\":false,\"child_ids\":[],\"new_title\":null}"
+            }
+        }
+        "estimate" => {
+            let t = Rec.parse(on_board(c, b, "task", id, v, r)?) ?? Rec.new()
+            estimate_json(c, t.str("title"), t.str("body"))
+        }
+        _ => return .None
+    })
+}
+
+priv fn kanban_route(c: Config, r: Req, parts: Vec<str>) -> Option<Res> needs { Sys, sql.Db, Web, Api, http.Client } fails { CronError } {
+    let (get, post) = (r.method == "GET", r.method == "POST")
+    if parts[0] == "boards" { return match boards_rest(c, r, parts)? { .Some(s) => .Some(Res.ok(s)), .None => .None } }
+    let b = board_for(c, r.param("board"))?
+    if parts[0] == "attachments" && parts.len() == 2 {
+        if get { return match kept_file(c, b, parts[1])? { .Some(x) => .Some(x), .None => .Some(Res.fail(404, "attachment not found")) } }
+        return if r.method == "DELETE" { .Some(Res.ok(on_board(c, b, "detach", parts[1], std.json.Value.Null, r)?)) } else { .None }
+    }
+    if parts[0] == "tasks" { return match task_rest(c, b, r, parts)? { .Some(s) => .Some(Res.ok(s)), .None => .None } }
+    if parts[0] == "profiles" && parts.len() > 1 {
+        let .Some(x) = profile_config(c, parts[1]) else { fail cron_bad("no such profile: ${clip(parts[1], 80)}") }
+        if parts.len() == 3 && parts[2] == "describe-auto" && post { return .Some(Res.ok(describe_json(x, arg_bool(r.json(), "overwrite", false)))) }
+        if parts.len() != 2 || r.method != "PATCH" { return .None }
+        let text = arg_str(r.json(), "description", "").trim()
+        let bad = save_profile_meta(x, [(["description"], .Some(js(text))), (["description_auto"], .Some("false"))])
+        if !bad.is_empty() { fail cron_bad(bad) }
+        return .Some(Res.ok("{\"ok\":true,\"profile\":${js(profile_name(x))},\"description\":${js(text)}}"))
+    }
+    if parts.len() != 1 { return .None }
+    .Some(Res.ok(match parts[0] {
+        "board" | "stats" if get => on_board(c, b, parts[0], "", std.json.Value.Null, r)?
+        "assignees" if get => "{\"assignees\":${on_board(c, b, "assignees", "", std.json.Value.Null, r)?}}"
+        "diagnostics" if get => {
+            let all = on_board(c, b, "diagnostics", "", std.json.Value.Null, r)?
+            "{\"diagnostics\":$all,\"count\":${json_items(json_of(all)).len()}}"
+        }
+        "links" if post || r.method == "DELETE" => on_board(c, b, if post { "link" } else { "unlink" }, "", r.json(), r)?
+        "dispatch" if post => kb_dispatch(c, b, parsed_i64(r.param("max")) ?? 0, 0, is_yes(r.param("dry_run")))?.done()
+        "projects" if get => {
+            let rows: Vec<str> = []
+            for x in if is_yes(r.param("all_agents")) { profile_configs(c) } else { [c.clone()].to_vec() } { for p in live_projects(x) { rows.push("{\"id\":${p.raw("id")},\"slug\":${p.raw("slug")},\"name\":${p.raw("name")},\"primary_path\":${js(p.str("primary_path"))},\"icon\":${js(p.str("icon"))},\"color\":${js(p.str("color"))},\"profile\":${js(profile_name(x))}}") } }
+            "{\"projects\":${json_array(rows)}}"
+        }
+        "profiles" if get => people_json(c)
+        "orchestration" if get => orchestration_json(c)
+        "orchestration" if r.method == "PUT" => {
+            orchestration_set(c, r.json())?
+            orchestration_json(c.reload())
+        }
+        "home-channels" if get => {
+            let subs: Vec<Rec> = if r.param("task_id").is_empty() { [] } else { recs_of(on_board(c, b, "subs", r.param("task_id"), std.json.Value.Null, r)?) }
+            let rows: Vec<str> = []
+            for p in chat_platforms() {
+                let chat = home_chat(c, p)
+                if chat.is_empty() { continue }
+                let on = false
+                for s in subs { if s.str("platform") == p && s.str("chat_id") == chat { on = true } }
+                rows.push("{\"platform\":${js(p)},\"chat_id\":${js(chat)},\"thread_id\":\"\",\"name\":\"Home\",\"subscribed\":$on}")
+            }
+            "{\"home_channels\":${json_array(rows)}}"
+        }
+        "config" if get => "{\"default_tenant\":${js(c.at("dashboard.kanban.default_tenant", ""))},\"lane_by_profile\":${c.at("dashboard.kanban.lane_by_profile", "true") != "false"},\"include_archived_by_default\":${c.at("dashboard.kanban.include_archived_by_default", "false") == "true"},\"render_markdown\":${c.at("dashboard.kanban.render_markdown", "true") != "false"}}"
+        "estimate" if post => estimate_json(c, arg_str(r.json(), "title", ""), arg_str(r.json(), "body", ""))
+        _ => return .None
+    }))
+}
+
+pub fn kanban_rest(c: Config, r: Req) -> Option<Res> needs { Sys, sql.Db, Web, Api, http.Client } {
+    let .Some(at) = path_after(r.path, "/api/plugins/kanban/") else { return .None }
+    let parts: Vec<str> = []
+    for p in at.split("/") { parts.push(percent_decoded(p)) }
+    match try kanban_route(c, r, parts) {
+        .Ok(x) => x
+        .Err(e) => .Some(Res.fail(if e.why.starts_with("no such") || e.why.contains("does not exist") && parts[0] != "orchestration" { 404 } else if e.why.starts_with("Cannot move") { 409 } else { 400 }, e.why))
+    }
+}
+
+/// Sends what happens on a board to the app, from event `since` on or from now. Ends with the client.
+pub fn board_events(c: Config, fd: std.os.Fd, mut rx: std.bytes.Bytes, r: Req) needs { Sys } {
+    let b = match try board_for(c, r.param("board")) { .Ok(b) => b, .Err(e) => { ws_close(fd, 1008, e.why); return } }
+    if (try board_ready(b)) is .Err(_) { return }
+    let pongs: std.sync.Channel<str> = std.sync.Channel.new(8)
+    scope {
+        let out = fork { board_writer(b, fd, parsed_i64(r.param("since")), pongs) }
+        let part = std.bytes.Bytes.new()
+        while !out.is_finished() {
+            match ws_next(fd, mut rx, mut part) {
+                .Gone { .. } => break
+                .Pong { data } => { let _ = pongs.try_send(std.enc.base64_str(data.view_of(), .Standard)) }
+                .Text { .. } => {}
+            }
+        }
+        out.cancel()
+    }
+    let _ = std.sync.Channel.into_vec(move pongs)
+}
+
+priv fn board_writer(b: Board, fd: std.os.Fd, since: Option<i64>, pongs: std.sync.Channel<str>) needs { Sys } {
+    let _: Option<()> = try {
+        provide { sql.sqlite.Open(b.db, .{ trusted: true }) } {
+            kb_tables()?
+            let at = match since { .Some(n) => std.num.max(n, 0), .None => kb_num(sql"SELECT coalesce(max(id), 0) FROM task_events")? }
+            loop {
+                let all = kb_events_after(at)?
+                if !all.is_empty() {
+                    at = all[all.len() - 1].int("id", at)
+                    if !ws_send(fd, "{\"events\":${recs_json(all)},\"cursor\":$at}") { break }
+                }
+                while pongs.len() > 0 { if (try pongs.recv()) is .Ok(d) {
+                    let data: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(d).view_of(), .Standard)
+                    let _: Option<()> = try std.sys.Net.send(fd, http.ws_encode_frame(true, 0xa, (data ?? []).view_of(), .None).view_of())
+                } }
+                std.tasks.sleep(std.time.millis(300))?
+            }
+        }
+    }
+    ws_close(fd, 1000, "")
+    // Ends the reader, which waits for the client.
+    let _: Option<()> = try std.sys.Net.shutdown_write(fd)
+}

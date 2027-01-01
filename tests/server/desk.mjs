@@ -128,6 +128,33 @@ ok('git: revert', (await post('/api/git/review/revert', { path: repo, file: 'n.t
 const tree = await post('/api/git/worktree/add', { path: repo, name: 'try it', branch: 'try' })
 ok('git: worktree', tree.branch === 'try' && fs.existsSync(path.join(tree.path ?? '', 'a.txt')) && (await get('/api/git/worktrees?path=' + repo)).worktrees.length === 2 && (await post('/api/git/worktree/remove', { path: repo, worktreePath: tree.path })).removed, tree)
 
+// Projects
+const pj = (await call('projects.create', { name: 'Tea Shop', folders: [h.work] })).project
+ok('projects: made, and sessions are in it', pj?.slug === 'tea-shop' && (await c.event('projects.changed', '')) && (await call('projects.tree')).projects?.find(x => x.id === pj.id)?.sessionCount > 0, pj)
+ok('projects: archive', (await call('projects.archive', { id: pj.id })).projects?.[0].archived === true && (await call('projects.for_cwd', { cwd: h.work })).project === null)
+
+// The task board
+const kb = '/api/plugins/kanban', kws = new WebSocket(`ws://127.0.0.1:${line[1]}${kb}/events?token=${TOKEN}`), news = []
+kws.onmessage = e => news.push(...JSON.parse(e.data).events); await new Promise(r => { kws.onopen = r })
+const t1 = (await post(kb + '/tasks', { title: '--boil water', body: 'hot', priority: 2 })).task, t2 = (await post(kb + '/tasks', { title: 'pour', parents: [t1?.id] })).task
+ok('kanban: cards, one waits for the other', t1?.status === 'ready' && t1.title === '--boil water' && t2?.status === 'todo' && (await rest('PATCH', `${kb}/tasks/${t2.id}`, { status: 'ready' })).http === 409, [t1, t2])
+await post(`${kb}/tasks/${t1.id}/comments`, { body: 'mind the lid' })
+ok('kanban: done sets the next one free', (await rest('PATCH', `${kb}/tasks/${t1.id}`, { status: 'done', summary: 'boiled' })).task?.latest_summary === 'boiled' && (await get(`${kb}/tasks/${t2.id}`)).task.status === 'ready' && (await get(`${kb}/tasks/${t1.id}`)).comments[0].body === 'mind the lid')
+const bo = await get(kb + '/board?cards=compact')
+ok('kanban: the board', bo.columns?.find(x => x.name === 'done').tasks[0].id === t1.id && bo.columns.find(x => x.name === 'ready').tasks[0].link_counts.parents === 1, bo)
+ok('kanban: events arrive', await until(() => news.some(e => e.kind === 'completed' && e.task_id === t1.id)), news); kws.close()
+const bad = new WebSocket(`ws://127.0.0.1:${line[1]}${kb}/events?token=wrong`)
+ok('kanban: events need the token', (await new Promise(r => { bad.onclose = r })).code === 4401)
+const bulk = await post(kb + '/tasks/bulk', { ids: [t2.id, 't_nope'], priority: 5 })
+ok('kanban: bulk', bulk.results?.[0].ok === true && bulk.results[1].ok === false && (await get(`${kb}/tasks/${t2.id}`)).task.priority === 5, bulk)
+const form = new FormData(); form.append('file', new Blob(['leaf']), 'leaf.txt')
+const up = await (await fetch(`${base}${kb}/tasks/${t2.id}/attachments`, { method: 'POST', headers: { 'x-hermes-session-token': TOKEN }, body: form })).json()
+ok('kanban: a file', (await get(`${kb}/attachments/${up.attachment?.id}`)).text === 'leaf', up)
+const nb = await post(kb + '/boards', { slug: 'shop', name: 'Shop', default_workdir: h.work })
+ok('kanban: boards', nb.board?.default_workspace_kind === 'dir' && (await get(kb + '/boards')).boards.length === 2 && (await del(kb + '/boards/shop')).result?.action === 'archived' && (await get(kb + '/board?board=shop')).http === 404, nb)
+ok('kanban: settings', (await put(kb + '/orchestration', { default_assignee: 'work', auto_decompose: false })).resolved_default_assignee === 'work' && (await put(kb + '/orchestration', { default_assignee: 'nope' })).http === 400)
+ok('kanban: gone', (await del(`${kb}/tasks/${t1.id}`)).deleted && (await get(`${kb}/tasks/${t1.id}`)).http === 404)
+
 // Operations
 ok('hooks: add and remove', (await post('/api/ops/hooks', { event: 'on_session_end', command: 'true', approve: true })).approved && (await get('/api/ops/hooks')).hooks[0].allowed && (await del('/api/ops/hooks', { event: 'on_session_end', command: 'true' })).ok && (await get('/api/ops/hooks')).hooks.length === 0)
 const bk = await post('/api/ops/backup')
