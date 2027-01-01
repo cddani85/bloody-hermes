@@ -1,0 +1,209 @@
+/// Notices when the working folder is a code project and tells the model about it: where the project
+/// starts, its git state and how to check it. Without this a model may look for the code elsewhere.
+/// The guidance text and the detection rules are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const MARKERS: str = "pyproject.toml setup.py setup.cfg requirements.txt package.json tsconfig.json deno.json Cargo.toml go.mod pom.xml build.gradle build.gradle.kts Gemfile composer.json mix.exs pubspec.yaml CMakeLists.txt package.blood Makefile Dockerfile AGENTS.md CLAUDE.md .cursorrules"
+
+const CODE: str = "py ipynb js jsx ts tsx mjs cjs go rs java kt scala rb php c h cc cpp hpp cs swift m dart ex exs lua sh sql vue svelte r jl hs clj erl pl blood"
+
+const SKIP: str = "node_modules venv __pycache__ dist build target vendor"
+
+const TARGETS: str = "test tests lint typecheck check build fmt format"
+
+const BRIEF: str = """
+You are a coding agent pairing with the user inside their codebase. Operate like a careful senior engineer.
+
+Gather context first:
+- Read the relevant files with `read_file` and locate code with `search_files` before changing anything. Trace a symbol to its definition and usages rather than guessing its shape.
+- Batch independent lookups: when several reads/searches don't depend on each other, issue them together in one turn instead of one at a time.
+- Never invent files, symbols, APIs, or imports. If you haven't seen it in the repo, go look. Don't assume a library is available — check the project manifest (pyproject.toml / package.json / Cargo.toml / go.mod) and how neighbouring files import it.
+
+Make changes through the tools, not the chat:
+- Edit with `patch`/`write_file`. Do NOT print code blocks to the user as a substitute for editing — apply the change, then summarise it. Only show code when the user explicitly asks to see it.
+- Match the project's existing style and conventions; AGENTS.md / CLAUDE.md already in context win over your defaults. Touch only what the task needs — no drive-by refactors, renames, or reformatting — and add any imports/dependencies your code requires.
+- If an edit fails to apply, re-read the file to get the current exact contents before retrying — don't repeat a stale patch. If the same region fails twice, rewrite the enclosing function or file with `write_file` instead of attempting a third patch.
+
+Verify, and know when to stop:
+- Use `terminal` for git, builds, tests, and inspection. Run the relevant tests/linter/build and confirm they pass before claiming the work is done.
+- Terminal state persists across calls: current directory and exported environment variables carry forward. Activate a virtualenv or export setup vars once, then reuse that state instead of re-sourcing it before every test command.
+- Fix root causes, not symptoms: when you find a bug, check sibling call paths for the same flaw and fix the class, not just the reported site.
+- When fixing linter/type errors on a file, stop after about three attempts on the same file and ask the user rather than looping.
+- Track multi-step work with `todo_list`. Reference code as `path:line` instead of pasting whole files.
+
+Respect the user's repo: don't commit, push, or rewrite history unless asked, and never read, print, or commit secrets — leave `.env` and credential files alone unless the user explicitly asks. The Workspace block below is a snapshot from session start — re-run `git status`/`git branch` before relying on it. Be concise: lead with the change or answer, not a preamble.
+"""
+
+/// Asks git and Python about the folder. A repository can name programs for git to run (a file monitor,
+/// hooks, filters), and this runs before anyone has looked at it, so those stay off.
+const PROBE: str = r#"
+cd "$1" || exit
+export GIT_OPTIONAL_LOCKS=0
+g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@" 2>/dev/null; }
+if [ "$2" = true ]; then
+    if ! g config --show-scope --includes --get-regexp '^filter\.' | grep -qE '^(local|worktree)'; then
+        g status --porcelain=2 --branch | head -n 5000
+    fi
+    g log --no-show-signature -3 --pretty='= %h %s'
+fi
+if [ "$3" = true ]; then
+    printf '@ python3='
+    python3 -I -c 'import sys,importlib.util as u;print("%d.%d.%d"%sys.version_info[:3]+("" if u.find_spec("pip") else " (no pip module)"))' 2>/dev/null || echo missing
+    command -v uv >/dev/null && echo '@ uv=installed'
+fi
+true
+"#
+
+priv fn has(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The folder itself and up to `most` folders above it, nearest first.
+priv fn upward(from: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = [from.clone()]
+    while out.len() <= most {
+        let here = out[out.len() - 1].clone()
+        match try std.path.parent(here) {
+            .Ok(up) => {
+                if up == here || up.is_empty() { break }
+                out.push(up)
+            }
+            .Err(_) => break
+        }
+    }
+    out
+}
+
+/// Whether a source file shows up in `dir` or one level below it.
+priv fn has_code(dir: str, deeper: bool) -> bool needs { std.sys.Fs } {
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let below: Vec<str> = []
+    for e in rows ?? [] {
+        if e.kind is .File {
+            if (try e.name.rfind(".")).ok() is .Some(at) {
+                let ext = e.name[at + 1..]
+                for c in CODE.split(" ") { if c == ext { return true } }
+            }
+        } else if e.kind is .Dir && deeper && !e.name.starts_with(".") && !SKIP.split(" ").any({ s => s == e.name }) {
+            below.push("$dir/${e.name}")
+        }
+    }
+    below.any { d => has_code(d, false) }
+}
+
+/// What to add to the system prompt: nothing outside a code project.
+pub fn workspace_block(c: Config, cwd: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let git_root = ""
+    for d in upward(cwd, 64) {
+        if has("$d/.git") {
+            git_root = d.clone()
+            break
+        }
+    }
+    let marked = ""
+    let markers = MARKERS.split(" ")
+    for d in upward(cwd, 6) {
+        // A Makefile in the home folder or in /tmp says nothing about what is below it.
+        if d != c.user_home && d != "/tmp" && markers.any({ m => has("$d/$m") }) {
+            marked = d.clone()
+            break
+        }
+    }
+    if marked.is_empty() && (git_root.is_empty() || git_root == c.user_home || !has_code(git_root, true)) { return "" }
+    let root = if git_root.is_empty() { marked.clone() } else { git_root.clone() }
+
+    let found: Vec<str> = []
+    let notes: Vec<str> = []
+    for m in markers {
+        if has("$root/$m") { if m == "AGENTS.md" || m == "CLAUDE.md" || m == ".cursorrules" { notes.push(m.clone()) } else { found.push(m.clone()) } }
+    }
+    let python = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt"].any { m => has("$root/$m") }
+    let cmd = std.sys.command("bash")
+    cmd.args = ["--norc", "--noprofile", "-c", PROBE.clone(), "bhermes", root.clone(), "${!git_root.is_empty()}", "$python"]
+    let said = match try run_bounded(cmd, 3_000_000_000) { .Ok(r) => r.out, .Err(_) => "" }
+
+    let out = "${BRIEF.trim()}\n\nWorkspace (snapshot at session start — re-check with `git` before acting on it):\n- Root: $root"
+    if !git_root.is_empty() { out.push(git_lines(said)) }
+    if !found.is_empty() {
+        found.truncate(6)
+        out.push("\n- Project: ${std.text.join(found, ", ")}")
+    }
+    let checks = verify_commands(root)
+    if !checks.is_empty() { out.push("\n- Verify: ${std.text.join(checks, "; ")}") }
+    if !notes.is_empty() { out.push("\n- Context files: ${std.text.join(notes, ", ")}") }
+    let tools: Vec<str> = []
+    for l in said.lines() { if l.starts_with("@ ") { tools.push(l[2..].clone()) } }
+    if !tools.is_empty() { out.push("\n\nPython toolchain: ${std.text.join(tools, ", ")}.") }
+    out
+}
+
+/// The branch, the state and the last commits, from what the probe printed.
+priv fn git_lines(said: str) -> str {
+    let branch = ""
+    let staged: u64 = 0
+    let modified: u64 = 0
+    let untracked: u64 = 0
+    let conflicts: u64 = 0
+    let recent: Vec<str> = []
+    for l in said.lines() {
+        if l.starts_with("# branch.head ") { branch = l[14..].clone() }
+        if (l.starts_with("1 ") || l.starts_with("2 ")) && l.len() > 4 {
+            if l[2..3] != "." { staged += 1 }
+            if l[3..4] != "." { modified += 1 }
+        }
+        if l.starts_with("? ") { untracked += 1 }
+        if l.starts_with("u ") { conflicts += 1 }
+        if l.starts_with("= ") { recent.push("\n    ${l[2..]}") }
+    }
+    let out = ""
+    if branch.is_empty() { out.push("\n- Status: unavailable") } else {
+        let dirty: Vec<str> = []
+        if staged > 0 { dirty.push("$staged staged") }
+        if modified > 0 { dirty.push("$modified modified") }
+        if untracked > 0 { dirty.push("$untracked untracked") }
+        if conflicts > 0 { dirty.push("$conflicts conflicts") }
+        out.push("\n- Branch: $branch\n- Status: ${if dirty.is_empty() { "clean" } else { std.text.join(dirty, ", ") }}")
+    }
+    if !recent.is_empty() { out.push("\n- Recent commits:${std.text.join(recent, "")}") }
+    out
+}
+
+/// The commands this project uses to check itself.
+priv fn verify_commands(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if has("$root/scripts/run_tests.sh") { out.push("scripts/run_tests.sh") }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(std.sys.Fs.read_text("$root/package.json") ?? "")
+    if parsed is .Some(p) {
+        if p.get_view("scripts") is .Some(scripts) {
+            let pm = if has("$root/pnpm-lock.yaml") { "pnpm" } else if has("$root/bun.lock") || has("$root/bun.lockb") { "bun" } else if has("$root/yarn.lock") { "yarn" } else { "npm" }
+            for t in TARGETS.split(" ") { if has_arg(scripts, t) { out.push("$pm run $t") } }
+        }
+    }
+    if has("$root/pytest.ini") || (std.sys.Fs.read_text("$root/pyproject.toml") ?? "").contains("[tool.pytest") { out.push("pytest") }
+    if has("$root/package.blood") { out.push("blood check; blood test") }
+    let make = "\n${std.sys.Fs.read_text("$root/Makefile") ?? ""}"
+    for t in TARGETS.split(" ") { if make.contains("\n$t:") || make.contains("\n$t :") { out.push("make $t") } }
+    out.truncate(8)
+    out
+}
+
+test "a code project is described and a plain folder is not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = test_config("workspace")
+        let d = "${c.home}/project"
+        let plain = "${c.home}/plain"
+        std.sys.Fs.make_dir_all("$d/src")?
+        std.sys.Fs.make_dir_all(plain)?
+        std.sys.Fs.write_atomic("$d/pyproject.toml", "[tool.pytest.ini_options]\n")?
+        std.sys.Fs.write_atomic("$d/Makefile", "all:\n\ttrue\nlint:\n\ttrue\n")?
+        let s = workspace_block(c, "$d/src")
+        assert s.contains("- Root: $d\n") && s.contains("- Verify: pytest; make lint") && s.contains("python3=")
+        assert !s.contains("- Branch:")
+        assert workspace_block(c, plain) == ""
+    }
+}
+
+test "git state is counted from the porcelain format" {
+    let s = git_lines("# branch.oid abc\n# branch.head main\n1 M. N... 1 2 3 a b x.py\n1 .M N... 1 2 3 a b y.py\n1 MM N... 1 2 3 a b z.py\n? new.txt\n= abc123 First\n")
+    assert s == "\n- Branch: main\n- Status: 2 staged, 2 modified, 1 untracked\n- Recent commits:\n    abc123 First"
+    assert git_lines("").contains("unavailable")
+}
