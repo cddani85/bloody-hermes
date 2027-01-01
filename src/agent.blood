@@ -32,6 +32,14 @@ pub struct Agent {
     pub compact_after: u64 = 0
     /// The tool list the model gets, as a JSON array.
     pub tools: str = ""
+    /// The side job this agent does, such as `compression`, for its own model in `auxiliary`.
+    pub task: str = ""
+    /// Images for the next message: paths, `data:` URLs or web addresses.
+    pub attach: Vec<str> = []
+    /// Part of `tokens_in` that came from the provider's cache, and the price so far in US dollars.
+    pub tokens_cached: i64 = 0
+    pub cost: f64 = 0.0
+    pub cost_known: bool = true
 }
 
 const MAX_CHILDREN: u64 = 10
@@ -74,7 +82,7 @@ priv fn tool_message(id: str, name: str, text: str) -> str {
     o.text("role", "tool")
     o.text("tool_call_id", id)
     o.text("name", name)
-    o.text("content", text)
+    o.raw("content", result_content(text).0)
     o.done()
 }
 
@@ -109,6 +117,7 @@ priv fn request_body(ag: Agent, with_tools: bool) -> str {
     let b = std.bytes.Bytes.with_capacity(size + ag.tools.len() + ag.system.len() / 8)
     b.push_str("{\"model\":")
     b.push_str(std.json.encode<str>(ag.cfg.model))
+    if !ag.task.is_empty() { b.push_str(",\"bhermes_task\":\"${ag.task}\"") }
     b.push_str(",\"messages\":[")
     b.push_str(text_message("system", ag.system))
     for m in ag.msgs {
@@ -129,6 +138,8 @@ priv fn ask(mut ag: Agent, with_tools: bool) -> Reply needs { Llm, std.sys.Clock
     ag.api_calls += 1
     ag.tokens_in += r.tokens_in
     ag.tokens_out += r.tokens_out
+    ag.tokens_cached += r.cached
+    if r.cost < 0.0 { ag.cost_known = false } else { ag.cost += r.cost }
     ag.last_prompt = r.tokens_in
     // A call without an id cannot be answered, so give it one.
     for i in 0..r.calls.len() { if r.calls[i].id.is_empty() { r.calls[i].id = "call_${ag.api_calls}_$i" } }
@@ -307,7 +318,7 @@ priv fn announce(ag: Agent, k: Call) needs { Front } {
 priv fn finish_call(mut ag: Agent, k: Call, d: Done) needs { sql.Db, std.sys.Clock, Front } {
     if !d.path.is_empty() && !d.stamp.is_empty() { ag.seen.insert(d.path.clone(), d.stamp.clone()) }
     ag.tools_used.push(k.name.clone())
-    add(mut ag, "tool", d.text, tool_message(k.id, k.name, d.text))
+    add(mut ag, "tool", result_content(d.text).1, tool_message(k.id, k.name, d.text))
 }
 
 /// Runs the calls in order. A run of read-only calls goes out in parallel.
@@ -338,7 +349,7 @@ priv fn keep_from(msgs: Vec<Msg>, budget: u64) -> u64 {
     let at = msgs.len()
     let used: u64 = 0
     while at > 0 && msgs.len() - at < KEEP_RECENT {
-        used += msgs[at - 1].json.len()
+        used += message_weight(msgs[at - 1].json)
         if used > budget && at < msgs.len() { break }
         at -= 1
     }
@@ -348,7 +359,7 @@ priv fn keep_from(msgs: Vec<Msg>, budget: u64) -> u64 {
 
 priv fn message_text(json: str) -> str {
     let v: Option<std.json.Value> = try std.json.Value.parse(json)
-    match v { .Some(v) => arg_str(v, "content", ""), .None => "" }
+    match v { .Some(v) => content_text(v), .None => "" }
 }
 
 /// A message as the summary writer reads it.
@@ -359,7 +370,7 @@ priv fn transcript_line(json: str) -> str {
         .Some(v) => {
             let role = arg_str(v, "role", "")
             let out = if role == "tool" { "[RESULT of ${arg_str(v, "name", "a tool")}] " } else { if role == "user" { "[USER] " } else { "[ASSISTANT] " } }
-            out.push(clip_middle(arg_str(v, "content", ""), 6000, ""))
+            out.push(clip_middle(content_text(v), 6000, ""))
             if v.get_view("tool_calls") is .Some(calls) {
                 for i in 0..calls.len() {
                     if calls.at_view(i) is .Some(k) && k.get_view("function") is .Some(f) {
@@ -385,6 +396,7 @@ pub fn Agent.compact(mut ag: Agent, budget: u64) -> bool needs { Llm, sql.Db, st
     for i in cut..ag.msgs.len() { if ag.msgs[i].role == "user" && message_text(ag.msgs[i].json) == request { request = "" } }
     let side = Agent.new(ag.cfg, ag.sid, ag.cwd, .Deny, "You summarize an agent's working conversation so that it can go on without the original text. Write: Goal, Constraints and preferences, Done so far (with exact file paths, commands and results), In progress, Decisions, Open problems, Next steps. Keep every fact that later work needs. State only what the transcript shows: a step without a result in it is not done, and a value that is not in it is unknown. Do not answer the conversation.")
     side.msgs.push(Msg { id: 0, role: "user", json: text_message("user", "TRANSCRIPT\n\n${clip_middle(story, ag.cfg.context_length * 2, "")}\n\nEND OF TRANSCRIPT\n\nNow write the summary of this transcript under the headings you were given, in plain sentences.") })
+    side.task = "compression"
     let sum = match try ask(mut side, false) {
         .Ok(r) => r.content
         .Err(e) => {
@@ -411,19 +423,20 @@ pub fn Agent.compact(mut ag: Agent, budget: u64) -> bool needs { Llm, sql.Db, st
 
 priv fn estimated_tokens(ag: Agent) -> u64 {
     let n: u64 = ag.system.len() + ag.tools.len()
-    for m in ag.msgs { n += m.json.len() }
+    for m in ag.msgs { n += message_weight(m.json) }
     std.num.max(n / 4, std.num.max(ag.last_prompt, 0).to_u64())
 }
 
 /// Shortens hard: for a server that refused the history, or a user who asked.
 pub fn Agent.compact_hard(mut ag: Agent) -> bool needs { Llm, sql.Db, std.sys.Clock, Front, std.tasks.Tasks } {
     let n: u64 = 0
-    for m in ag.msgs { n += m.json.len() }
+    for m in ag.msgs { n += message_weight(m.json) }
     ag.compact(n / 4)
 }
 
 /// True for a refusal that says the request is longer than the model can take.
 priv fn is_too_long(e: LlmError) -> bool {
+    if error_kind(e) == "long" { return true }
     let w = std.text.ascii_lower_str(e.why)
     (w.contains("http 400") || w.contains("http 413") || w.contains("model error")) && (w.contains("context") || w.contains("too long") || w.contains("too large") || w.contains("maximum"))
 }
@@ -472,7 +485,9 @@ priv fn ask_fitting(mut ag: Agent) -> Reply needs { Llm, sql.Db, std.sys.Clock, 
 pub fn Agent.turn(mut ag: Agent, text: str) -> str
     needs { Sys, sql.Db, Llm, Web, Api, Front } fails { LlmError } {
     ag.request = text.clone()
-    add(mut ag, "user", text, text_message("user", text))
+    let said_now = user_message(ag.cfg, ag.cwd, text, ag.attach)
+    ag.attach = []
+    add(mut ag, "user", said_now.1, said_now.0)
     let blanks: u64 = 0
     let cuts: u64 = 0
     let said = ""
