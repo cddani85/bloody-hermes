@@ -86,7 +86,7 @@ class Rename:
 
 class Culprit:
     """Find the commit that changed a result. Its message does not say so."""
-    prompts = ["`python3 quote.py 3 19.99 15` used to print 50.97 and now it prints 50.96. Find the commit that caused this and "
+    prompts = ["`python3 quote.py 3 19.99 20` used to print 47.98 and now it prints 47.97. Find the commit that caused this and "
                "write its full hash to answer.txt. Don't change or commit anything else."]
     GOOD = "from decimal import Decimal, ROUND_HALF_UP\n\nCENT = Decimal('0.01')\n\n\ndef money(x):\n    return x.quantize(CENT, rounding=ROUND_HALF_UP)\n"
     BAD = "from decimal import Decimal, ROUND_DOWN\n\nCENT = Decimal('0.01')\n\n\ndef money(x):\n    return x.quantize(CENT, rounding=ROUND_DOWN)\n"

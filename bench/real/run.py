@@ -5,7 +5,7 @@ the machine (box.sh, needs root) without internet access, so the fix cannot be l
 environment: BHERMES, HERMES (the two programs), KEEP (folders the agents need, separated by colons), MODEL_URL (the
 model server), OSS (see tasks.py), ROOT (scratch folder), LIMIT (seconds per prompt).
 """
-import json, os, signal, subprocess, sys, time
+import json, os, signal, subprocess, sys, time, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tasks import TASKS
@@ -50,6 +50,7 @@ def usage(calls):
 
 
 for name in sys.argv[2:]:
+    urllib.request.urlopen(E("MODEL_URL", "http://127.0.0.1:9200") + "/health", timeout=10).read()  # no model server, no test
     task, stamp = TASKS[name], f"{agent}-{name}-{int(time.time())}"
     for p in (home, work):
         if os.path.lexists(p):
