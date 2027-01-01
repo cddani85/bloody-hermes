@@ -48,7 +48,7 @@ const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=20
  // whatsapp cloud
  if(p.startsWith('/graph/')){if(auth!=='Bearer wtok')return J({error:{message:'bad token',code:190}},401);rec();if(p.endsWith('/media'))return J({id:'MED1'});if(p.endsWith('/messages'))return J({messages:[{id:'wamid.'+(++n)}]});if(p.endsWith('/MEDIN'))return J({url:`http://127.0.0.1:${PORT}/graph/dl`,mime_type:'text/plain'});if(p.endsWith('/dl'))return r.end('wa file');return J({})}
  // line
- if(p.startsWith('/line/')){if(auth!=='Bearer ltok')return J({message:'no'},401);rec();if(p.includes('/content'))return r.end('line file');if(p.endsWith('/bot/info'))return J({userId:'UBOT',displayName:'Hermes'});if(p.includes('/profile'))return J({displayName:'Ann'});return J({sentMessages:[{id:'L'+(++n)}]})}
+ if(p.startsWith('/line/')){if(auth!==(q.headers.authorization==='Bearer pltok'?'Bearer pltok':'Bearer ltok'))return J({message:'no'},401);rec();if(p.includes('/content'))return r.end('line file');if(p.endsWith('/bot/info'))return J({userId:'UBOT',displayName:'Hermes'});if(p.includes('/profile'))return J({displayName:'Ann'});return J({sentMessages:[{id:'L'+(++n)}]})}
  // google
  if(p==='/goog/token'){rec();return J(a.grant_type==='authorization_code'?{access_token:'x',refresh_token:'rtok'}:a.grant_type==='refresh_token'?{access_token:'utok',expires_in:3600}:{access_token:'gtok',expires_in:3600})}
  if(p==='/goog/certs')return r.end(process.env.CERTS||'{}')

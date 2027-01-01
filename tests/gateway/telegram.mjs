@@ -1,6 +1,6 @@
 // A small Telegram Bot API. `/ctl/...` is how the test makes updates arrive and reads what was sent.
 import http from 'node:http'
-const PORT=+(process.env.PORT||18410), TOKEN='1:tok'; let ups=[],uid=100,mid=1000,log=[],waiters=[],files={},fail=[]
+const PORT=+(process.env.PORT||18410), TOKEN=process.env.TOKEN||'1:tok'; let ups=[],uid=100,mid=1000,log=[],waiters=[],files={},fail=[]
 const wake=()=>{waiters.splice(0).forEach(f=>f())}
 http.createServer((q,r)=>{const b=[];q.on('data',d=>b.push(d));q.on('end',()=>{const raw=Buffer.concat(b); const J=(o,s=200)=>{r.statusCode=s;r.setHeader('content-type','application/json');r.end(JSON.stringify(o))}
   const u=new URL(q.url,'http://x')

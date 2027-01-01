@@ -93,8 +93,10 @@ quick_commands:
   hi: {{type: exec, command: "echo quick-$((40+2))"}}
   ho: {{type: alias, target: /hi}}
 gateway:
+  multiplex_profiles: true
   profile_routes:
     - {{platform: matrix, chat_id: "!prof:hs", profile: work}}
+    - {{platform: telegram, bot_profile: pal, chat_id: 88, profile: work}}
 platforms:
   msgraph_webhook:
     extra: {{port: {at(4)}, client_state: graphstate, accepted_resources: [communications/onlineMeetings]}}
@@ -173,6 +175,14 @@ print(json.dumps(r))
 '''); os.chmod(TMP + '/bin/buzz', 0o755)
 put(H + '/platforms/fake', D); put(H + '/platforms/whatsapp/session/creds.json', '{}'); put(H + '/platforms/whatsapp/session/lid-mapping-491.json', '"777"')
 put(H + '/profiles/work/config.yaml', f'model: {{default: workmodel, base_url: {M}/work/v1}}\nmatrix: {{channel_prompts: {{"!prof:hs": ignored}}}}\n'); put(H + '/profiles/work/.env', 'OPENAI_API_KEY=work-key\n')
+# A second profile with its own Telegram bot. Its LINE and webhook calls come over the default one's ports.
+T2 = f'http://127.0.0.1:{at(6)}'
+put(H + '/profiles/pal/config.yaml', f'''model: {{default: palmodel, base_url: {M}/pal/v1}}
+telegram: {{base_url: {T2}}}
+line: {{base_url: {D}/line, port: {at(0)}, host: 127.0.0.1}}
+platforms: {{webhook: {{enabled: true, extra: {{host: 127.0.0.1, port: {at(3)}, routes: {{build: {{prompt: "pal {{n}}", secret: palsecret, deliver: telegram, deliver_extra: {{chat_id: "8"}}}}}}}}}}}}
+''')
+put(H + '/profiles/pal/.env', 'OPENAI_API_KEY=pal-key\nTELEGRAM_BOT_TOKEN=2:tok\nTELEGRAM_ALLOWED_USERS=8,88\nLINE_CHANNEL_ACCESS_TOKEN=pltok\nLINE_CHANNEL_SECRET=plsec\nLINE_ALLOWED_USERS=U8\nMATTERMOST_TOKEN=mtok\nMATTERMOST_URL=' + D + '/mm\n')
 put(H + '/hooks/note/HOOK.yaml', 'name: note\nevents: ["agent:end", "command:*"]\n')
 put(H + '/hooks/note/handler.py', f"async def handle(event, ctx):\n    open({TMP + '/hooked'!r}, 'a').write(event + ' ' + ctx.get('response', '') + '\\n')\n    if event == 'command:sethome': return {{'decision': 'deny', 'message': 'not today'}}\n")
 
@@ -358,6 +368,25 @@ def extras():
     x = [x for x in js(M + '/log')[had:] if 'hi work' in json.dumps(x['messages'])][0]; check(x['model'] == 'workmodel' and x['_auth'] == 'Bearer work-key' and os.path.exists(H + '/profiles/work/bhermes.db') or x['model'] == 'workmodel' and x['_path'].startswith('/work/'), 'a route leads to another profile', (x['model'], x['_path'], x['_auth']))
     check([x for x in sent() if '/typing/' in x.get('p', '') and x['a'].get('typing') is False], 'matrix: typing ends with the answer'); idle()
 
+def profiles():
+    log2 = lambda: [x['a'].get('text', '') for x in js(T2 + '/ctl/log') if x['k'] in ('sendMessage', 'editMessageText')]
+    def to2(text, who=8): js(T2 + '/ctl/up', {'message': {'message_id': fresh(), 'date': int(time.time()), 'chat': {'id': who, 'type': 'private'}, 'from': {'id': who, 'first_name': 'Bo', 'is_bot': False}, 'text': text}})
+    def see2(w, t=10): return until(lambda: [x for x in log2() if w in x], f'{w!r} from the second bot; there is {log2()[-3:]}', t)[-1]
+    clear2 = lambda: (clear(), js(T2 + '/ctl/clear')); asked = lambda w: [x for x in js(M + '/log') if w in json.dumps(x['messages'])][-1]
+    clear2(); to2('hello pal'); see2('echo 1: hello pal'); x = asked('hello pal'); check(x['model'] == 'palmodel' and x['_auth'] == 'Bearer pal-key', 'profiles: the second bot has its own model and key', (x['model'], x['_auth'])); check(not any('hello pal' in x for x in tgtext()), 'profiles: the first bot is silent')
+    to2('let me in', 7); time.sleep(.6); check(not any('let me in' in x for x in log2()), "profiles: the first bot's guest is a stranger to the second"); tg('for the second', 8); time.sleep(.6); check(not any('for the second' in x for x in tgtext()), 'profiles: and the other way round'); idle()
+    clear2(); to2('by route', 88); see2('by route'); check(asked('by route')['model'] == 'workmodel', "profiles: a route of the second bot"); idle()
+    def pln(who, key, path='/p/pal/line/webhook'):
+        b = json.dumps({'events': [{'type': 'message', 'replyToken': f'rt{fresh()}', 'source': {'type': 'user', 'userId': who}, 'message': {'id': f'l{fresh()}', 'type': 'text', 'text': 'pal line'}}]}).encode()
+        return http(f'http://127.0.0.1:{at(0)}{path}', b, {'X-Line-Signature': base64.b64encode(hmac.new(key.encode(), b, hashlib.sha256).digest()).decode()})[0]
+    clear2(); c = [pln('U8', 'lsec'), pln('U8', 'plsec', '/p/nobody/line/webhook'), pln('U8', 'plsec', '/line/webhook'), pln('U8', 'plsec')]; check(c == [401, 404, 401, 200], 'profiles: a call is checked with the keys of its profile', c); check(see('line', 'pal line')['auth'] == 'Bearer pltok', 'profiles: and answered by its bot'); idle()
+    b = b'{"n": 5}'; hook = lambda who, key: http(f'http://127.0.0.1:{at(3)}/p/{who}/webhooks/build', b, {'X-Hub-Signature-256': 'sha256=' + hmac.new(key.encode(), b, hashlib.sha256).hexdigest()})[0]
+    clear2(); c = [hook('pal', 'hooksecret'), hook('nobody', 'palsecret'), hook('pal', 'palsecret')]; check(c[:2] == [404, 404] and c[2] in (200, 202), 'profiles: webhooks', c); see2('pal 5'); idle()
+    check("mattermost bot is another profile's already" in log(), 'profiles: one bot is not run twice'); s = run('gateway', 'status'); check('Profiles served as well: pal, work' in s, 'profiles: gateway status', s)
+    s = run('-p', 'pal', 'gateway', 'run'); check('runs pal already' in s, 'profiles: no second gateway for a served profile', s)
+    s = run('-p', 'pal', 'gateway', 'stop'); clear2(); to2('while parked'); time.sleep(1); check('parked' in s and not log2() and 'is running' in run('gateway', 'status'), 'profiles: stop parks one profile', (s, log2())); tg('still there'); tgsee('still there')
+    s = run('-p', 'pal', 'gateway', 'start'); see2('while parked', 20); check('served again' in s, 'profiles: start brings it back', s); s = run('-p', 'pal', 'gateway', 'restart'); check('connected anew' in s, 'profiles: restart connects one profile anew', s); clear2(); to2('after all'); see2('after all', 20); idle()
+
 def jobs():
     clear(); m = js(M + '/log'); had = len(m)
     run('cron', 'create', '0 0 1 1 *', 'say hi', '--name', 'j1', '--deliver', 'matrix', '--provider', 'other', '--model', 'special', '--reasoning-effort', 'high')
@@ -386,10 +415,10 @@ def restart():
     t = log(); check(not [w for w in ('1:tok', 'tsec', 'ttok', 'gtok', 'utok', 'rtok', 'wtok', 'wsec', 'ltok', 'bzkey', 'phsec', 'graphstate', 'main-key') if w in t], 'no secrets in the log')
     g.send_signal(signal.SIGTERM); check(g.wait(20) == 0, 'it stops again')
 
-node('model.mjs', PORT); node('telegram.mjs', PORT + 1); node('platforms.mjs', PORT + 2, CERTS=CERTS); time.sleep(.5)
+node('model.mjs', PORT); node('telegram.mjs', PORT + 1); node('telegram.mjs', at(6), TOKEN='2:tok'); node('platforms.mjs', PORT + 2, CERTS=CERTS); time.sleep(.5)
 began = time.time(); gateway()
 for p in ('telegram', 'discord', 'slack', 'signal', 'mattermost', 'matrix', 'ntfy', 'line', 'google_chat', 'teams', 'whatsapp_cloud', 'whatsapp', 'buzz', 'photon', 'msgraph_webhook'): until(lambda: p + ': connected' in log(), f'{p} to connect; the log says {log()}', 15)
-for f in (telegram, picker, typed_answers, signal_, ntfy, files, discord, slack, matrix, whatsapp, line, buzz, photon, msgraph, voice, extras, jobs, webhook, kanban, restart):
+for f in (telegram, picker, typed_answers, signal_, ntfy, files, discord, slack, matrix, whatsapp, line, buzz, photon, msgraph, voice, extras, profiles, jobs, webhook, kanban, restart):
     if ONLY and f.__name__.strip('_') != ONLY: continue
     t = time.time()
     try: f()

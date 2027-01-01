@@ -74,15 +74,6 @@ fn gw_start_apart(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
     }
 }
 
-/// The same for another profile. `skip` names platforms that the gateway of `c` serves already.
-pub fn spawn_gateway_as(c: Config, p: Config, skip: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let exe = std.sys.Process.self_path() ?? "bhermes"
-    let _: Option<()> = try make_private_dir("${p.home}/logs")
-    let cmd = std.sys.command("sh")
-    cmd.args = ["-c", "exec env BHERMES_HOME=\"$$1\" BHERMES_SKIP_PLATFORMS=\"$$2\" BHERMES_PROFILE_OF=\"$$3\" \"$$4\" gateway run >>\"$$1/logs/gateway.log\" 2>&1", "bhermes", p.home.clone(), skip.clone(), c.home.clone(), exe]
-    gw_start_apart(cmd)
-}
-
 fn run_host(name: str, args: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let cmd = std.sys.command(name)
     cmd.args = args.clone()
@@ -174,10 +165,16 @@ fn await_start(c: Config) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.T
 fn gateway_status(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let pid = gateway_pid(c)
     let v = json_value(std.sys.Fs.read_text("${c.home}/gateway_state.json") ?? "{}")
+    if is_parked(c) { say("· parked (bhermes -p ${file_leaf(c.home)} gateway start)\n") }
+    if is_hosted(c) { say("✓ Served by the default profile's gateway\n") }
     if pid.is_empty() { say("✗ Gateway is not running\n") } else {
         let up = now_ms() / 1000 - arg_i64(v, "started_at", now_ms() / 1000)
         say("✓ Gateway is running (pid $pid, for ${up / 3600}h ${up % 3600 / 60}m)\n  Running turns: ${arg_i64(v, "active_agents", 0)}\n")
     }
+    let others = json_strings(json_member(v, "served_profiles"))
+    if !pid.is_empty() && !others.is_empty() { say("  Profiles served as well: ${std.text.join(others, ", ")}\n") }
+    let alone = json_text(v, "multiplex_standalone_reason")
+    if !pid.is_empty() && !alone.is_empty() { say("  ⚠ Only the default profile is served: ${std.text.escape_term_hazards(alone)}\n") }
     let live = json_member(v, "platforms")
     for p in chat_platforms() {
         if chat_enabled(c, p) {
@@ -229,14 +226,56 @@ fn gateway_setup(c0: Config, only: str) -> u8 needs { Chat, GwHub } {
     0
 }
 
+/// True when the gateway of the default profile runs this profile's bots, or would.
+fn is_guest(c: Config) -> bool needs { std.sys.Fs } { c.home != main_home(c.home) && !is_standalone(c) && host_runs(c) && (gateway_pid(c).is_empty() || is_hosted(c)) }
+
+fn gateway_began(c: Config) -> str needs { std.sys.Fs } { json_text(json_value(std.sys.Fs.read_text("${c.home}/gateway_state.json") ?? "{}"), "started_at") }
+
+/// Asks the default profile's gateway to look at this profile now.
+fn wake_hosted(c: Config) needs { std.sys.Fs, std.sys.Random } { let _: Option<()> = try gw_write_private("${c.home}/gateway/wake", std.bytes.of_str("")) }
+
+fn await_hosted(c: Config) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for _i in 0..400 {
+        if is_hosted(c) { return true }
+        gw_nap(100)
+    }
+    false
+}
+
+/// Why this profile does not get a gateway of its own, "" when it does. `--force` takes it out of the
+/// default profile's gateway first.
+fn hosted_refusal(c: Config, force: bool) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    if !is_guest(c) { return "" }
+    let name = file_leaf(c.home)
+    if !force { return "the default profile's gateway runs $name already. `bhermes -p $name gateway restart` connects it anew, --force starts one apart, and gateway.standalone: true in ${c.home}/config.yaml keeps it apart." }
+    let _: Option<()> = try gw_write_private(parked_file(c), std.bytes.of_str(""))
+    for _i in 0..400 { if !gateway_pid(c).is_empty() { gw_nap(100) } }
+    if gateway_pid(c).is_empty() { "" } else { "$name is still being served" }
+}
+
 /// `bhermes gateway ...`
-pub fn gateway_command(c: Config, args: Vec<str>, sig: i32) -> u8 needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client } {
+pub fn gateway_command(c: Config, args: Vec<str>, sig: i32) -> u8 needs { Chat, Api, GwHub, GwHost, Llm, Web, Mcp, http.Client, Front } {
     let what = if args.is_empty() { "run" } else { args[0].clone() }
     match what {
-        "run" => gateway_run(c, sig)
+        "run" => {
+            let no = hosted_refusal(c, args.contains("--force"))
+            if !no.is_empty() {
+                let _ = say_error(no)
+                return 78
+            }
+            gateway_run(c, sig)
+        }
         "status" => gateway_status(c)
         "setup" => gateway_setup(c, if args.len() > 1 { args[1].clone() } else { "" })
         "start" => {
+            let was_parked = is_parked(c)
+            if was_parked { let _: Option<()> = try std.sys.Fs.remove(parked_file(c)) }
+            if gateway_pid(c).is_empty() && is_guest(c) {
+                wake_hosted(c)
+                if !await_hosted(c) { return say_error("the default profile's gateway did not take it up. See ${main_home(c.home)}/logs/gateway.log") }
+                say("✓ ${file_leaf(c.home)} is served again by the default profile's gateway (pid ${gateway_pid(c)})\n")
+                return 0
+            }
             if !gateway_pid(c).is_empty() {
                 say("The gateway is already running (pid ${gateway_pid(c)}).\n")
                 return 0
@@ -250,6 +289,14 @@ pub fn gateway_command(c: Config, args: Vec<str>, sig: i32) -> u8 needs { Chat, 
             0
         }
         "stop" => {
+            if is_hosted(c) || is_guest(c) {
+                // The process is every profile's, so only this one is taken out of it.
+                if (try gw_write_private(parked_file(c), std.bytes.of_str(""))) is .Err(_) { return say_error("could not write ${parked_file(c)}") }
+                for _i in 0..400 { if !gateway_pid(c).is_empty() { gw_nap(100) } }
+                if !gateway_pid(c).is_empty() { return say_error("it is parked, but still ends its work") }
+                say("✓ ${file_leaf(c.home)} is parked. The other profiles go on. Start it with: bhermes -p ${file_leaf(c.home)} gateway start\n")
+                return 0
+            }
             let was = !gateway_pid(c).is_empty()
             if has_service(c) { let _ = service_do(c, "stop") }
             if !stop_gateway(c) { return say_error("it did not stop (pid ${gateway_pid(c)})") }
@@ -257,6 +304,20 @@ pub fn gateway_command(c: Config, args: Vec<str>, sig: i32) -> u8 needs { Chat, 
             0
         }
         "restart" => {
+            if is_hosted(c) || is_guest(c) {
+                let _: Option<()> = try std.sys.Fs.remove(parked_file(c))
+                let old = gateway_began(c)
+                if is_hosted(c) { let _: Option<()> = try gw_write_private("${c.home}/gateway/reconnect", std.bytes.of_str("")) }
+                wake_hosted(c)
+                for _i in 0..600 {
+                    if is_hosted(c) && gateway_began(c) != old {
+                        say("✓ ${file_leaf(c.home)} is connected anew (pid ${gateway_pid(c)})\n")
+                        return 0
+                    }
+                    gw_nap(100)
+                }
+                return say_error("it did not come up again. See ${main_home(c.home)}/logs/gateway.log")
+            }
             if has_service(c) {
                 let bad = service_do(c, "restart")
                 if !bad.is_empty() { return say_error(bad) }
