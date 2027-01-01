@@ -1,0 +1,559 @@
+/// The browser tools: `browser_exec` runs Python against a browser of this session, `browser_cdp`
+/// sends one DevTools command, `browser_dialog` answers a dialog. The browser itself lives in its
+/// own process (browserd.blood). The tool descriptions are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const EXEC_ABOUT: str = r#"Drive a real browser for JS pages, logins, forms and clicks. `code` runs as full Python (stdlib available); print(...) any data you need back. Start `code` with a one-line comment describing the step for the user in plain language, max 60 chars (e.g. `# Searching Amazon for paper towels`) — the UI shows it as the step label.
+
+STATE: the browser session and workspace persist across calls; Python variables do NOT (fresh interpreter each call). The workspace dir is $BH_AGENT_WORKSPACE (also `workspace` in every result); functions defined in agent_helpers.py there are auto-imported into every call. For multi-item tasks ('all N products / every entry'), append each batch to a JSON/CSV file in the workspace, then read it back and aggregate in code — dedupe/count/sort with Python, not in your head — and verify the collected count against what was asked before answering.
+
+Batch each sub-procedure (navigate, wait, extract, act) into one call, but for long extractions prefer several medium calls that append to workspace files over one giant call, so progress survives timeouts. Screenshots are not attached to this tool's results. Work text-first: page_info() for state, js() for reading/extracting DOM text, fill_input(selector, text) for inputs, and js("document.querySelector('…').click()") for clicks.
+
+HELPERS (pre-imported): new_tab(url) opens/navigates (use for the FIRST navigation), goto_url(url) navigates the current tab, wait_for_load() after navigation, page_info() summarizes the current page state, js(expr) evaluates a JS expression and returns its value (js('document.title'); wrap function bodies as js('(() => {...})()') — a bare '() => {...}' returns the function itself, uncalled), fill_input(selector, text) types into inputs, click_at_xy(x, y) clicks viewport coordinates, press_key(key), wait_for_element(selector), wait_for_network_idle(), upload_file(selector, path), wait_for_download() returns the saved file's path, handle_dialog(accept, prompt_text) answers an open alert/confirm/prompt, capture_screenshot() saves and prints a screenshot path, cdp('Domain.method', **kwargs) is raw CDP — cdp('Accessibility.getFullAXTree')['nodes'] lists every element's role/name/backendDOMNodeId (filter in Python before printing; it is thousands of nodes), then cdp('DOM.getBoxModel', backendNodeId=n) gives click coordinates. ensure_real_tab() recovers from a stale/internal tab. Login walls: never guess credentials; use browser_vault when it lists an entry for the site, otherwise stop and ask the user."#
+
+const EXEC_PARAMS: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"Python using the pre-imported browser helpers."},"session":{"type":"string","description":"Named isolated browser session — its own process and own browser, so concurrent tasks don't share tabs. Reuse the same name on every related call; omit it to drive this conversation's own tab."},"timeout_s":{"type":"integer","default":300,"description":"Max seconds to wait for the code to finish.","maximum":1800}},"required":["code"]}"#
+
+const CDP_DOCS: str = "https://chromedevtools.github.io/devtools-protocol/"
+
+const CDP_ABOUT: str = r#"Send a raw Chrome DevTools Protocol (CDP) command. Escape hatch for browser operations the other browser tools don't cover.
+
+Available when the user has run 'bhermes browser connect' to attach to a running Chrome, Brave, Chromium, or Edge browser, or when 'browser.cdp_url' is set in config.yaml.
+
+**CDP method reference:** https://chromedevtools.github.io/devtools-protocol/ — use web_extract on a method's URL (e.g. '/tot/Page/#method-handleJavaScriptDialog') to look up parameters and return shape.
+
+**Common patterns:**
+- List tabs: method='Target.getTargets', params={}
+- Handle a native JS dialog: method='Page.handleJavaScriptDialog', params={'accept': true, 'promptText': ''}, target_id=<tabId>
+- Get all cookies: method='Network.getAllCookies', params={}
+- Eval in a specific tab: method='Runtime.evaluate', params={'expression': '...', 'returnByValue': true}, target_id=<tabId>
+- Set viewport for a tab: method='Emulation.setDeviceMetricsOverride', params={'width': 1280, 'height': 720, 'deviceScaleFactor': 1, 'mobile': false}, target_id=<tabId>
+
+**Usage rules:**
+- Browser-level methods (Target.*, Browser.*, Storage.*): omit target_id and frame_id.
+- Page-level methods (Page.*, Runtime.*, DOM.*, Emulation.*, Network.* scoped to a tab): pass target_id from Target.getTargets, or omit it for the tab browser_exec drives.
+- **Cross-origin iframe scope** (Runtime.evaluate inside an OOPIF, Page.* targeting a frame target, etc.): pass a frame_id: the targetId of an entry of type 'iframe' in Target.getTargets."#
+
+const CDP_PARAMS: str = r#"{"type":"object","properties":{"method":{"type":"string","description":"CDP method name, e.g. 'Target.getTargets', 'Runtime.evaluate', 'Page.handleJavaScriptDialog'."},"params":{"type":"object","properties":{},"additionalProperties":true,"description":"Method-specific parameters as a JSON object. Omit or pass {} for methods that take no parameters."},"target_id":{"type":"string","description":"Optional. Target/tab ID from Target.getTargets result (each entry's 'targetId'). Use for page-level methods at the top-level tab scope. Mutually exclusive with frame_id."},"frame_id":{"type":"string","description":"Optional. Out-of-process iframe (OOPIF) frame id: the targetId of an 'iframe' entry in Target.getTargets. For same-origin iframes, omit it and use Runtime.evaluate with contentDocument at the top-level page."},"timeout":{"type":"number","description":"Timeout in seconds (default 30, max 300).","default":30}},"required":["method"]}"#
+
+const DIALOG_ABOUT: str = r#"Accept or dismiss a native JS dialog (alert/confirm/prompt) blocking the page.
+
+**Workflow:** when a page is blocked by a native dialog, call this tool with ``action='accept'`` or ``action='dismiss'``.
+
+**Prompt dialogs:** pass ``prompt_text`` to supply the response string. Ignored for alert/confirm/beforeunload.
+
+**Multiple dialogs:** if more than one dialog is queued, pass ``dialog_id`` (the error lists the candidates) to disambiguate."#
+
+const DIALOG_PARAMS: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["accept","dismiss"],"description":"'accept' clicks OK / returns the prompt text. 'dismiss' clicks Cancel / returns null from prompt(). For ``beforeunload`` dialogs: 'accept' allows the navigation, 'dismiss' keeps the page."},"prompt_text":{"type":"string","description":"Response string for a ``prompt()`` dialog. Ignored for other dialog types.","default":""},"dialog_id":{"type":"string","description":"Specific dialog to respond to, from the candidate ids a previous call listed. Required only when multiple dialogs are queued."}},"required":["action"]}"#
+
+/// The browser tools this configuration can use.
+pub fn browser_schemas(c: Config) -> Vec<str> {
+    if c.at("browser.enabled", "true") == "false" { return [] }
+    let out = [tool_schema("browser_exec", EXEC_ABOUT, EXEC_PARAMS)]
+    if !set_cdp(c).is_empty() {
+        out.push(tool_schema("browser_cdp", CDP_ABOUT, CDP_PARAMS))
+        out.push(tool_schema("browser_dialog", DIALOG_ABOUT, DIALOG_PARAMS))
+    }
+    out
+}
+
+/// The DevTools address in the settings, or "".
+pub fn set_cdp(c: Config) -> str {
+    for v in [c.secret("BU_CDP_WS"), c.secret("BU_CDP_URL"), c.secret("BROWSER_CDP_URL"), c.at("browser.cdp_url", "")] { if !v.trim().is_empty() { return v.trim() } }
+    ""
+}
+
+/// Where `bhermes browser connect` keeps the address.
+pub fn connect_file(c: Config) -> str { "${browser_dir(c)}/connected" }
+
+/// A running browser process of this session.
+pub struct BrowserUse { pub socket: str, pub backend: str, pub note: str, pub workspace: str }
+
+pub fn browser_workspace(c: Config, sid: str) -> str {
+    let safe = ""
+    for i in 0..sid.len() {
+        let b = sid.byte(i)
+        safe.push(if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' { sid[i..i + 1].clone() } else { "_" })
+    }
+    "${c.home}/cache/browser-use/workspace/$safe"
+}
+
+/// Which browser a call gets, and from which setting. `near`: an address in the call is private.
+priv fn pick_backend(c: Config, near: bool) -> (str, str) needs { std.sys.Fs } {
+    let set = set_cdp(c)
+    // A connection the user made by hand comes before the settings file, after the environment.
+    let live = (std.sys.Fs.read_text(connect_file(c)) ?? "").trim()
+    if !live.is_empty() && c.secret("BU_CDP_WS").is_empty() && c.secret("BU_CDP_URL").is_empty() { set = live }
+    if !set.is_empty() { return ("cdp", set) }
+    let cloud = cloud_choice(c)
+    if cloud.is_empty() || near && c.at("browser.auto_local_for_private_urls", "true") != "false" { return ("local", "") }
+    (cloud, "")
+}
+
+/// One request to a browser process, over its own connection.
+pub fn browser_ask(socket: str, body: str, secs: f64) -> std.Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { std.sys.Unix.Live } {
+        let .Ok(fd) = try std.sys.Unix.connect(socket) else { return .Err("the browser is not running") }
+        let end = std.sys.Clock.now() + (secs * 1e9).to_u64()
+        let rx = std.bytes.Bytes.new()
+        let why = "the browser did not answer in time"
+        if (try std.sys.Net.send(fd, std.bytes.of_str("$body\n").view_of())) is .Err(_) { why = "the browser is not running" } else {
+            while std.sys.Clock.now() < end {
+                if ready_fds([fd.borrow().raw_fd()]).is_empty() { continue }
+                let n: Option<u64> = try std.sys.Net.recv(fd, mut rx)
+                if (n ?? 0) == 0 {
+                    why = "the browser was closed"
+                    break
+                }
+                if rx.view_of()[rx.len() - 1] == '\n' { break }
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+        if rx.len() == 0 || rx.view_of()[rx.len() - 1] != '\n' { return .Err(why) }
+        let v = std.json.Value.parse(std.text.from_utf8_lossy(rx.view_of())) ?? .Null
+        if has_arg(v, "error") { .Err(jtext(v, "error")) } else { .Ok(jget(v, "result")) }
+    }
+}
+
+priv fn info_of(c: Config, key: str) -> std.json.Value needs { std.sys.Fs } { std.json.Value.parse(std.sys.Fs.read_text("${browser_dir(c)}/$key.json") ?? "") ?? .Null }
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } { pid > 1 && (try std.sys.Process.kill(pid, 0)).ok() is .Some(_) }
+
+/// Ends the browser process `key` and waits for it. A process that died without cleaning up leaves
+/// a browser behind, which is ended here too, but only if it runs on our own profile.
+priv fn end_daemon(c: Config, key: str) needs { Sys } {
+    let v = info_of(c, key)
+    let file = "${browser_dir(c)}/$key.json"
+    let pid = arg_i64(v, "pid", 0).to_u64()
+    if browser_ask(jtext(v, "socket"), "{\"id\":1,\"op\":\"stop\"}", 5.0) is .Ok(_) {
+        for _ in 0..150u64 {
+            if !(std.sys.Fs.exists(file) ?? false) { return }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        if is_our_process(pid, "browser-daemon") { let _: Option<()> = try std.sys.Process.kill(pid, 9) }
+    }
+    let profile = jtext(v, "profile")
+    let browser = arg_i64(v, "browser_pid", 0).to_u64()
+    if profile.starts_with("${browser_dir(c)}/") {
+        if is_our_process(browser, "--user-data-dir=$profile") {
+            let cmd = std.sys.command("kill")
+            cmd.args = ["-KILL", "--", "-$browser"]
+            let _ = try run_bounded(cmd, 5_000_000_000)
+        }
+        let _: Option<()> = try std.sys.Fs.remove_tree(profile)
+    }
+    let _: Option<()> = try std.sys.Fs.remove(jtext(v, "socket"))
+    for x in [".log", ".chrome.log", ".json"] { let _: Option<()> = try std.sys.Fs.remove("${browser_dir(c)}/$key$x") }
+}
+
+/// Whether process `pid` was started with `mark` in its command line. Numbers are used again, so a
+/// number alone says nothing.
+priv fn is_our_process(pid: u64, mark: str) -> bool needs { Sys } {
+    if !alive(pid) { return false }
+    let line = (try std.sys.Fs.read("/proc/$pid/cmdline")).ok()
+    if line is .Some(b) { return std.text.from_utf8_lossy(b.view_of()).contains(mark) }
+    let cmd = std.sys.command("ps")
+    cmd.args = ["-ww", "-o", "command=", "-p", "$pid"]
+    match try run_bounded(cmd, 5_000_000_000) { .Ok(r) => r.out.contains(mark), .Err(_) => false }
+}
+
+priv fn browser_keys(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(browser_dir(c)) ?? [] { if e.name.ends_with(".json") { out.push(e.name[..e.name.len() - 5].clone()) } }
+    out
+}
+
+/// Closes every browser of a session.
+pub fn close_browsers(c: Config, sid: str) needs { Sys } {
+    for k in browser_keys(c) { if jtext(info_of(c, k), "sid") == sid { end_daemon(c, k) } }
+}
+
+/// Makes sure that the browser for this session and name runs, and answers how to reach it.
+pub fn need_browser(c: Config, sid: str, session: str, near: bool) -> std.Result<BrowserUse, str> needs { Sys, Api } {
+    let (backend, cdp) = pick_backend(c, near)
+    let side = near && backend == "local" && !cloud_choice(c).is_empty()
+    let key = short_hash("$sid\n$session${if side { "\nlocal" } else { "" }}", 16)
+    let from = short_hash("$backend\n$cdp", 16)
+    let workspace = browser_workspace(c, sid)
+    match try make_private_dir(workspace) { .Ok(_) => {}, .Err(e) => return .Err("$e") }
+    match try make_private_dir(browser_dir(c)) { .Ok(_) => {}, .Err(e) => return .Err("$e") }
+    let v = info_of(c, key)
+    if !(v is .Null) {
+        if jtext(v, "from") == from && browser_ask(jtext(v, "socket"), "{\"id\":1,\"op\":\"network\"}", 10.0) is .Ok(_) {
+            return .Ok(BrowserUse { socket: jtext(v, "socket"), backend: jtext(v, "backend"), note: jtext(v, "note"), workspace })
+        }
+        end_daemon(c, key)
+    }
+    // Others whose owner is gone: theirs died before it could clean up.
+    for k in browser_keys(c) { if !alive(arg_i64(info_of(c, k), "pid", 0).to_u64()) { end_daemon(c, k) } }
+    let old = std.sys.Clock.wall().ns - 3_600_000_000_000
+    for e in std.sys.Fs.list(browser_dir(c)) ?? [] {
+        let p = "${browser_dir(c)}/${e.name}"
+        if e.name.starts_with("run-") && (try std.sys.Fs.stat(p)).ok() is .Some(m) && m.modified.ns < old { let _: Option<()> = try std.sys.Fs.remove(p) }
+    }
+    let o = Obj.new()
+    o.text("key", key)
+    o.text("sid", sid)
+    o.text("session", session)
+    o.text("from", from)
+    o.num("owner", std.sys.Process.pid().to_i64())
+    o.text("workspace", workspace)
+    o.text("backend", backend)
+    o.text("cdp", cdp)
+    match start_daemon(c, key, o.done()) {
+        .Ok(note) => .Ok(BrowserUse { socket: browser_socket(c, key), backend: if note.is_empty() { backend } else { "local" }, note, workspace })
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn start_daemon(c: Config, key: str, job: str) -> std.Result<str, str> needs { Sys } {
+    let .Ok(me) = try std.sys.Process.self_path() else { return .Err("the path of this program is not known") }
+    let cmd = std.sys.command(me)
+    cmd.args = ["browser-daemon"]
+    let log = std.sys.Stream.File { path: "${browser_dir(c)}/$key.log" }
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: log, own_group: true, reset_sigpipe: true, detached: true }) {
+        .Ok(x) => x
+        .Err(e) => return .Err("the browser process did not start: $e")
+    }
+    let sent = (try child.write_all(std.bytes.of_str(job).view_of())).ok() is .Some(_)
+    child.close_stdin()
+    let rx = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 90_000_000_000
+    while sent && std.sys.Clock.now() < end && !std.tasks.scope_cancelled() {
+        match try child.read_stdout_within(mut rx, 200_000_000) {
+            .Ok(0) => break
+            .Ok(_) => if rx.view_of()[rx.len() - 1] == '\n' { break }
+            .Err(e) => if !(e.kind is .TimedOut) { break }
+        }
+    }
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(rx.view_of())) ?? .Null
+    if !arg_bool(v, "ready", false) {
+        child.abort()
+        let why = jtext(v, "error")
+        return .Err(if why.is_empty() { "the browser process ended without a word; see ${browser_dir(c)}/$key.log" } else { why })
+    }
+    match child.detach() {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error } = move e
+            child.abort()
+            return .Err("$error")
+        }
+    }
+    .Ok(jtext(v, "note"))
+}
+
+/// Why the code needs a person's word: it reaches past the browser into the machine.
+priv fn code_risk(code: str) -> Option<str> {
+    for m in [("subprocess", "starts programs"), ("os.system", "starts programs"), ("popen", "starts programs"), ("os.exec", "starts programs"), ("os.spawn", "starts programs"), ("posix_spawn", "starts programs"), ("pty", "starts programs"), ("ctypes", "calls native code"), ("rmtree", "deletes folders"), ("os.remove", "deletes files"), ("os.unlink", "deletes files"), (".unlink(", "deletes files"), ("os.rmdir", "deletes folders"), ("os.kill", "stops programs"), ("import socket", "opens network connections"), ("eval(", "runs hidden code"), ("exec(", "runs hidden code"), ("__import__", "runs hidden code"), ("importlib", "runs hidden code"), ("getattr(os", "runs hidden code"), ("__builtins__", "runs hidden code"), ("os.environ", "reads the environment"), ("BH_SOCKET", "talks to the browser process itself"), ("_send(", "talks to the browser process itself"), (".ssh", "access to SSH keys"), (".env", "access to secrets"), (".bhermes", "access to the agent's own files"), (".aws", "access to secrets"), (".netrc", "access to secrets"), (".gnupg", "access to secrets")] {
+        let at: u64 = 0
+        loop {
+            let .Some(i) = (try code[at..].find(m.0)).ok() else { break }
+            let p = at + i
+            // `re.compile` is not `pty`, and `document.exec(` in a page is still worth a look.
+            let before: u8 = if p == 0 { ' ' } else { code.byte(p - 1) }
+            let word = before >= 'a' && before <= 'z' || before >= 'A' && before <= 'Z' || before == '_'
+            let after: u8 = if p + m.0.len() < code.len() { code.byte(p + m.0.len()) } else { ' ' }
+            let goes_on = m.0 == "pty" && (after >= 'a' && after <= 'z' || after == '_')
+            let workspace_var = m.0 == "os.environ" && code[p..].starts_with("os.environ[\"BH_AGENT_WORKSPACE\"]")
+            if !word && !goes_on && !workspace_var { return .Some(m.1.clone()) }
+            at = p + m.0.len()
+        }
+    }
+    danger_reason(code)
+}
+
+priv fn urls_in(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for start in ["http://", "https://"] {
+        let at: u64 = 0
+        loop {
+            let .Some(i) = (try code[at..].find(start)).ok() else { break }
+            let from = at + i
+            let n = from
+            while n < code.len() {
+                let b = code.byte(n)
+                if b <= ' ' || b == '"' || b == '\'' || b == '\\' || b == ')' || b == '<' || b == '>' || b == '`' { break }
+                n += 1
+            }
+            let u = code[from..n].clone()
+            if !out.contains(u) { out.push(u) }
+            at = n
+        }
+    }
+    out
+}
+
+priv fn exec_error(why: str) -> str {
+    let o = Obj.new()
+    o.flag("success", false)
+    o.text("error", why)
+    o.done()
+}
+
+/// The newest picture the code printed the path of.
+priv fn printed_image(out: str, since: i64) -> Option<str> needs { std.sys.Fs } {
+    let found: Option<str> = .None
+    for l in out.lines() {
+        let p = l.trim()
+        if !p.starts_with("/") || !(p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".webp")) { continue }
+        if (try std.sys.Fs.stat(p)).ok() is .Some(m) && m.modified.ns / 1_000_000_000 >= since { found = .Some(p) }
+    }
+    found
+}
+
+pub fn run_browser_exec(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Web, Api, Front } {
+    let c = x.cfg.clone()
+    let code = arg_str(a, "code", "")
+    if code.trim().is_empty() { return exec_error("No code provided. Pass Python that uses the pre-imported helpers, e.g. new_tab('https://example.com'); wait_for_load(); print(page_info()).") }
+    let session = arg_str(a, "session", "").trim()
+    if !session.is_empty() && !good_session(session) { return exec_error("Invalid session name '$session'. Use letters, digits, '-' and '_', starting with a letter or digit, up to 64 characters.") }
+    let secs = std.num.clamp(arg_i64(a, "timeout_s", 300), 5, 1800).to_u64()
+
+    let workspace = browser_workspace(c, x.sid)
+    let own = std.sys.Fs.read_text("$workspace/agent_helpers.py") ?? ""
+    for text in [code.clone(), own.clone()] {
+        if hardline_reason(c.user_home, text) is .Some(why) { return exec_error("BLOCKED: $why. This never runs, whatever the settings.") }
+    }
+    if x.mode != .Yolo && code_risk("$code\n$own") is .Some(why) {
+        if x.mode == .Deny || !Front.agree("browser code that $why", code) { return exec_error("BLOCKED: this browser code $why, which needs the user's approval, and there was none. Do without it, or tell the user what you wanted to do.") }
+    }
+
+    let near = false
+    let urls = urls_in(code)
+    for u in urls {
+        if url_parts(u) is .Some(p) && host_class(p.host) is .Some(.Private) { near = true }
+    }
+    let (backend, _) = pick_backend(c, near)
+    for u in urls { if url_refusal(c, u, backend == "local" || allow_private(c)) is .Some(no) { return exec_error(no.why) } }
+
+    let b = match need_browser(c, x.sid, session, near) { .Ok(b) => b, .Err(e) => return exec_error("The browser is not available: ${mask_keys(e)}") }
+    let id = new_id()
+    let base = "${browser_dir(c)}/run-$id"
+    let helper = "${browser_dir(c)}/helpers.py"
+    let wrote: std.Result<(), std.sys.IoError> = try {
+        if (std.sys.Fs.read_text(helper) ?? "") != BROWSER_HELPERS { std.sys.Fs.write_atomic(helper, BROWSER_HELPERS)? }
+        std.sys.Fs.write_atomic("$base.py", code)?
+        std.sys.Fs.make_dir_all(b.workspace)?
+    }
+    if wrote is .Err(e) { return exec_error("$e") }
+    defer {
+        let _: Option<()> = try std.sys.Fs.remove("$base.py")
+        let _: Option<()> = try std.sys.Fs.remove("$base.err")
+    }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", r#"cd "$4" && exec python3 -B "$1" "$2" 2>"$3""#, "browser_exec", helper, "$base.py", "$base.err", b.workspace.clone()]
+    let env = plain_env(c)
+    env.push("BH_SOCKET=${b.socket}")
+    env.push("BH_AGENT_WORKSPACE=${b.workspace}")
+    env.push("PYTHONIOENCODING=utf-8")
+    env.push("PYTHONUNBUFFERED=1")
+    cmd.env = .Some(env)
+    let since = std.sys.Clock.wall().ns / 1_000_000_000
+    let r = match try run_bounded(cmd, secs * 1_000_000_000) { .Ok(r) => r, .Err(e) => return exec_error("Python could not be started: $e") }
+    let said = (try std.sys.Fs.read("$base.err")).ok()
+    let err = match said { .Some(v) => std.text.from_utf8_lossy(v.view_of()), .None => "" }
+
+    let o = Obj.new()
+    o.flag("success", r.code == 0)
+    o.num("exit_code", r.code)
+    o.text("output", clip_middle(mask_keys(r.out.trim_end()), result_cap(c, 50_000), "Write long data to a file in the workspace and read it in parts."))
+    o.text("workspace", b.workspace)
+    if !session.is_empty() { o.text("session", session) }
+    if !b.note.is_empty() { o.text("cloud_fallback", b.note) }
+    if r.timed_out { o.text("error", "The code did not finish within ${secs}s and was stopped. The browser keeps its state: look at it with page_info() and go on in smaller steps.") }
+    if r.code == 127 { o.text("error", "python3 was not found; browser_exec needs it.") }
+    if !err.trim().is_empty() { o.text("stderr", clip_middle(mask_keys(err.trim()), 4000, "stderr truncated")) }
+    if printed_image(r.out, since) is .Some(p) { o.text("screenshot_path", p) }
+    o.done()
+}
+
+priv fn good_session(s: str) -> bool {
+    if s.len() > 64 || s.byte(0) == '-' || s.byte(0) == '_' { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+priv fn cdp_error(why: str, method: str) -> str {
+    let o = Obj.new()
+    o.text("error", mask_keys(why))
+    if !method.is_empty() { o.text("method", method) }
+    o.text("cdp_docs", CDP_DOCS)
+    o.done()
+}
+
+pub fn run_browser_cdp(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Web, Api } {
+    let method = arg_str(a, "method", "").trim()
+    if method.is_empty() { return cdp_error("'method' is required (e.g. 'Target.getTargets')", "") }
+    let params = jget(a, "params")
+    if !(params is .Null) && !(params is .Object { .. }) { return cdp_error("'params' must be an object", method) }
+    let target = arg_str(a, "target_id", "")
+    let frame = arg_str(a, "frame_id", "")
+    let secs = std.num.clamp(jget(a, "timeout").as_f64() ?? 30.0, 1.0, 300.0)
+    let b = match need_browser(x.cfg, x.sid, "", false) { .Ok(b) => b, .Err(e) => return cdp_error("No CDP endpoint is available: $e", method) }
+    let session = ""
+    let at = if frame.is_empty() { target.clone() } else { frame.clone() }
+    if !at.is_empty() {
+        match browser_ask(b.socket, "{\"id\":1,\"op\":\"attach\",\"target_id\":${std.json.encode<str>(at)}}", 25.0) {
+            .Ok(v) => session = jtext(v, "session_id")
+            .Err(e) => return cdp_error(if frame.is_empty() { e } else { "frame_id '$frame' is not an out-of-process iframe (no dedicated CDP session). For same-origin iframes, use Runtime.evaluate with \"document.querySelector('iframe').contentDocument.title\" at the top-level page instead." }, method)
+        }
+    }
+    let q = Obj.new()
+    q.num("id", 1)
+    q.text("op", "cdp")
+    q.text("method", method)
+    q.raw("params", if params is .Null { "{}" } else { std.json.encode<std.json.Value>(params) })
+    if !session.is_empty() { q.text("session_id", session) }
+    q.raw("timeout", std.text.fmt_f64_fixed(secs, 1))
+    match browser_ask(b.socket, q.done(), secs + 5.0) {
+        .Ok(v) => {
+            let o = Obj.new()
+            o.flag("success", true)
+            o.text("method", method)
+            o.raw("result", clip_json(mask_keys(std.json.encode<std.json.Value>(v)), result_cap(x.cfg, 100_000)))
+            if !target.is_empty() { o.text("target_id", target) }
+            if !frame.is_empty() { o.text("frame_id", frame) }
+            o.done()
+        }
+        .Err(e) => cdp_error(e, method)
+    }
+}
+
+/// JSON as it is, or as a shortened string when it is too long or no longer JSON.
+priv fn clip_json(s: str, cap: u64) -> str {
+    if s.len() <= cap && (try std.json.Value.parse(s)) is .Ok(_) { s.clone() } else { std.json.encode<str>(clip_middle(s, cap, "result truncated")) }
+}
+
+pub fn run_browser_dialog(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Api } {
+    let action = arg_str(a, "action", "")
+    if action != "accept" && action != "dismiss" { return exec_error("action must be 'accept' or 'dismiss'") }
+    let b = match need_browser(x.cfg, x.sid, "", false) { .Ok(b) => b, .Err(e) => return exec_error(mask_keys(e)) }
+    let q = Obj.new()
+    q.num("id", 1)
+    q.text("op", "dialog")
+    q.flag("accept", action == "accept")
+    q.text("dialog_id", arg_str(a, "dialog_id", ""))
+    if has_arg(a, "prompt_text") { q.text("prompt_text", arg_str(a, "prompt_text", "")) }
+    match browser_ask(b.socket, q.done(), 30.0) {
+        .Ok(v) => "{\"success\":true,\"action\":\"$action\",\"dialog\":${std.json.encode<std.json.Value>(v)}}"
+        .Err(e) => {
+            let ids: Vec<str> = []
+            if browser_ask(b.socket, "{\"id\":1,\"op\":\"dialogs\"}", 10.0) is .Ok(rows) { for i in 0..rows.len() { if rows.at_view(i) is .Some(d) { ids.push("${jtext(d, "id")} (${jtext(d, "type")}: ${clip(jtext(d, "message"), 80)})") } } }
+            exec_error(if ids.is_empty() { e } else { "$e. Open dialogs: ${std.text.join(ids, ", ")}" })
+        }
+    }
+}
+
+const BROWSER_USAGE: str = """
+bhermes browser status            the browser in use and the sessions that run
+bhermes browser connect [URL]     use a running browser (default http://127.0.0.1:9222);
+                                  without URL, one is started if none answers
+bhermes browser disconnect        go back to the configured browser
+bhermes browser stop              close every browser this program started
+"""
+
+/// `bhermes browser ...`
+pub fn run_browser_command(c: Config, args: Vec<str>) -> u8 needs { Sys, Api } {
+    let what = if args.is_empty() { "status" } else { args[0].clone() }
+    match what {
+        "status" => {
+            let live = (std.sys.Fs.read_text(connect_file(c)) ?? "").trim()
+            let (backend, cdp) = pick_backend(c, false)
+            say(match backend {
+                "cdp" => "Browser: ${hidden_url(cdp)} (${if live == cdp { "connected by hand" } else { "from the settings" }})\n"
+                "local" => match find_browser(c) { .Some(p) => "Browser: a private local one, $p\n", .None => "Browser: none found. Install Chrome or Chromium, or set browser.executable_path.\n" }
+                _ => "Browser: cloud, $backend\n"
+            })
+            for k in browser_keys(c) {
+                let v = info_of(c, k)
+                let name = jtext(v, "session")
+                say("  ${jtext(v, "backend")}  session ${jtext(v, "sid")}${if name.is_empty() { "" } else { " / $name" }}  process ${arg_i64(v, "pid", 0)}\n")
+            }
+            0
+        }
+        "connect" => {
+            let url = if args.len() > 1 { args[1].clone() } else { "http://127.0.0.1:9222" }
+            let got = cdp_ws_url(url)
+            if got is .Err(_) && args.len() < 2 {
+                say("No browser answers on port 9222; starting one.\n")
+                if !start_debug_browser(c) { return 1 }
+                for _ in 0..50u64 {
+                    got = cdp_ws_url(url)
+                    if got is .Ok(_) { break }
+                    std.sys.Clock.sleep(std.time.millis(300))
+                }
+            }
+            match got {
+                .Ok(_) => {
+                    let _: Option<()> = try make_private_dir(browser_dir(c))
+                    match try std.sys.Fs.write_atomic(connect_file(c), url) {
+                        .Ok(_) => {}
+                        .Err(e) => { std.sys.Stdio.eprintln("bhermes: $e"); return 1 }
+                    }
+                    say("Connected to ${hidden_url(url)}. The browser tools use it from now on; `bhermes browser disconnect` ends that.\n")
+                    0
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("bhermes: $e")
+                    1
+                }
+            }
+        }
+        "disconnect" => {
+            let _: Option<()> = try std.sys.Fs.remove(connect_file(c))
+            say("Disconnected. The browser itself stays open.\n")
+            0
+        }
+        "stop" => {
+            let keys = browser_keys(c)
+            for k in keys { end_daemon(c, k) }
+            say("Closed ${keys.len()} browser session${if keys.len() == 1 { "" } else { "s" }}.\n")
+            0
+        }
+        "-h" | "--help" => { say(BROWSER_USAGE.trim_start()); 0 }
+        _ => {
+            std.sys.Stdio.eprintln(BROWSER_USAGE)
+            2
+        }
+    }
+}
+
+/// An address without what may be a key: only its scheme, host and port.
+priv fn hidden_url(u: str) -> str { match url_parts(u) { .Some(p) => "${p.scheme}://${p.host}:${p.port}", .None => "(a bad address)" } }
+
+/// A browser window of the user's own on a separate profile, which stays open.
+priv fn start_debug_browser(c: Config) -> bool needs { Sys } {
+    let .Some(exe) = find_browser(c) else {
+        std.sys.Stdio.eprintln("bhermes: no Chromium-based browser was found")
+        return false
+    }
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--remote-debugging-port=9222", "--user-data-dir=${c.home}/chrome-debug", "--no-first-run", "--no-default-browser-check"]
+    cmd.env = .Some(plain_env(c))
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) {
+        .Ok(x) => match x.detach() {
+            .Ok(_) => true
+            .Err(e) => {
+                let std.sys.IoDetachError { child, error: _ } = move e
+                child.abort()
+                false
+            }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bhermes: $e")
+            false
+        }
+    }
+}
+
+test "code that leaves the browser is noticed" {
+    let wrong: Vec<str> = []
+    for s in ["import subprocess", "os.system('ls')", "__import__('os')", "open('/root/.ssh/id_rsa')", "shutil.rmtree('x')", "exec(x)", "os.environ['X']", "import pty"] { if code_risk(s) is .None { wrong.push(s.clone()) } }
+    for s in ["print(page_info())", "js('document.title')", "r = re.compile('a')", "empty = 1", "open('out.json','w').write(json.dumps(x))", "js('r.regexec(3)')"] { if code_risk(s) is .Some(_) { wrong.push(s.clone()) } }
+    assert wrong == []
+    assert urls_in("new_tab('https://a.b/c?d=1') # http://x") == ["http://x", "https://a.b/c?d=1"]
+    assert good_session("a-1_B") && !good_session("-a") && !good_session("a/b")
+}
