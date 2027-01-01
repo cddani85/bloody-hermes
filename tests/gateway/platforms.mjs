@@ -1,8 +1,9 @@
 // Fake endpoints of every platform but Telegram, all on one port, told apart by path prefix.
 // `/ctl/...` is how the test makes messages arrive and reads what the gateway sent.
-import http from 'node:http'; import {accept,body,parse} from './ws.mjs'
+import http from 'node:http'; import {accept,body,parse} from './ws.mjs'; import * as apps from './apps.mjs'
+const Q={},BZ=[]
 const PORT=+(process.env.PORT||18450); let log=[],n=100,mm=[],sse=[],nt=[],mxq=[],mxw=[],since=0,fail=[]
-const mxev=[]
+const mxev=[],waq=[];let waw=[]
 const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=200,h={})=>{r.writeHead(s,{'content-type':'application/json',...h});r.end(JSON.stringify(o))}
  const u=new URL(q.url,'http://x'),p=u.pathname,auth=q.headers.authorization||''
  if(p==='/ctl/log')return J(log); if(p==='/ctl/clear'){log=[];return J({})}
@@ -14,6 +15,15 @@ const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=20
  if(p==='/ctl/mx'){mxev.push(JSON.parse(raw));mxw.splice(0).forEach(f=>f());return J({})}
  const a=parse(q,raw); const rec=()=>log.push({m:q.method,p,q:Object.fromEntries(u.searchParams),a,auth,h:q.headers})
  const f=fail.findIndex(x=>p.match(x.p)&&q.method==x.m);if(f>=0){const x=fail.splice(f,1)[0];return J(x.b,x.s,x.h||{})}
+ if(apps.answer({q,r,p,u,a,raw,auth,J,rec,PORT}))return
+ // the phone behind the WhatsApp bridge, for the stand-in of its library
+ if(p==='/ctl/wa'){waq.push(JSON.parse(raw));waw.splice(0).forEach(f=>f());return J({})}
+ if(p==='/ctl/wapull'){const give=()=>J(waq.splice(0));if(waq.length)return give();let t;const g=()=>{clearTimeout(t);waw=waw.filter(x=>x!==g);give()};t=setTimeout(g,5000);waw.push(g);return}
+ if(p==='/ctl/bz'){const v=JSON.parse(raw);if(v.get)return J(BZ.filter(x=>x.ch===v.get));BZ.push(v);return J({})} if(p.startsWith('/bz/')){rec();return J({accepted:true,event_id:'bz'+(++n)})}
+ if(p.startsWith('/wa/')||p.startsWith('/dv/')||p.startsWith('/ph/')){rec();return J({})}
+ // a queue for each stand-in of a library: the check puts things in, the stand-in waits for them
+ if(p.startsWith('/ctl/qpull/')){const k=p.slice(11),o=Q[k]??=[];const end=Date.now()+4000;const t=setInterval(()=>{if(o.length||Date.now()>end||r.destroyed){clearInterval(t);if(!r.destroyed)J(o.splice(0))}},15);return}
+ if(p.startsWith('/ctl/q/')){(Q[p.slice(7)]??=[]).push(JSON.parse(raw));return J({})}
  // signal-cli
  if(p==='/signal/api/v1/events'){r.writeHead(200,{'content-type':'text/event-stream'});r.write(':\n\n');sse.push(r);q.on('close',()=>{sse=sse.filter(x=>x!==r)});return}
  if(p==='/signal/api/v1/rpc'){const ts=Date.now()*10+(++n%10);log.push({k:a.method,a:a.params,ts});
@@ -30,10 +40,11 @@ const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=20
  // matrix
  if(p.startsWith('/mx/_matrix/')){const k=decodeURIComponent(p.slice(12)); if(k.endsWith('/login')){rec();return J({access_token:'mxtok',user_id:'@bot:hs'})}
   if(auth!=='Bearer mxtok')return J({errcode:'M_UNKNOWN_TOKEN'},401); if(!k.includes('/sync'))rec()
-  if(k.endsWith('whoami'))return J({user_id:'@bot:hs'})
-  if(k.includes('/sync')){const s=+(u.searchParams.get('since')||-1);const give=()=>{const from=s<0?mxev.length:s;const join={},invite={};for(const e of mxev.slice(from)){if(e.invite)invite[e.room]={invite_state:{events:[{type:'m.room.member',state_key:'@bot:hs',sender:e.sender,content:{membership:'invite'}}]}};else (join[e.room]??={timeline:{events:[]}}).timeline.events.push(e)}J({next_batch:String(mxev.length),rooms:{join,invite}})}; if(s<0||mxev.length>s)return give(); const t=setTimeout(()=>{mxw=mxw.filter(x=>x!==g);give()},5000);const g=()=>{clearTimeout(t);give()};mxw.push(g);return}
+  if(k.endsWith('whoami'))return J({user_id:'@bot:hs',device_id:'DEV'}); if(k.endsWith('m.room.encryption'))return k.includes('!enc:')?J({algorithm:'m.megolm.v1.aes-sha2'}):J({errcode:'M_NOT_FOUND'},404); if(k.includes('keys/'))return J({device_keys:{}})
+  if(k.includes('/event/'))return J({type:'m.room.message',content:{msgtype:'m.text',body:'the earlier words'}})
+  if(k.includes('/sync')){const s=+(u.searchParams.get('since')||-1);const give=()=>{const from=s<0?mxev.length:s;const join={},invite={},to=[];for(const e of mxev.slice(from)){if(e.to_device)to.push(e.to_device);else if(e.invite)invite[e.room]={invite_state:{events:[{type:'m.room.member',state_key:'@bot:hs',sender:e.sender,content:{membership:'invite'}}]}};else (join[e.room]??={timeline:{events:[]}}).timeline.events.push(e)}J({next_batch:String(mxev.length),rooms:{join,invite},to_device:{events:to}})}; if(s<0||mxev.length>s)return give(); const t=setTimeout(()=>{mxw=mxw.filter(x=>x!==g);give()},5000);const g=()=>{clearTimeout(t);give()};mxw.push(g);return}
   if(k.endsWith('joined_members'))return J({joined:k.includes('!dm:')?{'@bot:hs':{display_name:'Hermes'},'@ann:hs':{display_name:'Ann'}}:{'@bot:hs':{display_name:'Hermes'},'@ann:hs':{display_name:'Ann'},'@b:hs':{}}})
-  if(k.endsWith('m.room.name'))return J({name:'The Room'}); if(k.includes('media/v3/upload'))return J({content_uri:'mxc://hs/abc'}); if(k.includes('/media/download/'))return r.end('matrix file'); return J({event_id:'$e'+(++n)})}
+  if(k.endsWith('m.room.name'))return J({name:'The Room'}); if(k.includes('media/v3/upload'))return J({content_uri:'mxc://hs/abc'}); if(k.includes('/media/download/'))return r.end(k.endsWith('sealed')?Buffer.from('opened file').toString('base64'):'matrix file'); return J({event_id:'$e'+(++n)})}
  // whatsapp cloud
  if(p.startsWith('/graph/')){if(auth!=='Bearer wtok')return J({error:{message:'bad token',code:190}},401);rec();if(p.endsWith('/media'))return J({id:'MED1'});if(p.endsWith('/messages'))return J({messages:[{id:'wamid.'+(++n)}]});if(p.endsWith('/MEDIN'))return J({url:`http://127.0.0.1:${PORT}/graph/dl`,mime_type:'text/plain'});if(p.endsWith('/dl'))return r.end('wa file');return J({})}
  // line
@@ -50,5 +61,5 @@ const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=20
  // bluebubbles
  if(p.startsWith('/bb/')){if(u.searchParams.get('password')!=='bpw'&&u.searchParams.get('guid')!=='bpw')return J({status:401},401);rec();if(p.includes('/attachment/')&&p.endsWith('/download'))return r.end('bb file');if(p.endsWith('/webhook')&&q.method==='GET')return J({status:200,data:[]});return J({status:200,data:{guid:'B'+(++n)}})}
  rec();J({},404)})
-srv.on('upgrade',(q,s)=>{const c=accept(q,s,{text:t=>{const m=JSON.parse(t);log.push({ws:m});if(m.action==='authentication_challenge'){c.send({status:m.data.token==='mtok'?'OK':'FAIL',seq_reply:m.seq});c.send({event:'hello'})}},close:()=>{mm=mm.filter(x=>x!==c)}});mm.push(c)})
+srv.on('upgrade',(q,s)=>{if(apps.upgrade(q,s,PORT))return;const c=accept(q,s,{text:t=>{const m=JSON.parse(t);log.push({ws:m});if(m.action==='authentication_challenge'){c.send({status:m.data.token==='mtok'?'OK':'FAIL',seq_reply:m.seq});c.send({event:'hello'})}},close:()=>{mm=mm.filter(x=>x!==c)}});mm.push(c)})
 srv.listen(PORT,'127.0.0.1')

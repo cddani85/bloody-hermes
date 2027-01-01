@@ -155,6 +155,14 @@ ok('env cannot inject', (await get('/api/env', { method: 'PUT', body: JSON.strin
 ok('secret files stay shut', (await get(`/api/fs/read-text?path=${h.dir}/.env`)).status >= 400)
 ok('patch title', (await get(`/api/sessions/${a.stored_session_id}`, { method: 'PATCH', body: '{"title":"Renamed"}' })).status === 200)
 
+const rc = (method, path, body) => c.call('rest.call', { method, path, ...(body ? { body } : {}) })
+const rs = await rc('GET', '/api/sessions'); ok('rest.call reads', rs.status === 200 && Array.isArray(rs.body.sessions), rs)
+ok('rest.call writes', (await rc('PATCH', `/api/sessions/${a.stored_session_id}`, { title: 'By wire' })).status === 200)
+ok('rest.call keeps secret files shut', (await rc('GET', `/api/fs/read-text?path=${h.dir}/.env`)).status >= 400)
+ok('rest.call refuses other paths', (await c.raw('rest.call', { method: 'GET', path: 'http://example.com/' })).error || (await rc('GET', '/etc/passwd')).status >= 400)
+from = c.events.length; await c.call('prompt.submit', { session_id: a.session_id, text: 'muse ' + plan({ think: 'deep thought', final: 'mused' }) }); await c.turn(a.session_id, from)
+const back = await c.call('session.resume', { session_id: a.stored_session_id }); ok('resume has the thinking', back.messages.some(m => m.role === 'assistant' && m.reasoning_content === 'deep thought'), back.messages.at(-1))
+
 // Many at once
 const many = await Promise.all(Array.from({ length: 24 }, () => socket(url)))
 const starts = Date.now()

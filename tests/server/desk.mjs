@@ -28,6 +28,11 @@ await c.call('prompt.submit', { session_id: sid, text: 'x'.repeat(4_500_000) })
 ok('a 4 MB prompt is answered', (await c.turn(sid))?.payload.status === 'complete')
 ok('the server is still there', (await get('/api/status')).http === 200)
 
+// Slow calls in bursts: each gets its answer, also when a helper takes one while the next comes in
+let lost = 0
+for (let i = 0; i < 60; i++) { const all = Array.from({ length: 5 }, () => c.call('rest.call', { method: 'GET', path: '/api/curator' }).then(() => 0, () => 1)); lost += (await Promise.race([Promise.all(all), sleep(4000).then(() => [1])])).reduce((x, y) => x + y, 0); if (lost) break }
+ok('bursts: no answer is lost', lost === 0, lost)
+
 // Models
 const mo = await call('model.options')
 ok('models: both endpoints', mo.providers?.some(p => p.slug === 'box' && p.models.includes('mock-b')) && mo.model === 'mock-a', mo)

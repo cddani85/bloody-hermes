@@ -1,0 +1,276 @@
+/// Shells for the terminal panel of the desktop app. They belong to the server, so the panel works the
+/// same when the server is in WSL or on another machine, and a shell outlives a lost connection.
+/// The shell that is started, its environment and the limits are Hermes Agent's `web_host_terminal`
+/// (MIT, Nous Research); the calls are this program's own, as there the panel starts its shell itself.
+///
+/// `terminal.open {session_id?, cwd?, rows, cols}` starts one; `terminal.attach {id}` answers what it
+/// printed last and sends the rest to the caller as `terminal.output {id, at, data}` with base64 data,
+/// then `terminal.exit {id, code}`. The caller says how far it has read with `terminal.ack {id, at}`:
+/// a shell that prints faster than that waits.
+namespace bhermes
+
+pub struct HostShell {
+    pub id: str
+    pub num: u64
+    pub cwd: str
+    pub program: str
+    pub args: Vec<str> = []
+    pub unset: Vec<str> = []
+    pub rows: u16 = 24
+    pub cols: u16 = 80
+    /// What the person typed and the shell has not read yet.
+    pub input: str = ""
+    /// The last that it printed, and how much it printed in all.
+    pub tail: Vec<u8> = []
+    pub printed: i64 = 0
+    pub acked: i64 = 0
+    /// The client that looks at it: slot and number. Nobody while `gen` is 0.
+    pub slot: u64 = 0
+    pub gen: u64 = 0
+    /// Since when nobody looks at it.
+    pub left: i64 = 0
+    pub over: bool = false
+    pub code: i64 = -1
+    pub close: bool = false
+    pub error: str = ""
+}
+
+const SHELLS: u64 = 16
+const SHELL_TAIL: u64 = 256 * 1024
+const SHELL_AHEAD: i64 = 1024 * 1024
+const SHELL_KEPT: i64 = 15 * 60
+
+/// Names that tell which terminal window or multiplexer the server was started from, and its own settings.
+const SHELL_IDENTITY: str = "ALACRITTY_*|GHOSTTY_*|ITERM_*|KITTY_*|KONSOLE_*|LC_TERMINAL*|STY|TERM_*|TMUX*|VSCODE_*|VTE_VERSION|WARP_*|WEZTERM_*|WT_*|XTERM_VERSION|ZED_TERM|ZELLIJ*|npm_config_*|npm_package_*|pnpm_config_*|NO_COLOR|FORCE_COLOR|COLORFGBG|HERMES_DASHBOARD_SESSION_TOKEN|*_BOT_TOKEN"
+
+/// The variables of the server that a person's shell does not get: keys of the agent, and the above.
+priv fn shell_unset(c: Config) -> Vec<str> {
+    let marks: Vec<walk.Glob> = []
+    for p in "$BLOCKED_ENV|$SHELL_IDENTITY".split("|") { marks.push(walk.Glob.parse(p)) }
+    let out: Vec<str> = []
+    for l in std.text.lines(c.env_text[..c.env_own].clone()) {
+        let at = (try l.find("=")).ok()
+        let .Some(at) = at else { continue }
+        let name: str = l[..at].clone()
+        if !is_env_name(name) || out.contains(name) { continue }
+        for m in marks { if m.matches(name, .File) { out.push(name.clone()); break } }
+    }
+    out
+}
+
+/// The person's shell, or the first one that is there.
+priv fn shell_program(c: Config) -> (str, Vec<str>) needs { std.sys.Fs } {
+    for p in [dotenv_get(c.env_text[..c.env_own].clone(), "SHELL") ?? "", "/bin/zsh", "/bin/bash", "/bin/sh"] {
+        if !p.starts_with("/") || !(std.sys.Fs.exists(p) ?? false) { continue }
+        return (p.clone(), [if p.contains("zsh") || p.contains("bash") { "-il" } else { "-i" }])
+    }
+    ("/bin/sh", ["-i"])
+}
+
+priv fn Hubs.shell(h: Hubs, id: str) -> u64 {
+    for i in 0..h.shells.len() { if h.shells[i].id == id { return i } }
+    h.shells.len()
+}
+
+priv fn Hubs.drop_shell(mut h: Hubs, id: str) {
+    let keep: Vec<HostShell> = []
+    for x in h.shells { if x.id != id { keep.push(x.clone()) } }
+    h.shells = move keep
+}
+
+priv fn size_of(p: std.json.Value, name: str, fallback: i64) -> u16 { std.num.clamp(arg_i64(p, name, fallback), 2, 1000).to_u16() }
+
+/// `terminal.*`. `.None` for a name that is not one of them.
+priv fn terminal_rpc(w: Caller, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys } fails { RpcError } {
+    let id = arg_str(p, "id", "")
+    if method == "terminal.list" {
+        let rows: Vec<str> = []
+        Hub.edit({ mut h => for x in h.shells { rows.push("{\"id\":${js(x.id)},\"shell\":${js(base_name(x.program))},\"cwd\":${js(x.cwd)},\"running\":${!x.over},\"seen\":${x.gen != 0}}") } })
+        return .Some("{\"terminals\":${json_array(rows)}}")
+    }
+    if method == "terminal.open" {
+        let rid = arg_str(p, "session_id", "")
+        let here = if !rid.is_empty() && has_live(rid) { live_cwd(rid) } else { w.cwd.clone() }
+        let want = arg_str(p, "cwd", "").trim()
+        let dir = if want.is_empty() { here } else { full_path(w.cfg, here, want) }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(dir)
+        if st is .None || st is .Some(s) && !(s.kind is .Dir) { dir = w.cfg.user_home.clone() }
+        let (program, args) = shell_program(w.cfg)
+        let x = HostShell { id: "term_${clip(new_id(), 12)}", num: 0, cwd: dir, program, args, unset: shell_unset(w.cfg), rows: size_of(p, "rows", 24), cols: size_of(p, "cols", 80), slot: w.slot, gen: w.gen }
+        let full = false
+        Hub.edit({ mut h =>
+            // One that ended by itself makes room.
+            if h.shells.len() >= SHELLS {
+                let ended = ""
+                for x in h.shells { if x.over { ended = x.id.clone(); break } }
+                h.drop_shell(ended)
+            }
+            full = h.shells.len() >= SHELLS
+            if !full {
+                h.opened += 1
+                x.num = h.opened
+                h.shells.push(x.clone())
+            }
+        })
+        if full { fail rpc_err(5032, "Too many terminals are open. Close one first.") }
+        Hub.job(x.num)
+        return .Some("{\"id\":${js(x.id)},\"shell\":${js(base_name(x.program))},\"cwd\":${js(x.cwd)}}")
+    }
+    let (found, out) = (false, "{\"ok\":true}")
+    Hub.edit({ mut h =>
+        let i = h.shell(id)
+        if i < h.shells.len() {
+            found = true
+            match method {
+                "terminal.attach" => {
+                    let x = h.shells[i].clone()
+                    h.shells[i].slot = w.slot
+                    h.shells[i].gen = w.gen
+                    h.shells[i].acked = x.printed
+                    out = "{\"id\":${js(x.id)},\"shell\":${js(base_name(x.program))},\"cwd\":${js(x.cwd)},\"at\":${x.printed},\"data\":\"${std.enc.base64_str(x.tail.view_of(), .Standard)}\",\"running\":${!x.over},\"code\":${x.code}}"
+                }
+                "terminal.write" => if h.shells[i].input.len() < 4_000_000 { h.shells[i].input.push(arg_str(p, "data", "")) } else { out = "{\"ok\":false}" }
+                "terminal.resize" => {
+                    h.shells[i].rows = size_of(p, "rows", 24)
+                    h.shells[i].cols = size_of(p, "cols", 80)
+                }
+                "terminal.ack" => h.shells[i].acked = std.num.max(h.shells[i].acked, arg_i64(p, "at", 0))
+                "terminal.close" => if h.shells[i].over { h.drop_shell(id) } else { h.shells[i].close = true }
+                _ => out = ""
+            }
+        }
+    })
+    if out.is_empty() { return .None }
+    if !found { fail rpc_err(4007, "This terminal is no longer there.") }
+    .Some(out)
+}
+
+/// Runs the shell that job `num` stands for, until it ends. False when `num` is no shell.
+pub fn run_shell(num: u64) -> bool needs { Hub, Sys, pty.PtySys, std.os.Libc } {
+    let pick: Option<HostShell> = .None
+    Hub.edit({ mut h => for x in h.shells { if x.num == num { pick = .Some(x.clone()) } } })
+    let .Some(x) = pick else { return false }
+    let code: i64 = -1
+    let bad = ""
+    {
+        let set: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "BloodyHermes"), ("HERMES_DESKTOP_TERMINAL", "1")]
+        let made = try pty.Pty.spawn(x.program, x.args, pty.SpawnOptions { cwd: x.cwd.clone(), env: .Overlay { set, unset: x.unset.clone() }, size: pty.WinSize.new(x.rows, x.cols) })
+        match move made {
+            .Err(e) => bad = "$e"
+            .Ok(p) => code = shell_loop(x, move p)
+        }
+    }
+    Hub.edit({ mut h =>
+        let i = h.shell(x.id)
+        if i < h.shells.len() {
+            h.shells[i].over = true
+            h.shells[i].code = code
+            h.shells[i].error = bad.clone()
+            if h.shells[i].close { h.drop_shell(x.id) }
+        }
+    })
+    let (slot, gen) = shell_viewer(x.id, x)
+    if gen != 0 { Hub.tell(slot, event_line("terminal.exit", "", "{\"id\":${js(x.id)},\"code\":$code,\"error\":${js(bad)}}", 0)) }
+    true
+}
+
+priv fn shell_viewer(id: str, x: HostShell) -> (u64, u64) needs { Hub } {
+    let out = (x.slot, x.gen)
+    Hub.edit({ mut h => let i = h.shell(id); if i < h.shells.len() { out = (h.shells[i].slot, h.shells[i].gen) } })
+    out
+}
+
+priv fn shell_loop(x: HostShell, move p: pty.Pty) -> i64 needs { Hub, Sys, pty.PtySys, std.os.Libc } {
+    let (rows, cols) = (x.rows, x.cols)
+    // Short waits while something happens, so that a key shows at once; longer ones when it is quiet.
+    let quiet: i64 = 0
+    // What the program did not take yet. It may never read, so a write must not wait for it.
+    let typed = std.bytes.Bytes.new()
+    if p.wait_handle().as_raw_fd() is .Some(fd) {
+        let _: Option<i32> = try std.os.Libc.fcntl(fd, std.os.F_SETFL, std.os.O_RDWR | std.os.O_NONBLOCK)
+    }
+    while !std.tasks.scope_cancelled() {
+        let (full, end, r, c) = (false, false, rows, cols)
+        let now = now_s()
+        Hub.edit({ mut h =>
+            let i = h.shell(x.id)
+            if i >= h.shells.len() { end = true; return }
+            if typed.is_empty() && !h.shells[i].input.is_empty() { typed.push_str(std.mem.replace(mut h.shells[i].input, "")) }
+            r = h.shells[i].rows
+            c = h.shells[i].cols
+            let s = h.shells[i].slot
+            let on = h.shells[i].gen != 0 && s < h.clients.len() && h.clients[s].used && h.clients[s].gen == h.shells[i].gen
+            if on { h.shells[i].left = 0 } else {
+                h.shells[i].gen = 0
+                if h.shells[i].left == 0 { h.shells[i].left = now }
+            }
+            full = on && h.shells[i].printed - h.shells[i].acked > SHELL_AHEAD
+            end = h.shells[i].close || !on && now - h.shells[i].left > SHELL_KEPT
+        })
+        if end { break }
+        if r != rows || c != cols {
+            rows = r
+            cols = c
+            let _: Option<()> = try p.resize(pty.WinSize.new(r, c))
+        }
+        let gone = false
+        while !typed.is_empty() {
+            match try p.write_some(typed.view_of()) {
+                .Ok(n) => {
+                    quiet = 0
+                    let rest = std.bytes.Bytes.new()
+                    rest.push_bytes(typed.view_of()[n..])
+                    typed = rest
+                }
+                .Err(e) => {
+                    gone = !(e.kind is .WouldBlock)
+                    break
+                }
+            }
+        }
+        if gone { break }
+        if full {
+            let _: Option<()> = try std.tasks.sleep(std.time.millis(10))
+            continue
+        }
+        let b = std.bytes.Bytes.new()
+        let wait: i64 = if quiet < 100 { 8_000_000 } else if quiet < 1000 { 25_000_000 } else { 50_000_000 }
+        match try p.read_within(mut b, std.time.Duration { ns: wait }) {
+            .Err(e) => if e.kind is .TimedOut { quiet += 1 } else { break }
+            .Ok(0) => break
+            .Ok(_) => {
+                quiet = 0
+                // What follows at once goes into the same message.
+                while b.len() < 65536 && (try p.read_within(mut b, std.time.Duration { ns: 1_000_000 })) is .Ok(n) && n > 0 {}
+                shell_said(x.id, b)
+            }
+        }
+    }
+    let how = p.try_wait()
+    let end = p.kill_and_close()
+    match how ?? end { .Exited(n) => n.to_i64(), _ => -1 }
+}
+
+/// Keeps what a shell printed and sends it to whoever looks at it.
+priv fn shell_said(id: str, b: std.bytes.Bytes) needs { Hub } {
+    let (slot, gen, at): (u64, u64, i64) = (0, 0, 0)
+    Hub.edit({ mut h =>
+        let i = h.shell(id)
+        if i < h.shells.len() {
+            h.shells[i].printed += b.len().to_i64()
+            at = h.shells[i].printed
+            h.shells[i].tail.append_copy(b.view_of().to_vec())
+            let n = h.shells[i].tail.len()
+            if n > SHELL_TAIL * 2 { h.shells[i].tail = h.shells[i].tail[n - SHELL_TAIL..].to_vec() }
+            slot = h.shells[i].slot
+            gen = h.shells[i].gen
+        }
+    })
+    if gen != 0 { Hub.tell(slot, event_line("terminal.output", "", "{\"id\":${js(id)},\"at\":$at,\"data\":\"${std.enc.base64_str(b.view_of(), .Standard)}\"}", 0)) }
+}
+
+test "terminal: keys of the agent and marks of another terminal stay out of a shell" {
+    let text = "PATH=/bin\nOPENAI_API_KEY=x\nTMUX=1\nTERM_PROGRAM=y\nMY_BOT_TOKEN=z\nHOME=/h\nHERMES_DASHBOARD_SESSION_TOKEN=q\n"
+    let c = Config { home: "/h", user_home: "/h", base_url: "", model: "", api_key: "", env_text: "$text$ENV_MARK", env_own: text.len() }
+    assert shell_unset(c) == ["OPENAI_API_KEY", "TMUX", "TERM_PROGRAM", "MY_BOT_TOKEN", "HERMES_DASHBOARD_SESSION_TOKEN"]
+}

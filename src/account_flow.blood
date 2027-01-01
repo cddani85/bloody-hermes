@@ -1,0 +1,332 @@
+/// New sign-ins at model providers, and what a provider says about an account. A sign-in is a small
+/// state that can be asked again and again, so the terminal and the desktop app use the same one.
+/// Requests and answers are Hermes Agent's (`hermes_cli/auth_device_flow.py`, `auth_nous.py`,
+/// `auth_codex.py`, `auth_xai.py`, `auth_minimax.py`, `auth_openrouter.py`; MIT, Nous Research).
+namespace bhermes
+
+pub struct SignIn {
+    pub id: str
+    /// "device", "codex", "minimax", "browser" or "paste".
+    pub flow: str
+    pub client: str = ""
+    pub server: str = ""
+    pub token_url: str = ""
+    /// What the server calls this sign-in.
+    pub device: str = ""
+    /// What the person types there.
+    pub code: str = ""
+    pub url: str = ""
+    pub verifier: str = ""
+    pub state: str = ""
+    pub redirect: str = ""
+    /// Seconds between two questions.
+    pub every: i64 = 5
+    pub until: i64 = 0
+    pub next: i64 = 0
+    pub base: str = ""
+}
+
+/// What came of a finished sign-in: tokens, or an API key.
+pub enum SignedIn { Tokens { g: Grant }, KeyMade { key: str } }
+
+priv fn page_url(s: str) -> str fails { AuthFault } {
+    if !s.starts_with("https://") && !is_loopback_url(s) { fail AuthFault { why: "The sign-in server gave no safe page to open", over: true } }
+    for i in 0..s.len() { if s.byte(i) <= 32 || s.byte(i) == 127 { fail AuthFault { why: "The sign-in server gave no safe page to open", over: true } } }
+    s.clone()
+}
+
+priv fn number_in(v: std.json.Value, k: str) -> i64 {
+    let x = json_member(v, k)
+    std.num.clamp((x.as_f64() ?? (std.num.parse_f64(x.as_str() ?? "") ?? 0.0)).to_i64(), 0, 1_000_000_000_000_000)
+}
+
+priv fn fresh_word(n: u64) -> str needs { std.sys.Random } fails { AuthFault } {
+    match try random_text(n) { .Ok(s) => s, .Err(e) => fail AuthFault { why: e.why } }
+}
+
+/// Starts a sign-in. `area` "cn" is MiniMax's Chinese service. `redirect` is where a browser flow
+/// comes back to; without it OpenRouter shows a code to paste.
+pub fn start_sign_in(c: Config, a: Account, area: str, redirect: str) -> SignIn needs { Api, std.sys.Clock, std.sys.Random } fails { AuthFault } {
+    let now = unix_now()
+    let s = SignIn { id: a.id.clone(), flow: a.flow.clone(), server: account_server(c, a), client: client_for(c, a.id), until: now + 900, redirect: redirect.clone() }
+    s.token_url = "${s.server}${a.token}"
+    if a.flow == "none" { fail AuthFault { why: "Qwen ended new sign-ins in April 2026. DASHSCOPE_API_KEY with the provider 'alibaba', or ALIBABA_CODING_PLAN_API_KEY with 'alibaba-coding-plan', works today", over: true } }
+    if a.flow == "paste" {
+        s.verifier = fresh_word(48)?
+        let pairs: Vec<(str, str)> = [("code_challenge", pkce_challenge(s.verifier)), ("code_challenge_method", "S256")]
+        if redirect.is_empty() { pairs.push(("key_label", "Bloody Hermes")) } else { pairs.insert(0, ("callback_url", redirect.clone())) ?? {} }
+        s.url = "${s.server}${a.page}?${form_body(pairs)}"
+        return s
+    }
+    if s.client.is_empty() { fail AuthFault { why: no_client_text(a), over: true } }
+    let scope = first_text([c.at("auth.scopes.${a.id}", ""), a.scope.clone()])
+    if a.id == "minimax-oauth" && area == "cn" {
+        if s.server == a.server { s.server = "https://api.minimaxi.com" }
+        s.token_url = "${s.server}${a.token}"
+        s.base = "https://api.minimaxi.com/anthropic"
+    }
+    let begin = "${s.server}${a.begin}"
+    let page = "${s.server}${a.page}"
+    if a.id == "xai-oauth" {
+        let v = xai_about(s.server)
+        let t = arg_str(v, "token_endpoint", "")
+        if at_xai(s.server, t) { s.token_url = t }
+        let d = arg_str(v, "device_authorization_endpoint", "")
+        if at_xai(s.server, d) { begin = d }
+        let p = arg_str(v, "authorization_endpoint", "")
+        if at_xai(s.server, p) { page = p }
+    }
+    if !redirect.is_empty() {
+        if a.page.is_empty() { fail AuthFault { why: "${a.name} signs in with a code only", over: true } }
+        s.flow = "browser"
+        s.verifier = fresh_word(48)?
+        s.state = fresh_word(24)?
+        s.url = "$page?${form_body([("response_type", "code"), ("client_id", s.client.clone()), ("redirect_uri", redirect.clone()), ("scope", scope), ("state", s.state.clone()), ("code_challenge", pkce_challenge(s.verifier)), ("code_challenge_method", "S256")])}"
+        return s
+    }
+    let r = match a.flow {
+        "codex" => auth_post(begin, [], [], "{\"client_id\":${quoted(s.client)}}")?
+        "minimax" => {
+            s.verifier = fresh_word(48)?
+            s.state = fresh_word(16)?
+            auth_post(begin, [], [("response_type", "code"), ("client_id", s.client.clone()), ("scope", scope), ("code_challenge", pkce_challenge(s.verifier)), ("code_challenge_method", "S256"), ("state", s.state.clone())], "")?
+        }
+        _ => auth_post(begin, [], [("client_id", s.client.clone()), ("scope", scope)], "")?
+    }
+    let v = r.json()
+    s.code = arg_str(v, "user_code", "")
+    s.device = arg_str(v, "device_code", arg_str(v, "device_auth_id", ""))
+    if r.status >= 300 || s.code.is_empty() || a.flow != "minimax" && s.device.is_empty() {
+        fail AuthFault { why: "${a.name} did not start a sign-in: ${auth_words(r)}${if r.status == 401 || auth_code(r) == "invalid_client" || auth_code(r) == "unauthorized_client" { ". Check auth.client_ids.${a.id}" } else { "" }}", over: true }
+    }
+    if a.flow == "minimax" && arg_str(v, "state", s.state) != s.state { fail AuthFault { why: "MiniMax answered for a different sign-in", over: true } }
+    s.every = std.num.clamp(number_in(v, "interval"), 0, 120_000)
+    if a.flow == "minimax" {
+        // Milliseconds here, and the end is a point in time or a number of seconds.
+        s.every = std.num.max(s.every / 1000, 2)
+        let n = number_in(v, "expired_in")
+        if n > 1_000_000_000_000 { s.until = n / 1000 } else if n > 0 { s.until = now + n }
+    } else {
+        if s.every == 0 { s.every = 5 }
+        if a.flow == "codex" { s.every = std.num.max(s.every, 3) }
+        let n = number_in(v, "expires_in")
+        if n > 0 { s.until = now + n }
+    }
+    s.until = std.num.min(s.until, now + 1800)
+    s.every = std.num.min(s.every, 60)
+    s.next = now + s.every
+    s.url = page_url(if a.flow == "codex" { "${s.server}/codex/device" } else { arg_str(v, "verification_uri_complete", arg_str(v, "verification_uri", "")) })?
+    s
+}
+
+/// Asks once whether the person has agreed. `.None` means not yet.
+pub fn poll_sign_in(c: Config, a: Account, mut s: SignIn) -> Option<SignedIn> needs { Api, std.sys.Clock } fails { AuthFault } {
+    let now = unix_now()
+    if now >= s.until { fail AuthFault { why: "The code has expired. Start the sign-in again.", over: true } }
+    s.next = now + s.every
+    let r = match s.flow {
+        "codex" => {
+            let r = auth_post("${s.server}/api/accounts/deviceauth/token", [], [], "{\"device_auth_id\":${quoted(s.device)},\"user_code\":${quoted(s.code)}}")?
+            if r.status == 403 || r.status == 404 || auth_busy(r) { return .None }
+            let v = r.json()
+            let code = arg_str(v, "authorization_code", "")
+            if r.status >= 300 || code.is_empty() { fail AuthFault { why: "${a.name} said: ${auth_words(r)}", over: true } }
+            return .Some(trade_code(c, a, s, code, arg_str(v, "code_verifier", ""), "${s.server}/deviceauth/callback")?)
+        }
+        "minimax" => {
+            let r = auth_post(s.token_url, [], [("grant_type", "urn:ietf:params:oauth:grant-type:user_code"), ("client_id", s.client.clone()), ("user_code", s.code.clone()), ("code_verifier", s.verifier.clone())], "")?
+            let st = arg_str(r.json(), "status", "")
+            if r.status < 300 && st == "pending" || auth_busy(r) { return .None }
+            if st == "error" { fail AuthFault { why: "MiniMax refused the sign-in: ${auth_words(r)}", over: true } }
+            r
+        }
+        _ => auth_post(s.token_url, [], [("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", s.device.clone()), ("client_id", s.client.clone())], "")?
+    }
+    match read_poll(r)? {
+        .Wait { slower } => {
+            if slower { s.every = std.num.min(s.every + 5, 60) }
+            s.next = now + s.every
+            .None
+        }
+        .Done { v } => .Some(.Tokens { g: new_grant(c, a, s, v)? })
+    }
+}
+
+priv fn new_grant(c: Config, a: Account, s: SignIn, v: std.json.Value) -> Grant needs { std.sys.Clock } fails { AuthFault } {
+    let g = grant_from(c, a, v, Grant { access: "", client: s.client.clone(), base: s.base.clone() }, unix_now())
+    if s.server != a.server && !is_one(a.id, ["openai-codex", "xai-oauth", "copilot"]) { g.server = s.server.clone() }
+    if a.id == "xai-oauth" { g.token_url = s.token_url.clone() }
+    if a.id == "nous" && !for_models(g) { fail AuthFault { why: "The Portal signed you in, but its token is not one for models (scope inference:invoke)", over: true } }
+    g
+}
+
+/// Trades the code of a browser sign-in for tokens, or at OpenRouter for an API key.
+pub fn trade_code(c: Config, a: Account, s: SignIn, code: str, verifier: str, redirect: str) -> SignedIn needs { Api, std.sys.Clock } fails { AuthFault } {
+    if s.flow == "paste" {
+        let r = auth_post(s.token_url, [], [], "{\"code\":${quoted(code)},\"code_verifier\":${quoted(verifier)},\"code_challenge_method\":\"S256\"}")?
+        let key = arg_str(r.json(), "key", "").trim()
+        if r.status == 403 { fail AuthFault { why: "OpenRouter refused the code: it is wrong, used, or older than ten minutes. Start again", over: true } }
+        if r.status >= 300 || key.is_empty() { fail AuthFault { why: "OpenRouter made no key: ${auth_words(r)}", over: true } }
+        return .KeyMade { key }
+    }
+    let r = auth_post(s.token_url, [], [("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", redirect.clone()), ("client_id", s.client.clone()), ("code_verifier", verifier.clone())], "")?
+    let v = r.json()
+    if r.status >= 300 || arg_str(v, "access_token", "").is_empty() { fail AuthFault { why: "${a.name} gave no tokens: ${auth_words(r)}", over: true } }
+    .Tokens { g: new_grant(c, a, s, v)? }
+}
+
+/// What a person pasted: the address the browser ended at, or the bare code. "" when it belongs to
+/// another sign-in.
+pub fn pasted_code(s: SignIn, text: str) -> str {
+    let t = text.trim()
+    if !t.contains("?") && !t.contains("=") { return if t.contains(" ") || t.len() > 4096 || s.flow == "browser" { "" } else { t } }
+    let q = if find_at(t, "?") is .Some(i) { t[i + 1..].clone() } else { t }
+    if !s.state.is_empty() && query_value(q, "state") != s.state { return "" }
+    query_value(q, "code")
+}
+
+/// Who a token belongs to, to tell two accounts at one provider apart.
+priv fn grant_person(g: Grant) -> str {
+    let v = jwt_claims(g.access)
+    let who = first_text([arg_str(v, "sub", ""), arg_str(v, "email", "")])
+    if who.is_empty() { "" } else { "$who/${first_text([arg_str(json_member(v, "https://api.openai.com/auth"), "chatgpt_account_id", ""), arg_str(v, "org_id", "")])}" }
+}
+
+/// Stores a finished sign-in and answers the name it has in the lists. The same account signed in
+/// again takes its old place.
+pub fn keep_sign_in(c: Config, id: str, done: SignedIn, label: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { AuthFault } {
+    let now = unix_now()
+    let fresh = clip(new_id(), 6)
+    let name = ""
+    match try edit_pool(c, id, |rows| {
+        let x = json_of("{\"id\":${quoted(fresh)},\"priority\":${rows.len()},\"request_count\":0}")
+        let at = rows.len()
+        let given = label.clone()
+        match done {
+            .Tokens { g } => {
+                let who = grant_person(g)
+                for i in 0..rows.len() {
+                    let e = rows[i].clone()
+                    if arg_str(e, "auth_type", "") != "oauth" || !arg_str(e, "link", "").is_empty() { continue }
+                    // A dead row kept its name but not its tokens.
+                    if !who.is_empty() && arg_str(e, "account", "") == who { at = i }
+                }
+                if at < rows.len() {
+                    x = rows[at].clone()
+                    if given.is_empty() { given = arg_str(x, "label", "") }
+                }
+                if given.is_empty() { given = first_text([account_label(g), "account-${rows.len() + 1}"]) }
+                x = with_grant(with_field(with_field(x, "auth_type", "\"oauth\""), "source", "\"sign-in\""), g, now)
+                if !who.is_empty() { x = with_field(x, "account", quoted(who)) }
+            }
+            .KeyMade { key } => {
+                if given.is_empty() { given = "sign-in-${rows.len() + 1}" }
+                x = with_field(with_field(with_field(x, "auth_type", "\"api_key\""), "source", "\"sign-in\""), "access_token", quoted(key))
+            }
+        }
+        name = given.clone()
+        x = with_field(with_field(x, "label", quoted(given)), "last_status", "\"ok\"")
+        for k in ["last_error_code", "last_error_message", "last_error_reset_at"] { x = with_field(x, k, "null") }
+        let out = rows.clone()
+        if at < out.len() { out[at] = x } else { out.push(x) }
+        out
+    }) { .Ok(_) => name, .Err(e) => fail AuthFault { why: "The sign-in could not be saved: ${e.why}" } }
+}
+
+// ── What the provider says about the account ────────────────────────────────────────────────────
+
+/// The address of a page under the provider's own server, next to its models.
+priv fn account_get(url: str, key: Key, more: Vec<(str, str)>) -> std.json.Value needs { Api } fails { AuthFault } {
+    let call = ApiCall { url: url.clone(), headers: [("Authorization", "Bearer ${key.value}"), ("Accept", "application/json"), ("User-Agent", OUR_AGENT)], timeout_ms: 20_000, max_bytes: 2_000_000 }
+    for h in more { call.headers.push(h.clone()) }
+    match try Api.call(call) {
+        .Ok(r) if r.status < 300 => r.json()
+        .Ok(r) => fail AuthFault { why: "HTTP ${r.status} from ${url_host(url)}: ${auth_words(r)}", over: r.status == 401 }
+        .Err(e) => fail AuthFault { why: "${url_host(url)} could not be reached: ${clip(e.why, 200)}" }
+    }
+}
+
+priv fn money_line(name: str, v: std.json.Value, k: str) -> str {
+    let n = json_member(v, k).as_f64() ?? (std.num.parse_f64(json_member(v, k).as_str() ?? "") ?? -1.0)
+    if n < 0.0 { "" } else { "$name: $$${std.text.fmt_f64_fixed(n, 2)}" }
+}
+
+priv fn span_word(secs: i64) -> str { if secs >= 86_400 { "${secs / 86_400}d ${secs % 86_400 / 3600}h" } else if secs >= 3600 { "${secs / 3600}h ${secs % 3600 / 60}m" } else { "${std.num.max(secs, 0) / 60}m" } }
+
+/// Plan, credit and limits, one fact in each line.
+pub fn account_facts(c: Config, a: Account, k: Key) -> Vec<str> needs { Api, std.sys.Clock } fails { AuthFault } {
+    let out: Vec<str> = []
+    let now = unix_now()
+    match a.id {
+        "nous" => {
+            let v = account_get("${account_server(c, a)}/api/oauth/account", k, [])?
+            out.push("Account: ${arg_str(json_member(v, "user"), "email", "")}")
+            out.push("Organisation: ${arg_str(json_member(v, "organisation"), "name", arg_str(json_member(v, "organization"), "name", ""))}")
+            let s = json_member(v, "subscription")
+            let p = json_member(v, "paid_service_access")
+            out.push("Plan: ${first_text([arg_str(s, "plan", ""), if arg_bool(p, "paid_access", false) { "credits" } else { "free" }])}")
+            out.push(money_line("Plan credit left", s, "credits_remaining"))
+            out.push(money_line("Bought credit left", p, "purchased_credits_remaining"))
+            out.push(money_line("Usable in all", p, "total_usable_credits"))
+            let end = arg_str(s, "current_period_end", "")
+            if !end.is_empty() { out.push("Renews: ${clip(end, 10)}") }
+            if has_arg(p, "allowed") && !arg_bool(p, "allowed", true) { out.push("Paid models: not with this account. ${account_server(c, a)}/billing") }
+        }
+        "openai-codex" => {
+            let base = account_home(c, a.id)
+            let root = if base.ends_with("/codex") { base[0..base.len() - 6].clone() } else { base }
+            let v = account_get("$root/wham/usage", k, codex_headers(k.value))?
+            out.push("Plan: ${arg_str(v, "plan_type", "")}")
+            for w in ["primary_window", "secondary_window"] {
+                let x = json_member(json_member(v, "rate_limit"), w)
+                if !x.is_object() { continue }
+                let span = number_in(x, "limit_window_seconds")
+                out.push("${if span <= 0 { "Limit" } else if span % 604_800 == 0 { "Weekly limit" } else { "${span / 3600}-hour limit" }}: ${number_in(x, "used_percent")}% used, starts over in ${span_word(number_in(x, "reset_at") - now)}")
+            }
+            out.push(money_line("Credit", json_member(v, "credits"), "balance"))
+        }
+        "openrouter" => {
+            let base = account_home(c, a.id)
+            let v = json_member(account_get("$base/key", k, [])?, "data")
+            out.push(money_line("Spent with this key", v, "usage"))
+            out.push(money_line("Left for this key", v, "limit_remaining"))
+            let t: Option<std.json.Value> = try account_get("$base/credits", k, [])
+            if t is .Some(x) {
+                let d = json_member(x, "data")
+                let left = (json_member(d, "total_credits").as_f64() ?? 0.0) - (json_member(d, "total_usage").as_f64() ?? 0.0)
+                out.push("Credit left: $$${std.text.fmt_f64_fixed(left, 2)}")
+            }
+        }
+        _ => out.push("${a.name} has no page that tells plan or limits")
+    }
+    let shown: Vec<str> = []
+    for l in out { if !l.is_empty() && !l.ends_with(": ") { shown.push(std.text.escape_term_hazards(clip(l, 200))) } }
+    shown
+}
+
+/// Names the workspace of a ChatGPT token, as the server wants it, and ourselves.
+pub fn codex_headers(token: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("originator", "bhermes")]
+    let v = json_member(jwt_claims(token), "https://api.openai.com/auth")
+    let who = arg_str(v, "chatgpt_account_id", "")
+    if !who.is_empty() { out.push(("ChatGPT-Account-ID", clip(who, 200))) }
+    let place = arg_str(v, "chatgpt_data_residency", arg_str(v, "chatgpt_compute_residency", ""))
+    if !place.is_empty() { out.push(("x-openai-internal-codex-residency", clip(place, 60))) }
+    out
+}
+
+/// The headers that go with a model request of an account.
+pub fn account_headers(a: Ask, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("User-Agent", OUR_AGENT)]
+    if a.route.id == "openai-codex" { out.append_cloned(codex_headers(key)) }
+    if a.route.id == "copilot" {
+        // Copilot counts what a person asked, not the steps in between.
+        let last = if a.msgs.is_empty() { "user" } else { arg_str(a.msgs[a.msgs.len() - 1], "role", "user") }
+        out.push(("X-Initiator", if last == "user" && a.route.task.is_empty() { "user" } else { "agent" }))
+        for m in a.msgs { if json_member(m, "content").encode().contains("\"image_url\"") {
+            out.push(("Copilot-Vision-Request", "true"))
+            break
+        } }
+    }
+    out
+}

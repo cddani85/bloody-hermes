@@ -60,6 +60,8 @@ pub struct Agent {
     pub search_misses: i64 = 0
     /// The hooks of this session, and the files this turn wrote.
     pub hooks: Vec<Hook> = []
+    /// Names the running turn to hooks.
+    pub turn_id: str = ""
     pub edited: Vec<str> = []
     /// 0 for a session of the user's, 1 for its subagents, and so on.
     pub depth: i64 = 0
@@ -93,8 +95,14 @@ pub struct Agent {
     pub primer: Vec<str> = []
     /// Refuse a call to a tool that is not in `tools`, for runs that limit the tools on purpose.
     pub strict_tools: bool = false
+    /// The memory plugin of this session, its tools by name, and whether it was looked for.
+    priv mem_on: str = ""
+    priv mem_tools: Vec<(str, str)> = []
+    priv mem_open: bool = false
     /// More fields for the request, each starting with a comma.
     pub body_extra: str = ""
+    /// Ends the run when this many tokens went to the model in all. 0 for no limit.
+    pub most_input: i64 = 0
 }
 
 /// What a tool may answer a script with.
@@ -207,8 +215,8 @@ priv fn request_body(ag: Agent, with_tools: bool) -> str {
     std.text.from_utf8_lossy(b.view_of())
 }
 
-priv fn ask(mut ag: Agent, with_tools: bool) -> Reply needs { Llm, std.sys.Clock, Front, std.tasks.Tasks } fails { LlmError } {
-    let r = send_with_retry(request_body(ag, with_tools), ag.live)?
+priv fn ask(mut ag: Agent, with_tools: bool) -> Reply needs { Sys, Llm, Front } fails { LlmError } {
+    let r = send_told(ag, request_body(ag, with_tools))?
     ag.api_calls += 1
     ag.tokens_in += r.tokens_in
     ag.tokens_out += r.tokens_out
@@ -386,6 +394,13 @@ priv fn run_edit(mut ag: Agent, name: str, a: std.json.Value) -> Done needs { Sy
     Done { text: t.text.clone(), files: t.files.clone() }
 }
 
+/// The refusal of a command that would change a skill the user locked.
+priv fn locked_command(ag: Agent, command: str, dir: str) -> str needs { Sys } {
+    if is_sandboxed(ag.cfg) { return "" }
+    let why = lock_command(ag.cfg, if dir.is_empty() { ag.cwd.clone() } else { full_path(ag.cfg, ag.cwd, dir) }, command)
+    if why.is_empty() { "" } else { tool_error(why) }
+}
+
 priv fn tool_ctx(ag: Agent) -> ToolCtx {
     ToolCtx { cfg: ag.cfg.clone(), sid: ag.sid.clone(), cwd: ag.cwd.clone(), mode: ag.mode, child: !ag.parent.is_empty() }
 }
@@ -439,17 +454,23 @@ priv fn run_tool(mut ag: Agent, call: Call) -> Done
     match call.name {
         "write_file" | "patch" => run_edit(mut ag, call.name, a)
         "terminal" => {
-            let no = command_refusal(mut ag, arg_str(a, "command", ""))
+            let no = locked_command(ag, arg_str(a, "command", ""), arg_str(a, "workdir", ""))
+            if no.is_empty() { no = command_refusal(mut ag, arg_str(a, "command", "")) }
             if !no.is_empty() { return Done { text: no } }
             let cwd = ag.cwd.clone()
             let command = arg_str(a, "command", "")
             let how = Shell { child: is_child, password: ag.cfg.secret("SUDO_PASSWORD"), cap: if ag.in_script { SCRIPT_RESULT } else { 0 } }
             if how.password.is_empty() && uses_sudo(command) && ag.mode == .Ask && !is_child {
-                if ag.sudo.is_empty() { ag.sudo = ask_password(command) }
+                if ag.sudo.is_empty() {
+                    let told = human_wait(ag.cfg, "sudo", ag.sid, command)
+                    ag.sudo = ask_password(command)
+                    human_done(ag.cfg, told, if ag.sudo.is_empty() { "skipped" } else { "answered" })
+                }
                 how.password = ag.sudo.clone()
             }
             if changes_files(command) && !is_sandboxed(ag.cfg) { checkpoint_before(ag.cfg, mut ag.snapped, full_path(ag.cfg, cwd, arg_str(a, "workdir", cwd)), "before terminal: ${clip(command, 60)}") }
             let text = run_terminal(ag.cfg, ag.sid, mut cwd, a, how)
+            if has_hook(ag, "transform_terminal_output") { text = reword_output(ag, command, text) }
             if text.contains("\"sudo_auth_failed\":true") { ag.sudo = "" }
             ag.cwd = cwd
             Done { text }
@@ -461,7 +482,8 @@ priv fn run_tool(mut ag: Agent, call: Call) -> Done
             let typed = arg_str(a, "data", "")
             let action = arg_str(a, "action", "")
             if (action == "write" || action == "submit") && !typed.trim().is_empty() {
-                let no = command_refusal(mut ag, typed)
+                let no = locked_command(ag, typed, "")
+                if no.is_empty() { no = command_refusal(mut ag, typed) }
                 if !no.is_empty() { return Done { text: no } }
             }
             Done { text: run_process(ag.cfg, ag.sid, ag.parent, a) }
@@ -469,18 +491,20 @@ priv fn run_tool(mut ag: Agent, call: Call) -> Done
         "todo_list" => Done { text: run_todo(mut ag, a) }
         "skill_manage" => {
             let no = unread_skill(ag, a)
-            Done { text: if no.is_empty() { run_skill_manage(ag.cfg, a, ag.origin) } else { no } }
+            let text = if no.is_empty() { run_skill_manage(ag.cfg, a, ag.origin) } else { no }
+            tell_skill_changes(ag, a, text)
+            Done { text }
         }
         "memory" if ag.depth == 0 => {
-            let text = run_memory_as(ag.cfg, a, ag.origin)
-            mirror_memory(ag.cfg, ag.sid, a, text)
+            let text = memory_asked(ag, a)
+            if ag.mem_on.is_empty() { mirror_memory(ag.cfg, ag.sid, a, text) } else if text.contains("\"success\":true") && !text.contains("\"staged\":true") && !text.contains("Entry already exists") { mem_mirror(ag.cfg, ag.sid, a, ag.origin) }
             Done { text }
         }
         "delegate_task" => Done { text: run_delegate(ag, a) }
         "tool_search" => Done { text: run_tool_search(ag.cfg, ag.set, a, mut ag.search_shown, mut ag.search_misses) }
         "tool_describe" => Done { text: run_tool_describe(ag.cfg, ag.set, a) }
         _ if is_read_only(call.name) => run_read_only(ag, call)
-        _ => Done { text: run_extra_tool(tool_ctx(ag), call.name, a) ?? tool_error("Unknown tool '${call.name}'") }
+        _ => Done { text: mem_tool(ag, call.name, a) ?? run_extra_tool(tool_ctx(ag), call.name, a) ?? tool_error("Unknown tool '${call.name}'") }
     }
 }
 
@@ -549,13 +573,16 @@ priv fn refresh_tools(mut ag: Agent) needs { Sys, Front } {
     let set = ag.cfg.section([if ag.mcp_wait_ms > 1500 { "mcp_single_query_discovery_timeout" } else { "mcp_discovery_timeout" }])
     mcp_ready(ag.cfg, if look { seconds_ms(set, ag.mcp_wait_ms) } else { 0 })
     if first && ag.live { for st in Mcp.states() {
-        if st.phase == .NeedsLogin { Front.note("[MCP server '${visible_text(st.name)}' needs a sign-in: bhermes mcp login ${visible_text(st.name)}]") } else if !st.why.is_empty() { Front.note("[MCP server '${visible_text(st.name)}' is not available: ${clip(visible_text(st.why), 300)}]") }
+        if st.phase == .NeedsLogin { Front.note("[MCP server '${visible_text(st.name)}' needs a sign-in: bhermes mcp login ${visible_text(st.name)}]") } else if !st.why.is_empty() && st.phase != .Asleep { Front.note("[MCP server '${visible_text(st.name)}' is not available: ${clip(visible_text(st.why), 300)}]") }
     } }
-    ag.set = session_tools(ag.cfg, ag.base_tools)
+    let why = py_ready(ag.cfg)
+    if first && ag.live && !why.is_empty() { Front.note("[Python plugins: ${clip(visible_text(why), 300)}]") }
+    ag.set = session_tools(ag.cfg, mem_tool_list(ag))
     ag.hooks = session_hooks(ag.cfg)
     ag.tools = ag.set.json.clone()
     ag.search_shown = []
     ag.search_misses = 0
+    if first && ag.depth == 0 && ag.origin == "foreground" { ag.system.push(py_sections(ag.cfg, ag.sid, ag.cwd)) }
 }
 
 /// A call, the tool it means, and the answer if that is already known.
@@ -577,7 +604,7 @@ priv fn ready_call(mut ag: Agent, mut p: Planned) needs { Sys, sql.Db, Llm, Web,
 /// Runs a call and remembers the files that it made.
 priv fn run_tracked(mut ag: Agent, k: Call) -> Done needs { Sys, sql.Db, Llm, Web, Api, Front } {
     let absent = absent_paths(ag.cfg, ag.cwd, k.name, k.args)
-    let d = run_tool(mut ag, k)
+    let d = mid_tool(mut ag, k)
     track_new(ag.cfg, absent)
     d
 }
@@ -590,6 +617,7 @@ priv fn call_notes(mut ag: Agent, k: Call, result: str) -> str needs { Sys } {
         if file.is_empty() {
             note_skill(ag.cfg, arg_str(a, "name", ""), "view")
             lend_skill_env(ag.cfg, ag.sid, arg_str(a, "name", ""))
+            if has_hook(ag, "on_skill_lifecycle") { tell_skill(ag.cfg, ag.sid, arg_str(a, "name", ""), "loaded") }
         }
         ag.viewed.push("${arg_str(a, "name", "")}/${if file.is_empty() { "SKILL.md" } else { file }}")
     }
@@ -626,6 +654,7 @@ priv fn event_base(ag: Agent) -> Obj {
     o.text("task_id", ag.sid)
     o.text("model", ag.cfg.model)
     o.text("platform", ag.cfg.platform)
+    o.text("turn_id", ag.turn_id)
     o
 }
 
@@ -635,21 +664,26 @@ priv fn tool_event(ag: Agent, k: Call) -> Obj {
     o.raw("args", if k.args.trim().is_empty() { "{}" } else { json_value(k.args).encode() })
     o.text("session_id", ag.sid)
     o.text("task_id", ag.sid)
+    o.text("conversation_id", ag.sid)
     o.text("tool_call_id", k.id)
+    o.text("turn_id", ag.turn_id)
+    o.text("api_request_id", "${ag.turn_id}:api:${ag.api_calls}")
+    o.raw("middleware_trace", "[]")
     o
 }
 
 /// Lets the hooks look at a call before it runs. They can refuse it, change its arguments or ask for
 /// the user's approval.
 priv fn before_call(ag: Agent, mut p: Planned) needs { Sys, Front } {
-    if !p.answer.is_empty() || !(has_hook(ag, "pre_tool_call") || has_hook(ag, "on_tool_start")) { return }
-    let says = fire_hooks(ag.cfg, ag.hooks, "pre_tool_call", tool_event(ag, p.call).done(), ag.cwd)
+    if !p.answer.is_empty() || !(has_hook(ag, "pre_tool_call") || has_hook(ag, "on_tool_start") || has_hook(ag, "middleware:tool_request")) { return }
+    p.call.args = mid_args(ag, p.call)
+    let says = emit(ag, "pre_tool_call", tool_event(ag, p.call).done())
     for s in says { if s.action == "block" {
         p.answer = tool_error(s.message)
         return
     } }
     for s in says { if s.action == "modify" { for k in json_keys(s.args) { p.call.args = json_with(json_value(if p.call.args.trim().is_empty() { "{}" } else { p.call.args }), [k.clone()], .Some(json_member(s.args, k).encode())) } } }
-    for s in says { if s.action == "approve" && !Front.agree("a hook asks for approval${if s.message.is_empty() { "" } else { ": ${s.message}" }}", "${p.call.name} ${masked_args(json_value(p.call.args))}") {
+    for s in says { if s.action == "approve" && !Front.agree("a hook asks for approval${if s.message.is_empty() { "" } else { ": ${s.message}" }}", "${p.call.name} ${gate_args(json_value(p.call.args))}") {
         p.answer = tool_error("BLOCKED: this tool call needs the user's approval and did not get it${if s.message.is_empty() { "" } else { " (${s.message})" }}. Do not retry it or work around it; find another way or tell the user.")
         return
     } }
@@ -657,7 +691,7 @@ priv fn before_call(ag: Agent, mut p: Planned) needs { Sys, Front } {
         p.answer = tool_error("Interrupted before it finished")
         return
     }
-    let _ = fire_hooks(ag.cfg, ag.hooks, "on_tool_start", tool_event(ag, p.call).done(), ag.cwd)
+    let _ = emit(ag, "on_tool_start", tool_event(ag, p.call).done())
 }
 
 /// Tells the hooks what a call did, and lets `transform_tool_result` rewrite it.
@@ -666,13 +700,32 @@ priv fn after_call(ag: Agent, p: Planned, mut d: Done) needs { Sys } {
     let o = tool_event(ag, p.call)
     o.text("result", d.text)
     o.num("duration_ms", d.ms)
-    o.text("status", if !p.answer.is_empty() { "blocked" } else if has_arg(json_value(d.text), "error") { "error" } else { "ok" })
+    let v = json_value(d.text)
+    let wrong = if has_arg(v, "error") && !json_member(v, "error").is_null() { json_plain(json_member(v, "error")) } else { "" }
+    o.text("status", if !p.answer.is_empty() { "blocked" } else if !wrong.is_empty() { "error" } else { "ok" })
+    o.raw("error_type", if wrong.is_empty() { "null" } else if p.answer.is_empty() { "\"tool_error\"" } else { "\"tool_blocked\"" })
+    o.raw("error_message", if wrong.is_empty() { "null" } else { js(wrong) })
     let kw = o.done()
-    let _ = fire_hooks(ag.cfg, ag.hooks, "post_tool_call", kw, ag.cwd)
-    for s in fire_hooks(ag.cfg, ag.hooks, "transform_tool_result", kw, ag.cwd) { if s.action == "text" {
+    let _ = emit(ag, "post_tool_call", kw)
+    for s in emit(ag, "transform_tool_result", kw) { if s.action == "text" {
         d.text = s.message.clone()
         break
     } }
+}
+
+/// Lets a hook rewrite what a command printed, before the limits for the model.
+priv fn reword_output(ag: Agent, command: str, text: str) -> str needs { Sys } {
+    let v = json_value(text)
+    if !(json_member(v, "output") is .Str { .. }) || has_arg(v, "session_id") { return text.clone() }
+    let o = Obj.new()
+    o.text("command", command)
+    o.text("output", arg_str(v, "output", ""))
+    o.raw("returncode", json_member(v, "exit_code").encode())
+    o.text("task_id", ag.sid)
+    o.text("session_id", ag.sid)
+    o.text("env_type", ag.cfg.at("terminal.backend", "local"))
+    for s in emit(ag, "transform_terminal_output", o.done()) { if s.action == "text" { return json_with(v, ["output"], .Some(js(s.message))) } }
+    text.clone()
 }
 
 /// Runs the calls in order. A run of read-only calls goes out in parallel. `bad` holds the answers
@@ -789,18 +842,23 @@ priv fn transcript_line(json: str) -> str {
 
 /// Replaces the older part of a long conversation with a summary the model writes. The user's last
 /// request and the open to-do items stay word for word. Recent messages stay up to `budget` bytes.
-pub fn Agent.compact(mut ag: Agent, budget: u64) -> bool needs { Llm, sql.Db, std.sys.Clock, Front, std.tasks.Tasks } {
+pub fn Agent.compact(mut ag: Agent, budget: u64) -> bool needs { Sys, Llm, sql.Db, Front } {
     let cut = keep_from(ag.msgs, budget)
     if cut < 2 { return false }
     // If shortening fails, do not ask again on every step.
     ag.compact_after = ag.msgs.len() + COMPACT_GAP
     let story = ""
     for i in 0..cut { story.push("${transcript_line(ag.msgs[i].json)}\n\n") }
+    let more = mem_before_cut(ag, cut)
+    if !more.is_empty() { story.push("[NOTES OF THE MEMORY PROVIDER, to keep in the summary]\n$more\n\n") }
+    let was = estimated_tokens(ag)
     let request = ag.request.clone()
     for i in cut..ag.msgs.len() { if ag.msgs[i].role == "user" && message_text(ag.msgs[i].json) == request { request = "" } }
     let side = Agent.new(ag.cfg, ag.sid, ag.cwd, .Deny, "You summarize an agent's working conversation so that it can go on without the original text. Write: Goal, Constraints and preferences, Done so far (with exact file paths, commands and results), In progress, Decisions, Open problems, Next steps. Keep every fact that later work needs. State only what the transcript shows: a step without a result in it is not done, and a value that is not in it is unknown. Do not answer the conversation.")
     side.msgs.push(Msg { id: 0, role: "user", json: text_message("user", "TRANSCRIPT\n\n${clip_middle(story, ag.cfg.context_length * 2, "")}\n\nEND OF TRANSCRIPT\n\nNow write the summary of this transcript under the headings you were given, in plain sentences.${if ag.focus.is_empty() { "" } else { " Keep everything about this in full detail: ${ag.focus}" }}") })
     side.task = "compression"
+    side.hooks = ag.hooks.clone()
+    side.turn_id = ag.turn_id.clone()
     let sum = match try ask(mut side, false) {
         .Ok(r) => r.content
         .Err(e) => {
@@ -823,6 +881,18 @@ pub fn Agent.compact(mut ag: Agent, budget: u64) -> bool needs { Llm, sql.Db, st
     ag.last_prompt = 0
     ag.compact_after = 0
     warn_db(try add_compaction(ag.sid, upto, json))
+    gate_compressed(ag)
+    if has_hook(ag, "post_compaction") {
+        let o = Obj.new()
+        o.text("session_id", ag.sid)
+        o.text("old_session_id", "")
+        o.text("kind", "summary")
+        o.text("reason", if ag.focus.is_empty() { "threshold" } else { "manual" })
+        o.num("before_tokens", was.to_i64())
+        o.num("after_tokens", estimated_tokens(ag).to_i64())
+        o.num("messages_removed", cut.to_i64() - 1)
+        let _ = emit(ag, "post_compaction", o.done())
+    }
     true
 }
 
@@ -833,7 +903,7 @@ priv fn estimated_tokens(ag: Agent) -> u64 {
 }
 
 /// Shortens hard: for a server that refused the history, or a user who asked.
-pub fn Agent.compact_hard(mut ag: Agent) -> bool needs { Llm, sql.Db, std.sys.Clock, Front, std.tasks.Tasks } {
+pub fn Agent.compact_hard(mut ag: Agent) -> bool needs { Sys, Llm, sql.Db, Front } {
     let n: u64 = 0
     for m in ag.msgs { n += message_weight(m.json) }
     ag.compact(n / 4)
@@ -875,7 +945,7 @@ pub fn Agent.mend(mut ag: Agent) {
 }
 
 /// One model answer. Shortens the history once if the server says that it is too long.
-priv fn ask_fitting(mut ag: Agent) -> Reply needs { Llm, sql.Db, std.sys.Clock, Front, std.tasks.Tasks } fails { LlmError } {
+priv fn ask_fitting(mut ag: Agent) -> Reply needs { Sys, Llm, sql.Db, Front } fails { LlmError } {
     if ag.msgs.len() >= ag.compact_after && estimated_tokens(ag) > ag.cfg.context_length / 2 {
         // Old results go first. When that frees a good part, the conversation itself can stay.
         let saved = prune_results(mut ag, keep_from(ag.msgs, ag.cfg.context_length / 2))
@@ -923,19 +993,32 @@ pub fn Agent.turn(mut ag: Agent, text: str) -> str
     needs { Sys, sql.Db, Llm, Web, Api, Front } fails { LlmError } {
     if ag.depth == 0 && ag.cfg.platform != "cron" && paused_reply(ag.cfg) is .Some(no) { fail LlmError { why: no, retry: false } }
     ag.request = text.clone()
+    ag.turn_id = new_id()
+    if ag.depth == 0 && !text.starts_with("[") { wake_person(ag.cfg, ag.sid) }
     ag.guard = LoopGuard.new()
-    ag.recall = if ag.depth == 0 && ag.origin == "foreground" { recall_for(ag.cfg, ag.sid, text) } else { "" }
+    ag.recall = ""
+    if ag.depth == 0 && ag.origin == "foreground" {
+        mem_begin(mut ag)
+        ag.recall = if ag.mem_on.is_empty() { recall_for(ag.cfg, ag.sid, text) } else { mem_recall(ag, text) }
+    }
     ag.edited = []
     let fresh = ag.msgs.is_empty()
     refresh_tools(mut ag)
+    let note = ""
+    if ag.depth == 0 && ag.origin == "foreground" && !fresh {
+        let past: Vec<str> = []
+        for m in ag.msgs { past.push(m.json.clone()) }
+        note = memory_note(ag.cfg, ag.system, past)
+    }
     if ag.hooks.is_empty() {
         let (json, shown) = user_message(ag.cfg, ag.cwd, text, ag.attach)
+        if !note.is_empty() { json = with_words(json, note) }
         ag.attach = []
         add(mut ag, "user", shown, json)
         ag.asked = ag.msgs[ag.msgs.len() - 1].id
         return steps(mut ag)?
     }
-    if fresh { let _ = fire_hooks(ag.cfg, ag.hooks, "on_session_start", event_base(ag).done(), ag.cwd) }
+    if fresh { let _ = emit(ag, "on_session_start", event_base(ag).done()) }
     let sent = text.clone()
     if has_hook(ag, "pre_llm_call") {
         let o = event_base(ag)
@@ -944,7 +1027,9 @@ pub fn Agent.turn(mut ag: Agent, text: str) -> str
         for m in ag.msgs { past.push(m.json.clone()) }
         o.raw("conversation_history", json_array(past))
         o.flag("is_first_turn", fresh)
-        let says = fire_hooks(ag.cfg, ag.hooks, "pre_llm_call", o.done(), ag.cwd)
+        o.text("parent_session_id", ag.parent)
+        o.text("sender_id", arg_str(chat_source(ag.cfg), "user_id", ""))
+        let says = emit(ag, "pre_llm_call", o.done())
         for s in says { if s.action == "block" {
             add(mut ag, "user", text, text_message("user", text))
             add(mut ag, "assistant", s.message, text_message("assistant", s.message))
@@ -954,21 +1039,32 @@ pub fn Agent.turn(mut ag: Agent, text: str) -> str
         for s in says { if s.action == "context" { sent.push("\n\n${s.message}") } }
     }
     let (json, shown) = user_message(ag.cfg, ag.cwd, sent, ag.attach)
+    if !note.is_empty() { json = with_words(json, note) }
     ag.attach = []
     add(mut ag, "user", if sent == text { shown } else { text }, json)
     ag.asked = ag.msgs[ag.msgs.len() - 1].id
     let end = try steps(mut ag)
-    if end is .Ok(said) {
+    let answer: Option<str> = match end { .Ok(t) => .Some(t.clone()), .Err(_) => .None }
+    if answer is .Some(first) {
+        let said = first.clone()
         let o = event_base(ag)
         o.text("user_message", text)
+        if has_hook(ag, "transform_llm_output") {
+            let t = event_base(ag)
+            t.text("response_text", said)
+            for s in emit(ag, "transform_llm_output", t.done()) { if s.action == "text" && !s.message.is_empty() {
+                said = s.message.clone()
+                end = .Ok(said.clone())
+                break
+            } }
+        }
         o.text("assistant_response", said)
-        o.text("response_text", said)
-        let kw = o.done()
-        let _ = fire_hooks(ag.cfg, ag.hooks, "post_llm_call", kw, ag.cwd)
-        for s in fire_hooks(ag.cfg, ag.hooks, "transform_llm_output", kw, ag.cwd) { if s.action == "text" && !s.message.is_empty() {
-            end = .Ok(s.message.clone())
-            break
-        } }
+        if has_hook(ag, "post_llm_call") {
+            let past: Vec<str> = []
+            for m in ag.msgs { past.push(m.json.clone()) }
+            o.raw("conversation_history", json_array(past))
+            let _ = emit(ag, "post_llm_call", o.done())
+        }
     }
     let stopped = std.tasks.scope_cancelled()
     let o = event_base(ag)
@@ -977,7 +1073,9 @@ pub fn Agent.turn(mut ag: Agent, text: str) -> str
     o.flag("interrupted", stopped)
     o.text("turn_exit_reason", if end is .Ok(_) { "text_response(stop)" } else if stopped { "interrupted" } else { "exception" })
     o.text("conversation_id", ag.sid)
-    let _ = fire_hooks(ag.cfg, ag.hooks, "on_session_end", o.done(), ag.cwd)
+    o.raw("failure_class", match end { .Err(e) => if stopped { "null" } else { js(error_kind(e)) }, .Ok(_) => "null" })
+    o.raw("failure_retryable", match end { .Err(e) => if stopped { "null" } else { "${e.retry}" }, .Ok(_) => "null" })
+    let _ = emit(ag, "on_session_end", o.done())
     end?
 }
 
@@ -989,7 +1087,7 @@ priv fn unfinished(ag: Agent, said: str, attempt: u64) -> str needs { Sys } {
     o.num("attempt", attempt.to_i64())
     o.text("final_response", said)
     o.raw("changed_paths", std.json.encode<Vec<str>>(ag.edited))
-    for s in fire_hooks(ag.cfg, ag.hooks, "pre_verify", o.done(), ag.cwd) { if s.action == "continue" { return s.message.clone() } }
+    for s in emit(ag, "pre_verify", o.done()) { if s.action == "continue" { return s.message.clone() } }
     ""
 }
 
@@ -1000,7 +1098,8 @@ priv fn steps(mut ag: Agent) -> str
     let blanks: u64 = 0
     let cuts: u64 = 0
     let said = ""
-    for _n in 0..ag.cfg.max_turns {
+    for n in 0..ag.cfg.max_turns {
+        gate_step(ag, n + 1)
         let r = match try ask_fitting(mut ag) {
             .Ok(r) => r
             .Err(e) => {
@@ -1015,6 +1114,10 @@ priv fn steps(mut ag: Agent) -> str
             add(mut ag, "assistant", "", text_message("assistant", "(empty)"))
             add(mut ag, "user", "", text_message("user", "Your last answer was empty. Use the tool results above and go on with the task, or give your final answer."))
             continue
+        }
+        if ag.most_input > 0 && ag.tokens_in >= ag.most_input && !r.calls.is_empty() {
+            log_line(ag.cfg, "INFO", ag.sid, "stopped: ${ag.tokens_in} input tokens used of ${ag.most_input}")
+            return said
         }
         let bad: Vec<str> = []
         let all_tools = if r.calls.is_empty() { "" } else { ag.known_tools() }
@@ -1040,7 +1143,7 @@ priv fn steps(mut ag: Agent) -> str
             }
             let more = unfinished(ag, said, checks)
             if more.is_empty() {
-                if ag.depth == 0 && ag.origin == "foreground" { hand_over(ag.cfg, ag.sid) }
+                if ag.depth == 0 && ag.origin == "foreground" { if ag.mem_on.is_empty() { hand_over(ag.cfg, ag.sid) } else { mem_after(ag, said) } }
                 if ag.depth == 0 { sweep_scratch(ag.cfg) }
                 return said
             }
@@ -1051,11 +1154,15 @@ priv fn steps(mut ag: Agent) -> str
         }
         said = ""
         if ag.live && !r.content.is_empty() { Front.text("\n") }
+        tell_interim(ag, r.content)
         run_calls(mut ag, r.calls, bad)
         let steer = if ag.live { Front.steer() } else { "" }
         if !steer.is_empty() { add(mut ag, "user", steer, text_message("user", "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position; not tool output and not a new delivery when replayed from conversation history]\n$steer\n[/OUT-OF-BAND USER MESSAGE]")) }
         if std.tasks.scope_cancelled() { fail LlmError { why: "Interrupted", retry: false } }
-        if ag.parent.is_empty() { tell(mut ag, process_news(ag.cfg, ag.sid).notices) }
+        if ag.parent.is_empty() {
+            tell(mut ag, process_news(ag.cfg, ag.sid).notices)
+            tell(mut ag, py_injected(ag.cfg, ag.sid))
+        }
         if !ag.parent.is_empty() { for m in take_inbox(ag.sid) {
             if m.kind == "stop" { fail LlmError { why: "Stopped", retry: false } }
             add(mut ag, "user", m.text, text_message("user", m.text))
@@ -1122,7 +1229,7 @@ test "the loop runs tools, keeps order and saves everything" {
         for m in ag.msgs { roles.push(m.role.clone()) }
         assert roles == ["user", "assistant", "tool", "assistant", "tool", "tool", "tool", "tool", "assistant"]
         assert ag.msgs[4].json.contains("1|one") && ag.msgs[5].json.contains("File not found")
-        assert ag.msgs[6].json.contains("BLOCKED") && ag.msgs[7].json.contains("Missing required parameter")
+        assert ag.msgs[6].json.contains("BLOCKED") && ag.msgs[7].json.contains("Missing required target")
         let again = test_agent("loop")
         again.load()?
         assert again.msgs.len() == 9

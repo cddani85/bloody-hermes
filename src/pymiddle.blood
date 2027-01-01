@@ -1,0 +1,139 @@
+/// Middleware of Python plugins: code that changes a tool call or a model request, or stands around
+/// it. Kinds, order and fields are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// What middleware gets besides the call itself.
+priv fn mid_facts(ag: Agent) -> Obj {
+    let o = event_base(ag)
+    o.text("conversation_id", ag.sid)
+    o.text("api_request_id", "${ag.turn_id}:api:${ag.api_calls}")
+    o.text("provider", ag.cfg.at("model.provider", "custom"))
+    o
+}
+
+/// The arguments of a call as `tool_request` middleware left them. Checks and approvals see these.
+pub fn mid_args(ag: Agent, k: Call) -> str needs { Sys } {
+    if !has_hook(ag, "middleware:tool_request") { return k.args.clone() }
+    let o = mid_facts(ag)
+    o.text("tool_name", k.name)
+    o.text("tool_call_id", k.id)
+    o.raw("args", json_value(if k.args.trim().is_empty() { "{}" } else { k.args }).encode())
+    match py_call(ag.cfg, "middleware", "{\"kind\":\"tool_request\",\"kw\":${o.done()}}", ag.sid, ag.cwd, 120_000) {
+        .Ok(v) => if flag_of(json_member(v, "changed"), false) && json_member(v, "args").is_object() { json_member(v, "args").encode() } else { k.args.clone() }
+        .Err(e) => {
+            log_line(ag.cfg, "WARNING", ag.sid, "tool_request middleware did not run: $e")
+            k.args.clone()
+        }
+    }
+}
+
+/// Runs a tool inside the `tool_execution` middleware, which may change the arguments once more, call
+/// the tool several times or not at all. Every run passes the tool's own checks.
+priv fn mid_tool(mut ag: Agent, k: Call) -> Done needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    if !has_hook(ag, "middleware:tool_execution") { return run_tool(mut ag, k) }
+    let why = py_ready(ag.cfg)
+    if !why.is_empty() { return run_tool(mut ag, k) }
+    let o = mid_facts(ag)
+    o.text("tool_name", k.name)
+    o.text("tool_call_id", k.id)
+    o.raw("args", json_value(if k.args.trim().is_empty() { "{}" } else { k.args }).encode())
+    let id = match py_begin("around", "{\"kind\":\"tool_execution\",\"kw\":${o.done()}}", py_now(ag.cfg, ag.sid, ag.cwd)) { .Ok(i) => i, .Err(_) => return run_tool(mut ag, k) }
+    defer Mcp.set_count("py:wait:$id", 0)
+    let until = std.sys.Clock.now() + 7_200_000_000_000
+    // The files of the last run are the ones to remember.
+    let last = Done { text: "" }
+    loop {
+        match py_next(id, 20) {
+            .Done { v } => {
+                last.text = json_plain(v)
+                return last
+            }
+            .Failed { why } => return Done { text: tool_error("A plugin around '${k.name}' failed: ${mcp_clean_error(why)}"), files: last.files.clone() }
+            .Ask { v } => if arg_str(v, "call", "") == "run_tool" {
+                let args = json_member(json_member(v, "args"), "args")
+                last = run_tool(mut ag, Call { id: k.id.clone(), name: k.name.clone(), args: args.encode() })
+                py_answer(v, .Ok(js(last.text)))
+            } else { py_serve(tool_ctx(ag), v) }
+            .Wait => {}
+        }
+        if py_over(id, ag.cfg, until) is .Some(why) { return Done { text: tool_error(why) } }
+    }
+}
+
+/// The body of a request as `llm_request` middleware left it.
+pub fn mid_request(ag: Agent, body: str) -> str needs { Sys } {
+    if !has_hook(ag, "middleware:llm_request") { return body.clone() }
+    let o = mid_facts(ag)
+    o.raw("request", body)
+    match py_call(ag.cfg, "middleware", "{\"kind\":\"llm_request\",\"kw\":${o.done()}}", ag.sid, ag.cwd, 120_000) {
+        .Ok(v) => if flag_of(json_member(v, "changed"), false) && json_member(v, "request").is_object() { json_member(v, "request").encode() } else { body.clone() }
+        .Err(e) => {
+            log_line(ag.cfg, "WARNING", ag.sid, "llm_request middleware did not run: $e")
+            body.clone()
+        }
+    }
+}
+
+/// One request inside the `llm_execution` middleware.
+pub fn mid_send(ag: Agent, body: str) -> Reply needs { Sys, Llm, Front } fails { LlmError } {
+    if !has_hook(ag, "middleware:llm_execution") || !py_ready(ag.cfg).is_empty() { return Llm.send(body, ag.live)? }
+    let o = mid_facts(ag)
+    o.raw("request", body)
+    let id = match py_begin("around", "{\"kind\":\"llm_execution\",\"kw\":${o.done()}}", py_now(ag.cfg, ag.sid, ag.cwd)) { .Ok(i) => i, .Err(_) => return Llm.send(body, ag.live)? }
+    defer Mcp.set_count("py:wait:$id", 0)
+    let until = std.sys.Clock.now() + 7_200_000_000_000
+    let last: Option<Reply> = .None
+    let bad: Option<LlmError> = .None
+    loop {
+        match py_next(id, 20) {
+            .Done { v } => {
+                // What the plugin answers counts, with the counts of the real answer behind it.
+                let r = last ?? Reply {}
+                let m = json_value(assistant_message(r))
+                let all = json_items(json_member(v, "choices"))
+                let said = json_member(all.get(0) ?? std.json.Value.Null, "message")
+                if said.is_object() && json_plain(json_member(said, "content")) != arg_str(m, "content", "") || json_items(json_member(said, "tool_calls")).len() != r.calls.len() {
+                    let next = Reply { tokens_in: r.tokens_in, tokens_out: r.tokens_out, cached: r.cached, cost: r.cost }
+                    take_whole(mut next, v)
+                    return next
+                }
+                return r
+            }
+            .Failed { why } => {
+                if bad is .Some(e) { fail e.clone() }
+                fail LlmError { why: "a plugin around the model request failed: ${visible_text(why)}", retry: false }
+            }
+            .Ask { v } => if arg_str(v, "call", "") == "run_llm" {
+                match try Llm.send(json_member(json_member(v, "args"), "args").encode(), ag.live) {
+                    .Ok(r) => {
+                        py_answer(v, .Ok("{\"id\":${js(new_id())},\"object\":\"chat.completion\",\"model\":${js(ag.cfg.model)},\"choices\":[{\"index\":0,\"finish_reason\":${js(r.finish)},\"message\":${assistant_message(r)}}],\"usage\":${reply_usage_json(r)}}"))
+                        last = .Some(move r)
+                    }
+                    .Err(e) => {
+                        py_answer(v, .Err(e.why.clone()))
+                        bad = .Some(move e)
+                    }
+                }
+            } else { py_answer(v, .Err("not possible around a model request")) }
+            .Wait => {}
+        }
+        if py_over(id, ag.cfg, until) is .Some(why) { fail LlmError { why, retry: false } }
+    }
+}
+
+/// What plugins want to say to this session with `inject_message`, oldest first. Each comes once.
+pub fn py_injected(c: Config, sid: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = "${c.home}/cache/plugins/outbox"
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let names: Vec<str> = []
+    for e in rows ?? [] { if e.name.ends_with(".json") { names.push(e.name.clone()) } }
+    names.sort()
+    let out: Vec<str> = []
+    for n in names {
+        let v = json_value(std.sys.Fs.read_text("$dir/$n") ?? "")
+        if arg_str(v, "session_id", "") != sid { continue }
+        if (try std.sys.Fs.remove("$dir/$n")) is .Err(_) { continue }
+        out.push("[Message from the plugin '${visible_text(arg_str(v, "plugin", ""))}', not from the user]\n${arg_str(v, "content", "")}")
+    }
+    out
+}

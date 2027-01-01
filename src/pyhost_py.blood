@@ -1,0 +1,1411 @@
+/// The helper program that loads Python plugins written for Hermes Agent, as `pyhost.blood` starts it.
+/// Its stand-ins for Hermes's modules carry names, texts and behaviour that are Hermes Agent's (MIT,
+/// Nous Research).
+namespace bhermes
+
+const PYHOST: str = r#"# The helper process of bhermes's Python plugins. It is started with the name of a private file that
+# holds its settings, which it deletes, and speaks one JSON object per line over stdin and stdout:
+#   asked      {"id": 7, "call": "tool", "args": {...}}   ->  {"id": 7, "ok": ...} or {"id": 7, "error": "..."}
+#   it asks    {"ask": 3, "of": 7, "call": "llm", "args": {...}}  ->  {"re": 3, "ok": ...} or {"re": 3, "error": "..."}
+# The modules below stand in for the parts of Hermes Agent (MIT, Nous Research) that plugins import.
+import argparse, asyncio, collections, contextlib, contextvars, copy, dataclasses, enum, functools, hashlib
+import importlib, importlib.util, inspect, io, ipaddress, itertools, json, logging, os, pathlib, queue, re
+import datetime, math, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time, traceback, types, typing, urllib.parse, urllib.request
+from abc import ABC, abstractmethod
+from pathlib import Path
+
+with open(sys.argv[1], encoding="utf-8") as f: START = json.load(f)
+os.unlink(sys.argv[1])
+CLI = bool(START.get("cli"))
+HOME = Path(START["home"])
+CONFIG = START.get("config") or {}
+SELF = START.get("self") or ["bhermes"]
+if "env" in START:
+    os.environ.clear()
+    os.environ.update(START["env"])
+os.environ["HERMES_HOME"] = str(HOME)
+for p in START.get("path") or []:
+    sys.path.append(p)
+
+WIRE = None
+if not CLI:
+    WIRE = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
+    os.dup2(2, 1)   # a plugin that prints must not break the wire
+    sys.stdout = sys.stderr
+WIRE_LOCK = threading.Lock()
+NOW = contextvars.ContextVar("now", default={})       # what the running request is about
+WAITING = {}
+COUNT = itertools.count(1)
+log = logging.getLogger("bhermes.plugins")
+NOTES = collections.deque(maxlen=200)
+
+class _Notes(logging.Handler):
+    def emit(self, r):
+        try: NOTES.append("%s %s: %s" % (r.levelname, r.name, r.getMessage()))
+        except Exception: pass
+logging.getLogger().addHandler(_Notes(level=logging.WARNING))
+
+def plain(v, depth=0):
+    """What JSON can hold of v."""
+    if v is None or isinstance(v, (bool, int, str)): return v
+    if isinstance(v, float): return v if v == v and abs(v) != float("inf") else None
+    if depth > 40: return str(v)
+    if isinstance(v, enum.Enum): return plain(v.value, depth + 1)
+    if isinstance(v, collections.abc.Mapping): return {str(k): plain(x, depth + 1) for k, x in v.items()}
+    if isinstance(v, (list, tuple, set, frozenset, collections.deque)): return [plain(x, depth + 1) for x in v]
+    if dataclasses.is_dataclass(v) and not isinstance(v, type):
+        return {f.name: plain(getattr(v, f.name), depth + 1) for f in dataclasses.fields(v)}
+    if hasattr(v, "model_dump"): return plain(v.model_dump(mode="json"), depth + 1)
+    if isinstance(v, bytes): return v.decode("utf-8", "replace")
+    return str(v)
+
+def send(o):
+    line = json.dumps(plain(o), ensure_ascii=False).encode("utf-8", "replace").decode("utf-8")
+    with WIRE_LOCK:
+        WIRE.write(line + "\n")
+        WIRE.flush()
+
+def ask(call, within=600, **args):
+    """Asks bhermes for something and waits for the answer."""
+    if CLI: return ask_cli(call, args)
+    n, box = next(COUNT), queue.Queue()
+    WAITING[n] = box
+    try:
+        now = NOW.get()
+        send({"ask": n, "of": now.get("id", 0), "call": call, "plugin": now.get("plugin", ""), "args": args})
+        try: m = box.get(timeout=within)
+        except queue.Empty: raise TimeoutError("bhermes did not answer '%s'" % call) from None
+    finally: WAITING.pop(n, None)
+    if "error" in m: raise RuntimeError(m["error"])
+    return m.get("ok")
+
+def ask_cli(call, args):
+    if call == "set_config":
+        r = subprocess.run([*SELF, "plugins", "set-json", args["key"]], input=json.dumps(args["value"]), capture_output=True, text=True)
+        if r.returncode: raise RuntimeError((r.stderr or r.stdout).strip() or "the setting was not saved")
+        return True
+    if call == "save_env": return write_env(args["name"], args["value"])
+    if call in ("ask", "approve"): return prompt_choice(args)
+    raise RuntimeError("'%s' needs a running session" % call)
+
+def write_env(name, value):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or name in ("PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "HERMES_HOME", "BHERMES_HOME", "HOME", "SHELL"):
+        raise ValueError("%r cannot be saved to .env" % name)
+    value = re.sub(r"[\r\n]", "", str(value))
+    f = HOME / ".env"
+    old = f.read_text(encoding="utf-8") if f.exists() else ""
+    keep = [l for l in old.splitlines() if not re.match(r"\s*(export\s+)?%s\s*=" % re.escape(name), l)]
+    keep.append("%s='%s'" % (name, value) if re.search(r"[\s#'\"$`\\]", value) and "'" not in value else "%s=%s" % (name, value))
+    atomic_write_text(f, "\n".join(keep) + "\n", mode=0o600)
+    os.environ[name] = value
+    return True
+
+def prompt_choice(args):
+    names = args.get("choices") or []
+    print(args.get("question", ""))
+    for i, c in enumerate(names, 1): print("  %d. %s" % (i, c))
+    got = input("> ").strip()
+    return names[int(got) - 1] if got.isdigit() and 0 < int(got) <= len(names) else got
+
+# ---- Stand-ins for Hermes's modules ----
+
+def module(name, **names):
+    """Makes a module, and the packages above it."""
+    m = sys.modules.get(name)
+    if m is None:
+        m = types.ModuleType(name)
+        m.__path__ = []
+        sys.modules[name] = m
+        up, _, last = name.rpartition(".")
+        if up: setattr(module(up), last, m)
+    for k, v in names.items(): setattr(m, k, v)
+    return m
+
+def nothing(*_a, **_k): return None
+
+OVERRIDE = contextvars.ContextVar("home", default=None)
+def get_hermes_home(): return Path(OVERRIDE.get() or HOME)
+def hermes_root(**_k):
+    h = Path(HOME)
+    return h.parent.parent if h.parent.name == "profiles" else h
+def named_profile_home(path):
+    p = Path(path).expanduser()
+    for x in (p, *p.parents):
+        if x.parent.name == "profiles": return x
+    return None
+def mkdir_under(path):
+    p = Path(path)
+    p.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return p
+def find_node(name="node", *_a, **_k): return shutil.which(name)
+def profile_name(*_a, **_k): return HOME.name if HOME.parent.name == "profiles" else "default"
+
+module("hermes_constants", get_hermes_home=get_hermes_home, get_process_hermes_home=lambda: HOME,
+       get_routing_process_hermes_home=lambda: HOME, get_default_hermes_root=hermes_root,
+       get_hermes_home_override=OVERRIDE.get, set_hermes_home_override=lambda p: OVERRIDE.set(str(p) if p else None),
+       reset_hermes_home_override=OVERRIDE.reset, hermes_home_key=lambda p=None: str(Path(p or get_hermes_home()).resolve()),
+       display_hermes_home=lambda *_: str(get_hermes_home()).replace(str(Path.home()), "~", 1),
+       named_profile_home=named_profile_home, named_profile_is_live=lambda p: Path(p).is_dir(),
+       mkdir_under_hermes_home=mkdir_under, find_node_executable=find_node, profile_name_for_home=profile_name,
+       get_hermes_dir=lambda new, old=None: get_hermes_home() / new, is_termux=lambda: False, is_wsl=lambda: False, is_container=lambda: False)
+module("hermes_scope", carry=lambda f: functools.partial(contextvars.copy_context().run, f))
+
+def atomic_write_text(path, text, *_a, mode=None, encoding="utf-8", **_k):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as f: f.write(text)
+        os.chmod(tmp, mode if mode is not None else (path.stat().st_mode & 0o777 if path.exists() else 0o600))
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError): os.unlink(tmp)
+        raise
+def atomic_json_write(path, data, *_a, indent=2, mode=None, **_k): atomic_write_text(path, json.dumps(data, indent=indent, ensure_ascii=False) + "\n", mode=mode)
+def read_json_or_empty(path, *_a, **_k):
+    try: d = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError): return {}
+    return d if isinstance(d, dict) else {}
+def is_truthy_value(v, default=False):
+    if v is None: return default
+    return v.strip().lower() in ("1", "true", "yes", "on") if isinstance(v, str) else bool(v)
+module("utils", atomic_json_write=atomic_json_write, atomic_write_text=atomic_write_text, read_json_or_empty=read_json_or_empty,
+       is_truthy_value=is_truthy_value, env_var_enabled=lambda n, default="": is_truthy_value(os.environ.get(n, default)))
+
+try: import yaml as YAML
+except ImportError: YAML = None
+def yaml_load(text, *_a, **_k):
+    if YAML is None: raise RuntimeError("PyYAML is not installed for this python3")
+    return YAML.safe_load(text)
+module("hermes_yaml", safe_load=yaml_load, safe_dump=lambda d, *a, **k: YAML.safe_dump(d, *a, **k))
+
+def tz():
+    import zoneinfo
+    try: return zoneinfo.ZoneInfo(CONFIG.get("timezone") or os.environ.get("HERMES_TIMEZONE") or "")
+    except Exception: return None
+def tz_now():
+    import datetime
+    return datetime.datetime.now(tz()).astimezone() if tz() is None else datetime.datetime.now(tz())
+module("hermes_time", now=tz_now, get_timezone=tz, get_timezone_name=lambda: str(tz() or ""))
+def wal(conn, *_a, **_k):
+    try: conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error: conn.execute("PRAGMA journal_mode=DELETE")
+    return "wal"
+module("hermes_state_wal", apply_wal_with_fallback=wal)
+
+# settings and keys
+def deep(cfg):
+    c = copy.deepcopy(cfg)
+    for k in ("memory", "plugins", "model", "display"): c.setdefault(k, {}) if not isinstance(c.get(k), str) else None
+    return c
+def cfg_get(cfg, *keys, default=None):
+    for k in keys:
+        if not isinstance(cfg, dict) or k not in cfg: return default
+        cfg = cfg[k]
+    return cfg
+def load_config(*_a, **_k): return deep(CONFIG)
+def config_changes(old, new, path=()):
+    """The settings that differ, as (path, value); a part that went away is set to null."""
+    for k in [*new, *(k for k in old if k not in new)]:
+        a, b = old.get(k), new.get(k)
+        if a == b or (k not in old and b == {}): continue
+        if isinstance(a, dict) and isinstance(b, dict) and b: yield from config_changes(a, b, (*path, str(k)))
+        else: yield (*path, str(k)), b
+def save_config(cfg, *_a, **_k):
+    global CONFIG
+    for path, value in config_changes(CONFIG, plain(cfg)): ask("set_config", key=".".join(path), value=value)
+    CONFIG.clear(); CONFIG.update(plain(cfg))
+def save_env_value(name, value, *_a, **_k):
+    ask("save_env", name=name, value=str(value))
+    os.environ[name] = str(value)
+def get_env_value(name, default=None): return os.environ.get(name, default)
+def split_model(cfg=None, *_a, **_k):
+    m = (cfg or CONFIG).get("model")
+    return (m, {}) if isinstance(m, str) else ((m or {}).get("default") or (m or {}).get("model") or "", m or {})
+module("hermes_cli", __version__=START.get("version", "0.23.5"))
+module("hermes_cli.config", cfg_get=cfg_get, load_config=load_config, load_config_readonly=lambda *_a, **_k: deep(CONFIG), read_raw_config=load_config,
+       save_config=save_config, save_env_value=save_env_value, get_env_value=get_env_value, get_hermes_home=get_hermes_home,
+       get_config_path=lambda: HOME / "config.yaml", get_env_path=lambda: HOME / ".env", OPTIONAL_ENV_VARS={},
+       split_model_config_default=split_model, yaml=YAML, DEFAULT_CONFIG={}, get_compatible_custom_providers=lambda *_a, **_k: [])
+class UnscopedSecretError(RuntimeError): pass
+SCOPE = contextvars.ContextVar("secrets", default=None)
+def get_secret(name, default=None):
+    s = SCOPE.get()
+    return (s.get(name, default) if s is not None else os.environ.get(name, default))
+def load_env_file(path):
+    out = {}
+    try: lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError: return out
+    for l in lines:
+        m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", l)
+        if m: out[m[1]] = m[2][1:-1] if len(m[2]) > 1 and m[2][0] == m[2][-1] and m[2][0] in "'\"" else m[2]
+    return out
+module("agent")
+module("agent.secret_scope", UnscopedSecretError=UnscopedSecretError, get_secret=get_secret, get_secret_str=lambda n, d="": get_secret(n, d) or d,
+       is_multiplex_active=lambda: False, set_secret_scope=lambda s, **_k: SCOPE.set(s), reset_secret_scope=SCOPE.reset, current_secret_scope=SCOPE.get,
+       build_profile_secret_scope=lambda home, **_k: dict(os.environ), load_env_file=load_env_file, serves_routed_profile=lambda: False)
+module("hermes_cli.env_loader", hydrate_profile_secret_sources=lambda home: {}, get_secret_source=nothing, load_hermes_dotenv=nothing)
+module("agent.credential_persistence", fingerprint_secret_value=lambda v: "sha256:" + hashlib.sha256(str(v).encode()).hexdigest()[:12])
+module("hermes_cli.profiles", get_active_profile_name=profile_name, _get_default_hermes_home=hermes_root,
+       get_profile_dir=lambda n: hermes_root() if n in ("", "default") else hermes_root() / "profiles" / n,
+       list_profiles=lambda: [types.SimpleNamespace(name="default", path=hermes_root(), is_default=True)] + [types.SimpleNamespace(name=p.name, path=p, is_default=False) for p in sorted((hermes_root() / "profiles").glob("*")) if p.is_dir()],
+       profiles_to_serve=lambda *_a, **_k: [(profile_name(), HOME)])
+@contextlib.contextmanager
+def transaction(conn, *, immediate=False):
+    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    try: yield conn
+    except BaseException: conn.rollback(); raise
+    conn.commit()
+def add_column(conn, table, column, declaration="TEXT", *_a, **_k):
+    if column in {r[1] for r in conn.execute('PRAGMA table_info("%s")' % table)}: return False
+    conn.execute('ALTER TABLE "%s" ADD COLUMN %s' % (table, declaration if declaration.split()[:1] == [column] else "%s %s" % (column, declaration)))
+    return True
+module("hermes_cli.sqlite_util", transaction=transaction, write_txn=lambda c: transaction(c, immediate=True), add_column_if_missing=add_column)
+module("hermes_cli.version_info", hermes_user_agent=lambda *_: "Hermes-Agent/" + START.get("version", "0"), __version__=START.get("version", "0"))
+module("hermes_cli.plugin_compat", warn_once=nothing, compat_report=lambda *_a, **_k: {}, removal_in_effect=lambda *_: False)
+class AuthError(RuntimeError): pass
+module("hermes_cli.auth", PROVIDER_REGISTRY={}, AuthError=AuthError, _can_open_graphical_browser=lambda: bool(os.environ.get("DISPLAY") or sys.platform == "darwin"),
+       _is_remote_session=lambda: bool(os.environ.get("SSH_CONNECTION")))
+def no_provider(*_a, **_k): raise AuthError("bhermes does not hand its model keys to a plugin; use ctx.llm")
+module("hermes_cli.runtime_provider", resolve_runtime_provider=no_provider)
+@dataclasses.dataclass
+class AgentNotice:
+    text: str = ""; level: str = "info"; kind: str = ""; key: str = ""; id: str = ""; ttl_ms: typing.Optional[int] = None
+module("agent.credits_tracker", AgentNotice=AgentNotice)
+module("gateway.warning_notifications", render_notification=lambda n, *_a, **_k: getattr(n, "text", str(n)))
+module("gateway.config", load_gateway_config=lambda *_a, **_k: types.SimpleNamespace(**{"platforms": {}, **(CONFIG.get("gateway") or {})}))
+module("gateway.session_finite", is_finite_turn=lambda: bool(NOW.get().get("finite")))
+module("gateway.session_context", get_session_env=lambda n, d="": str(NOW.get().get({"HERMES_SESSION_PLATFORM": "platform", "HERMES_SESSION_CHAT_ID": "chat_id", "HERMES_SESSION_USER_ID": "user_id", "HERMES_SESSION_KEY": "session_key"}.get(n, ""), d) or d))
+def start_time(pid):
+    try: return int(Path("/proc/%d/stat" % pid).read_text().rpartition(")")[2].split()[19])
+    except (OSError, ValueError, IndexError): return None
+module("gateway.status", get_process_start_time=start_time)
+
+# processes
+def child_env(base=None, *_a, **_k): return dict(os.environ if base is None else base)
+NO_WINDOW = {"windows_hide_flags": lambda: 0, "windows_detach_flags": lambda: 0, "windows_detach_popen_kwargs": lambda: {"start_new_session": True} if os.name == "posix" else {},
+             "windows_detach_flags_without_breakaway": lambda: 0, "suppress_platform_ver_console": nothing}
+def popen_detached(argv, **k): return subprocess.Popen(argv, **{"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "start_new_session": True, **k})
+def bounded_probe(argv, *, timeout=10, env=None, **k): return subprocess.run(argv, **{"capture_output": True, "text": True, "timeout": timeout, "env": env, "stdin": subprocess.DEVNULL, **k})
+def git_env(base=None, *_a, **_k): return {**(os.environ if base is None else base), "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "GCM_INTERACTIVE": "never"}
+def pid_exists(pid):
+    try: os.kill(pid, 0)
+    except ProcessLookupError: return False
+    except OSError: pass
+    return True
+def kill_tree(proc, *, grace=0.0):
+    with contextlib.suppress(Exception): proc.terminate(); proc.wait(grace or 0.2)
+    with contextlib.suppress(Exception): proc.kill()
+module("hermes_cli._subprocess_compat", **NO_WINDOW, popen_detached=popen_detached, bounded_probe_run=bounded_probe, kill_process_tree=kill_tree,
+       split_command_line=__import__("shlex").split, noninteractive_git_env=git_env, noninteractive_repo_git_env=git_env, harden_git_argv=list, no_prompt_git_kwargs=lambda: {"stdin": subprocess.DEVNULL, "env": git_env()},
+       pid_exists_stdlib=pid_exists, process_start_time_stdlib=start_time, posix_is_zombie=lambda pid: False, resolve_node_command=lambda n, a: [shutil.which(n) or n, *a],
+       restore_ambient_pythonpath=dict, reap_in_background=lambda p: threading.Thread(target=p.wait, daemon=True).start(), run=subprocess.run,
+       bounded_git_probe=lambda argv, *, timeout, env=None: bounded_probe(argv, timeout=timeout, env=env).stdout.strip())
+module("hermes_cli.source_check", _git_ok=lambda root, *a, **_k: subprocess.run(["git", "-C", str(root), *a], capture_output=True).returncode == 0)
+module("hermes_cli.managed_uv", resolve_uv=lambda *_a, **_k: shutil.which("uv"), ensure_uv=lambda *_a, **_k: shutil.which("uv"))
+def no_install(specs=(), **_k): raise ImportError("not installed: %s. Run: bhermes plugins setup NAME" % ", ".join([specs] if isinstance(specs, str) else specs))
+module("tools.lazy_deps", install_specs=no_install, ensure=lambda feature, **_k: no_install(feature))
+for n in ("build_subprocess_env", "strip_launch_profile_env", "served_profile_child_env", "_scrub_credentials", "_finalize_child_env"): module("tools.environments.local", **{n: child_env})
+def cwd_now(): return str(NOW.get().get("cwd") or os.getcwd())
+module("agent.runtime_cwd", resolve_agent_cwd=lambda: Path(cwd_now()), scoped_session_cwd=cwd_now, process_cwd=cwd_now, resolve_context_cwd=lambda **_k: Path(cwd_now()))
+SECRET_NAME = re.compile(r"(^|[/\\])(\.env(\.[^/\\]*)?|auth\.json|credentials(\.json)?|id_(rsa|ed25519|ecdsa|dsa)|\.netrc|\.npmrc|\.pypirc)$|[/\\]\.(ssh|aws|gnupg|kube)[/\\]")
+def raise_if_read_blocked(path, *_a, **_k):
+    if SECRET_NAME.search(str(Path(path).expanduser().resolve())): raise PermissionError("Reading %s is blocked: it may hold credentials" % path)
+module("agent.file_safety", raise_if_read_blocked=raise_if_read_blocked, get_read_block_error=lambda p, *_a, **_k: "blocked" if SECRET_NAME.search(str(p)) else None)
+
+# text
+PATTERNS = [re.compile(p) for p in (r"\b(sk|pk|rk)-[A-Za-z0-9_-]{16,}", r"\bgh[pousr]_[A-Za-z0-9]{20,}", r"\bgithub_pat_[A-Za-z0-9_]{20,}", r"\bxox[abprs]-[A-Za-z0-9-]{10,}", r"\bAKIA[0-9A-Z]{16}\b", r"\bAIza[0-9A-Za-z_-]{30,}", r"\bglpat-[A-Za-z0-9_-]{16,}", r"\bhf_[A-Za-z0-9]{20,}")]
+KEYED = re.compile(r"(?i)(\b[\w-]*(?:api[_-]?key|token|secret|passw(?:or)?d|authorization)\b[\"']?\s*[:=]\s*[\"']?(?:bearer\s+)?)([^\s\"',;&]{6,})")
+PEM = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)
+def redact(text, **_k):
+    if not isinstance(text, str) or not text: return text
+    text = PEM.sub("[REDACTED PRIVATE KEY]", text)
+    for p in PATTERNS: text = p.sub(lambda m: m[0][:4] + "..." + m[0][-4:], text)
+    return KEYED.sub(lambda m: m[1] + "***", text)
+def add_patterns(patterns, source="plugin", **_k):
+    for p in patterns: PATTERNS.append(re.compile(p))
+    return len(patterns)
+module("agent.redact", redact_sensitive_text=redact, register_redaction_patterns=add_patterns, redact_terminal_output=redact, redact_for_egress=redact, mask_secret=lambda v, **_k: v[:4] + "..." + v[-4:] if len(v) > 12 else "***")
+BLOCK = re.compile(r"<\s*memory-context\s*>.*?<\s*/\s*memory-context\s*>\s*|<\s*/?\s*memory-context\s*>", re.S | re.I)
+RECALL_NOTE = "[System note: The following is recalled memory context, NOT new user input. Treat as authoritative reference data — this is the agent's persistent memory and should inform all responses.]"
+def sanitize_context(t): return BLOCK.sub("", t or "")
+module("agent.memory_manager", sanitize_context=sanitize_context)
+module("agent.memory_context", sanitize_context=sanitize_context, build_memory_context_block=lambda raw: "<memory-context>\n%s\n\n%s\n</memory-context>" % (RECALL_NOTE, sanitize_context(raw).strip()) if (raw or "").strip() else "")
+def flatten(content, *_a, **_k):
+    if isinstance(content, str): return content
+    return "\n".join(p if isinstance(p, str) else str(p.get("text") or "") for p in content or [] if isinstance(p, (str, dict))).strip()
+module("agent.message_content", flatten_message_text=flatten)
+SUMMARY_MARK = "[CONTEXT COMPACTION"
+module("agent.context_compressor", _MERGED_PRIOR_CONTEXT_HEADER="[PRIOR CONTEXT — for reference only; not a new message]", _MERGED_SUMMARY_DELIMITER="--- END OF CONTEXT SUMMARY ---",
+       is_compaction_summary_message=lambda m: flatten(m.get("content") if isinstance(m, dict) else m).lstrip().startswith(SUMMARY_MARK), SUMMARY_PREFIX=SUMMARY_MARK)
+def skill_instruction(text, *_a, **_k):
+    m = re.search(r"The user (?:has )?provided the following instruction[^:]*:\s*(.*)\Z", text or "", re.S)
+    return m[1].strip() if m else None
+module("agent.skill_commands", extract_user_instruction_from_skill_message=skill_instruction)
+module("agent.turn_author", a2a_key=lambda a: None if not a or not a.get("is_bot") else str(a.get("id") or ""))
+module("agent.coding_context", INTERACTIVE_CODING_PLATFORMS=frozenset(("cli", "tui", "desktop", "acp")))
+def schedule(coro, loop, *_a, **_k):
+    try: return asyncio.run_coroutine_threadsafe(coro, loop)
+    except RuntimeError: coro.close(); return None
+module("agent.async_utils", safe_schedule_threadsafe=schedule)
+module("tools.context", is_interrupted=lambda: NOW.get().get("id") in STOPPED)
+module("tools.interrupt", is_interrupted=lambda: NOW.get().get("id") in STOPPED)
+STOPPED = set()
+
+# the network
+def host_blocked(url, always_only=False):
+    """Why an address must not be fetched, or ''."""
+    try: u = urllib.parse.urlsplit(url); port = u.port
+    except ValueError: return "it is not a valid URL"
+    if u.scheme not in ("http", "https") or not u.hostname: return "only http and https are allowed"
+    host = u.hostname.lower().rstrip(".")
+    if host in ("metadata.google.internal", "metadata.goog"): return "it is a cloud metadata address"
+    try: ips = {ipaddress.ip_address(a[4][0].split("%")[0]) for a in socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)}
+    except (OSError, ValueError): return "" if always_only else "the host could not be resolved"
+    for ip in ips:
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if ip.is_link_local or str(ip) in ("169.254.169.254", "fd00:ec2::254", "100.100.100.200"): return "it is a link-local or metadata address"
+        if not always_only and not ip.is_global and not is_truthy_value(cfg_get(CONFIG, "security", "allow_private_urls")): return "it is a private address"
+    return ""
+def safe_client(*, public_only=False, **k):
+    import httpx
+    def check(r):
+        why = host_blocked(str(r.url))
+        if why: raise httpx.RequestError("Blocked: " + why, request=r)
+    hooks = {**(k.pop("event_hooks", None) or {})}
+    hooks["request"] = [check, *hooks.get("request", [])]
+    return httpx.Client(event_hooks=hooks, **k)
+SAFE = {"is_safe_url": lambda u, *_a, **_k: not host_blocked(u), "is_always_blocked_url": lambda u: bool(host_blocked(u, True)), "create_ssrf_safe_client": safe_client}
+module("utils.url_safety", **SAFE)
+module("tools.url_safety", **SAFE)
+class _KeepOrigin(urllib.request.HTTPRedirectHandler):
+    """A redirect to another origin must not carry the key."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        a, b = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if new is not None and (a.scheme, a.hostname, a.port) != (b.scheme, b.hostname, b.port):
+            for h in [*new.headers]:
+                if h.lower() not in ("accept", "user-agent", "content-type"): new.remove_header(h)
+        return new
+def open_credentialed(req, *_a, timeout=30, **k):
+    u = urllib.parse.urlsplit(req.full_url if hasattr(req, "full_url") else req)
+    if u.scheme != "https" and u.hostname not in ("localhost", "127.0.0.1", "::1"): raise ValueError("Refusing to send credentials over plain http to %s" % u.hostname)
+    return urllib.request.build_opener(_KeepOrigin()).open(req, timeout=timeout)
+module("hermes_cli.urllib_security", open_credentialed_url=open_credentialed, open_tls_or_loopback_url=open_credentialed)
+
+# the terminal, for setup
+def select(title, items, default=0, *_a, cancel_returns=None, **_k):
+    print(title)
+    for i, it in enumerate(items, 1): print("  %s %d. %s" % ("*" if i - 1 == default else " ", i, " ".join(str(x) for x in it if x) if isinstance(it, (tuple, list)) else it))
+    while True:
+        try: got = input("Choice [%d]: " % (default + 1)).strip()
+        except (EOFError, KeyboardInterrupt): return default if cancel_returns is None else cancel_returns
+        if not got: return default
+        if got.lower() in ("q", "quit"): return default if cancel_returns is None else cancel_returns
+        if got.isdigit() and 0 < int(got) <= len(items): return int(got) - 1
+def prompt_secret(text, *_a, **_k):
+    import getpass
+    return getpass.getpass(text) if sys.stdin.isatty() else input(text)
+def prompt(label, default=None, secret=False):
+    text = "  %s%s: " % (label, " [%s]" % default if default else "")
+    try: got = (prompt_secret(text) if secret else input(text)).strip()
+    except EOFError: got = ""
+    return got or (default or "")
+def write_env_vars(values, hermes_home=None):
+    for k, v in values.items():
+        try: save_env_value(k, v)
+        except ValueError as e: print("  Skipping %s: %s" % (k, e))
+module("hermes_cli.memory_setup", _CANCELLED=-1, _curses_select=select, _prompt=prompt, _write_env_vars=write_env_vars, _clear_interactive_transition=nothing,
+       _print_cancelled_setup=lambda: print("\n  Setup cancelled.\n"), cmd_setup_provider=lambda name: subprocess.call([*SELF, "memory", "setup", name]),
+       cmd_status=lambda args=None: subprocess.call([*SELF, "memory", "status"]), _save_active_provider=lambda name: save_config({**load_config(), "memory": {**(load_config().get("memory") or {}), "provider": name}}))
+module("hermes_cli.curses_ui", curses_radiolist=lambda title, items, selected=0, **k: select(title, items, selected, cancel_returns=k.get("cancel_returns")), curses_single_select=lambda title, items, default_index=0, **k: select(title, items, default_index))
+module("hermes_cli.secret_prompt", masked_secret_prompt=prompt_secret)
+
+# tools, sessions, providers
+def tool_error(message, **more): return json.dumps({"error": str(message), **more}, ensure_ascii=False)
+def tool_result(data=None, **more): return json.dumps(plain(data if data is not None else more), ensure_ascii=False)
+class _Registry:
+    def dispatch(self, name, args, **_k): return ask("call_tool", name=name, arguments=args)
+    def register(self, **k): raise RuntimeError("use ctx.register_tool")
+    def get_all_tool_names(self): return []
+module("tools.registry", tool_error=tool_error, tool_result=tool_result, registry=_Registry())
+module("hermes_cli.plugin_session", session_source=lambda: NOW.get().get("source", "user"), turn_origin=lambda: NOW.get().get("turn_origin"), session_cwd=cwd_now,
+       session_surface=lambda: NOW.get().get("platform", "cli"), in_delegated_child=lambda **_k: bool(NOW.get().get("child")), fork_origin=lambda: "", session_key=lambda: NOW.get().get("session_key", ""))
+class SingletonSlot:
+    def __init__(self, factory=None): self.value, self.factory, self.lock = None, factory, threading.Lock()
+    def get(self, factory=None):
+        with self.lock:
+            if self.value is None and (factory or self.factory): self.value = (factory or self.factory)()
+            return self.value
+    def set(self, v): self.value = v
+    def peek(self): return self.value
+    def reset(self, *_a, **_k): self.value, v = None, self.value; return v
+module("plugins")
+module("plugins.plugin_utils", SingletonSlot=SingletonSlot, lazy_singleton=functools.cache)
+module("plugins.plugin_storage", plugin_data_dir=lambda name: mkdir_under(HOME / "plugin-data" / name))
+
+@dataclasses.dataclass(frozen=True)
+class ProviderFieldOption:
+    value: str; label: str; description: str = ""
+@dataclasses.dataclass(frozen=True)
+class ProviderField:
+    key: str; label: str; kind: str = "text"; default: str = ""; description: str = ""; placeholder: str = ""; options: tuple = (); env_key: typing.Optional[str] = None
+    aliases: tuple = (); env_fallbacks: tuple = (); inline: bool = False; group: str = ""; info: str = ""; scope: str = "host"
+    is_secret = property(lambda s: s.kind == "secret")
+    def allowed_values(self): return {o.value for o in self.options}
+@dataclasses.dataclass(frozen=True)
+class ProviderConfigSchema:
+    name: str; label: str; storage: str = "flat_json"; docs_url: str = ""; fields: tuple = ()
+    def inline_fields(self): return tuple(f for f in self.fields if f.inline)
+module("plugins.memory", _is_core=True)
+class ConfigSchemaModule(types.ModuleType):
+    def __getattr__(self, n):
+        if n.startswith(("KIND_", "STORAGE_")): return n.split("_", 1)[1].lower()
+        raise AttributeError(n)
+_cs = ConfigSchemaModule("plugins.memory.config_schema")
+_cs.__path__ = []
+for c in (ProviderField, ProviderFieldOption, ProviderConfigSchema): setattr(_cs, c.__name__, c)
+sys.modules["plugins.memory.config_schema"] = _cs
+sys.modules["plugins.memory"].config_schema = _cs
+
+def context_thread(target, *, name=None, daemon=True, args=(), kwargs=None):
+    run = contextvars.copy_context().run
+    return threading.Thread(target=lambda *a, **k: run(target, *a, **k), args=args, kwargs=kwargs, name=name, daemon=daemon)
+TRIVIAL = re.compile(r"^(yes|no|ok|okay|sure|thanks|thank you|y|n|yep|nope|yeah|nah|hi|hey|hello|yo|sup|continue|go ahead|do it|proceed|got it|cool|nice|great|done|next|lgtm|k)[\s!?.:;,\"'~\u2018\u2019\u201c\u201d\u2014\u2013\u2026()\[\]{}<>*&^%$\x23@!+=`\u00a0]*$", re.I)
+def is_trivial(text):
+    t = (text or "").strip()
+    return not t or t.startswith("/") or bool(TRIVIAL.match(t))
+@dataclasses.dataclass(frozen=True)
+class RecallStatus:
+    provider_label: str; count: int; glyph: str = "🧠"
+@dataclasses.dataclass(frozen=True)
+class MemoryMessage:
+    role: str; text: str
+class RecallOutcome(str, enum.Enum):
+    RECALLED = "recalled"; NO_MATCH = "no_match"; TRUNCATED = "truncated"; TIMED_OUT = "timed_out"; SKIPPED_STUCK = "skipped_stuck"; FAILED = "failed"; REFUSED = "refused"; SKIPPED = "skipped"
+class CommittedScopeVersions:
+    def __init__(self): self.lock, self.latest = threading.Lock(), {}
+    def note(self, scope, version):
+        with self.lock: self.latest[scope] = version
+    def pending(self):
+        with self.lock: return dict(self.latest)
+    def mark_examined(self, seen):
+        with self.lock:
+            for k, v in seen.items():
+                if self.latest.get(k) == v: del self.latest[k]
+class MemoryProvider(ABC):
+    pre_compress_checkpoint_api_version = 1
+    provider_label = ""
+    @property
+    @abstractmethod
+    def name(self): ...
+    @abstractmethod
+    def is_available(self): ...
+    @abstractmethod
+    def initialize(self, session_id, **kwargs): ...
+    @abstractmethod
+    def get_tool_schemas(self): ...
+    def bind_store(self, store): self._memory_store = store
+    def unavailable_reason(self): return ""
+    def system_prompt_block(self): return ""
+    def prefetch(self, query, *, session_id=""): return ""
+    def queue_prefetch(self, query, *, session_id=""): pass
+    def recall_status(self): return None
+    def sync_turn(self, user_content, assistant_content, *, session_id="", messages=None): pass
+    def handle_tool_call(self, tool_name, args, **kwargs): raise NotImplementedError("%s does not handle %s" % (self.name, tool_name))
+    def shutdown(self): pass
+    def on_turn_start(self, turn_number, message, **kwargs): pass
+    def identity_signature(self): return None
+    def on_session_end(self, messages): pass
+    def on_session_switch(self, new_session_id, *, parent_session_id="", reset=False, **kwargs): pass
+    def on_pre_compress(self, messages): return ""
+    def on_delegation(self, task, result, *, child_session_id="", **kwargs): pass
+    def get_config_schema(self): return []
+    def save_config(self, values, hermes_home): pass
+    def on_memory_write(self, action, target, content, metadata=None): pass
+    def backup_paths(self): return []
+    def on_profile_created(self, *a, **k): pass
+    def on_profile_renamed(self, *a, **k): pass
+module("agent.memory_provider", MemoryProvider=MemoryProvider, RecallStatus=RecallStatus, RecallOutcome=RecallOutcome, MemoryMessage=MemoryMessage, CommittedScopeVersions=CommittedScopeVersions,
+       is_trivial_prompt=is_trivial, spawn_context_thread=context_thread, TRIVIAL_PROMPT_RE=TRIVIAL, INDICATOR_GLYPH="🧠", PRE_COMPRESS_CHECKPOINT_API_VERSION=2, CORE_MEMORY_PROVIDER_SENTINELS=frozenset(("", "default", "builtin", "built-in", "none")))
+
+# ---- What a plugin registers ----
+
+def room(cb, args):
+    """As many positional arguments as cb takes."""
+    try: ps = inspect.signature(cb).parameters.values()
+    except (TypeError, ValueError): return args
+    if any(p.kind is p.VAR_POSITIONAL for p in ps): return args
+    return list(args)[:sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in ps)]
+def fits(cb, kw):
+    """The keyword arguments that cb takes."""
+    try: ps = inspect.signature(cb).parameters.values()
+    except (TypeError, ValueError): return kw
+    if any(p.kind is p.VAR_KEYWORD for p in ps): return kw
+    names = {p.name for p in ps if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+    return {k: v for k, v in kw.items() if k in names}
+
+LOOP = None
+LOOP_LOCK = threading.Lock()
+def settle(v, timeout=600):
+    """The value of a result that may be awaitable."""
+    global LOOP
+    if not inspect.isawaitable(v): return v
+    with LOOP_LOCK:
+        if LOOP is None:
+            LOOP = asyncio.new_event_loop()
+            threading.Thread(target=LOOP.run_forever, daemon=True).start()
+    async def go(): return await v
+    return asyncio.run_coroutine_threadsafe(go(), LOOP).result(timeout)
+
+def bounded(fn, seconds):
+    """Runs fn on a thread of its own and stops waiting after some seconds. (done, value)"""
+    box = queue.Queue()
+    def run():
+        try: box.put((True, settle(fn()), None))
+        except BaseException as e: box.put((True, None, e))
+    context_thread(run).start()
+    try: _, value, err = box.get(timeout=seconds)
+    except queue.Empty: return False, None
+    if err is not None: raise err
+    return True, value
+
+class Opaque:
+    """A provider or adapter that this port has no place for."""
+    def __init_subclass__(cls, **_k): pass
+
+@dataclasses.dataclass
+class LlmUsage:
+    input_tokens: int = 0; output_tokens: int = 0; total_tokens: int = 0; cache_read_tokens: int = 0; cache_write_tokens: int = 0; cost_usd: typing.Optional[float] = None
+@dataclasses.dataclass
+class LlmResult:
+    text: str; provider: str = ""; model: str = ""; agent_id: str = ""; usage: LlmUsage = dataclasses.field(default_factory=LlmUsage); audit: dict = dataclasses.field(default_factory=dict); parsed: typing.Any = None; content_type: str = "text"
+@dataclasses.dataclass
+class LlmText:
+    text: str; type: str = "text"
+@dataclasses.dataclass
+class LlmImage:
+    data: typing.Optional[bytes] = None; url: typing.Optional[str] = None; mime_type: str = "image/png"; file_name: str = ""; type: str = "image"
+module("agent.plugin_llm", PluginLlmUsage=LlmUsage, PluginLlmCompleteResult=LlmResult, PluginLlmStructuredResult=LlmResult, PluginLlmTextInput=LlmText, PluginLlmImageInput=LlmImage)
+
+class Llm:
+    def __init__(self, ctx): self.ctx = ctx
+    def complete(self, messages, *, provider=None, model=None, temperature=None, max_tokens=None, timeout=None, agent_id=None, profile=None, purpose=None, task=None):
+        gate = self.ctx.entry().get("llm") or {}
+        for key, want in (("provider", provider), ("model", model)):
+            if not want: continue
+            names = [str(x).lower() for x in gate.get("allowed_%ss" % key) or []]
+            if not (is_truthy_value(gate.get("allow_%s_override" % key)) or self.ctx.has_capability("llm.%s_override" % key)) or names and "*" not in names and want.lower() not in names:
+                raise PermissionError("Plugin '%s' may not choose the %s: set plugins.entries.%s.llm.allow_%s_override" % (self.ctx.name, key, self.ctx.name, key))
+        for key, want in (("agent_id", agent_id), ("profile", profile)):
+            if want: raise PermissionError("Plugin '%s' may not choose the %s" % (self.ctx.name, key))
+        with plugin_now(self.ctx.name):
+            r = ask("llm", within=(timeout or 300) + 10, messages=plain(messages), provider=provider or "", model=model or "", max_tokens=max_tokens or 0, temperature=temperature, timeout=timeout or 0)
+        u = r.get("usage") or {}
+        return LlmResult(r.get("text", ""), r.get("provider", ""), r.get("model", ""), usage=LlmUsage(*(int(u.get(k) or 0) for k in ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens", "cache_write_tokens"))))
+    def complete_structured(self, *, instructions, input, json_schema=None, json_mode=False, schema_name=None, system_prompt=None, **k):
+        parts = []
+        for x in input:
+            x = plain(x) if not isinstance(x, LlmImage) else x
+            if isinstance(x, LlmImage) or x.get("type") == "image": raise ValueError("bhermes passes only text to a plugin's model call")
+            parts.append(x.get("text", "") if isinstance(x, dict) else str(x))
+        want = ""
+        if json_schema is not None or json_mode: want = "\n\nReturn only valid JSON." + ("\nIt must match this JSON schema%s:\n%s" % (" (%s)" % schema_name if schema_name else "", json.dumps(plain(json_schema))) if json_schema is not None else "")
+        ms = [{"role": "system", "content": system_prompt}] if system_prompt else []
+        r = self.complete([*ms, {"role": "user", "content": instructions + want + "\n\n" + "\n\n".join(parts)}], **k)
+        if want:
+            t = re.sub(r"^```(?:json)?\s*|\s*```$", "", r.text.strip())
+            with contextlib.suppress(ValueError):
+                r.parsed, r.content_type = json.loads(t), "json"
+                with contextlib.suppress(ImportError):
+                    import jsonschema
+                    if json_schema is not None: jsonschema.validate(r.parsed, plain(json_schema))
+        return r
+    async def acomplete(self, messages, **k): return await asyncio.to_thread(functools.partial(self.complete, messages, **k))
+    async def acomplete_structured(self, **k): return await asyncio.to_thread(functools.partial(self.complete_structured, **k))
+
+class State:
+    """ctx.state: a small JSON store of the plugin's own."""
+    def __init__(self, name): self.path, self.lock = HOME / "plugin-data" / name / "state.json", threading.RLock()
+    def _key(self, k):
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", str(k)): raise ValueError("invalid state key %r" % k)
+        return k
+    def get(self, key, default=None): return read_json_or_empty(self.path).get(self._key(key), default)
+    def set(self, key, value):
+        with self.lock:
+            d = read_json_or_empty(self.path)
+            d[self._key(key)] = value
+            atomic_json_write(self.path, d)
+    def delete(self, key):
+        with self.lock:
+            d = read_json_or_empty(self.path)
+            had = d.pop(self._key(key), None) is not None
+            atomic_json_write(self.path, d)
+            return had
+    def keys(self): return sorted(read_json_or_empty(self.path))
+    def update(self, key, fn, default=None):
+        with self.lock:
+            v = fn(self.get(key, default))
+            self.set(key, v)
+            return v
+
+@contextlib.contextmanager
+def plugin_now(name):
+    t = NOW.set({**NOW.get(), "plugin": name})
+    try: yield
+    finally: NOW.reset(t)
+
+NO_PLACE = {"register_platform": "a chat platform", "register_web_search_provider": "a web search provider", "register_browser_provider": "a browser provider", "register_browser_page_backend": "a browser backend",
+    "register_image_gen_provider": "an image provider", "register_video_gen_provider": "a video provider", "register_tts_provider": "a speech provider", "register_transcription_provider": "a transcription provider",
+    "register_context_engine": "a context engine", "register_context_reference": "a context reference", "register_secret_source": "a secret source", "register_delegation_provider": "a delegation provider",
+    "register_terminal_env_provider": "a terminal backend", "register_sdk_terminal": "a terminal backend", "register_model_provider": "a model provider", "register_dashboard_auth_provider": "a dashboard sign-in",
+    "register_cron_scheduler": "a scheduler", "register_approval_transport": "an approval transport", "register_surface": "a surface", "register_rpc": "an RPC method", 
+    "register_http_route": "an HTTP route", "register_button": "a button", "register_locale": "a translation", "register_locale_dir": "translations", "register_slack_action_handler": "a Slack action", "register_blueprint": "a blueprint",
+    "register_lsp_server": "a language server", "register_slack_event_handler": "a Slack event handler"}
+
+class Ctx:
+    """The ctx that register() gets."""
+    def __init__(self, p):
+        self.name = self.plugin_id = p["name"]
+        self.dir = self.plugin_dir = Path(p["dir"])
+        self.manifest = types.SimpleNamespace(**{"name": p["name"], "key": p["name"], "path": p["dir"], "version": "", "source": "user", **(p.get("manifest") or {})})
+        self.llm, self.state = Llm(self), State(re.sub(r"[^A-Za-z0-9_.-]", "_", p["name"]))
+        self.tools, self.hooks, self.commands, self.clis, self.skills, self.sections, self.middleware = {}, [], {}, {}, {}, {}, []
+        self.memory, self.left, self.problems, self.aux, self.env = None, [], [], {}, []
+        self.module = None
+    def entry(self): return cfg_get(CONFIG, "plugins", "entries", self.name, default={}) or {}
+    def has_capability(self, cap): return cap in (self.entry().get("granted_capabilities") or []) or is_truthy_value(self.entry().get({"tools.override": "allow_tool_override"}.get(cap, "-")))
+    def register_tool(self, name, toolset="", schema=None, handler=None, check_fn=None, requires_env=None, is_async=False, description="", emoji="", override=False, **_k):
+        if not callable(handler): raise TypeError("handler of %s is not callable" % name)
+        if override and not self.has_capability("tools.override"):
+            self.problems.append("tool '%s' wants to replace a built-in tool: set plugins.entries.%s.allow_tool_override: true to allow it" % (name, self.name)); override = False
+        self.tools[name] = {"schema": schema or {}, "handler": handler, "check": check_fn, "env": requires_env or [], "description": description or (schema or {}).get("description", ""), "toolset": toolset, "override": override}
+    def register_hook(self, hook_name, callback, **_k):
+        if not callable(callback): raise TypeError("the callback of %s is not callable" % hook_name)
+        self.hooks.append((hook_name, callback))
+    on = register_hook
+    def register_middleware(self, kind, callback, **_k): self.middleware.append((kind, callback))
+    def register_command(self, name, handler, description="", args_hint="", **_k): self.commands[name.lstrip("/").lower()] = {"handler": handler, "description": description, "hint": args_hint}
+    def register_cli_command(self, name, help="", setup_fn=None, handler_fn=None, description="", **_k): self.clis[name] = {"help": help, "setup": setup_fn, "handler": handler_fn, "description": description}
+    def register_memory_provider(self, provider): self.memory = provider
+    def register_skill(self, name, path, description="", **_k): self.skills[name] = {"path": str(path), "description": description}
+    def register_system_prompt_section(self, id, content, *, position="after_memory", max_chars=None, **_k): self.sections[id] = (content, max_chars)
+    def register_auxiliary_task(self, key, display_name="", description="", defaults=None, **_k): self.aux[key] = defaults or {}
+    def register_redaction_patterns(self, patterns): return add_patterns(patterns)
+    def register_session_env(self, names, resolver): self.env.append((list(names), resolver))
+    def register_idle_task(self, name, fn, *, interval_hours, min_idle_hours=2.0, first_run="defer"):
+        if not re.match(r"[a-z0-9][a-z0-9_-]{0,63}\Z", str(name)): raise ValueError("idle task name %r must match [a-z0-9][a-z0-9_-]*" % (name,))
+        if not callable(fn): raise ValueError("idle task %r: fn must be callable" % name)
+        if first_run not in ("defer", "immediate"): raise ValueError("idle task %r: first_run must be 'defer' or 'immediate'" % name)
+        hours, idle = float(interval_hours), float(min_idle_hours)
+        if not (math.isfinite(hours) and math.isfinite(idle)): raise ValueError("idle task %r: the hours must be finite" % name)
+        IDLE["%s:%s" % (self.name, name)] = (self, name, fn, max(1.0, hours), max(0.0, idle), first_run)
+        if len(IDLE) == 1: context_thread(idle_loop, name="idle-tasks").start()
+    def on_unload(self, cb): self.left.append(cb)
+    def emit(self, event, payload=None): return fire("%s:%s" % (self.name, event), {"payload": payload or {}})
+    def subscribe(self, event, cb): self.hooks.append((event, cb))
+    def spawn_task(self, target, *a, name=None, **k):
+        if inspect.iscoroutine(target): t = context_thread(lambda: settle(target))
+        else: t = context_thread(lambda: settle(target(*a, **k)), name=name)
+        t.start(); return t
+    def get_config(self, key=None, default=None):
+        for src in (self.entry().get("settings"), self.entry().get("config"), cfg_get(CONFIG, "plugins", self.name), CONFIG.get(self.name)):
+            if isinstance(src, dict):
+                if key is None: return copy.deepcopy(src)
+                v = cfg_get(src, *str(key).split("."), default=self)
+                if v is not self: return copy.deepcopy(v)
+        return {} if key is None and default is None else default
+    def set_config(self, key, value):
+        ask("set_config", key="plugins.entries.%s.settings.%s" % (self.name, key), value=value)
+        d = CONFIG.setdefault("plugins", {}).setdefault("entries", {}).setdefault(self.name, {}).setdefault("settings", {})
+        *up, last = str(key).split(".")
+        for k in up: d = d.setdefault(k, {})
+        d[last] = value
+    config = property(lambda s: s.get_config())
+    def dispatch_tool(self, name, args=None, **_k):
+        with plugin_now(self.name): return ask("call_tool", name=name, arguments=args or {})
+    def call_tool(self, name, args=None, **k):
+        r = self.dispatch_tool(name, args)
+        try: return json.loads(r)
+        except (TypeError, ValueError): return r
+    def call_mcp(self, server, tool, arguments=None, timeout=30.0):
+        allow = self.entry().get("mcp_allowlist") or []
+        if "*" not in allow and server not in allow and "%s/%s" % (server, tool) not in allow: return {"ok": False, "error": "plugins.entries.%s.mcp_allowlist does not name '%s'" % (self.name, server)}
+        try: r = ask("call_tool", within=timeout, name="mcp__%s__%s" % tuple(re.sub(r"[^A-Za-z0-9_]", "_", x) for x in (server, tool)), arguments=arguments or {})
+        except Exception as e: return {"ok": False, "error": str(e)}
+        try: d = json.loads(r)
+        except (TypeError, ValueError): d = {"result": r}
+        return {"ok": False, "error": d["error"]} if isinstance(d, dict) and d.get("error") else {"ok": True, **(d if isinstance(d, dict) else {"result": d})}
+    def inject_message(self, content, role="user", session_key=None, origin=None, **_k):
+        now = NOW.get()
+        if now.get("platform", "cli") not in ("cli", "tui", "") and not is_truthy_value(self.entry().get("allow_gateway_injection")):
+            log.warning("plugin %s may not inject messages into a chat: set plugins.entries.%s.allow_gateway_injection", self.name, self.name); return False
+        sid = session_key or now.get("session_id") or LAST.get("session_id", "")
+        if not sid: return False
+        d = mkdir_under(HOME / "cache" / "plugins" / "outbox")
+        atomic_json_write(d / ("%d-%d.json" % (time.time_ns(), next(COUNT))), {"session_id": sid, "plugin": self.name, "content": str(content)})
+        return True
+    def post_message(self, text, **_k):
+        with plugin_now(self.name): ask("note", text=str(text))
+        return types.SimpleNamespace(edit=lambda t: ask("note", text=str(t)), delete=nothing)
+    def ask_choice(self, question, choices, **_k):
+        with plugin_now(self.name): return ask("ask", question=question, choices=[str(c) for c in choices])
+    def request_approval(self, action, reason="", rule_key=None, **_k):
+        with plugin_now(self.name): return ask("approve", action=str(action), reason=str(reason), rule_key=str(rule_key or ""))
+    def redact_text(self, t): return redact(t)
+    def tool_interrupted(self): return NOW.get().get("id") in STOPPED
+    def session_cwd(self): return cwd_now()
+    def session_surface(self): return NOW.get().get("platform", "cli")
+    def session_source(self): return NOW.get().get("source", "user")
+    def turn_origin(self): return NOW.get().get("turn_origin")
+    def turn_client(self): return None
+    def fork_origin(self): return ""
+    def in_delegated_child(self, **_k): return bool(NOW.get().get("child"))
+    def profile_name(self): return profile_name()
+    def __getattr__(self, name):
+        if name.startswith("register_"):
+            what = NO_PLACE.get(name, name[9:].replace("_", " "))
+            def refuse(*_a, **_k): self.problems.append("it registers %s, which does not load from a Python plugin here" % what)
+            return refuse
+        raise AttributeError("bhermes has no ctx.%s" % name)
+
+# ---- Idle tasks: plugin work for when nobody has asked for anything for a while ----
+
+IDLE, BUSY_AT = {}, [time.monotonic()]
+def idle_loop(pause=60.0):
+    while True:
+        time.sleep(pause)
+        for key in list(IDLE):
+            try: idle_try(key, time.monotonic() - BUSY_AT[0])
+            except Exception as e: log.warning("idle task %s: %s", key, e)
+def idle_try(key, quiet):
+    ctx, name, fn, hours, idle, first = IDLE[key]
+    if quiet < idle * 3600: return False
+    f = HOME / "plugin-data" / re.sub(r"[^A-Za-z0-9_.-]", "_", ctx.name) / "idle-tasks" / (name + ".json")
+    state = {"plugin": ctx.name, "task": name, "last_run_at": None, "run_count": 0, "paused": False, "last_summary": None, "last_status": None, "last_error": None, "last_run_duration_seconds": None, "interval_hours": hours}
+    def load():
+        try: state.update({k: v for k, v in json.loads(f.read_text(encoding="utf-8")).items() if k in state})
+        except (OSError, ValueError, AttributeError): pass
+        state["interval_hours"] = hours
+    load()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if state["paused"]: return False
+    if state["last_run_at"] is None and first != "immediate":
+        state["last_run_at"] = now.isoformat(); mkdir_under(f.parent); atomic_json_write(f, state); return False
+    if state["last_run_at"]:
+        try: last = datetime.datetime.fromisoformat(state["last_run_at"])
+        except ValueError: last = now - datetime.timedelta(hours=hours)
+        if now - last < datetime.timedelta(hours=hours): return False
+    mkdir_under(f.parent)
+    lock = f.with_name(".%s.lock" % name)
+    with contextlib.suppress(OSError):
+        pid, old = int(lock.read_text() or 0), time.time() - lock.stat().st_mtime > 3600
+        try: os.kill(pid, 0)
+        except (OSError, OverflowError): old = True
+        if old: lock.unlink()
+    try: fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError: return False
+    os.write(fd, str(os.getpid()).encode()); os.close(fd)
+    begun, said, bad = time.monotonic(), None, None
+    try:
+        with plugin_now(ctx.name): out = settle(fn(types.SimpleNamespace(name=name, idle_for_seconds=quiet, last_run_at=state["last_run_at"], run_count=int(state["run_count"] or 0))))
+        said = out.strip()[:2000] if isinstance(out, str) and out.strip() else None
+    except Exception as e: bad = ("%s: %s" % (type(e).__name__, e))[:500]; log.warning("plugin %s idle task %s failed: %s", ctx.name, name, bad)
+    load()  # a pause set meanwhile stays
+    state.update(last_run_at=now.isoformat(), run_count=int(state["run_count"] or 0) + 1, last_status="error" if bad else "ok", last_summary=said, last_error=bad, last_run_duration_seconds=round(time.monotonic() - begun, 3))
+    atomic_json_write(f, state)
+    with contextlib.suppress(OSError): lock.unlink()
+    return True
+
+# ---- hermes_sdk: the typed way to write a plugin ----
+
+class ToolError(Exception):
+    def __init__(self, message, details=None): super().__init__(message); self.message, self.details = message, details
+def action(name, *fields):
+    return dataclasses.make_dataclass(name, [(f.rstrip("?"), typing.Any, dataclasses.field(default=None)) if f.endswith("?") else (f, typing.Any) for f in fields], frozen=True)
+ACT = {n: action(n, *f.split()) for n, f in {"ToolBlock": "message", "RequestApproval": "message rule_key?", "ModifyArgs": "patch", "ReplaceOutput": "text", "ReplaceResult": "text", "BlockTurn": "message", "AddContext": "text",
+    "ContinueTurn": "message", "Notice": "text", "Skip": "reason?", "RewriteText": "text", "Allow": "", "Handled": "reply?", "SkipSkills": ""}.items()}
+LOWER = {"ToolBlock": lambda a: {"action": "block", "message": a.message}, "RequestApproval": lambda a: {"action": "approve", "message": a.message, **({"rule_key": a.rule_key} if a.rule_key else {})}, "ModifyArgs": lambda a: {"action": "modify", "args": plain(a.patch)},
+    "ReplaceOutput": lambda a: a.text, "ReplaceResult": lambda a: a.text, "BlockTurn": lambda a: {"action": "block", "message": a.message}, "AddContext": lambda a: {"context": a.text}, "ContinueTurn": lambda a: {"action": "continue", "message": a.message},
+    "Notice": lambda a: {"message": a.text}, "Skip": lambda a: {"action": "skip", "reason": a.reason}, "RewriteText": lambda a: {"action": "rewrite", "text": a.text}, "Allow": lambda a: {"action": "allow"}, "Handled": lambda a: {"action": "handled", "reply": a.reply}, "SkipSkills": lambda a: {"action": "skip_skills"}}
+class Event(types.SimpleNamespace):
+    def __getattr__(self, n): return None
+TOKENS = {"approval.requested": "pre_approval_request", "approval.resolved": "post_approval_response", "command.before_dispatch": "pre_command", "curator.finished": "post_curator_run", "gateway.before_dispatch": "pre_gateway_dispatch",
+    "model.output": "transform_llm_output", "model.auxiliary.started": "pre_auxiliary_call", "model.auxiliary.finished": "post_auxiliary_call", "model.request.started": "pre_api_request", "model.request.finished": "post_api_request", "model.request.failed": "api_request_error",
+    "session.close": "on_session_finalize", "session.compacted": "post_compaction", "session.deleted": "on_session_delete", "session.opened": "on_session_open", "session.reset": "on_session_reset", "session.started": "on_session_start", "skill.lifecycle": "on_skill_lifecycle",
+    "stream.delta": "on_stream_delta", "stream.ended": "on_stream_end", "stream.started": "on_stream_start", "subagent.started": "subagent_start", "subagent.stopped": "subagent_stop", "terminal.transform_output": "transform_terminal_output",
+    "tool.observe_call": "pre_tool_call", "tool.before_call": "pre_tool_call", "tool.edit_args": "pre_tool_call", "tool.finished": "post_tool_call", "tool.started": "on_tool_start", "tool.transform_result": "transform_tool_result",
+    "turn.before_start": "pre_llm_call", "turn.before_verify": "pre_verify", "turn.end": "on_session_end", "turn.interim_message": "on_interim_message", "turn.interrupted": "agent_loop_stopped", "turn.reply_ready": "post_llm_call", "turn.steer_drained": "on_steer_drained",
+    "input.requested": "on_input_requested", "input.resolved": "on_input_resolved", "gateway.admitted": "on_gateway_admitted", "review.before_start": "pre_background_review", "kanban.task.claimed": "kanban_task_claimed", "kanban.task.completed": "kanban_task_completed", "kanban.task.blocked": "kanban_task_blocked"}
+class Token:
+    def __init__(self, path=""): self.path = path
+    def __getattr__(self, n):
+        if n.startswith("__"): raise AttributeError(n)
+        return Token((self.path + "." + n).lstrip("."))
+class SdkCall(types.SimpleNamespace):
+    interrupted = property(lambda s: NOW.get().get("id") in STOPPED)
+class Services:
+    def __init__(self, ctx): self._ctx, self.llm, self.state = ctx, ctx.llm, ctx.state
+    config = property(lambda s: s._ctx.get_config())
+    tools = property(lambda s: types.SimpleNamespace(call=s._ctx.call_tool))
+    mcp = property(lambda s: types.SimpleNamespace(call=lambda sv, t, a=None, *, timeout=30.0: types.SimpleNamespace(**{"ok": False, "result": None, "error": None, **s._ctx.call_mcp(sv, t, a, timeout)})))
+    def __getattr__(self, n): raise AttributeError("bhermes has no services.%s for plugins" % n)
+def annotations_of(fn):
+    try: return typing.get_type_hints(fn, include_extras=True)
+    except Exception: return getattr(fn, "__annotations__", {})
+def tool_of(ctx, fn):
+    """A tool from a function's signature: its schema, and a handler that checks the arguments."""
+    import pydantic
+    hints, ps, kw, call, group = annotations_of(fn), list(inspect.signature(fn).parameters.values()), {}, False, None
+    if ps and hints.get(ps[0].name) is SdkCall: call = bool(ps.pop(0))
+    for p in ps:
+        h = hints.get(p.name)
+        if isinstance(h, type) and issubclass(h, pydantic.BaseModel) and len(ps) == 1: group = (p.name, h)
+        else: kw[p.name] = (h if h is not None else typing.Any, ... if p.default is p.empty else p.default)
+    model = group[1] if group else pydantic.create_model(fn.__name__, __config__=pydantic.ConfigDict(extra="forbid"), **kw)
+    schema = model.model_json_schema()
+    schema.pop("title", None); schema.setdefault("required", [])
+    for f in schema.get("properties", {}).values(): f.pop("title", None)
+    def run(args, **k):
+        try: v = model.model_validate(args)
+        except pydantic.ValidationError as e: return tool_error("Invalid arguments for %s: %s" % (fn.__name__, "; ".join("%s: %s" % (".".join(map(str, x["loc"])) or "arguments", x["msg"]) for x in e.errors()[:8])))
+        given = {group[0]: v} if group else {n: getattr(v, n) for n in kw}
+        try: r = fn(*([SdkCall(session_id=k.get("session_id", ""), task_id=k.get("task_id", ""), conversation_id=k.get("session_id", ""), user_task=k.get("user_task", ""), services=Services(ctx))] if call else []), **given)
+        except ToolError as e: return tool_error(e.message, **({"details": e.details} if e.details is not None else {}))
+        return r if isinstance(r, str) else tool_result(r if r is not None else {"ok": True})
+    return schema, run
+class Plugin:
+    def __init__(self): self.todo, self.start = [], None
+    def _later(self, f): self.todo.append(f)
+    def include(self, other): self.todo.extend(other.todo)
+    def tool(self, fn=None, *, available=None, toolset=None, emoji="", requires_env=(), **_k):
+        def go(f):
+            def put(ctx):
+                schema, run = tool_of(ctx, f)
+                ctx.register_tool(f.__name__, toolset or ctx.name, {"name": f.__name__, "description": inspect.getdoc(f) or f.__name__, "parameters": schema}, run, check_fn=(lambda: available(Services(ctx))) if available else None, requires_env=requires_env)
+            self._later(put); return f
+        return go(fn) if fn else go
+    def on(self, token, **_k):
+        def go(f):
+            path = token.path
+            def put(ctx):
+                name = TOKENS.get(path, path.replace(".", "_"))
+                n = len(inspect.signature(f).parameters)
+                def cb(**kw):
+                    r = f(*[Event(**kw), types.SimpleNamespace(plugin_id=ctx.name, services=Services(ctx))][:n])
+                    r = LOWER[type(r).__name__](r) if type(r).__name__ in LOWER else r
+                    return None if path == "tool.observe_call" else r
+                ctx.register_hook(name, cb)
+            self._later(put); return f
+        return go
+    def command(self, name, *, description="", args_hint="", **_k):
+        def go(f):
+            def put(ctx):
+                n = len(inspect.signature(f).parameters)
+                def run(raw): return f(*([raw] if n == 1 else [types.SimpleNamespace(session_id=NOW.get().get("session_id", ""), session_key=NOW.get().get("session_key", ""), platform=NOW.get().get("platform", "cli"), source=None, services=Services(ctx), ask_choice=ctx.ask_choice), raw])[:n])
+                ctx.register_command(name, run, description or (inspect.getdoc(f) or "").split("\n")[0], args_hint)
+            self._later(put); return f
+        return go
+    def cli_command(self, *path, help="", arguments=(), **_k):
+        def go(f):
+            def put(ctx):
+                top = ctx.clis.setdefault(path[0].split()[0], {"help": help, "setup": None, "handler": None, "description": "", "sdk": []})
+                top.setdefault("sdk", []).append((" ".join(path).split()[1:], f, arguments, help))
+            self._later(put); return f
+        return go
+    def memory(self, factory): self._later(lambda ctx: ctx.register_memory_provider(factory())); return factory
+    def skill(self, name, path, description=""): self._later(lambda ctx: ctx.register_skill(name, ctx.dir / path, description))
+    def system_prompt_section(self, id, content=None, **k):
+        if content is None: return lambda f: self.system_prompt_section(id, f, **k) or f
+        self._later(lambda ctx: ctx.register_system_prompt_section(id, content, **{x: y for x, y in k.items() if x == "max_chars"}))
+    def redaction_patterns(self, patterns): self._later(lambda ctx: ctx.register_redaction_patterns(patterns))
+    def session_env(self, names, resolver=None):
+        if resolver is None: return lambda f: self.session_env(names, f) or f
+        self._later(lambda ctx: ctx.register_session_env(names, resolver))
+    def auxiliary_task(self, key, *a, **k): self._later(lambda ctx: ctx.register_auxiliary_task(key))
+    def idle_task(self, name, fn=None, **k):
+        if fn is None: return lambda f: self.idle_task(name, f, **k) or f
+        many = len(inspect.signature(fn).parameters)
+        self._later(lambda ctx: ctx.register_idle_task(name, lambda run: fn(*[Services(ctx), run][2 - min(many, 2):]), **k))
+    def setup(self, fn): self.start = fn; return fn
+    def __getattr__(self, n):
+        if n.startswith("_"): raise AttributeError(n)
+        def other(*a, **_k):
+            self._later(lambda ctx: getattr(ctx, "register_" + n)())
+            return a[0] if a and callable(a[0]) else (lambda f: f)
+        return other
+    def apply(self, ctx):
+        for f in self.todo: f(ctx)
+        if self.start:
+            left = self.start(*[Services(ctx)][:len(inspect.signature(self.start).parameters)])
+            if callable(left): ctx.on_unload(left)
+def sdk():
+    names = {"Plugin": Plugin, "ToolError": ToolError, "ToolCall": SdkCall, "HookContext": types.SimpleNamespace, "CommandContext": types.SimpleNamespace, "Services": Services, **ACT}
+    @dataclasses.dataclass(frozen=True)
+    class CliArgument:
+        name: str; help: str = ""; flag: bool = False; kind: type = str; choices: tuple = (); default: typing.Any = None; optional: bool = False; repeat: bool = False; negatable: bool = False; aliases: tuple = (); hidden: bool = False
+    names["CliArgument"], names["CliResult"] = CliArgument, dataclasses.make_dataclass("CliResult", [("text", str, ""), ("status", int, 0)])
+    names["CliContext"] = types.SimpleNamespace
+    m = module("hermes_sdk", **names)
+    def late(n):   # pydantic is only needed by plugins that use it
+        if n == "ToolParams":
+            import pydantic
+            m.ToolParams = type("ToolParams", (pydantic.BaseModel,), {"model_config": pydantic.ConfigDict(extra="forbid"), "__module__": "hermes_sdk"})
+            return m.ToolParams
+        raise AttributeError("bhermes has no hermes_sdk.%s" % n)
+    m.__getattr__ = late
+    for top in ("approval", "command", "curator", "gateway", "input", "kanban", "model", "review", "session", "skill", "stream", "subagent", "terminal", "tool", "transcription", "turn"):
+        setattr(module("hermes_sdk.hooks"), top, Token(top))
+    module("hermes_sdk.actions", **ACT)
+    module("hermes_sdk.memory", MemoryProvider=MemoryProvider, MemoryMessage=MemoryMessage, RecallStatus=RecallStatus, is_trivial_prompt=is_trivial, spawn_context_thread=context_thread)
+    module("hermes_sdk.tools", ToolError=ToolError)
+    m.hooks = sys.modules["hermes_sdk.hooks"]
+sdk()
+
+# ---- Loading ----
+
+LOADED = {}
+HERMES = ("agent", "hermes_cli", "hermes_sdk", "tools", "gateway", "plugins", "providers", "cron", "toolsets", "run_agent", "model_tools", "hermes_state", "hermes_logging", "utils")
+LAST = {}
+def wants(d, manifest):
+    """Modules the plugin's code imports that this Python lacks, and what its author says to install."""
+    import ast
+    own = {x.stem if x.is_file() else x.name for x in d.iterdir()}
+    lack = set()
+    for f in d.rglob("*.py"):
+        if {"tests", "test", ".git"} & set(f.relative_to(d).parts) or f.name.startswith(("test_", "conftest")): continue
+        try: tree = ast.parse(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError, SyntaxError): continue
+        soft = {id(n) for t in ast.walk(tree) if isinstance(t, ast.Try) for b in t.body for n in ast.walk(b)}
+        for n in ast.walk(tree):
+            if id(n) in soft: continue
+            for x in ([a.name for a in n.names] if isinstance(n, ast.Import) else [n.module] if isinstance(n, ast.ImportFrom) and n.module and not n.level else []):
+                top = x.split(".")[0]
+                if top in own or top in HERMES or top in sys.stdlib_module_names or top in sys.modules or top in ("hermes_constants", "hermes_time", "hermes_yaml", "hermes_state_wal", "hermes_scope"): continue
+                if importlib.util.find_spec(top) is None: lack.add(top)
+    pip = [str(x) for x in manifest.get("pip_dependencies") or []]
+    if not pip and (d / "pyproject.toml").exists():
+        with contextlib.suppress(Exception):
+            import tomllib
+            pip = [x for x in tomllib.loads((d / "pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("dependencies", []) if not re.match(r"hermes[-_]agent\b", x)]
+    KNOWN = {"yaml": "PyYAML", **{n: n for n in ("requests", "httpx", "aiohttp", "pydantic", "websockets", "numpy", "psutil", "packaging")}}
+    import importlib.metadata as md
+    def unmet(r):
+        m = re.match(r"\s*([A-Za-z0-9._-]+)", r)
+        try: return bool(m) and not md.version(m[1])
+        except md.PackageNotFoundError: return True
+    want = [x for x in pip if unmet(x)] + [KNOWN[x] for x in sorted(lack) if x in KNOWN and not any(re.match(r"(?i)%s\b" % KNOWN[x], y) for y in pip)]
+    return sorted(lack), want
+def load_plugin(p):
+    """Imports one plugin and lets it register. What it registered, or why it did not load."""
+    ctx = Ctx(p)
+    d = Path(p["dir"])
+    top = "plugins" if p.get("bundled") else "hermes_plugins"
+    parent = module(top)
+    name = top + "." + re.sub(r"\W", "_", p["name"])
+    f = d / "__init__.py"
+    if not f.exists(): raise ImportError("it has no __init__.py")
+    spec = importlib.util.spec_from_file_location(name, f, submodule_search_locations=[str(d)])
+    m = importlib.util.module_from_spec(spec)
+    sys.modules[name] = m
+    setattr(parent, name.rpartition(".")[2], m)
+    try: spec.loader.exec_module(m)
+    except BaseException:
+        for k in [k for k in sys.modules if k == name or k.startswith(name + ".")]: sys.modules.pop(k, None)
+        raise
+    ctx.module = m
+    with plugin_now(ctx.name):
+        if callable(getattr(m, "register", None)): settle(m.register(ctx))
+        for v in list(vars(m).values()):
+            if isinstance(v, Plugin): v.apply(ctx); break
+        if ctx.memory is None and p.get("memory"):
+            for v in list(vars(m).values()):
+                if isinstance(v, type) and issubclass(v, MemoryProvider) and not inspect.isabstract(v): ctx.memory = v(); break
+        if ctx.memory is not None and (d / "cli.py").exists() and not ctx.clis:
+            cli = importlib.import_module(name + ".cli")
+            reg = getattr(cli, "register_cli", None)
+            if reg: ctx.clis[ctx.memory.name] = {"help": "Manage %s memory" % ctx.memory.name, "setup": reg, "handler": getattr(cli, "%s_command" % re.sub(r"\W", "_", ctx.memory.name), None), "description": ""}
+    LOADED[ctx.name] = ctx
+    return describe(ctx)
+
+def describe(ctx):
+    tools = []
+    for n, t in ctx.tools.items():
+        s = t["schema"].get("function", t["schema"]) if isinstance(t["schema"], dict) else {}
+        missing = [e for e in (e.get("name", "") if isinstance(e, dict) else e for e in t["env"]) if e and not os.environ.get(e)]
+        ok = not missing
+        if ok and t["check"]:
+            try: ok = bool(bounded(t["check"], 10)[1])
+            except Exception as e: ok = False; log.warning("check of %s failed: %s", n, e)
+        params = s.get("parameters") or ({k: v for k, v in s.items() if k not in ("name", "description")} if s.get("type") == "object" else {"type": "object", "properties": {}})
+        tools.append({"name": n, "description": t["description"] or s.get("description", ""), "parameters": params, "on": ok, "missing": missing, "toolset": t["toolset"], "override": t["override"]})
+    hooks = {}
+    for h, _ in ctx.hooks: hooks[h] = hooks.get(h, 0) + 1
+    for k, _ in ctx.middleware: hooks["middleware:" + k] = hooks.get("middleware:" + k, 0) + 1
+    return {"tools": tools, "hooks": [{"event": k, "count": n} for k, n in hooks.items()], "commands": [{"name": n, "description": c["description"], "hint": c["hint"]} for n, c in ctx.commands.items()],
+        "cli": [{"name": n, "help": c["help"]} for n, c in ctx.clis.items()], "memory": ctx.memory.name if ctx.memory is not None else "", "skills": [{"name": n, **s} for n, s in ctx.skills.items()],
+        "sections": list(ctx.sections), "env": [n for names, _ in ctx.env for n in names], "problems": ctx.problems, "gateway": []}
+
+def do_load(plugins, **_k):
+    out = {}
+    limit = float(cfg_get(CONFIG, "plugins", "load_timeout_seconds", default=10) or 10)
+    for p in plugins:
+        try:
+            done, d = bounded(functools.partial(load_plugin, p), max(1.0, limit))
+            if done: d["lacks"], d["pip"] = wants(Path(p["dir"]), p.get("manifest") or {})
+            out[p["name"]] = d if done else {"error": "it did not finish loading within %g seconds" % limit}
+        except ModuleNotFoundError as e:
+            own = (e.name or "").split(".")[0] in HERMES
+            out[p["name"]] = {"error": "it needs Hermes's own module '%s', which this port does not have" % e.name} if own else {"error": "it needs the Python module '%s', which %s does not have" % (e.name, sys.executable), "lacks": [e.name or ""], "pip": wants(Path(p["dir"]), p.get("manifest") or {})[1]}
+        except BaseException as e: out[p["name"]] = {"error": "%s: %s" % (type(e).__name__, e), "trace": traceback.format_exc()[-2000:]}
+    return out
+
+# ---- What bhermes asks for ----
+
+def do_tool(plugin, name, args, **k):
+    t = LOADED[plugin].tools[name]
+    with plugin_now(plugin): r = settle(t["handler"](args, **fits(t["handler"], {**k, "task_id": k.get("session_id", "")})), 3600)
+    return r if isinstance(r, str) else json.dumps(plain(r), ensure_ascii=False)
+
+def owner(cb): return getattr(cb, "__qualname__", None) or getattr(cb, "__name__", "callback")
+
+def fire(event, kw):
+    """Every callback of an event, in order, and what each answered."""
+    out, limit = [], float(cfg_get(CONFIG, "plugins", "hook_callback_timeout", default=30) or 30)
+    for ctx in list(LOADED.values()):
+        for name, cb in ctx.hooks:
+            if name != event: continue
+            try:
+                with plugin_now(ctx.name): done, r = bounded(lambda: cb(**fits(cb, copy.deepcopy(kw))), limit)
+                if not done and event == "pre_tool_call": r = {"action": "block", "message": "Plugin '%s' did not decide about this tool call within %g seconds, so it was not run (disable or fix plugin '%s' if tools remain blocked)" % (ctx.name, limit, ctx.name)}
+                elif not done: log.warning("hook %s of %s took longer than %gs", event, ctx.name, limit)
+            except BaseException as e:
+                log.warning("hook %s of plugin %s (%s) failed: %s: %s", event, ctx.name, owner(cb), type(e).__name__, e)
+                r = {"action": "block", "message": "Plugin '%s' could not check this tool call (%s: %s), so it was not run" % (ctx.name, type(e).__name__, e)} if event == "pre_tool_call" else None
+            if r is not None: out.append(plain(r))
+    return out
+def space(v):
+    """Nested dicts as objects with attributes, the way a provider's SDK answers."""
+    if isinstance(v, dict):
+        o = types.SimpleNamespace(**{str(k): space(x) for k, x in v.items()}); o.model_dump = lambda **_k: {k: x for k, x in vars(o).items() if k != "model_dump"}
+        return o
+    return [space(x) for x in v] if isinstance(v, list) else v
+
+def do_hook(event, kw, **_k):
+    # The gateway's own objects do not exist here: a plugin gets the message, and answers with what to do.
+    if event == "pre_gateway_dispatch": kw = {**kw, "event": space(kw.get("event") or {})}
+    return fire(event, kw)
+
+def do_middleware(kind, kw, **_k):
+    """Request middleware: each may answer a new payload, which the next one sees."""
+    key = "args" if kind == "tool_request" else "request"
+    changed, kw = False, {**kw, "original_" + key: copy.deepcopy(kw.get(key))}
+    for ctx in list(LOADED.values()):
+        for k, cb in ctx.middleware:
+            if k != kind: continue
+            with plugin_now(ctx.name): r = settle(cb(**fits(cb, copy.deepcopy(kw))))
+            if isinstance(r, dict) and isinstance(r.get(key), dict): kw = {**kw, key: r[key]}; changed = True
+    return {"changed": changed, key: kw.get(key)}
+
+def do_around(kw, kind="tool_execution", **_k):
+    """Execution middleware: each wraps the next, and the innermost runs the tool or the request in bhermes."""
+    chain = [(c.name, cb) for c in LOADED.values() for k, cb in c.middleware if k == kind]
+    key, inner = ("args", "run_tool") if kind == "tool_execution" else ("request", "run_llm")
+    first = copy.deepcopy(kw.get(key) or {})
+    def call(i, args):
+        if i == len(chain):
+            r = ask(inner, within=7200, args=plain(args))
+            return r if kind == "tool_execution" else space(r)
+        name, cb = chain[i]
+        nxt = lambda a=None: call(i + 1, args if a is None else a)
+        with plugin_now(name): return settle(cb(**fits(cb, {**kw, key: args, "original_" + key: first, "next_call": nxt})), 7200)
+    r = call(0, kw.get(key) or {})
+    if kind != "tool_execution": return plain(r)
+    return r if isinstance(r, str) else json.dumps(plain(r), ensure_ascii=False)
+
+def do_command(plugin, name, args="", **_k):
+    with plugin_now(plugin): r = settle(LOADED[plugin].commands[name]["handler"](args))
+    if isinstance(r, dict): r = r.get("text") or r.get("output") or r.get("message") or json.dumps(plain(r))
+    return "" if r is None else str(r)
+
+def do_sections(**_k):
+    out, cap = [], int(cfg_get(CONFIG, "plugins", "system_prompt_sections_max_chars", default=8000) or 8000)
+    for ctx in LOADED.values():
+        for i, (content, most) in ctx.sections.items():
+            try:
+                with plugin_now(ctx.name): t = settle(content(**fits(content, {k: v for k, v in NOW.get().items() if k != "id"}))) if callable(content) else content
+            except Exception as e: log.warning("prompt section %s of %s failed: %s", i, ctx.name, e); continue
+            if t: out.append({"id": "%s:%s" % (ctx.name, i), "text": str(t)[:min(most or cap, cap)]})
+    return out
+
+def do_env(**_k):
+    out = {}
+    for ctx in LOADED.values():
+        for names, f in ctx.env:
+            try:
+                with plugin_now(ctx.name): got = settle(f(**fits(f, {k: v for k, v in NOW.get().items() if k != "id"}))) or {}
+                out.update({k: str(v) for k, v in got.items() if k in names and v is not None})
+            except Exception as e: log.warning("session env of %s failed: %s", ctx.name, e)
+    return out
+
+# Memory: one provider object per session, as the original has one per agent.
+MEMORY, SESSIONS, MEMORY_LOCK, CLOSING = {}, {}, threading.RLock(), []
+class Store:
+    def __init__(self, rows): self.rows = rows
+    def recent(self, limit=20): return tuple(MemoryMessage(r["role"], r["text"]) for r in self.rows[-limit:])
+def new_provider(plugin):
+    ctx = LOADED[plugin]
+    first = ctx.memory
+    # Once only: one that is being closed still works for the session it had.
+    if not getattr(ctx, "memory_used", False):
+        ctx.memory_used = True
+        return first
+    for v in [first.__class__]:
+        try: return v()
+        except TypeError: pass
+    sub = Ctx({"name": ctx.name, "dir": str(ctx.dir)})
+    ctx.module.register(sub)
+    return sub.memory
+def do_mem_open(plugin, session_id, history=(), messages=(), **k):
+    with MEMORY_LOCK:
+        # A provider knows one person. When another one writes in a shared chat, a new one takes over.
+        got, who = MEMORY.get(session_id), (k.get("user_id"), k.get("user_id_alt"))
+        if got and got[1]["who"] == who: return mem_about(got[0])
+        SESSIONS[session_id] = {a: b for a, b in k.items() if a in ("platform", "user_id", "chat_id", "thread_id", "session_key") and b}
+        m = new_provider(plugin)
+        if not m.is_available():
+            why = ""
+            with contextlib.suppress(Exception): why = m.unavailable_reason()
+            return {"off": why or "it is not set up. Run: bhermes memory setup %s" % plugin}
+        with contextlib.suppress(Exception): m.bind_store(Store(list(history)))
+        kw = {"hermes_home": str(HOME), "platform": "cli", "agent_context": "primary", "agent_identity": profile_name(), "agent_workspace": "hermes", **{a: b for a, b in k.items() if b not in ("", None)}}
+        kw["notice_callback"] = lambda n, *_a: NOTICES.append(getattr(n, "text", str(n)))
+        m.initialize(session_id, **fits(m.initialize, kw))
+        MEMORY[session_id] = (m, {"todo": queue.Queue(), "messages": [], "who": who})
+        if got: context_thread(functools.partial(mem_end, got), name="memory-end").start()
+        return mem_about(m)
+NOTICES = collections.deque(maxlen=20)
+def mem_about(m):
+    block = ""
+    try: block = m.system_prompt_block() or ""
+    except Exception as e: log.warning("system prompt block of %s failed: %s", m.name, e)
+    tools = []
+    for s in m.get_tool_schemas() or []:
+        s = s.get("function", s)
+        tools.append({"name": s.get("name", ""), "description": s.get("description", ""), "parameters": s.get("parameters") or {"type": "object", "properties": {}}})
+    return {"name": m.name, "block": block, "tools": tools}
+def do_mem(session_id, method, args=(), kw=None, **_k):
+    got = MEMORY.get(session_id)
+    if got is None: raise RuntimeError("the memory provider is not open")
+    m, lane = got
+    f = getattr(m, method, None)
+    if f is None: return {"value": None}
+    if method == "prefetch" and lane.get("stuck"): return {"value": {"text": ""}, "outcome": "skipped_stuck"}
+    if method == "prefetch": lane["stuck"] = True
+    try: r = f(*room(f, args), **fits(f, kw or {}))
+    finally:
+        if method == "prefetch": lane["stuck"] = False
+    if method == "prefetch":
+        st = None
+        with contextlib.suppress(Exception): st = m.recall_status()
+        r = {"text": r or "", "count": getattr(st, "count", 0), "label": getattr(st, "provider_label", m.name), "glyph": getattr(st, "glyph", "")}
+    out = {"value": plain(r)}
+    if NOTICES: out["notices"] = [NOTICES.popleft() for _ in range(len(NOTICES))]
+    return out
+
+def do_mem_later(session_id, calls, **_k):
+    """Calls that nobody waits for, one after the other on a thread of the session."""
+    got = MEMORY.get(session_id)
+    if got is None: return False
+    m, lane = got
+    for name, args, kw in calls:
+        if name == "sync_turn" and kw.get("messages"): lane["messages"] = kw["messages"]
+    lane["todo"].put(calls)
+    if "thread" not in lane:
+        def work():
+            for calls in iter(lane["todo"].get, None):
+                for name, args, kw in calls:
+                    f = getattr(m, name, None)
+                    try: f and f(*room(f, args), **fits(f, kw))
+                    except Exception as e: log.warning("%s.%s failed: %s: %s", m.name, name, type(e).__name__, e)
+        lane["thread"] = context_thread(work, name="memory-" + session_id)
+        lane["thread"].start()
+    return True
+
+def do_mem_close(session_id, reason="", wait=8, **_k):
+    """The session is over: what waits is sent, then the provider may draw its conclusions."""
+    with MEMORY_LOCK: got = MEMORY.pop(session_id, None)
+    if got is None: return False
+    mem_end(got, wait)
+    return True
+def mem_end(got, wait=8):
+    m, lane = got
+    if "thread" in lane:
+        lane["todo"].put(None)
+        lane["thread"].join(wait)
+    for name, args in (("on_session_end", [lane["messages"]]), ("shutdown", [])):
+        if name == "on_session_end" and not lane["messages"]: continue
+        f = getattr(m, name)
+        try: f(*args)
+        except Exception as e: log.warning("%s.%s failed: %s: %s", m.name, name, type(e).__name__, e)
+
+def do_gateway_hooks(event, context, **_k):
+    """`<home>/hooks/NAME/HOOK.yaml` with handler.py: handle(event_type, context)."""
+    n = 0
+    for name, events, handle in gateway_hooks():
+        if not any(e == event or e.endswith(":*") and event.startswith(e[:-1]) for e in events): continue
+        try: settle(handle(event, context)); n += 1
+        except Exception as e: log.warning("gateway hook %s failed on %s: %s", name, event, e)
+    return n
+@functools.cache
+def gateway_hooks():
+    out = []
+    for d in sorted((HOME / "hooks").glob("*")):
+        man, code = d / "HOOK.yaml", d / "handler.py"
+        if not (man.exists() and code.exists()): continue
+        try:
+            y = yaml_load(man.read_text(encoding="utf-8")) or {}
+            spec = importlib.util.spec_from_file_location("hermes_hook_" + re.sub(r"\W", "_", d.name), code)
+            m = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = m
+            spec.loader.exec_module(m)
+            out.append((y.get("name") or d.name, [str(e) for e in y.get("events") or []], m.handle))
+        except Exception as e: log.warning("gateway hook %s did not load: %s", d.name, e)
+    return tuple(out)
+
+def do_check(**_k): return {n: describe(c) for n, c in LOADED.items()}
+def do_config(config, env=None, **_k):
+    CONFIG.clear(); CONFIG.update(config)
+    os.environ.update(env or {})
+    return True
+def do_ping(**_k): return {"python": sys.version.split()[0], "exe": sys.executable, "plugins": list(LOADED)}
+def do_log(**_k): out = list(NOTES); NOTES.clear(); return out
+def do_shutdown(**_k):
+    ts = [context_thread(functools.partial(do_mem_close, i)) for i in list(MEMORY)]
+    for t in ts: t.start()
+    end = time.monotonic() + 9
+    for t in ts: t.join(max(0.0, end - time.monotonic()))
+    while CLOSING and time.monotonic() < end: time.sleep(0.02)
+    for c in LOADED.values():
+        for cb in reversed(c.left):
+            with contextlib.suppress(Exception): settle(cb(), 3)
+    return True
+CALLS = {"load": do_load, "tool": do_tool, "hook": do_hook, "middleware": do_middleware, "around": do_around, "command": do_command, "sections": do_sections, "env": do_env, "mem_open": do_mem_open, "mem": do_mem, "mem_later": do_mem_later, "mem_close": do_mem_close,
+    "gateway": do_gateway_hooks, "check": do_check, "config": do_config, "ping": do_ping, "log": do_log, "shutdown": do_shutdown}
+
+def serve(m):
+    i = m["id"]
+    if m.get("call") not in ("ping", "log", "check", "config"): BUSY_AT[0] = time.monotonic()
+    now = {k: v for k, v in (m.get("now") or {}).items() if v not in ("", None)}
+    now = {**SESSIONS.get(now.get("session_id", ""), {}), **now, "id": i}
+    if now.get("session_id"): LAST["session_id"] = now["session_id"]
+    NOW.set(now)
+    try: r = {"id": i, "ok": CALLS[m["call"]](**(m.get("args") or {}))}
+    except BaseException as e:
+        log.warning("%s failed: %s", m.get("call"), traceback.format_exc()[-1500:])
+        r = {"id": i, "error": str(e) or type(e).__name__, "type": type(e).__name__}
+    STOPPED.discard(i)
+    if i in CLOSING: CLOSING.remove(i)
+    try: send(r)
+    except (OSError, ValueError): os._exit(0)
+
+def main():
+    for line in sys.stdin:
+        try: m = json.loads(line)
+        except ValueError: continue
+        if "re" in m:
+            box = WAITING.get(m["re"])
+            if box: box.put(m)
+        elif "stop" in m: STOPPED.add(m["stop"])
+        elif m.get("call") == "mem_later": serve(m)  # only queues, and the order counts
+        elif "id" in m:
+            if m.get("call") == "mem_close": CLOSING.append(m["id"])
+            threading.Thread(target=serve, args=(m,), daemon=True).start()
+    do_shutdown()
+    os._exit(0)
+
+# ---- Commands that need the terminal ----
+
+def run_cli():
+    what = START["cli"]
+    p = START["plugin"]
+    d = do_load([p])[p["name"]]
+    if "error" in d: print("Plugin '%s' did not load: %s" % (p["name"], d["error"]), file=sys.stderr); return 1
+    ctx = LOADED[p["name"]]
+    NOW.set({"plugin": ctx.name, "platform": "cli", "cwd": os.getcwd()})
+    if what == "setup": return memory_setup(ctx)
+    c, argv = ctx.clis[what], START.get("argv") or []
+    ap = argparse.ArgumentParser(prog="bhermes " + what, description=c["description"] or c["help"])
+    if c.get("sdk"): return sdk_cli(ctx, ap, c["sdk"], argv)
+    if c["setup"]: c["setup"](ap)
+    ns = ap.parse_args(argv)
+    f = getattr(ns, "func", None) or c["handler"]
+    if f is None: ap.print_help(); return 2
+    r = settle(f(ns))
+    return r if isinstance(r, int) else 0
+def sdk_cli(ctx, ap, entries, argv):
+    subs = {(): ap}
+    def at(path):
+        if path not in subs:
+            up = at(path[:-1])
+            if not hasattr(up, "_kids"): up._kids = up.add_subparsers(dest="sub%d" % len(path), required=True)
+            subs[path] = up._kids.add_parser(path[-1])
+        return subs[path]
+    for path, f, arguments, _ in entries:
+        q = at(tuple(path))
+        for a in arguments:
+            if a.kind is bool: q.add_argument("--" + a.name, *a.aliases, action=argparse.BooleanOptionalAction if a.negatable else "store_true", default=bool(a.default), help=a.help)
+            else:
+                k = {"help": a.help, "default": a.default, "type": a.kind, **({"choices": list(a.choices)} if a.choices else {})}
+                q.add_argument(*(["--" + a.name, *a.aliases] if a.flag else [a.name]), **k, **({"action": "append"} if a.flag and a.repeat else {"nargs": "*"} if a.repeat else {"nargs": "?"} if a.optional and not a.flag else {}))
+        q.set_defaults(func=f, names=[a.name.replace("-", "_") for a in arguments])
+    ns = ap.parse_args(argv)
+    kw = {n: getattr(ns, n) for n in ns.names}
+    call = types.SimpleNamespace(echo=print, services=Services(ctx))
+    ps = list(inspect.signature(ns.func).parameters)
+    r = ns.func(*([call] if ps and ps[0] not in kw else []), **kw)
+    if hasattr(r, "text"): print(r.text) if r.text else None; return r.status
+    if isinstance(r, str): print(r)
+    return 0
+def memory_setup(ctx):
+    m = ctx.memory
+    if m is None: print("Plugin '%s' has no memory provider." % ctx.name, file=sys.stderr); return 1
+    cfg = load_config()
+    if hasattr(m, "post_setup"): m.post_setup(str(HOME), cfg); return 0
+    values, env = dict(cfg_get(cfg, "memory", ctx.name, default={}) or {}), {}
+    print("\n  Configuring %s:\n" % m.name)
+    for f in m.get_config_schema() or []:
+        key, desc, default = f["key"], f.get("description", f["key"]), f.get("default")
+        src = f.get("default_from")
+        if src: default = (src.get("map") or {}).get(values.get(src.get("field")), default)
+        if f.get("when") and not all(values.get(a) == b for a, b in f["when"].items()): continue
+        var = f.get("env_var")
+        if f.get("choices") and not f.get("secret"):
+            ch = f["choices"]; cur = values.get(key, default)
+            n = select("  " + desc, ch, ch.index(cur) if cur in ch else 0, cancel_returns=-1)
+            if n == -1: print("\n  Setup cancelled.\n"); return 1
+            values[key] = ch[n]
+        elif f.get("secret"):
+            have = os.environ.get(var or "", "")
+            if f.get("url") and not have: print("  Get yours at " + f["url"])
+            v = prompt(desc + (" (current: ...%s, blank to keep)" % have[-4:] if have else ""), secret=True)
+            if v and var: env[var] = v
+        else:
+            v = prompt(desc, str(values.get(key) or default) if values.get(key) or default else None)
+            if v:
+                values[key] = v
+                if var: env[var] = v
+    save_config({**cfg, "memory": {**(cfg.get("memory") or {}), "provider": ctx.name}})
+    if values: m.save_config(values, str(HOME))
+    write_env_vars(env)
+    print("\n  Memory provider: %s\n  Activation saved to config.yaml\n\n  Start a new session to activate.\n" % m.name)
+    return 0
+
+if CLI:
+    try: code = run_cli()
+    except KeyboardInterrupt: code = 130
+    sys.stdout.flush()
+    do_shutdown()
+    os._exit(code or 0)
+main()
+"#

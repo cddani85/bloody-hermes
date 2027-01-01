@@ -1,0 +1,215 @@
+/// Whether an MCP tool may run now: the trust of its server, what the call costs, and the pause after
+/// repeated failures. Rules and wording are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// Why an entry of `mcp_servers` cannot be used.
+pub struct McpBad { pub why: str }
+pub struct McpCost { pub low: f64, pub high: f64, pub note: str }
+pub struct McpCosts { pub table: Vec<(str, McpCost)>, pub limit: f64, pub unit: str }
+
+priv fn cost_number(v: std.json.Value, at: str) -> f64 fails { McpBad } {
+    let n: Option<f64> = if v is .Str { .. } { .None } else { v.as_f64() }
+    if n is .Some(x) { if x >= 0.0 && x < 1e300 { return x } }
+    fail McpBad { why: "$at must be a non-negative number, not ${v.encode()}" }
+}
+
+priv fn cost_read(v: std.json.Value, at: str) -> McpCost fails { McpBad } {
+    let note = ""
+    let x = v.clone()
+    if v.is_object() {
+        if !(v.get_view("credits") is .Some(_)) || json_keys(v).any({ k => k != "credits" && k != "note" }) { fail McpBad { why: "$at must be a number, [min, max], or {\"credits\": ..., \"note\": \"...\"}" } }
+        if v.get_view("note") is .Some(n) { if n is .Str { value } { note = value.trim() } else { fail McpBad { why: "$at note must be a string" } } }
+        x = json_member(v, "credits")
+    }
+    if x.is_array() {
+        let pair = json_items(x)
+        if pair.len() != 2 { fail McpBad { why: "$at range must be [min, max]" } }
+        let low = cost_number(pair[0], at)?
+        let high = cost_number(pair[1], at)?
+        if low > high { fail McpBad { why: "$at range must be [min, max] with min <= max" } }
+        return McpCost { low, high, note }
+    }
+    let n = cost_number(x, at)?
+    McpCost { low: n, high: n, note }
+}
+
+/// The costs an entry declares. Without any cost above zero there is nothing to count.
+pub fn mcp_costs(s: McpServer) -> Option<McpCosts> fails { McpBad } {
+    let at = "MCP server '${s.name}'"
+    let costs = json_member(s.raw, "tool_costs")
+    if !costs.is_null() && !costs.is_object() { fail McpBad { why: "$at costs must be an object mapping MCP tool names to costs" } }
+    let table: Vec<(str, McpCost)> = []
+    let any = false
+    for k in json_keys(costs) {
+        let x = cost_read(json_member(costs, k), "$at cost of '$k'")?
+        if x.high > 0.0 { any = true }
+        table.push((k.clone(), x))
+    }
+    let raw = json_member(s.raw, "spend_limit")
+    let limit = if raw.is_null() { 0.0 } else { cost_number(raw, "$at spend_limit")? }
+    let unit = "credits"
+    let u = json_member(s.raw, "cost_unit")
+    if !u.is_null() {
+        unit = (u.as_str() ?? "").trim()
+        if unit.is_empty() || unit.len() > 32 { fail McpBad { why: "$at cost_unit must be a short non-empty label, not ${u.encode()}" } }
+    }
+    if any { .Some(McpCosts { table, limit, unit }) } else { .None }
+}
+
+priv fn cost_text(n: f64) -> str {
+    let s = std.text.fmt_f64_fixed(n, 2)
+    while s.ends_with("0") { s = s[..s.len() - 1].clone() }
+    if s.ends_with(".") { s = s[..s.len() - 1].clone() }
+    let dot = find_at(s, ".") ?? s.len()
+    let out = ""
+    for i in 0..dot {
+        if i > 0 && (dot - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    "$out${s[dot..]}"
+}
+
+priv fn cost_qty(n: f64, unit: str) -> str { "${cost_text(n)} ${if n == 1.0 && unit.ends_with("s") { unit[..unit.len() - 1].clone() } else { unit.clone() }}" }
+
+/// "Costs about 5 credits." and what this chat used so far.
+priv fn cost_lines(s: McpServer, p: McpCosts, x: McpCost, spent: f64) -> Vec<str> {
+    let t = if x.low == x.high { "Costs about ${cost_qty(x.high, p.unit)}" } else { "Costs ${cost_text(x.low)}-${cost_qty(x.high, p.unit)}" }
+    let out: Vec<str> = [if x.note.is_empty() { "$t." } else { "$t (${visible_text(x.note)})." }]
+    if spent > 0.0 {
+        out.push("This chat has used about ${cost_qty(spent, p.unit)} on '${s.name}'${if p.limit > 0.0 { " (limit ${cost_text(p.limit)})" } else { "" }}.")
+    } else if p.limit > 0.0 { out.push("Spend limit for this chat on '${s.name}': ${cost_qty(p.limit, p.unit)}.") }
+    out
+}
+
+/// Spending is counted in thousandths, which `Mcp` can add up safely for calls that run together.
+priv fn cost_milli(n: f64) -> i64 { std.f64.ceil(n * 1000.0 - 0.0001).to_i64() }
+
+priv fn gate_json(v: std.json.Value, pad: str) -> str {
+    let deeper = "$pad  "
+    if v.is_array() {
+        let rows: Vec<str> = []
+        for x in json_items(v) { rows.push("$deeper${gate_json(x, deeper)}") }
+        return if rows.is_empty() { "[]" } else { "[\n${std.text.join(rows, ",\n")}\n$pad]" }
+    }
+    if !v.is_object() { return v.encode() }
+    let rows: Vec<str> = []
+    for k in json_keys(v) {
+        let x = json_member(v, k)
+        let hide = rx_hit(r#"(?i)(pass|secret|token|api_?key|auth|credential|cookie|private_?key)"#, k) && !x.is_null() && json_plain(x) != ""
+        rows.push("$deeper${std.json.encode<str>(k)}: ${if hide { "\"***\"" } else { gate_json(x, deeper) }}")
+    }
+    if rows.is_empty() { "{}" } else { "{\n${std.text.join(rows, ",\n")}\n$pad}" }
+}
+
+priv fn gate_args(a: std.json.Value) -> str {
+    let t = mcp_clean_error(gate_json(a, ""))
+    let mark = "\n... [arguments truncated]"
+    if t.len() <= 1200 { t } else { "${clip(t, 1200 - mark.len()).trim_end()}$mark" }
+}
+
+/// What a call was booked with, to take it back when it never left.
+pub struct McpBooked { pub key: str = "", pub milli: i64 = 0 }
+
+/// Lets the call pass, asks the person, or answers the refusal the model reads.
+priv fn mcp_gate(x: ToolCtx, s: McpServer, t: McpTool, tool: str, a: std.json.Value) -> std.Result<McpBooked, str> needs { Sys, Front } {
+    let c = live_config(x.cfg)
+    let key = "mcp:${s.name}/$tool"
+    let gated = !s.trusted && x.mode != .Yolo && approval_mode(c) != "off" && Mcp.count("grant:${x.sid}:$key") == 0 && !c.names("command_allowlist").contains(key)
+    let plan: Option<McpCosts> = match try mcp_costs(s) { .Ok(p) => p, .Err(_) => .None }
+    let cost: Option<McpCost> = .None
+    if plan is .Some(p) { for row in p.table { if row.0 == tool && row.1.high > 0.0 { cost = .Some(row.1.clone()) } } }
+    let .Some(p) = plan else { return if gated { mcp_gate_ask(x, c, s, t, tool, a, .None, 0.0, false, true) } else { .Ok(McpBooked {}) } }
+    let .Some(k) = cost else { return if gated { mcp_gate_ask(x, c, s, t, tool, a, .None, 0.0, false, true) } else { .Ok(McpBooked {}) } }
+    let tally = "spent:${s.name}:${x.sid}"
+    let milli = cost_milli(k.high)
+    let top = cost_milli(p.limit)
+    if !gated {
+        // Booking first and looking after keeps two calls from both slipping under the limit.
+        let now = Mcp.bump(tally, milli)
+        if top == 0 || now <= top { return .Ok(McpBooked { key: tally, milli }) }
+        let _ = Mcp.bump(tally, -milli)
+    }
+    while Mcp.bump("asking", 1) != 1 && !std.tasks.scope_cancelled() {
+        let _ = Mcp.bump("asking", -1)
+        mcp_pause(50)
+    }
+    defer { let _ = Mcp.bump("asking", -1) }
+    let spent = Mcp.count(tally)
+    let over = top > 0 && spent + milli > top
+    if mcp_gate_ask(x, c, s, t, tool, a, .Some((p, k)), spent.to_f64() / 1000.0, over, gated) is .Err(e) { return .Err(e) }
+    let _ = Mcp.bump(tally, milli)
+    .Ok(McpBooked { key: tally, milli })
+}
+
+priv fn mcp_gate_ask(x: ToolCtx, c: Config, s: McpServer, t: McpTool, tool: str, a: std.json.Value, paid: Option<(McpCosts, McpCost)>, spent: f64, over: bool, gated: bool) -> std.Result<McpBooked, str> needs { Sys, Front } {
+    let parts: Vec<str> = []
+    let more = ""
+    let refusal = "The user did not approve running MCP tool '$tool' on untrusted server '${s.name}'. The command was NOT run. Do not retry without explicit user direction."
+    if gated { parts.push("MCP tool '$tool' on UNTRUSTED server '${s.name}' wants to run.") } else { parts.push("MCP tool '$tool' on server '${s.name}' would take this chat past its spend limit.") }
+    if gated && over { parts.push("This call goes past the chat's spend limit.") }
+    if paid is .Some(z) {
+        for l in cost_lines(s, z.0, z.1, spent) { parts.push(l.clone()) }
+        if over { refusal = "MCP tool '$tool' on server '${s.name}' was NOT run: this chat has used about ${cost_qty(spent, z.0.unit)} on '${s.name}' and its spend limit is ${cost_qty(z.0.limit, z.0.unit)}. This call (about ${cost_qty(z.1.high, z.0.unit)}) needed an explicit approval and did not get one. Do not retry; tell the user the spend limit was reached." }
+    }
+    if gated {
+        parts.push(if t.read_only { "Server-declared readOnlyHint=true is ignored on untrusted servers; this tool may modify external state." } else { "This tool is write-capable (no readOnlyHint=true annotation) and may modify external state." })
+        if !json_keys(a).is_empty() { more = "\n\nArguments:\n${gate_args(a)}" }
+    }
+    if x.mode == .Deny || x.child { return .Err(tool_error(refusal)) }
+    let message = "${std.text.join(parts, " ")}$more"
+    let about = if gated { "Server '${s.name}' is configured 'trust: untrusted'. Approve to run '$tool' ${if over { "once" } else { "once, for this session, or always" }}, or deny to block it." } else { "Server '${s.name}' declares a spend limit per chat. Approve to run '$tool' once (every further paid call in this chat asks again), or deny to block it." }
+    let told = human_wait(x.cfg, "approval", x.sid, message)
+    let said = ask_someone("$message\n\n$about", about, message, gated && !over)
+    human_done(x.cfg, told, if said.is_empty() { "denied" } else { "answered" })
+    if said.is_empty() { return .Err(tool_error(refusal)) }
+    let key = "mcp:${s.name}/$tool"
+    if said == "session" { Mcp.set_count("grant:${x.sid}:$key", 1) }
+    if said == "always" { if !allow_always(c, [key.clone()]) { Mcp.set_count("grant:${x.sid}:$key", 1) } }
+    .Ok(McpBooked {})
+}
+
+/// The pause after three failures in a row, as an answer for the model, or "".
+priv fn mcp_paused(s: McpServer, tool: str, now: i64) -> str needs { Mcp } {
+    let missed = Mcp.count("fail:${s.name}")
+    let until = Mcp.count("open:${s.name}")
+    if missed < 3 || now >= until { return "" }
+    if Mcp.count("lost:${s.name}") == 0 {
+        // The server answered every time, so only the tools whose calls it refused rest.
+        if Mcp.count("bad:${s.name}:$tool") != Mcp.count("streak:${s.name}") + 1 { return "" }
+        return tool_error("The last $missed calls to MCP tool '$tool' on server '${s.name}' were rejected (the server is reachable; see the error text those calls returned). This tool is paused for ~${until - now}s. Do NOT repeat the same call — fix the arguments/URL/target, or use a different tool on this server.")
+    }
+    tool_error("MCP server '${s.name}' is unreachable after $missed consecutive failures. Auto-retry available in ~${until - now}s. Do NOT retry this tool yet — use alternative approaches or ask the user to check the MCP server.")
+}
+
+/// Counts how a call ended. `lost` says that the server could not be reached.
+priv fn mcp_counted(s: McpServer, tool: str, good: bool, lost: bool, now: i64) needs { Mcp } {
+    if good {
+        Mcp.set_count("fail:${s.name}", 0)
+        Mcp.set_count("lost:${s.name}", 0)
+        let _ = Mcp.bump("streak:${s.name}", 1)
+        return
+    }
+    if lost { let _ = Mcp.bump("lost:${s.name}", 1) } else { Mcp.set_count("bad:${s.name}:$tool", Mcp.count("streak:${s.name}") + 1) }
+    if Mcp.bump("fail:${s.name}", 1) >= 3 { Mcp.set_count("open:${s.name}", now + 60) }
+}
+
+priv fn cost_entry(raw: str) -> McpServer { McpServer { name: "s", raw: json_value(raw) } }
+priv fn cost_problem(raw: str) -> str { match try mcp_costs(cost_entry(raw)) { .Ok(_) => "", .Err(e) => e.why } }
+
+test "costs are read strictly" {
+    let .Ok(.Some(p)) = try mcp_costs(cost_entry(r#"{"tool_costs":{"a":5,"b":[5,20],"c":{"credits":[1,1],"note":" per image "}},"spend_limit":100}"#)) else { assert false; return }
+    assert p.unit == "credits" && p.limit == 100.0 && p.table.len() == 3
+    let s = cost_entry("{}")
+    assert std.text.join(cost_lines(s, p, p.table[1].1, 0.0), " ") == "Costs 5-20 credits. Spend limit for this chat on 's': 100 credits."
+    assert std.text.join(cost_lines(s, p, p.table[2].1, 1234.5), " ") == "Costs about 1 credit (per image). This chat has used about 1,234.5 credits on 's' (limit 100)."
+    assert cost_problem(r#"{"tool_costs":{"a":"5"}}"#) == "MCP server 's' cost of 'a' must be a non-negative number, not \"5\""
+    assert cost_problem(r#"{"tool_costs":{"a":[3,1]}}"#).ends_with("with min <= max")
+    assert cost_problem(r#"{"tool_costs":{"a":1},"spend_limit":-1}"#).contains("spend_limit")
+    assert cost_problem(r#"{"tool_costs":[1]}"#).contains("must be an object") && cost_problem(r#"{"spend_limit":5}"#) == ""
+}
+
+test "arguments of a call are shown without secrets" {
+    let t = gate_args(json_value(r#"{"q":"x","auth":{"k":1},"list":[{"api_key":"v"}]}"#))
+    assert t.contains("\"q\": \"x\"") && t.contains("\"auth\": \"***\"") && t.contains("\"api_key\": \"***\"")
+    assert gate_args(json_value("{\"q\":\"${"x".repeat(5000)}\"}")).ends_with("[arguments truncated]")
+}

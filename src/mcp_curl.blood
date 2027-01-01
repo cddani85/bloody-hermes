@@ -1,0 +1,161 @@
+/// HTTP for servers with `ssl_verify` or `client_cert`. Blood's HTTP client always uses the system's
+/// roots and has no client certificates, so these servers are reached through the `curl` program.
+/// Headers go to it in a private file and the body through its input: nothing secret is on the
+/// command line.
+namespace bhermes
+
+/// How to check a server's certificate and what to show it. Nothing set means the usual way.
+pub struct McpTls {
+    /// "" for the system's roots, "off", or the path of a CA file.
+    pub verify: str = ""
+    pub cert: str = ""
+    pub key: str = ""
+    pub pass: str = ""
+    /// A private folder for the file with the headers.
+    pub dir: str = ""
+}
+
+pub fn McpTls.plain(t: McpTls) -> bool { t.verify.is_empty() && t.cert.is_empty() }
+
+/// The TLS keys of an entry, or why they cannot be used.
+pub fn mcp_tls(c: Config, s: McpServer) -> std.Result<McpTls, str> needs { std.sys.Fs } {
+    let t = McpTls { dir: "${c.home}/cache/mcp" }
+    let v = json_member(s.raw, "ssl_verify")
+    if v is .Str { value } {
+        if one_of(["false", "0", "no", "off"], std.text.ascii_lower_str(value.trim())) { t.verify = "off" } else if !one_of(["", "true", "1", "yes", "on"], std.text.ascii_lower_str(value.trim())) {
+            t.verify = full_path(c, c.user_home, value.trim())
+            if !(std.sys.Fs.exists(t.verify) ?? false) { return .Err("MCP server '${s.name}': ssl_verify: CA bundle not found at '${t.verify}'") }
+        }
+    } else if !flag_of(v, true) { t.verify = "off" }
+    let cert = json_member(s.raw, "client_cert")
+    let key = json_member(s.raw, "client_key")
+    if cert.is_null() && key.is_null() { return .Ok(t) }
+    let list = json_items(cert)
+    if cert.is_array() {
+        if !key.is_null() { return .Err("MCP server '${s.name}': specify either client_cert as a list [cert, key] OR client_cert + client_key, not both") }
+        if list.len() != 2 && list.len() != 3 { return .Err("MCP server '${s.name}': client_cert list form must have 2 or 3 elements (got ${list.len()})") }
+        if list.len() == 3 { if list[2].as_str() is .Some(p) { t.pass = p.clone() } else { return .Err("MCP server '${s.name}': client_cert[2] (key passphrase) must be a string") } }
+    }
+    let named: Vec<(str, std.json.Value)> = if cert.is_array() { [("client_cert[0]", list[0].clone()), ("client_cert[1]", list[1].clone())] } else if key.is_null() { [("client_cert", cert.clone())] } else { [("client_cert", cert.clone()), ("client_key", key.clone())] }
+    for i in 0..named.len() {
+        let what = named[i].0.clone()
+        let raw = (named[i].1.as_str() ?? "").trim()
+        if raw.is_empty() { return .Err("MCP server '${s.name}': $what must be a non-empty string path") }
+        let path = full_path(c, c.user_home, raw)
+        if !(std.sys.Fs.exists(path) ?? false) { return .Err("MCP server '${s.name}': $what not found at '$path'") }
+        if i == 0 { t.cert = path } else { t.key = path }
+    }
+    .Ok(t)
+}
+
+priv fn curl_quoted(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") }
+
+priv fn curl_config(r: McpRequest) -> str {
+    let out = "silent\ninclude\nsuppress-connect-headers\nno-buffer\nconnect-timeout = 15\nproto = \"=http,https\"\nrequest = \"${curl_quoted(r.method)}\"\nurl = \"${curl_quoted(r.url)}\"\nheader = \"Expect:\"\ngloboff\n"
+    if r.wait_ms > 0 { out.push("max-time = ${r.wait_ms / 1000 + 1}\n") }
+    if r.tls.verify == "off" { out.push("insecure\n") } else if !r.tls.verify.is_empty() { out.push("cacert = \"${curl_quoted(r.tls.verify)}\"\ncapath = \"/dev/null\"\n") }
+    if !r.tls.cert.is_empty() { out.push("cert = \"${curl_quoted(r.tls.cert.replace(":", "\\:"))}\"\n") }
+    if !r.tls.key.is_empty() { out.push("key = \"${curl_quoted(r.tls.key)}\"\n") }
+    if !r.tls.pass.is_empty() { out.push("pass = \"${curl_quoted(r.tls.pass)}\"\n") }
+    for h in r.headers { out.push("header = \"${curl_quoted("${h.0}: ${h.1}")}\"\n") }
+    if !r.body.is_empty() { out.push("data-binary = \"@-\"\n") }
+    out
+}
+
+/// What an exit status of curl means for the call.
+priv fn curl_fail(code: i64) -> RpcFail {
+    let (kind, why) = match code {
+        6 => (RpcKind.NotSent, "the host name could not be resolved")
+        5 => (RpcKind.NotSent, "the proxy could not be resolved")
+        7 => (RpcKind.NotSent, "the connection was refused")
+        28 => (RpcKind.Timeout, "the server did not answer in time")
+        35 => (RpcKind.NotSent, "the TLS handshake failed")
+        58 => (RpcKind.NotSent, "the client certificate or its key could not be used")
+        60 => (RpcKind.NotSent, "the server's certificate could not be verified")
+        77 => (RpcKind.NotSent, "the CA file could not be read")
+        _ => (RpcKind.Lost, "the connection broke (curl error $code)")
+    }
+    RpcFail { kind, why: why.clone() }
+}
+
+priv fn curl_exit(mut p: McpProc) -> i64 {
+    let e: Option<Option<std.sys.Exit>> = try p.child.wait_within(2_000_000_000)
+    if e is .Some(.Some(.Code(n))) { n.to_i64() } else { -1 }
+}
+
+/// Starts curl and reads the head of the answer. The body stays in the process that comes back.
+priv fn curl_open(r: McpRequest) -> (u16, Vec<(str, str)>, McpProc) needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { RpcFail } {
+    for h in r.headers { if h.0.contains("\n") || h.1.contains("\n") || h.1.contains("\r") { fail RpcFail { kind: .NotSent, why: "The header ${h.0} has characters that cannot be sent" } } }
+    let file = "${r.tls.dir}/${new_id()}"
+    let _: Option<()> = try make_private_dir(r.tls.dir)
+    if (try save_private(file, curl_config(r))) is .Err(_) { fail RpcFail { kind: .NotSent, why: "the request could not be prepared in ${r.tls.dir}" } }
+    defer { let _: Option<()> = try std.sys.Fs.remove(file) }
+    let cmd = std.sys.Command { program: "curl", args: ["-q", "-K", file.clone()], cwd: "", env: .None, stdout: .Capture, stderr: .Null, timeout_ns: 0 }
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) {
+        .Ok(c) => c
+        .Err(_) => fail RpcFail { kind: .NotSent, why: "ssl_verify and client_cert need the 'curl' program, which could not be started" }
+    }
+    let p = McpProc { child: move child, left: std.bytes.Bytes.new() }
+    if !r.body.is_empty() { let _: Option<()> = try p.child.write_all(std.bytes.of_str(r.body).view_of()) }
+    p.child.close_stdin()
+    let got = try curl_head(mut p, if r.wait_ms == 0 { 60_000 } else { r.wait_ms + 2000 })
+    match got {
+        .Ok(h) => (h.0, h.1.clone(), move p)
+        .Err(e) => {
+            mcp_end_proc(move p)
+            fail e
+        }
+    }
+}
+
+priv fn curl_head(mut p: McpProc, wait_ms: u64) -> (u16, Vec<(str, str)>) needs { std.sys.Clock } fails { RpcFail } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    let status: u16 = 0
+    let heads: Vec<(str, str)> = []
+    loop {
+        while mcp_first_line(mut p.left) is .Some(raw) {
+            let line = raw.trim()
+            if line.starts_with("HTTP/") && status == 0 {
+                let words = line.split(" ")
+                status = if words.len() > 1 { (parsed_i64(words[1]) ?? 0).to_u16() } else { 0 }
+            } else if line.is_empty() {
+                if status >= 200 { return (status, heads) }
+                status = 0
+                heads = []
+            } else if find_at(line, ":") is .Some(n) { heads.push((line[0..n].trim(), line[n + 1..].trim())) }
+        }
+        let now = std.sys.Clock.now()
+        if now >= until { fail RpcFail { kind: .Timeout, why: "the server did not answer in time" } }
+        if std.tasks.scope_cancelled() { fail RpcFail { kind: .Cancelled, why: "cancelled" } }
+        let got = try p.child.read_stdout_within(mut p.left, 200_000_000)
+        if got is .Ok(0) { fail curl_fail(curl_exit(mut p)) }
+    }
+}
+
+/// The next bytes of the body, or `.None` at its end.
+priv fn curl_read(mut p: McpProc, idle_ms: u64) -> Option<Vec<u8>> needs { std.sys.Clock } fails { RpcFail } {
+    let begun = std.sys.Clock.now()
+    loop {
+        if p.left.len() > 0 {
+            let out: Vec<u8> = []
+            out.push_bytes(p.left.view_of())
+            p.left.consume(p.left.len())
+            return .Some(out)
+        }
+        if std.tasks.scope_cancelled() { fail RpcFail { kind: .Cancelled, why: "cancelled" } }
+        if idle_ms > 0 && std.sys.Clock.now() - begun > idle_ms * 1_000_000 { fail RpcFail { kind: .Timeout, why: "the server did not answer in time" } }
+        let got = try p.child.read_stdout_within(mut p.left, 200_000_000)
+        if got is .Ok(0) {
+            let code = curl_exit(mut p)
+            if code != 0 { fail curl_fail(code) }
+            return .None
+        }
+    }
+}
+
+test "curl settings keep values in their quotes" {
+    let r = McpRequest { method: "POST", url: "https://h/x", headers: [("X", "a\"b\\")], body: "{}", tls: McpTls { verify: "/ca.pem", cert: "/c:1.pem", pass: "p" } }
+    let t = curl_config(r)
+    assert t.contains("header = \"X: a\\\"b\\\\\"\n") && t.contains("cacert = \"/ca.pem\"") && t.contains("cert = \"/c\\\\:1.pem\"") && t.contains("data-binary = \"@-\"")
+    assert !curl_config(McpRequest { method: "GET", url: "https://h" }).contains("insecure")
+}

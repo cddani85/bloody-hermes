@@ -1,7 +1,7 @@
 /// The "holographic" memory provider: facts in a local SQLite file, found by words and by the names in
 /// them, with a trust score that feedback moves. Tool names, actions and the file are those of Hermes
-/// Agent's former built-in provider (MIT, Nous Research). Its vector algebra is not here; questions
-/// about names are answered from the links between facts and names.
+/// Agent's former built-in provider (MIT, Nous Research), and so is the way facts are ranked: by words,
+/// by shared words and by the vectors in `hrr.blood`.
 namespace bhermes
 
 const FACT_TABLES: str = """
@@ -70,6 +70,8 @@ priv fn fact_byte(b: u8) -> bool { b >= 128 || std.text.is_ascii_alpha(b) || std
 
 priv fn link_fact(id: i64, text: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM fact_entities WHERE fact_id = ${id}".exec()?
+    let vector = hrr_bytes(hrr_fact(text, names_in(text)))
+    let _ = sql"UPDATE facts SET hrr_vector = ${vector} WHERE fact_id = ${id}".exec()?
     for n in names_in(text) {
         let have = sql"SELECT entity_id FROM entities WHERE name = ${n} COLLATE NOCASE LIMIT 1".query_as<IdRow>()?
         let e = if have.is_empty() { sql"INSERT INTO entities(name) VALUES(${n}) RETURNING entity_id".scalar<i64>()? } else { have[0].entity_id }
@@ -77,6 +79,48 @@ priv fn link_fact(id: i64, text: str) needs { sql.Db } fails { sql.Error } {
     }
 }
 @derive(sql.Row) priv struct IdRow { entity_id: i64 }
+@derive(sql.Row) priv struct VectorRow { fact_id: i64, vector: Vec<u8> }
+
+/// Facts written before there were vectors get theirs, some at a time.
+priv fn fill_vectors() needs { sql.Db } fails { sql.Error } {
+    for f in sql"SELECT fact_id, content, category, tags, trust_score FROM facts WHERE hrr_vector IS NULL LIMIT 200".query_as<Fact>()? {
+        let v = hrr_bytes(hrr_fact(f.content, names_in(f.content)))
+        let _ = sql"UPDATE facts SET hrr_vector = ${v} WHERE fact_id = ${f.fact_id}".exec()?
+    }
+}
+
+/// Facts that hold `name` in their structure, also where no link says so, the strongest first.
+priv fn facts_tied(name: str, category: str, least: f64, most: i64) -> Vec<Fact> needs { sql.Db } fails { sql.Error } {
+    fill_vectors()?
+    let who = hrr_name(name)
+    let roles = hrr_roles()
+    let found: Vec<Fact> = []
+    let score: Vec<f64> = []
+    let rows = sql"SELECT fact_id, hrr_vector AS vector FROM facts WHERE hrr_vector IS NOT NULL AND trust_score >= ${least} AND (${category} = '' OR category = ${category}) ORDER BY fact_id DESC LIMIT 5000".query_as<VectorRow>()?
+    for r in rows {
+        let v = hrr_read(r.vector)
+        if v.is_empty() { continue }
+        let x = hrr_holds(v, who, roles)
+        if x < HRR_FLOOR { continue }
+        let f = sql"SELECT fact_id, content, category, tags, trust_score FROM facts WHERE fact_id = ${r.fact_id}".query_as<Fact>()?
+        if f.is_empty() { continue }
+        score.push((x + 1.0) / 2.0 * f[0].trust_score)
+        found.push(f[0].clone())
+    }
+    best_facts(found, score, most)
+}
+
+priv fn best_facts(found: Vec<Fact>, rank: Vec<f64>, most: i64) -> Vec<Fact> {
+    let score = rank.clone()
+    let out: Vec<Fact> = []
+    while out.len().to_i64() < most && out.len() < found.len() {
+        let best: u64 = 0
+        for i in 0..score.len() { if score[i] > score[best] { best = i } }
+        score[best] = -1.0
+        out.push(found[best].clone())
+    }
+    out
+}
 
 /// The words of a query, without the characters that mean something to the search engine.
 priv fn query_words(query: str) -> Vec<str> {
@@ -92,8 +136,8 @@ priv fn query_words(query: str) -> Vec<str> {
     out
 }
 
-/// Facts that share words with `query`, best first: rare words count more, times trust. One lookup per
-/// word, because Blood's SQLite fails on some queries with several words and a rank.
+/// Facts that share words with `query`, best first: 0.4 for rare words in common, 0.3 for the share of
+/// words in common, 0.3 for the likeness of their vectors, times trust. One lookup per word, because Blood's SQLite fails on some queries with several words and a rank.
 priv fn find_facts(query: str, category: str, least: f64, most: i64) -> Vec<Fact> needs { sql.Db } fails { sql.Error } {
     let found: Vec<Fact> = []
     let score: Vec<f64> = []
@@ -101,7 +145,7 @@ priv fn find_facts(query: str, category: str, least: f64, most: i64) -> Vec<Fact
         let q = "\"$w\""
         let rows = sql"SELECT f.fact_id, f.content, f.category, f.tags, f.trust_score FROM facts_fts JOIN facts f ON f.fact_id = facts_fts.rowid WHERE facts_fts MATCH ${q} AND f.trust_score >= ${least} AND (${category} = '' OR f.category = ${category}) LIMIT 200".query_as<Fact>()?
         for r in rows {
-            let worth = r.trust_score / (1.0 + rows.len().to_f64() / 4.0)
+            let worth = 1.0 / (1.0 + rows.len().to_f64() / 4.0)
             let hit = false
             for i in 0..found.len() {
                 if found[i].fact_id == r.fact_id {
@@ -115,13 +159,20 @@ priv fn find_facts(query: str, category: str, least: f64, most: i64) -> Vec<Fact
             }
         }
     }
-    let out: Vec<Fact> = []
-    while out.len().to_i64() < most && out.len() < found.len() {
-        let best: u64 = 0
-        for i in 0..score.len() { if score[i] > score[best] { best = i } }
-        score[best] = -1.0
-        out.push(found[best].clone())
+    if found.is_empty() { return found }
+    let top: f64 = 0.000001
+    for x in score { if x > top { top = x } }
+    let asked = hrr_query(query)
+    for i in 0..found.len() {
+        let like: f64 = 0.5
+        let v = sql"SELECT fact_id, hrr_vector AS vector FROM facts WHERE fact_id = ${found[i].fact_id} AND hrr_vector IS NOT NULL".query_as<VectorRow>()?
+        if !v.is_empty() {
+            let mine = hrr_read(v[0].vector)
+            if !mine.is_empty() { like = (hrr_like(asked, mine) + 1.0) / 2.0 }
+        }
+        score[i] = (0.4 * score[i] / top + 0.3 * shared_words(query, "${found[i].content} ${found[i].tags}") + 0.3 * like) * found[i].trust_score
     }
+    let out = best_facts(found, score, most)
     for f in out { let _ = sql"UPDATE facts SET retrieval_count = retrieval_count + 1 WHERE fact_id = ${f.fact_id}".exec()? }
     out
 }
@@ -166,6 +217,8 @@ priv fn fact_action(c: Config, a: std.json.Value) -> str needs { sql.Db } fails 
         "related" => {
             let name = arg_str(a, "entity", "")
             let rows = sql"SELECT DISTINCT f.fact_id, f.content, f.category, f.tags, f.trust_score FROM facts f JOIN fact_entities x USING(fact_id) WHERE x.entity_id IN (SELECT entity_id FROM fact_entities WHERE fact_id IN (SELECT fact_id FROM fact_entities JOIN entities USING(entity_id) WHERE name = ${name} COLLATE NOCASE)) ORDER BY f.trust_score DESC, f.fact_id DESC LIMIT ${most}".query_as<Fact>()?
+            // What the links miss, the vectors may hold.
+            for f in facts_tied(name, category, least, most)? { if !rows.any({ r => r.fact_id == f.fact_id }) { rows.push(f.clone()) } }
             facts_answer(rows, most)
         }
         "reason" => {
@@ -191,7 +244,10 @@ priv fn fact_action(c: Config, a: std.json.Value) -> str needs { sql.Db } fails 
                     let same: Vec<str> = []
                     for n in mine { if theirs.contains(n) { same.push(std.json.encode<str>(n)) } }
                     let like = shared_words(rows[i].content, rows[j].content)
-                    if !same.is_empty() && like > 0.25 && like < 0.95 && out.len().to_i64() < most { out.push("{\"fact_a\":${fact_json(rows[i])},\"fact_b\":${fact_json(rows[j])},\"shared_entities\":[${std.text.join(same, ",")}]}") }
+                    if !same.is_empty() && like > 0.25 && like < 0.95 && out.len().to_i64() < most {
+                        let over = same.len().to_f64() / (mine.len() + theirs.len() - same.len()).to_f64()
+                        out.push("{\"fact_a\":${fact_json(rows[i])},\"fact_b\":${fact_json(rows[j])},\"entity_overlap\":${std.text.fmt_f64_fixed(over, 3)},\"content_similarity\":${std.text.fmt_f64_fixed(like, 3)},\"contradiction_score\":${std.text.fmt_f64_fixed(over * like, 3)},\"shared_entities\":[${std.text.join(same, ",")}]}")
+                    }
                 }
             }
             "{\"results\":[${std.text.join(out, ",")}],\"count\":${out.len()}}"

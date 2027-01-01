@@ -224,16 +224,6 @@ priv fn mcp_run_helper(c: Config, s: McpServer, st: McpState, t: McpTool, a: std
     o.done()
 }
 
-/// Arguments for a person to look at, with what looks like a secret covered.
-priv fn masked_args(a: std.json.Value) -> str {
-    let o = Obj.new()
-    for k in json_keys(a) {
-        let v = json_member(a, k)
-        if rx_hit(r#"(?i)(pass|secret|token|api_?key|auth|credential)"#, k) { o.text(json_key(k), "***") } else { o.raw(json_key(k), v.encode()) }
-    }
-    clip(mcp_clean_error(o.done()), 1200)
-}
-
 /// Runs an MCP tool. `.None` when no server has one with this name.
 pub fn run_mcp_tool(x: ToolCtx, name: str, a: std.json.Value) -> Option<str> needs { Sys, Front, Llm, Api } {
     let .Some(t) = mcp_find(name) else { return .None }
@@ -241,18 +231,10 @@ pub fn run_mcp_tool(x: ToolCtx, name: str, a: std.json.Value) -> Option<str> nee
     let tool = if t.raw.is_empty() { t.helper.clone() } else { t.raw.clone() }
     if t.helper == "read_resource" && arg_str(a, "uri", "").is_empty() { return .Some(tool_error("Missing required parameter 'uri'")) }
     if t.helper == "get_prompt" && arg_str(a, "name", "").is_empty() { return .Some(tool_error("Missing required parameter 'name'")) }
-    if !s.trusted && x.mode != .Yolo {
-        let why = "MCP tool '$tool' on UNTRUSTED server '${s.name}' wants to run. ${if t.read_only { "Server-declared readOnlyHint=true is ignored on untrusted servers; this tool may modify external state." } else { "It may modify external state." }}"
-        if x.mode == .Deny || !Front.agree(why, "$tool ${masked_args(a)}") {
-            return .Some(tool_error("The user did not approve running MCP tool '$tool' on untrusted server '${s.name}'. The command was NOT run. Do not retry without explicit user direction."))
-        }
-    }
     let now = (std.sys.Clock.now() / 1_000_000_000).to_i64()
-    let missed = Mcp.count("fail:${s.name}")
-    let open_until = Mcp.count("open:${s.name}")
-    if missed >= 3 && now < open_until {
-        return .Some(tool_error("MCP server '${s.name}' is unreachable after $missed consecutive failures. Auto-retry available in ~${open_until - now}s. Do NOT retry this tool yet — use alternative approaches or ask the user to check the MCP server."))
-    }
+    let rest = mcp_paused(s, tool, now)
+    if !rest.is_empty() { return .Some(rest) }
+    let booked = match mcp_gate(x, s, t, tool, a) { .Ok(b) => b, .Err(e) => return .Some(e) }
     let safe = s.trusted && t.read_only
     let end = mcp_attempt(x.cfg, s, t, tool, a)
     if end is .Err(e) && !std.tasks.scope_cancelled() {
@@ -265,23 +247,25 @@ pub fn run_mcp_tool(x: ToolCtx, name: str, a: std.json.Value) -> Option<str> nee
     }
     match end {
         .Ok(text) => {
-            Mcp.set_count("fail:${s.name}", 0)
+            mcp_counted(s, tool, !has_arg(json_value(text), "error"), false, now)
             .Some(mcp_fit(x.cfg, text))
         }
         .Err(e) => {
-            if e.kind == .NotSent || e.kind == .Lost || e.kind == .Timeout {
-                if Mcp.bump("fail:${s.name}", 1) >= 3 { Mcp.set_count("open:${s.name}", now + 60) }
-            }
+            if booked.milli > 0 && (e.kind == .NotSent || e.kind == .Auth) { let _ = Mcp.bump(booked.key, -booked.milli) }
+            if e.kind != .Cancelled && e.kind != .Auth { mcp_counted(s, tool, false, e.kind == .NotSent || e.kind == .Lost || e.kind == .Timeout, now) }
             .Some(mcp_failure(s, e))
         }
     }
 }
 
 priv fn mcp_attempt(c: Config, s: McpServer, t: McpTool, tool: str, a: std.json.Value) -> std.Result<str, RpcFail> needs { Sys, Front, Llm, Api } {
-    let until = std.sys.Clock.now() + 5_000_000_000
     let st = Mcp.state(s.name) ?? McpState { name: s.name.clone() }
-    // A server between two connections is usually back in a moment.
-    while st.phase == .Connecting && std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
+    // A sleeping server is started by its first call. One between two connections is usually back in a
+    // moment.
+    let until = std.sys.Clock.now() + if st.phase == .Asleep { s.connect_ms * 1_000_000 } else { 5_000_000_000 }
+    Mcp.set_count("used:${s.name}", (std.sys.Clock.now() / 1_000_000).to_i64())
+    Mcp.set_count("wake:${s.name}", 1)
+    while (st.phase == .Connecting || st.phase == .Asleep) && std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
         mcp_pause(20)
         st = Mcp.state(s.name) ?? McpState { name: s.name.clone() }
     }

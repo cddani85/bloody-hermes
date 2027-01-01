@@ -1,0 +1,534 @@
+/// Plugins written in Python for Hermes Agent. A compiled program cannot load them, so one python3
+/// process per home does, and answers over pipes: the tools, hooks, commands, memory provider,
+/// prompt sections and skills of every enabled Python plugin. Hermes has the same arrangement as
+/// `plugins.isolation: host`; here it is the only one. The program itself is in `pyhost_py.blood`.
+///
+/// The process is a child of `Mcp`, under a name that the lists of servers leave out. Each message is
+/// one JSON object per line. While a plugin runs, it can ask for things itself (a tool, the model, an
+/// approval): whoever waits for the plugin serves that, or `py_worker` when nobody can.
+///
+/// What a plugin registered is written to `cache/plugins/python.json`, so that code which may only
+/// read files can list it.
+namespace bhermes
+
+const PY_NAME: str = "py:host"
+
+/// What a Python plugin registered, as the helper said. Null when it was never loaded.
+pub fn py_about(c: Config, name: str) -> std.json.Value needs { std.sys.Fs } {
+    json_member(json_value(std.sys.Fs.read_text("${c.home}/cache/plugins/python.json") ?? ""), name)
+}
+
+priv fn py_path(c: Config) -> Option<str> needs { std.sys.Fs } {
+    let own = c.at("plugins.host.python", "")
+    if own.is_empty() && (std.sys.Fs.exists("${c.home}/plugin-env/bin/python3") ?? false) { own = "${c.home}/plugin-env/bin/python3" }
+    find_program(c, if own.is_empty() { "python3" } else { own }, mcp_child_env(c, []))
+}
+
+/// The variables a plugin may see: what its manifest names, and every key that stands in its code as
+/// a quoted word. `enable` shows them.
+pub fn py_env_names(c: Config, dir: str, manifest: std.json.Value) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for k in ["requires_env", "optional_env"] { for e in json_items(json_member(manifest, k)) {
+        let n = if e.is_object() { arg_str(e, "name", "") } else { json_plain(e) }
+        if rx_hit("^[A-Za-z_][A-Za-z0-9_]*$$", n) && !out.contains(n) { out.push(n) }
+    } }
+    let text = ""
+    py_sources(dir, 0, mut text)
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() && out.len() < 200 {
+        let q = b[i]
+        i += 1
+        if q != '"' && q != '\'' { continue }
+        let j = i
+        while j < b.len() && (b[j] >= 'A' && b[j] <= 'Z' || b[j] >= '0' && b[j] <= '9' || b[j] == '_') { j += 1 }
+        if j - i < 5 || j >= b.len() || b[j] != q || b[i] < 'A' || b[i] > 'Z' { continue }
+        let n = text[i..j].clone()
+        // Only a name that the code looks up: one in a list of things to hide is no use of it.
+        let near = std.text.ascii_lower_str(text[text.floor_char_boundary(if i > 60 { i - 60 } else { 0 })..i].clone())
+        if !has_any(near, ["environ", "getenv", "get_secret", "env_var", "_env(", "env(", "env\"", "env'", "secret"]) { continue }
+        if n.contains("_") && !out.contains(n) && !one_of(SAFE_ENV, n) { out.push(n) }
+        i = j
+    }
+    out
+}
+
+priv fn py_sources(dir: str, depth: u64, mut text: str) needs { std.sys.Fs } {
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for r in rows ?? [] {
+        if text.len() > 4_000_000 || r.name.starts_with(".") || r.name == "__pycache__" || r.name == "tests" { continue }
+        if r.name.ends_with(".py") { text.push(std.sys.Fs.read_text("$dir/${r.name}") ?? "") } else if depth < 6 && !r.name.contains(".") { py_sources("$dir/${r.name}", depth + 1, mut text) }
+    }
+}
+
+/// The plugins that should be loaded, as the helper wants them: the enabled ones, and the one that
+/// `memory.provider` names.
+priv fn py_wanted(c: Config) -> Vec<Plugin> needs { std.sys.Fs } { active_plugins(c).filter({ p => p.python }) }
+
+priv fn py_plugin_json(p: Plugin, c: Config) -> str {
+    let o = Obj.new()
+    o.text("name", p.name)
+    o.text("dir", p.dir)
+    o.flag("memory", memory_choice(c) == p.name)
+    o.raw("manifest", p.manifest.encode())
+    o.done()
+}
+
+/// What the helper reads when it starts.
+priv fn py_start_json(c: Config, more: str) -> str needs { std.sys.Fs } {
+    let o = Obj.new()
+    o.text("home", c.home)
+    o.raw("config", c.section([]).encode())
+    o.raw("self", std.json.encode<Vec<str>>([std.sys.Fs.resolve("/proc/self/exe") ?? "bhermes"]))
+    o.raw("path", std.json.encode<Vec<str>>(json_strings(c.section(["plugins", "python_path"]))))
+    if more.is_empty() { o.done() } else { json_with(json_value(o.done()), ["cli"], .Some(more.clone())) }
+}
+
+/// The command line of the helper, and the private file with its settings.
+priv fn py_argv(c: Config, start: str) -> std.Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let .Some(py) = py_path(c) else { return .Err("python3 was not found. Plugins written in Python need it; set plugins.host.python to its path") }
+    let dir = "${c.home}/cache/plugins/host"
+    let code = "$dir/pyhost.py"
+    let opts = "$dir/start-${new_id()}.json"
+    let ready: Option<()> = try {
+        make_private_dir(dir)?
+        if (std.sys.Fs.read_text(code) ?? "") != PYHOST { std.sys.Fs.write_atomic(code, PYHOST)? }
+    }
+    if ready is .None || !store_private(opts, start) { return .Err("$dir cannot be written") }
+    let out = json_strings(c.section(["plugins", "host", "launcher"]))
+    for w in [py, "-u", "-X", "utf8", code, opts] { out.push(w.clone()) }
+    .Ok(out)
+}
+
+priv fn py_env(c: Config, all: Vec<Plugin>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in all { for n in p.wants_env { if !c.secret(n).is_empty() && !out.any({ e => e.0 == n }) { out.push((n.clone(), c.secret(n))) } } }
+    for n in ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HERMES_TIMEZONE", "SSH_CONNECTION", "DISPLAY"] { if !c.secret(n).is_empty() { out.push((n.clone(), c.secret(n))) } }
+    out
+}
+
+priv fn py_mark(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text).view_of())[..]) }
+
+/// Starts the helper if Python plugins are on and it is not running with them yet. Answers why it
+/// could not, or "".
+pub fn py_ready(c: Config) -> str needs { Sys } {
+    if !Mcp.on() { return "plugins written in Python do not run here" }
+    let all = py_wanted(c)
+    let gateway = c.platform == "gateway" && py_gateway_hooks(c)
+    let had = Mcp.state(PY_NAME)
+    if all.is_empty() && !gateway && had is .None { return "" }
+    while Mcp.bump("py:lock", 1) != 1 {
+        let _ = Mcp.bump("py:lock", -1)
+        mcp_pause(5)
+        if std.tasks.scope_cancelled() { return "cancelled" }
+    }
+    defer { let _ = Mcp.bump("py:lock", -1) }
+    had = Mcp.state(PY_NAME)
+    for i in 0..all.len() { if arg_str(py_about(c, all[i].name), "stamp", "") != all[i].stamp { all[i].wants_env = py_env_names(c, all[i].dir, all[i].manifest) } }
+    let env = py_env(c, all)
+    let who = "${c.home}"
+    for p in all { who.push("\n${py_plugin_json(p, c)}${p.stamp}") }
+    for e in env { who.push("\n${e.0}=${e.1}") }
+    who = py_mark(who)
+    let set = py_mark(c.yaml_text)
+    if had is .Some(st) {
+        if st.version == who {
+            if st.session != set {
+                st.session = set
+                Mcp.set_state(st)
+                let _ = py_ask(c, "config", "{\"config\":${c.section([]).encode()}}", "", "", 10_000)
+            }
+            return st.why
+        }
+        py_stop(c)
+    }
+    if all.is_empty() && !gateway { return "" }
+    // A helper that keeps dying is not started for ever.
+    let now = now_s()
+    if now - Mcp.count("py:since") > 600 {
+        Mcp.set_count("py:since", now)
+        Mcp.set_count("py:starts", 0)
+    }
+    if Mcp.bump("py:starts", 1) > 8 { return "the Python helper ended too often; it is tried again in some minutes" }
+    let argv = match py_argv(c, py_start_json(c, "")) { .Ok(a) => a, .Err(e) => return e }
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv[1..].to_vec()
+    cmd.cwd = c.home.clone()
+    let vars: Vec<str> = []
+    for e in mcp_child_env(c, env) { vars.push("${e.0}=${e.1}") }
+    cmd.env = .Some(vars)
+    let why = Mcp.start(PY_NAME, cmd)
+    if !why.is_empty() { return "the Python helper did not start: $why" }
+    Mcp.set_state(McpState { name: PY_NAME, phase: .Ready, version: who, session: set })
+    let rows: Vec<str> = []
+    for p in all { rows.push(py_plugin_json(p, c)) }
+    let limit = clamped(c.section(["plugins", "load_timeout_seconds"]), 10, 1, 600).to_u64()
+    match py_ask(c, "load", "{\"plugins\":${json_array(rows)}}", "", "", (limit * all.len() + 20) * 1000) {
+        .Ok(v) => {
+            let o = Obj.new()
+            for p in all {
+                let x = json_with(json_member(v, p.name), ["stamp"], .Some(js(p.stamp)))
+                o.raw(json_key(p.name), json_with(json_value(x), ["env_seen"], .Some(std.json.encode<Vec<str>>(p.wants_env))))
+            }
+            let text = o.done()
+            let path = "${c.home}/cache/plugins/python.json"
+            if (std.sys.Fs.read_text(path) ?? "") != text { let _: Option<()> = try std.sys.Fs.write_atomic(path, text) }
+            for k in json_keys(v) {
+                let e = arg_str(json_member(v, k), "error", "")
+                if !e.is_empty() { log_line(c, "WARNING", "", "plugin $k did not load: $e") }
+            }
+            ""
+        }
+        .Err(e) => {
+            py_stop(c)
+            log_line(c, "ERROR", "", "the Python helper failed: $e")
+            "the Python helper failed: $e"
+        }
+    }
+}
+
+/// True when `<home>/hooks` holds gateway hooks: folders with HOOK.yaml and handler.py.
+priv fn py_gateway_hooks(c: Config) -> bool needs { std.sys.Fs } {
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${c.home}/hooks")
+    for r in rows ?? [] { if (std.sys.Fs.exists("${c.home}/hooks/${r.name}/HOOK.yaml") ?? false) && (std.sys.Fs.exists("${c.home}/hooks/${r.name}/handler.py") ?? false) { return true } }
+    false
+}
+
+/// Lets the plugins finish what they have open, such as memories that are still being sent, and ends
+/// the helper.
+pub fn py_stop(c: Config) needs { Sys } {
+    if Mcp.state(PY_NAME) is .None { return }
+    let _ = py_ask(c, "shutdown", "{}", "", "", 10_000)
+    Mcp.forget(PY_NAME)
+    Mcp.stop(PY_NAME)
+}
+
+// ---- The wire ----
+
+enum PyGot { Done { v: std.json.Value }, Failed { why: str }, Ask { v: std.json.Value }, Wait }
+
+/// What the running call is about, for the plugin.
+priv fn py_now(c: Config, sid: str, cwd: str) -> str {
+    let o = Obj.new()
+    o.text("session_id", sid)
+    o.text("cwd", cwd)
+    o.text("platform", c.platform)
+    o.done()
+}
+
+priv fn py_send(line: str) -> str needs { Sys } {
+    for _n in 0..4000 {
+        let why = Mcp.send(PY_NAME, line)
+        if why != "busy" { return why }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    "the Python helper does not read its input"
+}
+
+/// Files one line of the helper under the call it belongs to.
+priv fn py_arrived(text: str) needs { Mcp } {
+    let v = json_value(text)
+    let of = arg_i64(v, if has_arg(v, "ask") { "of" } else { "id" }, 0)
+    Mcp.push(PY_NAME, if of > 0 && Mcp.count("py:wait:$of") > 0 { of.to_u64() } else if has_arg(v, "ask") { 0 } else { return }, text)
+}
+
+priv fn py_next(id: u64, wait_ms: u64) -> PyGot needs { Sys } {
+    if Mcp.pull(PY_NAME, id) is .Some(t) {
+        let v = json_value(t)
+        return if has_arg(v, "ask") { .Ask { v } } else if has_arg(v, "error") { .Failed { why: arg_str(v, "error", "it failed") } } else { .Done { v: json_member(v, "ok") } }
+    }
+    match Mcp.recv(PY_NAME, wait_ms) {
+        .Line { text } => py_arrived(text)
+        .Quiet => {}
+        .Busy => mcp_pause(1)
+        .Gone { why } => {
+            Mcp.forget(PY_NAME)
+            Mcp.stop(PY_NAME)
+            return .Failed { why: "the Python helper ended: $why" }
+        }
+    }
+    .Wait
+}
+
+priv fn py_begin(call: str, args: str, now: str) -> std.Result<u64, str> needs { Sys } {
+    let id = std.sync.next_unique_id()
+    Mcp.set_count("py:wait:$id", 1)
+    let why = py_send("{\"id\":$id,\"call\":${js(call)},\"now\":$now,\"args\":$args}")
+    if why.is_empty() { return .Ok(id) }
+    Mcp.set_count("py:wait:$id", 0)
+    .Err(why)
+}
+
+priv fn py_over(id: u64, c: Config, until: u64) -> Option<str> needs { Sys } {
+    let stop = std.tasks.scope_cancelled()
+    if !stop && std.sys.Clock.now() < until { return .None }
+    let _ = py_send("{\"stop\":$id}")
+    .Some(if stop { "cancelled" } else { "it did not answer in time" })
+}
+
+/// One call to a helper that runs. What the plugin asks for meanwhile goes to `py_worker`.
+priv fn py_ask(c: Config, call: str, args: str, sid: str, cwd: str, wait_ms: u64) -> std.Result<std.json.Value, str> needs { Sys } {
+    let id = match py_begin(call, args, py_now(c, sid, cwd)) { .Ok(i) => i, .Err(e) => return .Err(e) }
+    defer Mcp.set_count("py:wait:$id", 0)
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        match py_next(id, 50) {
+            .Done { v } => return .Ok(v)
+            .Failed { why } => return .Err(why)
+            .Ask { v } => Mcp.push(PY_NAME, 0, v.encode())
+            .Wait => {}
+        }
+        if py_over(id, c, until) is .Some(why) { return .Err(why) }
+    }
+}
+
+/// The same, starting the helper when it is needed.
+pub fn py_call(c: Config, call: str, args: str, sid: str, cwd: str, wait_ms: u64) -> std.Result<std.json.Value, str> needs { Sys } {
+    let why = py_ready(c)
+    if !why.is_empty() { return .Err(why) }
+    py_ask(c, call, args, sid, cwd, wait_ms)
+}
+
+/// The same for a caller that has the whole agent: it serves what the plugin asks for, with its own
+/// front end and permissions.
+pub fn py_call_with(x: ToolCtx, call: str, args: str, wait_ms: u64) -> std.Result<std.json.Value, str> needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let why = py_ready(x.cfg)
+    if !why.is_empty() { return .Err(why) }
+    let id = match py_begin(call, args, py_now(x.cfg, x.sid, x.cwd)) { .Ok(i) => i, .Err(e) => return .Err(e) }
+    defer Mcp.set_count("py:wait:$id", 0)
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        match py_next(id, 50) {
+            .Done { v } => return .Ok(v)
+            .Failed { why } => return .Err(why)
+            .Ask { v } => py_serve(x, v)
+            .Wait => {}
+        }
+        if py_over(id, x.cfg, until) is .Some(why) { return .Err(why) }
+    }
+}
+
+// ---- What a plugin may ask for ----
+
+priv fn py_answer(v: std.json.Value, r: std.Result<str, str>) needs { Sys } {
+    let _ = py_send("{\"re\":${json_member(v, "ask").encode()},${match r { .Ok(t) => "\"ok\":$t", .Err(e) => "\"error\":${js(e)}" }}}")
+}
+
+/// Settings a plugin may write: its own, and those of the memory provider it is.
+pub fn py_may_set(c: Config, plugin: str, key: str) -> bool needs { std.sys.Fs } {
+    if key.starts_with("plugins.entries.$plugin.settings.") || key == plugin || key.starts_with("$plugin.") { return true }
+    let m = arg_str(py_about(c, plugin), "memory", "")
+    !m.is_empty() && (key.starts_with("memory.$m") || key == "memory.provider" || key.starts_with("memory.provider_config") || key.starts_with("$m."))
+}
+
+/// Serves one request. Everything that a plugin could do harm with passes the same gates as a call
+/// of the model: a tool runs with the session's approvals, and no answer counts as a no.
+priv fn py_serve(x: ToolCtx, v: std.json.Value) needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let a = json_member(v, "args")
+    let plugin = arg_str(v, "plugin", "")
+    let r: std.Result<str, str> = match arg_str(v, "call", "") {
+        "call_tool" => {
+            let ag = Agent.new(x.cfg, x.sid, x.cwd, x.mode, "")
+            ag.hooks = []
+            .Ok(js(script_call(mut ag, arg_str(a, "name", ""), json_member(a, "arguments").encode())))
+        }
+        "llm" => py_llm(x.cfg, a)
+        "ask" => {
+            let rows = json_strings(json_member(a, "choices"))
+            match Front.ask(visible_text(arg_str(a, "question", "")), rows) { .Some(t) => .Ok(js(t)), .None => .Ok("null") }
+        }
+        "approve" => .Ok(if Front.agree("plugin '${visible_text(plugin)}' asks for approval${if arg_str(a, "reason", "").is_empty() { "" } else { ": ${visible_text(arg_str(a, "reason", ""))}" }}", visible_text(arg_str(a, "action", ""))) { "true" } else { "false" })
+        "note" => {
+            Front.note(visible_text(arg_str(a, "text", "")))
+            .Ok("true")
+        }
+        "set_config" => py_set(x.cfg, plugin, arg_str(a, "key", ""), json_member(a, "value"))
+        "save_env" => .Err("a plugin cannot save keys in the middle of a session. Run: bhermes memory setup $plugin")
+        w => .Err("'$w' is not possible here")
+    }
+    py_answer(v, r)
+}
+
+priv fn py_set(c: Config, plugin: str, key: str, value: std.json.Value) -> std.Result<str, str> needs { std.sys.Fs } {
+    if !py_may_set(c, plugin, key) { return .Err("plugin '$plugin' may not change '$key'") }
+    let mine = c.clone()
+    let r: std.Result<(), EditError> = try set_config(mut mine, key.split("."), if value.is_null() { .None } else { .Some(value.encode()) })
+    match r { .Ok(_) => .Ok("true"), .Err(e) => .Err(e.why) }
+}
+
+priv fn py_llm(c: Config, a: std.json.Value) -> std.Result<str, str> needs { Llm, Sys, Front } {
+    let o = Obj.new()
+    let model = arg_str(a, "model", "")
+    o.text("model", if model.is_empty() { c.model.clone() } else { model.clone() })
+    o.raw("messages", json_member(a, "messages").encode())
+    if arg_i64(a, "max_tokens", 0) > 0 { o.num("max_tokens", arg_i64(a, "max_tokens", 0)) }
+    if json_member(a, "temperature").is_number() { o.raw("temperature", json_member(a, "temperature").encode()) }
+    o.raw("stream", "true")
+    o.raw("stream_options", "{\"include_usage\":true}")
+    match try send_with_retry(o.done(), false) {
+        .Err(e) => .Err(e.why)
+        .Ok(r) => {
+            let u = Obj.new()
+            u.num("input_tokens", r.tokens_in)
+            u.num("output_tokens", r.tokens_out)
+            u.num("total_tokens", r.tokens_in + r.tokens_out)
+            u.num("cache_read_tokens", r.cached)
+            u.num("cache_write_tokens", r.cache_write)
+            let d = Obj.new()
+            d.text("text", r.content)
+            d.text("model", if model.is_empty() { c.model } else { model })
+            d.raw("usage", u.done())
+            .Ok(d.done())
+        }
+    }
+}
+
+/// Serves what plugins ask for outside any call that could serve it, such as from a thread of their
+/// own or from a hook. There is no one to ask then, so approvals are refused.
+pub fn py_worker(c: Config) needs { Sys, Llm, Web, Api, Front } {
+    while !std.tasks.scope_cancelled() {
+        let slept: Option<()> = try std.tasks.sleep(std.time.millis(50))
+        if slept is .None { return }
+        if Mcp.state(PY_NAME) is .None { continue }
+        if Mcp.recv(PY_NAME, 0) is .Line { text } { py_arrived(text) }
+        while Mcp.pull(PY_NAME, 0) is .Some(t) {
+            let v = json_value(t)
+            let mine = c.clone()
+            mine.yaml_text = std.sys.Fs.read_text("${c.home}/config.yaml") ?? c.yaml_text
+            let opened: std.Result<(), sql.Error> = try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }), Front.Nobody } { py_serve(ToolCtx { cfg: mine, sid: "", cwd: std.sys.Fs.resolve(".") ?? "/", mode: .Deny, child: true }, v) } }
+            if opened is .Err(e) { py_answer(v, .Err("$e")) }
+        }
+    }
+}
+
+// ---- Hooks, tools, commands ----
+
+/// Lets every Python callback of `event` answer. `kw` is a JSON object with the names of Hermes.
+pub fn py_hook(c: Config, event: str, kw: str, sid: str, cwd: str) -> Vec<HookSays> needs { Sys } {
+    let strict = event == "pre_tool_call"
+    let most = clamped(c.section(["plugins", "hook_callback_timeout"]), 30, 1, 3600).to_u64()
+    let got = py_call(c, "hook", "{\"event\":${js(event)},\"kw\":$kw}", sid, cwd, (most * 4 + 5) * 1000)
+    match got {
+        .Err(e) => {
+            if e != "cancelled" { log_line(c, "WARNING", sid, "Python hooks for $event did not run: $e") }
+            // A guard that cannot look must not wave the call through.
+            if strict { [HookSays { action: "block", message: "The plugins that check tool calls could not run ($e), so this call was not made. Fix them, or switch them off with: bhermes plugins disable NAME" }] } else { [] }
+        }
+        .Ok(v) => {
+            let out: Vec<HookSays> = []
+            let plain = one_of(["pre_tool_call", "pre_llm_call", "pre_verify"], event)
+            for r in json_items(v) {
+                let s = if r is .Str { value } {
+                    if event.starts_with("transform_") { HookSays { action: "text", message: value.clone() } } else if event == "pre_llm_call" && !value.trim().is_empty() { HookSays { action: "context", message: value.clone() } } else { HookSays {} }
+                } else { hook_answer(event, r.encode()) }
+                s.raw = r.encode()
+                if !s.action.is_empty() || !plain { out.push(s) }
+            }
+            out
+        }
+    }
+}
+
+pub fn py_tool(x: ToolCtx, p: Plugin, name: str, a: std.json.Value) -> str needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let o = Obj.new()
+    o.text("plugin", p.name)
+    o.text("name", name)
+    o.raw("args", if a.is_object() { a.encode() } else { "{}" })
+    o.text("session_id", x.sid)
+    match py_call_with(x, "tool", o.done(), 3_600_000) {
+        .Ok(v) => mcp_fit(x.cfg, json_plain(v))
+        .Err(e) => tool_error("Plugin tool '$name' failed: ${mcp_clean_error(e)}")
+    }
+}
+
+pub fn py_command(x: ToolCtx, p: Plugin, name: str, args: str) -> str needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    match py_call_with(x, "command", "{\"plugin\":${js(p.name)},\"name\":${js(name)},\"args\":${js(args)}}", 3_600_000) {
+        .Ok(v) => json_plain(v)
+        .Err(e) => "/$name failed: ${mcp_clean_error(e)}"
+    }
+}
+
+/// The parts that Python plugins add to the system prompt.
+pub fn py_sections(c: Config, sid: str, cwd: str) -> str needs { Sys } {
+    if !active_plugins(c).any({ p => p.python && p.sections }) { return "" }
+    let out = ""
+    if py_call(c, "sections", "{}", sid, cwd, 30_000) is .Ok(v) { for s in json_items(v) { out.push("\n\n${arg_str(s, "text", "").trim()}") } }
+    out
+}
+
+// ---- Commands in the terminal ----
+
+/// Runs `bhermes NAME ...` of a Python plugin, or its setup, with the terminal as it is.
+pub fn py_terminal(c: Config, p: Plugin, what: str, args: Vec<str>) -> u8 needs { Sys } {
+    let start = json_value(py_start_json(c, js(what)))
+    start = json_value(json_with(start, ["plugin"], .Some(py_plugin_json(p, c))))
+    start = json_value(json_with(start, ["argv"], .Some(std.json.encode<Vec<str>>(args))))
+    // In the file and not in the command line, which every user of the machine can read.
+    let env = Obj.new()
+    for e in mcp_child_env(c, py_env(c, [p.clone()])) { env.text(e.0, e.1) }
+    start = json_value(json_with(start, ["env"], .Some(env.done())))
+    match py_argv(c, start.encode()) {
+        .Ok(argv) => py_inherit(argv)
+        .Err(e) => {
+            mcp_bad(e)
+            1
+        }
+    }
+}
+
+/// Loads plugin `p`, tells what it brought, and offers to install the Python packages it lacks.
+pub fn py_look(c: Config, name: str) -> Plugin needs { Sys, Front } {
+    let why = py_ready(c)
+    if !why.is_empty() { mcp_bad(why) }
+    let p = read_plugin(c, "${c.home}/plugins/$name", name)
+    let wants = json_strings(json_member(py_about(c, name), "pip"))
+    if wants.is_empty() || !why.is_empty() { return p }
+    mcp_warn("It needs Python packages that are missing: ${visible_text(std.text.join(wants, ", "))}")
+    if !std.sys.Stdio.is_tty(0) || !mcp_sure("Install them into ${c.home}/plugin-env?", false) {
+        put_line("  Install them with: bhermes plugins setup $name")
+        return p
+    }
+    if !py_install(c, wants) { return p }
+    py_stop(c)
+    let _ = py_ready(c)
+    read_plugin(c, p.dir, name)
+}
+
+/// Runs a program on this terminal and answers its exit code.
+priv fn py_inherit(words: Vec<str>) -> u8 needs { std.sys.Process } {
+    let raw: Vec<std.bytes.Bytes> = []
+    for w in words {
+        let b = std.bytes.Bytes.new()
+        b.push_str(w)
+        raw.push(move b)
+    }
+    let r: std.Result<std.sys.Exit, std.sys.IoError> = try std.sys.run_raw_inherit(std.sys.RawCommand.new(move raw), std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })
+    match r { .Ok(.Code(n)) => n, .Ok(_) => 1, .Err(_) => 127 }
+}
+
+/// `bhermes NAME ...` when an enabled Python plugin brought that command. `.None` if none did.
+pub fn py_subcommand(c: Config, name: str, args: Vec<str>) -> Option<u8> needs { Sys } {
+    for p in active_plugins(c) { if p.python && p.clis.any({ x => x.0 == name }) { return .Some(py_terminal(c, p, name, args)) } }
+    .None
+}
+
+/// Installs Python packages for plugins into `<home>/plugin-env`, never into the system's Python.
+pub fn py_install(c: Config, wants: Vec<str>) -> bool needs { Sys } {
+    let .Some(py) = find_program(c, if c.at("plugins.host.python", "").is_empty() { "python3" } else { c.at("plugins.host.python", "") }, mcp_child_env(c, [])) else {
+        mcp_bad("python3 was not found")
+        return false
+    }
+    for w in wants { if !rx_hit(r#"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._-]+\])?\s*([<>=!~]=?[^;@\s]*(\s*,\s*[<>=!~]=?[^;@\s]*)*)?$"#, w) {
+        mcp_bad("'${visible_text(w)}' is not a plain package name, so it is not installed")
+        return false
+    } }
+    let env = "${c.home}/plugin-env"
+    let vars: Vec<str> = ["env"]
+    if !(std.sys.Fs.exists("$env/bin/python3") ?? false) && py_inherit(["env", py, "-m", "venv", env.clone()]) != 0 {
+        mcp_bad("Could not make $env (the Python module 'venv' may be missing)")
+        return false
+    }
+    for w in ["$env/bin/python3", "-m", "pip", "install", "--disable-pip-version-check", "-q", "PyYAML"] { vars.push(w.clone()) }
+    for w in wants { vars.push(w.clone()) }
+    py_inherit(vars) == 0
+}

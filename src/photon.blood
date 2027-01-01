@@ -1,0 +1,273 @@
+/// iMessage without a Mac, through Photon's Spectrum service. It only has a library for Node, so a
+/// small program beside the gateway talks to it. What it reads and sends and the rules for it follow
+/// Hermes Agent's sidecar and adapter (MIT, Nous Research); the program here is our own.
+namespace bhermes
+
+pub fn ph_caps() -> Caps { Caps { label: "iMessage (Photon)", limit: 8000, polls: true, typing_ms: 5000, tier: "medium" } }
+
+pub fn ph_problem(c: Config) -> str {
+    if chat_opt(c, "photon", "project_id", "PHOTON_PROJECT_ID", "").is_empty() { return "PHOTON_PROJECT_ID is not set" }
+    if c.secret("PHOTON_PROJECT_SECRET").is_empty() { "PHOTON_PROJECT_SECRET is not set" } else { "" }
+}
+
+pub fn ph_job(c: Config) -> NodeJob {
+    let o = Obj.new()
+    o.text("project", chat_opt(c, "photon", "project_id", "PHOTON_PROJECT_ID", ""))
+    o.flag("read", chat_flag(c, "photon", "read_receipts", "PHOTON_READ_RECEIPTS", true))
+    o.flag("telemetry", chat_flag(c, "photon", "telemetry", "PHOTON_TELEMETRY", false))
+    let s = Obj.new()
+    s.text("secret", c.secret("PHOTON_PROJECT_SECRET"))
+    NodeJob { name: "photon", script: PH_BRIDGE, package: PH_PACKAGE, opts: o.done(), secret: s.done() }
+}
+
+const PH_PACKAGE: str = r#"{"name":"bhermes-photon-bridge","version":"1.0.0","private":true,"type":"module","engines":{"node":">=24"},"dependencies":{"spectrum-ts":"12.16.0"},"overrides":{"css-what":"8.1.0","parse5":"8.1.1","undici":"7.30.3","protobufjs":"8.8.1","@opentelemetry/otlp-transformer":"0.223.2","@opentelemetry/otlp-exporter-base":"0.223.2","@opentelemetry/exporter-trace-otlp-http":"0.223.2","@opentelemetry/exporter-logs-otlp-http":"0.223.2","@opentelemetry/core":"2.12.1"}}
+"#
+
+priv fn ph_ask(c: Config, op: str, to: Source, mut o: Obj) -> str needs { Chat, GwHub } fails { ChatError } {
+    o.text("chat", to.chat_id)
+    let id = json_text(node_ask(c, "photon", op, o, 90_000)?, "id")
+    if !id.is_empty() { GwHub.set("ph:sent:$id", "1") }
+    id
+}
+
+pub fn ph_send(c: Config, to: Source, md: str, buttons: Vec<Button>) -> str needs { Chat, GwHub } fails { ChatError } {
+    let o = Obj.new()
+    // Apple's service fails on Markdown with an address in it. Plain text makes links of them anyway.
+    let plain = md.contains("http://") || md.contains("https://") || !chat_flag(c, "photon", "markdown", "PHOTON_MARKDOWN", true)
+    o.text("text", if plain { render_markup(.Plain, md) } else { md.clone() })
+    o.flag("markdown", !plain)
+    if buttons.len() < 2 { return ph_ask(c, "send", to, mut o)? }
+    let _ = ph_ask(c, "send", to, mut o)?
+    let p = Obj.new()
+    p.text("question", clip(md.split("\n")[0].replace("*", ""), 250))
+    p.raw("options", json_array(buttons.map({ b => std.json.encode<str>(clip(b.label, 100)) })))
+    ph_ask(c, "poll", to, mut p)?
+}
+
+pub fn ph_file(c: Config, to: Source, path: str, caption: str) -> str needs { Chat, GwHub } fails { ChatError } {
+    let o = Obj.new()
+    o.text("path", path)
+    o.text("name", file_leaf(path))
+    o.text("mime", chat_mime(path))
+    o.flag("voice", file_kind(path) == "audio")
+    if !caption.is_empty() { o.text("caption", render_markup(.Plain, caption)) }
+    ph_ask(c, "file", to, mut o)?
+}
+
+pub fn ph_typing(c: Config, to: Source, on: bool) needs { Chat, GwHub } {
+    if GwHub.get("up:photon") != "connected" { return }
+    let o = Obj.new()
+    o.flag("on", on)
+    let _: Option<str> = try ph_ask(c, "typing", to, mut o)
+}
+
+pub fn ph_react(c: Config, to: Source, id: str, emoji: str) needs { Chat, GwHub } fails { ChatError } {
+    // Apple's own taps are the safe choice. A mark is off unless it is asked for, as in Hermes.
+    if !chat_flag(c, "photon", "reactions", "PHOTON_REACTIONS", false) { return }
+    let o = Obj.new()
+    o.text("message", id)
+    o.text("emoji", emoji)
+    let _ = ph_ask(c, "react", to, mut o)?
+}
+
+/// The words of one message and the files that come with it, each with its name and type.
+priv fn ph_words(v: std.json.Value, mut files: Vec<(str, str, str)>) -> str {
+    match json_text(v, "type") {
+        "text" => json_text(v, "text").replace("\u{fffc}", "").trim()
+        "richlink" => "${json_text(v, "title")}\n${json_text(v, "summary")}\n${json_text(v, "url")}".replace("\n\n", "\n").trim()
+        "attachment" | "voice" => {
+            // The picture that belongs to a link comes as a file of its own, and says nothing new.
+            if std.text.ascii_lower_str("${json_text(v, "name")}${json_text(v, "id")}").contains(".pluginpayloadattachment") { return "" }
+            let name = json_text(v, "name")
+            files.push((json_text(v, "path"), if name.is_empty() && json_text(v, "type") == "voice" { "voice.caf" } else { name }, json_text(v, "mimeType")))
+            ""
+        }
+        "group" => {
+            let out: Vec<str> = []
+            for x in json_items(json_member(v, "items")) {
+                let t = ph_words(x, mut files)
+                if !t.is_empty() { out.push(t) }
+            }
+            std.text.join(out, "\n")
+        }
+        "poll" => "[Poll: ${json_text(v, "title")}]"
+        x => "[Photon content type not handled: $x]"
+    }
+}
+
+pub fn ph_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    match json_text(v, "event") {
+        "open" => {
+            chat_up("photon", "")
+            return
+        }
+        "trouble" => {
+            GwHub.set("up:photon", "retrying: ${json_text(v, "why")}")
+            gw_log("photon: ${json_text(v, "why")}")
+            return
+        }
+        "message" => {}
+        _ => return
+    }
+    if GwHub.get("up:photon") != "connected" { chat_up("photon", "") }
+    let chat = json_text(v, "chat")
+    let who = json_text(v, "from")
+    let id = json_text(v, "id")
+    if chat.is_empty() || !id.is_empty() && !GwHub.claim("ph:in:$id") { return }
+    let body = json_member(v, "content")
+    let e = Event { src: Source { platform: "photon", chat_id: chat.clone(), chat_type: if json_text(v, "kind") == "group" { "group" } else { "dm" }, user_id: if who.is_empty() { chat.clone() } else { who.clone() }, user_name: who }, id }
+    if json_text(body, "type") == "reply" {
+        e.quoted = json_text(body, "targetText")
+        e.to_me = json_text(body, "targetDirection") == "outbound" || GwHub.get("ph:sent:${json_text(body, "targetMessageId")}") == "1"
+        body = json_member(body, "content")
+    }
+    let files: Vec<(str, str, str)> = []
+    match json_text(body, "type") {
+        "read" | "read_receipt" => return
+        "reaction" => {
+            // Only a tap on our own words is meant for us.
+            if json_text(body, "targetDirection") != "outbound" && GwHub.get("ph:sent:${json_text(body, "targetMessageId")}") != "1" { return }
+            e.text = "reaction:added:${json_text(body, "emoji")}"
+            e.quoted = json_text(body, "targetText")
+            e.to_me = true
+        }
+        "poll_option" => {
+            if json_text(body, "selected") == "false" { return }
+            e.text = json_text(body, "title")
+            e.to_me = true
+        }
+        _ => e.text = ph_words(body, mut files)
+    }
+    for w in e.text.split(" ") { if std.text.eq_ignore_ascii_case(std.text.trim_bytes(w, |b| b == '@' || b == ',' || b == ':' || b == '!' || b == '?' || b == '.' || b == '-'), "hermes") { e.to_me = true } }
+    for f in files {
+        defer { if !f.0.is_empty() { let _: Option<()> = try std.sys.Fs.remove(f.0) } }
+        let kept: Option<str> = .None
+        if may_talk(c, e) && !f.0.is_empty() && is_addressed(c, e, false) { if (try std.sys.Fs.read_regular_bounded(f.0, 50_000_000)) is .Ok(b) { kept = try keep_incoming(c, f.1, f.2, b.view_of().to_vec()) } }
+        if kept is .Some(p) { e.files.push(p) } else { e.text = "${lost_file(if f.1.is_empty() { "attachment" } else { f.1 })}\n${e.text}".trim() }
+    }
+    if !e.text.is_empty() || !e.files.is_empty() { GwHub.push(e) }
+}
+
+pub fn ph_listen(c: Config) needs { Chat, Api, GwHub } {
+    scope {
+        let work = fork { queue_work(c, "photon") }
+        let wait: u64 = 3000
+        while !std.tasks.scope_cancelled() {
+            let now = fresh_config(c)
+            let end: std.Result<(), ChatError> = try node_serve(now, ph_job(now), "photon")
+            if end is .Err(e) { chat_down("photon", ChatError { why: e.why.clone(), wait_ms: e.wait_ms }, mut wait) }
+        }
+        work.join_ok()
+    }
+}
+
+const PH_BRIDGE: str = r#"import { createInterface } from 'node:readline'
+import fs from 'node:fs'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+const opts = JSON.parse(process.argv[2]), IN = path.resolve('ask')
+const tell = o => process.stdout.write(JSON.stringify(o) + '\n')
+const end = why => { tell({ event: 'exit', why }); setTimeout(() => process.exit(1), 50) }
+// The library prints on the standard output, which is ours.
+console.log = console.info = console.debug = (...x) => console.error(...x)
+let S, app, im
+const spaces = new Map(), seen = new Map(), marks = new Map()
+const keep = (map, k, v, cap) => { if (!k) return; map.delete(k); map.set(k, v); if (map.size > cap) map.delete(map.keys().next().value) }
+const phoneOf = id => /^\+\d{6,}$/.test(id) ? id : (/^any;-;(\+\d{6,})$/.exec(id) || [])[1]
+async function place (id) {
+  const got = spaces.get(id); if (got) return got
+  const phone = phoneOf(id); let s
+  if (phone) try { s = await im.space.create(phone) } catch (e) { console.error('space.create', e?.message) }
+  s ||= await im.space.get(id)
+  if (!s) throw new Error('this chat is not known')
+  keep(spaces, id, s, 2048); keep(spaces, s.id, s, 2048)
+  return s
+}
+// ---- what comes in
+const wordsOf = t => { const c = t?.content, f = c?.type === 'group' ? (c.items || []).map(i => i?.content).find(x => x?.text || x?.url) : c; return (f?.text || f?.url || '').slice(0, 2000) || undefined }
+async function shape (c) {
+  if (!c || typeof c !== 'object') return { type: 'unknown' }
+  switch (c.type) {
+    case 'text': return { type: 'text', text: c.text || '' }
+    case 'richlink': return { type: 'richlink', url: c.url || '', title: typeof c.title === 'string' ? c.title : undefined, summary: typeof c.summary === 'string' ? c.summary : undefined }
+    case 'attachment': case 'voice': {
+      const o = { type: c.type, id: c.id, name: c.name, mimeType: c.mimeType }
+      try { if (!(c.size > 50e6)) { const b = Buffer.from(await c.read()), to = path.join(IN, randomUUID() + '.media'); fs.writeFileSync(to, b, { mode: 0o600 }); o.path = to } } catch (e) { console.error('a file could not be read:', e?.message) }
+      return o
+    }
+    case 'group': return { type: 'group', items: await Promise.all((c.items || []).map(i => shape(i?.content))) }
+    case 'read': return { type: 'read' }
+    case 'reaction': return { type: 'reaction', emoji: c.emoji || '', targetMessageId: c.target?.id, targetDirection: c.target?.direction, targetText: wordsOf(c.target) }
+    case 'reply': return { type: 'reply', content: await shape(c.content), targetMessageId: c.target?.id, targetDirection: c.target?.direction, targetText: wordsOf(c.target) }
+    case 'poll_option': return { type: 'poll_option', title: c.option?.title ?? c.title ?? '', selected: String(c.selected !== false) }
+    case 'poll': return { type: 'poll', title: c.title ?? '' }
+    default: return { type: c.type || 'unknown' }
+  }
+}
+async function listen () {
+  let wait = 1000, bad = 0
+  for (;;) {
+    try {
+      for await (const [space, m] of app.messages) {
+        wait = 1000; bad = 0
+        if (m?.direction && m.direction !== 'inbound') continue
+        const id = space?.id ?? m?.space?.id
+        keep(spaces, id, space, 2048); const phone = phoneOf(id || ''); if (phone) keep(spaces, phone, space, 2048)
+        keep(seen, m?.id, m, 1024)
+        tell({ event: 'message', id: m.id, chat: id, kind: space?.type ?? m?.space?.type ?? 'dm', from: m.sender?.id || space?.phone, content: await shape(m.content) })
+        if (opts.read && m.content?.type !== 'read') m.read?.().catch?.(() => {})
+      }
+      console.error('the stream ended')
+    } catch (e) { console.error('the stream broke:', e?.message) }
+    if (++bad >= 3) tell({ event: 'trouble', why: 'the stream of messages breaks again and again' })
+    // A connection that does not come back is made anew by a new program.
+    if (bad >= 8) return end('the stream of messages did not come back')
+    await new Promise(r => setTimeout(r, wait + Math.random() * wait * 0.2)); wait = Math.min(wait * 2, 30000)
+  }
+}
+// ---- what is asked
+const DO = {
+  send: async q => (await place(q.chat)).send(q.markdown ? S.markdown(q.text) : /^https?:\/\/\S+$/i.test(q.text.trim()) ? S.richlink(q.text.trim()) : S.text(q.text)),
+  poll: async q => (await place(q.chat)).send(S.poll(q.question, q.options)),
+  typing: async q => { await (await place(q.chat)).send(S.typing(q.on ? 'start' : 'stop')) },
+  file: async q => {
+    const s = await place(q.chat), o = { name: q.name, mimeType: q.mime }, r = await s.send(q.voice ? S.voice(q.path, o) : S.attachment(q.path, o))
+    if (q.caption) await s.send(S.text(q.caption)).catch(e => console.error('the caption failed:', e?.message))
+    return r
+  },
+  react: async q => {
+    const key = q.chat + ' ' + q.message, old = marks.get(key)
+    if (old) { marks.delete(key); await old.unsend?.() }
+    if (!q.emoji) return
+    const m = seen.get(q.message) ?? await (await place(q.chat)).getMessage(q.message)
+    const h = await m?.react(q.emoji); if (h) keep(marks, key, h, 512)
+  }
+}
+const said = e => { const t = [e?.message, e?.cause?.message, e?.cause?.details].filter(Boolean).join(': '), low = t.toLowerCase()
+  if (low.includes('not allowed') || low.includes('targetnotallowed')) return ['shared/free-tier Photon lines cannot initiate outbound sends to new targets: upgrade to a dedicated line or use another delivery channel', false]
+  return [t || 'failed', /timeout|timed out|econnre|hang up|fetch failed|unavailable|upstream|overflow|temporarily|429/.test(low)] }
+let secret
+const rl = createInterface({ input: process.stdin })
+rl.on('close', async () => { await Promise.race([app?.stop?.(), new Promise(r => setTimeout(r, 2000))]).catch(() => {}); process.exit(0) })
+rl.on('line', async text => {
+  let q; try { q = JSON.parse(text) } catch { return }
+  if (!secret) { secret = q.secret; start().catch(e => end(said(e)[0])); return }
+  try { if (!app) throw new Error('temporarily not connected'); const r = await DO[q.op](q); tell({ re: q.id, ok: true, result: { id: r?.id || '' } }) } catch (e) { const [error, retry] = said(e); tell({ re: q.id, ok: false, error, retry }) }
+})
+process.on('unhandledRejection', e => console.error('unhandled', e?.message))
+async function start () {
+  if (+process.versions.node.split('.')[0] < 24) return end('Photon needs Node.js 24 or newer, here is ' + process.version)
+  S = await import('spectrum-ts')
+  const { imessage } = await import('spectrum-ts/providers/imessage')
+  app = await S.Spectrum({ projectId: opts.project, projectSecret: secret, providers: [imessage.config()], options: { flattenGroups: true }, telemetry: opts.telemetry })
+  im = imessage(app)
+  tell({ event: 'open' })
+  listen()
+}
+"#
+
+test "what a Photon message says" {
+    let files: Vec<(str, str, str)> = []
+    let t = ph_words(json_value("{\"type\":\"group\",\"items\":[{\"type\":\"text\",\"text\":\"look\"},{\"type\":\"attachment\",\"name\":\"a.png\",\"mimeType\":\"image/png\",\"path\":\"/x\"},{\"type\":\"attachment\",\"name\":\"q.pluginPayloadAttachment\"}]}"), mut files)
+    assert t == "look" && files == [("/x", "a.png", "image/png")]
+}

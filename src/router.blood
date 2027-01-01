@@ -251,9 +251,29 @@ priv fn one_route(c: Config, conf: std.json.Value, state: RouterMemo, r: Route, 
     let last = LlmError { why: "No key worked", retry: false }
     for n in 0..keys.len() {
         let k = keys[n].clone()
-        let resting = memo<i64>(state, |mut s: RouterState| s.rest.lookup("key:${sha_hex(k.value)}") ?? 0)
+        let spot = if k.oauth { "key:${k.id}" } else { "key:${sha_hex(k.value)}" }
+        let resting = memo<i64>(state, |mut s: RouterState| s.rest.lookup(spot) ?? 0)
         if resting > now && n + 1 < keys.len() { continue }
-        if !k.base.is_empty() { a.route.base = k.base.clone() } else { a.route.base = r.base.clone() }
+        if k.oauth {
+            match try account_key(c, r.id, k, "") {
+                .Ok(x) => k = x
+                .Err(e) => {
+                    last = LlmError { why: e.why, retry: !e.over, status: if e.over { 401 } else { 503 } }
+                    memo<()>(state, |mut s: RouterState| { s.rest.insert(spot.clone(), now + 30) })
+                    if n + 1 < keys.len() { Front.note("[sign-in ${n + 1} of ${keys.len()} for ${r.id}: ${clip(last.why, 160)}; using the next]") }
+                    continue
+                }
+            }
+        }
+        if !k.oauth && k.base.is_empty() && !k.value.is_empty() && zai_unknown(c, r) {
+            let asked = "zai:${sha_hex(k.value)}"
+            if (memo<i64>(state, |mut s: RouterState| s.rest.lookup(asked) ?? 0)) <= now {
+                k.base = zai_address(c, r, k.value)
+                // A key that no address took is not tried everywhere with each request.
+                if k.base.is_empty() { memo<()>(state, |mut s: RouterState| { s.rest.insert(asked.clone(), now + 600) }) }
+            }
+        }
+        a.route.base = if k.oauth { account_address(c, r, k) } else if k.base.is_empty() { r.base.clone() } else { k.base.clone() }
         let tries: u64 = 0
         let repairs: u64 = 0
         let reminted = false
@@ -291,11 +311,40 @@ priv fn one_route(c: Config, conf: std.json.Value, state: RouterMemo, r: Route, 
                     continue
                 }
             }
+            // A token can end or be taken back in the middle of a run: renew it once and go on.
+            if k.oauth && last.status == 401 && !reminted {
+                reminted = true
+                let over = false
+                match try account_key(c, r.id, k, k.value) {
+                    .Ok(x) if x.value != k.value => {
+                        k = x
+                        a.route.base = account_address(c, r, k)
+                        continue
+                    }
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        last = LlmError { why: e.why.clone(), retry: !e.over, status: if e.over { 401 } else { 503 } }
+                        over = e.over
+                    }
+                }
+                if over {
+                    if n + 1 < keys.len() { Front.note("[sign-in ${n + 1} of ${keys.len()} for ${r.id} has ended; using the next]") }
+                    break
+                }
+                if last.status == 503 && keys.len() == 1 { fail last }
+            }
             if is_one(kind, ["auth", "billing", "rate"]) {
                 let alone = keys.len() == 1
-                let secs = if last.wait_ms > 0 { (last.wait_ms / 1000).to_i64() } else { rest_secs(last.status, alone) }
-                if !alone { memo<()>(state, |mut s: RouterState| { s.rest.insert("key:${sha_hex(k.value)}", now + secs) }) }
-                mark_key(c, r.id, k.id, if last.status == 0 { 429 } else { last.status }, last.why, if last.wait_ms > 0 { now + secs } else { 0 }, now)
+                let resets = if last.resets > 1_000_000_000 { last.resets - now } else { last.resets }
+                if resets > 0 {
+                    // A plan that is used up comes back at a known time, often hours away.
+                    resets = std.num.min(resets, 31 * 86_400)
+                    last.why = "${last.why} (starts over in ${span_word(resets)})"
+                    if resets > 600 { last.retry = false }
+                }
+                let secs = if resets > 0 { resets } else if last.wait_ms > 0 { (last.wait_ms / 1000).to_i64() } else { rest_secs(last.status, alone) }
+                if !alone { memo<()>(state, |mut s: RouterState| { s.rest.insert(spot.clone(), now + secs) }) }
+                mark_key(c, r.id, k.id, if last.status == 0 { 429 } else { last.status }, last.why, if last.wait_ms > 0 || resets > 0 { now + secs } else { 0 }, now)
                 if n + 1 < keys.len() { Front.note("[key ${n + 1} of ${keys.len()} for ${r.id}: ${match kind { "auth" => "refused", "billing" => "out of credit", _ => "rate limited" }}; using the next]") }
                 break
             }
@@ -308,7 +357,7 @@ priv fn one_route(c: Config, conf: std.json.Value, state: RouterMemo, r: Route, 
             fail last
         }
     }
-    if error_kind(last) == "auth" && keys[0].value.is_empty() { last.why = no_key_text(c, r) }
+    if error_kind(last) == "auth" && keys[0].value.is_empty() && !keys[0].oauth { last.why = no_key_text(c, r) }
     fail last
 }
 
@@ -329,13 +378,15 @@ priv fn nap(ms: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
 }
 
 priv fn no_key_text(c: Config, r: Route) -> str {
+    if only_account(r.id) { return "No sign-in for ${r.id}. Run 'bhermes auth import' to use one that is on this machine, or 'bhermes auth login ${r.id}'." }
     let names = if r.vars.is_empty() { "" } else { "Set ${r.vars[0]} in ${c.home}/.env, or run" }
-    "No API key for ${r.id}. ${if names.is_empty() { "Run" } else { names }} 'bhermes auth add ${r.id}'."
+    "No API key for ${r.id}. ${if names.is_empty() { "Run" } else { names }} 'bhermes auth add ${r.id}'${if r.id == "nous" { ", or 'bhermes auth login nous'" } else { "" }}."
 }
 
 /// Known providers need a key. A server the user named may not.
 priv fn needs_key(_c: Config, r: Route) -> bool {
     if r.api == "bedrock" || r.id == "lmstudio" || r.id == "custom" { return false }
+    if only_account(r.id) { return true }
     match find_provider(r.id) { .Some(p) => url_host(p.base) == url_host(r.base), .None => false }
 }
 
@@ -369,7 +420,7 @@ pub fn route_keys(c: Config, conf: std.json.Value, state: RouterMemo, r: Route, 
         let x = k.clone()
         for e in pool_of(auth, r.id) { if arg_str(e, "id", "") == k.id && arg_str(e, "last_status", "ok") == "exhausted" { x.label.push(WAS_TIRED) } }
         // A key belongs to the address it was stored for, or to the provider's own.
-        if x.base.is_empty() && find_provider(r.id) is .Some(p) && !p.base.is_empty() && url_host(p.base) != url_host(r.base) && !(r.main && !plain(at_path(conf, "model.provider")).is_empty()) { continue }
+        if !x.oauth && x.base.is_empty() && find_provider(r.id) is .Some(p) && !p.base.is_empty() && url_host(p.base) != url_host(r.base) && !(r.main && !plain(at_path(conf, "model.provider")).is_empty()) { continue }
         out.push(x)
     }
     out
@@ -438,8 +489,10 @@ pub fn route_headers(a: Ask, key: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = match a.route.api {
         "anthropic" => claude_headers(a, key)
         "gemini" => if key.is_empty() { [] } else { [("x-goog-api-key", key.clone())] }
-        _ => if key.is_empty() { [] } else { if host_is(a.route.base, "azure.com") { [("api-key", key.clone())] } else { [("authorization", "Bearer $key")] } }
+        _ => if key.is_empty() { [] } else if host_is(a.route.base, "azure.com") { [("api-key", key.clone())] } else { [("authorization", "Bearer $key")] }
     }
+    // Kimi's coding plan answers nobody without a name.
+    if find_account(a.route.id) is .Some(_) { out.append_cloned(account_headers(a, key)) } else if host_is(a.route.base, "api.kimi.com") { out.push(("User-Agent", OUR_AGENT)) }
     for path in ["default_headers", "extra_headers", "headers"] {
         let h = at_path(a.route.conf, path)
         for k in json_keys_providers(h) { out.push((k.clone(), plain(h.get(k) ?? std.json.Value.Null))) }
@@ -526,6 +579,23 @@ priv fn show_thought(f: Fold, had: u64) needs { Front } {
     if all.len() > had && std.text.is_char_boundary(all, had) { Front.think(all[had..].clone()) }
 }
 
+/// When a used-up plan starts over, from the body of a 429, or 0.
+priv fn limit_resets(text: str) -> i64 {
+    let v = json_of(text)
+    for e in [at_path(v, "error"), v.clone()] {
+        for k in ["resets_in_seconds", "resets_at"] { if (at_path(e, k).as_f64() ?? 0.0) >= 1.0 { return (at_path(e, k).as_f64() ?? 0.0).to_i64() } }
+    }
+    0
+}
+
+/// Where the token of an account goes: never to another server than its provider's, whatever
+/// `model.base_url` still says.
+priv fn account_address(c: Config, r: Route, k: Key) -> str {
+    if !k.base.is_empty() { return k.base.clone() }
+    let home = account_home(c, r.id)
+    if origin_of(r.base) is .Some(a) && origin_of(home) is .Some(b) && a == b { r.base.clone() } else { home }
+}
+
 /// Sends a request and puts the streamed answer together. Text goes to the user as it comes.
 pub fn wire_send(w: Wire, live: bool) -> Reply needs { http.Client, Front } fails { LlmError } {
     let req = http.ClientRequest.post(w.url).with_json_body(w.body).with_timeout(w.timeout)
@@ -608,6 +678,7 @@ pub fn wire_send(w: Wire, live: bool) -> Reply needs { http.Client, Front } fail
             retry: status == 408 || status == 409 || status == 429 || status >= 500
             wait_ms: std.num.min(wait, 3600) * 1000
             status: status.to_i64()
+            resets: if status == 429 { limit_resets(text) } else { 0 }
         }
     }
     let v: Option<std.json.Value> = try std.json.Value.parse(text)

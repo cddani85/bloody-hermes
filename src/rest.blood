@@ -176,7 +176,7 @@ priv fn page_args(r: Req) -> Find {
         archived: if max == "only" || max == "true" { 1 } else if max == "include" || max == "all" { 2 } else { 0 }
         min_messages: std.num.max(parsed_i64(r.param("min_messages")) ?? 0, 0)
         limit: std.num.clamp(parsed_i64(r.param("limit")) ?? 20, 1, 1000)
-        offset: std.num.max(parsed_i64(r.param("offset")) ?? 0, 0)
+        offset: std.num.clamp(parsed_i64(r.param("offset")) ?? 0, 0, 1_000_000_000)
     }
 }
 
@@ -283,14 +283,14 @@ priv fn rest_search(r: Req, who: str) -> Res needs { sql.Db } fails { sql.Error 
     Res.ok("{\"results\":${json_array(out)}}")
 }
 
-@derive(sql.Row) pub struct UseRow { pub label: str, pub calls: i64, pub tokens_in: i64, pub tokens_out: i64, pub sessions: i64 }
+@derive(sql.Row) pub struct UseRow { pub label: str, pub calls: i64, pub tokens_in: i64, pub tokens_out: i64, pub sessions: i64, pub cached: i64, pub cost: f64 }
 
 /// What was used in the last `days` days, by day and by model.
-pub fn usage_json(days: i64) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn usage_json(c: Config, days: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let from = now_s() - days * 86_400
     let by = [
-        sql"SELECT strftime('%Y-%m-%d', at, 'unixepoch') AS label, count(*) AS calls, sum(tokens_in) AS tokens_in, sum(tokens_out) AS tokens_out, count(DISTINCT session) AS sessions FROM usage_log WHERE at >= ${from} GROUP BY label ORDER BY label".query_as<UseRow>()?
-        sql"SELECT model AS label, count(*) AS calls, sum(tokens_in) AS tokens_in, sum(tokens_out) AS tokens_out, count(DISTINCT session) AS sessions FROM usage_log WHERE at >= ${from} GROUP BY label ORDER BY tokens_in DESC".query_as<UseRow>()?
+        sql"SELECT strftime('%Y-%m-%d', at, 'unixepoch') AS label, count(*) AS calls, sum(tokens_in) AS tokens_in, sum(tokens_out) AS tokens_out, count(DISTINCT session) AS sessions, sum(cached) AS cached, total(max(cost, 0)) AS cost FROM usage_log WHERE at >= ${from} GROUP BY label ORDER BY label".query_as<UseRow>()?
+        sql"SELECT model AS label, count(*) AS calls, sum(tokens_in) AS tokens_in, sum(tokens_out) AS tokens_out, count(DISTINCT session) AS sessions, sum(cached) AS cached, total(max(cost, 0)) AS cost FROM usage_log WHERE at >= ${from} GROUP BY label ORDER BY tokens_in DESC".query_as<UseRow>()?
     ]
     let parts: Vec<str> = []
     for k in 0..by.len() {
@@ -300,9 +300,9 @@ pub fn usage_json(days: i64) -> str needs { sql.Db, std.sys.Clock } fails { sql.
             o.text(if k == 0 { "day" } else { "model" }, u.label)
             o.num("input_tokens", u.tokens_in)
             o.num("output_tokens", u.tokens_out)
-            o.num("cache_read_tokens", 0)
+            o.num("cache_read_tokens", u.cached)
             o.num("reasoning_tokens", 0)
-            o.num("estimated_cost", 0)
+            o.raw("estimated_cost", "${u.cost}")
             o.num("actual_cost", 0)
             o.num("sessions", u.sessions)
             o.num("api_calls", u.calls)
@@ -310,10 +310,27 @@ pub fn usage_json(days: i64) -> str needs { sql.Db, std.sys.Clock } fails { sql.
         }
         parts.push(json_array(rows))
     }
-    let t = sql"SELECT '' AS label, count(*) AS calls, COALESCE(sum(tokens_in), 0) AS tokens_in, COALESCE(sum(tokens_out), 0) AS tokens_out, count(DISTINCT session) AS sessions FROM usage_log WHERE at >= ${from}".query_as<UseRow>()?
-    let totals = "{\"total_input\":${t[0].tokens_in},\"total_output\":${t[0].tokens_out},\"total_cache_read\":0,\"total_reasoning\":0,\"total_estimated_cost\":0,\"total_actual_cost\":0,\"total_sessions\":${t[0].sessions},\"total_api_calls\":${t[0].calls}}"
-    "{\"period_days\":$days,\"daily\":${parts[0]},\"by_model\":${parts[1]},\"totals\":$totals,\"tools\":[],\"skills\":{\"summary\":{\"total_skill_loads\":0,\"total_skill_edits\":0,\"total_skill_actions\":0,\"distinct_skills_used\":0},\"top_skills\":[]}}"
+    let t = sql"SELECT '' AS label, count(*) AS calls, COALESCE(sum(tokens_in), 0) AS tokens_in, COALESCE(sum(tokens_out), 0) AS tokens_out, count(DISTINCT session) AS sessions, COALESCE(sum(cached), 0) AS cached, total(max(cost, 0)) AS cost FROM usage_log WHERE at >= ${from}".query_as<UseRow>()?
+    let totals = "{\"total_input\":${t[0].tokens_in},\"total_output\":${t[0].tokens_out},\"total_cache_read\":${t[0].cached},\"total_reasoning\":0,\"total_estimated_cost\":${t[0].cost},\"total_actual_cost\":0,\"total_sessions\":${t[0].sessions},\"total_api_calls\":${t[0].calls}}"
+    "{\"period_days\":$days,\"daily\":${parts[0]},\"by_model\":${parts[1]},\"totals\":$totals,\"tools\":[],\"skills\":${skills_used(c, from)}}"
 }
+
+/// The skills that were used since `from`, most used first. Their counters have no days, so the numbers
+/// are those since the skill was made.
+priv fn skills_used(c: Config, from: i64) -> str needs { std.sys.Fs } {
+    let l: Vec<Usage> = [u.clone() for u in load_usage(c) if u.uses + u.views + u.patches > 0 && std.num.max<i64>(when_s(u.used_at), std.num.max<i64>(when_s(u.viewed_at), when_s(u.patched_at))) >= from]
+    l.sort_by { a, b => (b.uses + b.views + b.patches).cmp(a.uses + a.views + a.patches) }
+    let rows: Vec<str> = []
+    let loads: i64 = 0
+    let edits: i64 = 0
+    for u in l {
+        loads += u.uses + u.views
+        edits += u.patches
+        if rows.len() < 20 { rows.push("{\"skill\":${js(u.name)},\"view_count\":${u.uses + u.views},\"manage_count\":${u.patches},\"total_count\":${u.uses + u.views + u.patches},\"last_used_at\":${when_s(u.used_at)}}") }
+    }
+    "{\"summary\":{\"total_skill_loads\":$loads,\"total_skill_edits\":$edits,\"total_skill_actions\":${loads + edits},\"distinct_skills_used\":${l.len()}},\"top_skills\":${json_array(rows)}}"
+}
+priv fn when_s(t: str) -> i64 { let x: Option<std.time.Timestamp> = try std.time.parse_rfc3339(t); match x { .Some(v) => v.ns / 1_000_000_000, .None => 0 } }
 
 /// The server's state. Paths only for a caller with the token (`known`).
 priv fn status_json(s: Site, known: bool) -> str needs { Hub, std.sys.Fs } {
@@ -345,43 +362,6 @@ priv fn status_json(s: Site, known: bool) -> str needs { Hub, std.sys.Fs } {
     o.done()
 }
 
-/// Known credentials first, then whatever else `.env` holds. Values are never shown whole.
-priv fn env_json(c: Config) -> str needs { std.sys.Fs } {
-    let file = std.sys.Fs.read_text("${c.home}/.env") ?? ""
-    let names: Vec<(str, str, str)> = [
-        ("OPENROUTER_API_KEY", "OpenRouter API key", "provider"), ("OPENAI_API_KEY", "OpenAI or compatible API key", "provider"), ("ANTHROPIC_API_KEY", "Anthropic API key", "provider")
-        ("TAVILY_API_KEY", "Tavily web search", "tool"), ("EXA_API_KEY", "Exa web search", "tool"), ("FIRECRAWL_API_KEY", "Firecrawl web pages", "tool"), ("BRAVE_SEARCH_API_KEY", "Brave web search", "tool")
-        ("API_SERVER_KEY", "Key for the OpenAI-compatible API server", "setting")
-    ]
-    for line in file.lines() {
-        let at: Option<u64> = try line.find("=")
-        if at is .Some(i) && is_env_name_server(line[0..i].trim()) {
-            let k = line[0..i].trim()
-            let old = false
-            for n in names { if n.0 == k { old = true } }
-            if !old { names.push((k, "", "custom")) }
-        }
-    }
-    let o = Obj.new()
-    for n in names {
-        let v = dotenv_get(file, n.0) ?? ""
-        let x = Obj.new()
-        x.flag("is_set", !v.is_empty())
-        x.raw("redacted_value", if v.is_empty() { "null" } else { js(if v.len() > 12 { "${clip(v, 3)}...${v[v.floor_char_boundary(v.len() - 4)..]}" } else { "***" }) })
-        x.text("description", n.1)
-        x.raw("url", "null")
-        x.text("category", n.2)
-        x.flag("is_password", true)
-        x.raw("tools", "[]")
-        x.flag("advanced", false)
-        x.flag("channel_managed", false)
-        x.text("provider", "")
-        x.text("provider_label", "")
-        o.raw(n.0, x.done())
-    }
-    o.done()
-}
-
 /// Saves the settings in `v` that differ from the file. A masked secret stays as it is.
 priv fn save_config_server(c: Config, v: std.json.Value) -> str needs { std.sys.Fs } {
     let now = std.json.Value.parse(yaml_to_json_server(c.reload().yaml_text, true) ?? "{}") ?? std.json.Value.Null
@@ -402,6 +382,11 @@ priv fn save_part(c: Config, old: std.json.Value, v: std.json.Value, path: str, 
                 continue
             }
             if values[i].encode().contains(MASK) { continue }
+            // Null takes a setting away, such as a personality of one's own.
+            if values[i].is_null() {
+                let x = c.reload()
+                match try set_config(mut x, here.split("."), .None) { .Err(e) => return e.why, .Ok(_) => continue }
+            }
             let bad = save_setting_server(c, here, values[i].encode())
             if !bad.is_empty() { return bad }
         }
@@ -467,7 +452,8 @@ priv fn rest_fs(s: Site, r: Req) -> Res needs { Hub, std.sys.Fs } {
         if st is .Some(x) && (x.kind != .File || !seen.is_empty() && stamp_of(x) != seen) { return Res.fail(409, "The file changed on disk") }
         let real = std.sys.Fs.resolve(path) ?? path.clone()
         let ok: Option<()> = try std.sys.Fs.write_atomic(real, std.bytes.of_str(text).view_of())
-        return if ok is .Some(_) { Res.ok("{\"ok\":true,\"path\":${js(path)},\"byteSize\":${text.len()}}") } else { Res.fail(400, "The file could not be written") }
+        let now: Option<std.sys.Stat> = try std.sys.Fs.stat(real)
+        return if ok is .Some(_) { Res.ok("{\"ok\":true,\"path\":${js(path)},\"byteSize\":${text.len()},\"stamp\":${js(match now { .Some(x) => stamp_of(x), .None => "" })}}") } else { Res.fail(400, "The file could not be written") }
     }
     if what == "rename" {
         if r.method != "POST" { return Res.fail(405, "Method Not Allowed") }
@@ -587,8 +573,10 @@ priv fn bytes_at_server(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
 
 /// The last lines of a file under `logs/`.
 pub fn log_tail(c: Config, file: str, n: u64, search: str) -> Option<str> needs { std.sys.Fs } {
-    if file != "agent" && file != "errors" && file != "gateway" && file != "server" { return .None }
+    if file != "agent" && file != "errors" && file != "gateway" && file != "server" && file != "mcp-stderr" { return .None }
     let text = std.sys.Fs.read_text("${c.home}/logs/$file.log") ?? ""
+    // What other programs wrote may hold a key.
+    if file == "mcp-stderr" { text = redact(c, clip_tail(text, 400_000)) }
     let rows: Vec<str> = []
     let low = std.text.ascii_lower_str(search)
     for l in text.lines() { if low.is_empty() || std.text.ascii_lower_str(l).contains(low) { rows.push(js(l)) } }
@@ -627,7 +615,7 @@ priv fn rest_session(c: Config, key: str, tail: str, r: Req) -> Res needs { Hub,
             Hub.edit({ mut h => let i = h.by_key(found); if i < h.live.len() { busy = h.live[i].running; rid = h.live[i].rid.clone() } })
             if busy { return Res.fail(409, "The session is running") }
             if !rid.is_empty() { close_live(c, rid) }
-            delete_session(found)?
+            delete_session(c, found)?
             Hub.cast("sessions.changed", "{\"full_refresh\":true}")
             Res.ok("{\"ok\":true}")
         }
@@ -661,10 +649,13 @@ priv fn rest_route(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, h
     let get = r.method == "GET" || r.method == "HEAD"
     let p = r.path
     if p.starts_with("/api/fs/") { return rest_fs(s, r) }
+    if learning_rest(c, r) is .Some(x) { return x }
+    if share_rest(c, r) is .Some(x) { return x }
     if profiles_rest(c, r)? is .Some(x) { return x }
     if cron_rest(c, r) is .Some(x) { return x }
     if tools_rest(c, r) is .Some(x) { return x }
     if chats_rest(c, r) is .Some(x) { return x }
+    if accounts_rest(c, r) is .Some(x) { return x }
     if models_rest(c, r) is .Some(x) { return x }
     if settings_rest(c, r) is .Some(x) { return x }
     if git_rest(c, r) is .Some(x) { return x }
@@ -701,7 +692,7 @@ priv fn rest_route(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, h
                     let live = false
                     Hub.edit({ mut h => live = h.by_key(id) < h.live.len() })
                     if live || id.is_empty() { skip.push(js(id)) } else {
-                        delete_session(id)?
+                        delete_session(c, id)?
                         n += 1
                     }
                 }
@@ -725,8 +716,8 @@ priv fn rest_route(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, h
             // The raw file can hold keys, and the page has the masked view.
             if (yaml_to_json_server(c.reload().yaml_text, false) ?? MASK).contains(MASK) { Res.fail(403, "config.yaml holds secrets; open it in an editor") } else { Res.ok("{\"yaml\":${js(c.reload().yaml_text)}}") }
         }
-        "/api/config/defaults" if get => Res.ok(CONFIG_DEFAULTS)
-        "/api/config/schema" if get => Res.ok(config_schema())
+        "/api/config/defaults" if get => Res.ok(config_defaults())
+        "/api/config/schema" if get => Res.ok(config_schema(c))
         "/api/config/issues" if get => Res.ok("{\"issues\":[]}")
         "/api/env" if get => Res.ok(env_json(c))
         "/api/env" if r.method == "PUT" => {
@@ -744,7 +735,7 @@ priv fn rest_route(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, h
         }
         "/api/env/reveal" if r.method == "POST" => Res.fail(403, "Keys are not shown again; read ~/.bhermes/.env instead")
         "/api/model/recommended-default" if get => Res.ok("{\"model\":null}")
-        "/api/analytics/usage" if get => Res.ok(usage_json(std.num.clamp(parsed_i64(r.param("days")) ?? 30, 1, 3650))?)
+        "/api/analytics/usage" if get => Res.ok(usage_json(c, std.num.clamp(parsed_i64(r.param("days")) ?? 30, 1, 3650))?)
         "/api/logs" if get => match log_tail(c, if r.param("file").is_empty() { "agent" } else { r.param("file") }, std.num.clamp(parsed_u64(r.param("lines")) ?? 100, 1, 500), r.param("search")) { .Some(t) => Res.ok(t), .None => Res.fail(400, "Unknown log file") }
         "/api/ui-preferences" if get => {
             let rows = sql"SELECT json FROM srv_prefs WHERE name = 'ui'".query_as<JsonRow>()?
@@ -766,6 +757,19 @@ priv fn rest_route(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, h
             let made: Option<()> = try std.sys.Fs.make_dir_all(path)
             if made is .Some(_) { Res.ok("{\"ok\":true,\"path\":${js(path)},\"entry\":{\"name\":${js(std.path.file_name(path) ?? path)},\"path\":${js(path)},\"is_directory\":true,\"size\":null,\"mime_type\":null}}") } else { Res.fail(400, "Could not create directory") }
         }
+        "/api/files" if r.method == "DELETE" => {
+            let v = r.json()
+            let path = match asked_path(s, r, arg_str(v, "path", "")) { .Ok(p) => std.path.normalize(p), .Err(e) => return e }
+            let no = write_refusal(s.cfg, path)
+            if !no.is_empty() { return Res.fail(403, no) }
+            // Neither the disk, nor a home folder, nor the folder that the server works in, nor one above them.
+            for k in ["/", s.cfg.user_home.clone(), s.cfg.home.clone(), s.cwd.clone()] { if k == path || k.starts_with("$path/") { return Res.fail(400, "This folder cannot be deleted") } }
+            let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+            let .Some(st) = st else { return Res.fail(404, "Path not found") }
+            // A folder has to be empty: a whole tree is never deleted from here.
+            let gone: Option<()> = try std.sys.Fs.remove(path)
+            if gone is .Some(_) { Res.ok("{\"ok\":true,\"path\":${js(path)}}") } else { Res.fail(if st.kind is .Dir { 409 } else { 500 }, "Could not delete path") }
+        }
         "/api/chat/image-upload" | "/api/chat/file-upload" | "/api/chat/media-upload" | "/api/files/upload" if r.method == "POST" => rest_upload(s, r)
         "/api/media" if get => {
             let path = match asked_path(s, r, r.param("path")) { .Ok(x) => x, .Err(e) => return e }
@@ -784,21 +788,6 @@ priv fn rest_route(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, h
 }
 
 @derive(sql.Row) pub struct JsonRow { pub json: str }
-
-const CONFIG_DEFAULTS: str = r#"{"model":{"default":"","provider":"","base_url":"https://openrouter.ai/api/v1","context_length":200000},"agent":{"max_turns":500,"reasoning_effort":"","image_input_mode":"auto"},"approvals":{"mode":"manual"},"terminal":{"cwd":""},"display":{"busy_input_mode":"interrupt","skin":"default","show_reasoning":false},"security":{"allow_private_urls":false}}"#
-
-priv fn config_schema() -> str {
-    let o = Obj.new()
-    for f in [
-        ("model.default", "string", "General", "Model used for new sessions"), ("model.provider", "string", "General", "Provider of the default model")
-        ("model.base_url", "string", "General", "Address of an OpenAI-compatible endpoint"), ("model.context_length", "number", "General", "Context window in tokens")
-        ("agent.max_turns", "number", "Agent", "Most model calls in one turn"), ("agent.reasoning_effort", "string", "Agent", "Reasoning effort")
-        ("terminal.cwd", "string", "Terminal", "Folder that new sessions start in"), ("security.allow_private_urls", "boolean", "Security", "Let web tools open private addresses")
-    ] { o.raw(f.0, "{\"type\":\"${f.1}\",\"category\":\"${f.2}\",\"description\":\"${f.3}\"}") }
-    o.raw("approvals.mode", r#"{"type":"select","category":"Security","description":"What happens when a command looks risky","options":["manual","smart","off"]}"#)
-    o.raw("display.busy_input_mode", r#"{"type":"select","category":"Display","description":"What a message does while a turn runs","options":["interrupt","queue","steer"]}"#)
-    "{\"fields\":${o.done()},\"category_order\":[\"General\",\"Agent\",\"Terminal\",\"Display\",\"Security\"],\"locked_keys\":[]}"
-}
 
 test "a multipart upload gives up its file" {
     let r = Req { method: "POST", path: "/", query: "", headers: [("content-type", "multipart/form-data; boundary=XX")], body: std.bytes.of_str("--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a b.txt\"\r\n\r\nhi\r\nyou\r\n--XX--\r\n"), upgrade: false, keep: true }

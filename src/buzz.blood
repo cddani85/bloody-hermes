@@ -1,0 +1,380 @@
+/// Buzz, Block's relay for people and agents (built on Nostr), through its own `buzz` program, which
+/// signs and sends. Rules, settings and the calls of the program follow Hermes Agent's adapter (MIT,
+/// Nous Research). New messages are asked for every few seconds.
+namespace bhermes
+
+pub fn bz_caps() -> Caps { Caps { label: "Buzz", limit: 4000, edits: true, tier: "medium", tables: true } }
+
+priv fn bz_opt(c: Config, key: str, fallback: str) -> str { chat_opt(c, "buzz", key, "BUZZ_${std.text.ascii_upper_str(key)}", fallback) }
+priv fn bz_relay(c: Config) -> str { bz_opt(c, "relay_url", "").trim() }
+
+/// The key from the settings, or the first one in a file of the `buzz` program.
+priv fn bz_key(c: Config) -> (str, str) needs { std.sys.Fs } {
+    let key = c.secret("BUZZ_PRIVATE_KEY").trim()
+    if !key.is_empty() { return (key, c.secret("BUZZ_AUTH_TAG")) }
+    let files: Vec<str> = []
+    let named = bz_opt(c, "credentials_file", "")
+    if named.is_empty() {
+        for f in std.sys.Fs.list("${c.user_home}/.config/buzz") ?? [] { if f.name.contains("credentials") && f.name.ends_with(".json") { files.push("${c.user_home}/.config/buzz/${f.name}") } }
+        files.sort()
+    } else { files.push(chat_home_path(c, named)) }
+    for f in files {
+        let v = json_value(std.sys.Fs.read_text(f) ?? "")
+        for k in ["nsec", "private_key_hex", "private_key"] {
+            let x = json_text(v, k).trim()
+            if !x.is_empty() { return (x, json_plain(json_member(v, "auth_tag"))) }
+        }
+    }
+    ("", "")
+}
+
+pub fn bz_problem(c: Config) -> str {
+    if bz_relay(c).is_empty() { return "BUZZ_RELAY_URL is not set" }
+    if c.secret("BUZZ_PRIVATE_KEY").is_empty() && bz_opt(c, "credentials_file", "").is_empty() { "BUZZ_PRIVATE_KEY is not set (or BUZZ_CREDENTIALS_FILE)" } else { "" }
+}
+
+priv fn bz_env(c: Config) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let (key, tag) = bz_key(c)
+    let out = mcp_child_env(c, [("BUZZ_RELAY_URL", bz_relay(c)), ("BUZZ_PRIVATE_KEY", key)])
+    if !tag.is_empty() { out.push(("BUZZ_AUTH_TAG", tag)) }
+    out
+}
+
+/// Runs `buzz ARGS` with `input` on its standard input. No shell, and the key only in its environment.
+priv fn bz_run(c: Config, args: Vec<str>, input: str) -> std.json.Value needs { Chat } fails { ChatError } {
+    let env = bz_env(c)
+    let own = bz_opt(c, "cli_path", "")
+    let prog: Option<str> = if own.is_empty() { find_program(c, "buzz", env) } else { .Some(chat_home_path(c, own)) }
+    if prog is .None && (std.sys.Fs.exists("${c.user_home}/bin/buzz") ?? false) { prog = .Some("${c.user_home}/bin/buzz") }
+    let .Some(prog) = prog else { fail ChatError { why: "the `buzz` program was not found (set BUZZ_CLI_PATH or put it on the PATH)", wait_ms: 300_000 } }
+    let cmd = std.sys.command(prog)
+    cmd.args = args.clone()
+    cmd.env = .Some(env.map({ e => "${e.0}=${e.1}" }))
+    let r = match try run_with_input(cmd, .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(input))), 30_000_000_000) { .Ok(r) => r, .Err(e) => fail ChatError { why: "buzz did not start: $e" } }
+    if r.timed_out { fail ChatError { why: "buzz ${args[0]} did not end within 30 s", retry: true } }
+    let text = r.out.trim()
+    if r.code != 0 {
+        let v = json_value(text)
+        let why = json_text(v, "message")
+        // The program ends with 2 when the relay could not be reached.
+        fail ChatError { why: redact_output(c, clip(if why.is_empty() { text } else { "${json_text(v, "error")}: $why" }, 900), ""), retry: r.code == 2 }
+    }
+    json_value(text)
+}
+
+/// The members of a channel that `md` calls by name, as public keys. A name that two share calls nobody.
+priv fn bz_called(c: Config, chat: str, md: str) -> Vec<str> needs { Chat, GwHub } {
+    let out: Vec<str> = []
+    if !md.contains("@") { return out }
+    let kept = json_value(GwHub.get("bz:members:$chat"))
+    if now_ms() - arg_i64(kept, "at", 0) > 60_000 {
+        let o = Obj.new()
+        o.num("at", now_ms())
+        let all: Vec<str> = []
+        let got: Option<std.json.Value> = try bz_run(c, ["channels", "members", "--channel", chat.clone()], "")
+        if got is .Some(got) {
+            for m in json_items(got) {
+                let pk = std.text.ascii_lower_str(if m.is_object() { json_text(m, "pubkey") } else { json_plain(m) })
+                if pk.is_empty() || pk == GwHub.get("bz:me") || all.len() >= 200 { continue }
+                all.push("[${std.json.encode<str>(pk)},${std.json.encode<str>(bz_name(c, pk))}]")
+            }
+        }
+        o.raw("all", json_array(all))
+        GwHub.set("bz:members:$chat", o.done())
+        kept = json_value(o.done())
+    }
+    let low = std.text.ascii_lower_str(md)
+    let names: Map<str, str> = Map.new()
+    for m in json_items(json_member(kept, "all")) {
+        let p = json_items(m)
+        let name = std.text.ascii_lower_str(json_plain(p[1]))
+        if !name.is_empty() { names.insert(name.clone(), if names.lookup(name) is .Some(_) { "" } else { json_plain(p[0]) }) }
+    }
+    for (name, pk) in names.entries() { if !pk.is_empty() && bz_names(low, "@$name") { out.push(pk.clone()) } }
+    out
+}
+
+/// The key behind an "npub1..." name, which is the same bytes in letters of five bits.
+pub fn bz_hex(name: str) -> str {
+    let t = std.text.ascii_lower_str(name.trim())
+    if !t.starts_with("npub1") || t.len() != 63 { return t }
+    let out: Vec<u8> = []
+    let (acc, bits): (u64, u64) = (0, 0)
+    for b in std.bytes.of_str(t[5..57]).view_of() {
+        let v: u64 = 99
+        let all = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+        for i in 0..all.len() { if all[i] == b { v = i } }
+        if v == 99 { return t }
+        acc = ((acc << 5) | v) & 4095
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 255).to_u8())
+        }
+    }
+    std.text.to_hex(out)
+}
+
+/// True when `name` stands in `low` as a word of its own. Both are in small letters.
+priv fn bz_names(low: str, name: str) -> bool {
+    let from: u64 = 0
+    while from < low.len() && (try std.text.find_fold_from(low, name, from)).ok() is .Some(i) {
+        if (i == 0 || !is_wordy(low, i - 1) && low[i - 1..i] != "@") && !is_wordy(low, i + name.len()) { return true }
+        from = i + 1
+    }
+    false
+}
+
+priv fn bz_name(c: Config, pk: str) -> str needs { Chat, GwHub } {
+    let kept = GwHub.get("bz:name:$pk")
+    if !kept.is_empty() { return if kept == "-" { "" } else { kept } }
+    let got: Option<std.json.Value> = try bz_run(c, ["users", "get", "--pubkey", pk.clone()], "")
+    let rows = json_items(got ?? std.json.Value.Null)
+    let name = if rows.is_empty() { "" } else { json_text(rows[0], "display_name").trim() }
+    GwHub.set("bz:name:$pk", if name.is_empty() { "-" } else { name.clone() })
+    name
+}
+
+pub fn bz_send(c: Config, to: Source, md: str, reply_to: str, file: str) -> str needs { Chat, GwHub } fails { ChatError } {
+    let args: Vec<str> = ["messages", "send", "--channel", to.chat_id.clone()]
+    if !file.is_empty() { for a in ["--file", file.clone()] { args.push(a.clone()) } }
+    for a in ["--content", "-"] { args.push(a.clone()) }
+    let back = if to.thread_id.is_empty() { reply_to } else { to.thread_id }
+    if !back.is_empty() && bz_opt(c, "reply_to_mode", "first") != "off" && chat_flag(c, "buzz", "reply_in_thread", "BUZZ_REPLY_IN_THREAD", true) { for a in ["--reply-to", back.clone()] { args.push(a.clone()) } }
+    let called = args.clone()
+    for pk in bz_called(c, to.chat_id, md) { for a in ["--mention", pk.clone()] { called.push(a.clone()) } }
+    let got: std.Result<std.json.Value, ChatError> = try bz_run(c, called, md)
+    if got is .Err(e) && called.len() > args.len() && e.why.contains("not channel members") { got = try bz_run(c, args, md) }
+    // An "@word" that names nobody is refused, unless someone is named outright: then it stays text.
+    if got is .Err(e) && e.why.contains("does not match a current channel member") {
+        for a in ["--mention", GwHub.get("bz:me")] { args.push(a.clone()) }
+        got = try bz_run(c, args, md)
+    }
+    match got {
+        .Err(e) => fail e
+        .Ok(v) => {
+            if arg_bool(v, "accepted", false) && !json_text(v, "event_id").is_empty() { return json_text(v, "event_id") }
+            fail ChatError { why: if json_text(v, "message").is_empty() { "Buzz did not accept the message" } else { clip(json_text(v, "message"), 900) } }
+        }
+    }
+}
+
+pub fn bz_edit(c: Config, id: str, md: str) needs { Chat } fails { ChatError } { let _ = bz_run(c, ["messages", "edit", "--event", id.clone(), "--content=$md"], "")? }
+pub fn bz_delete(c: Config, id: str) needs { Chat } fails { ChatError } { let _ = bz_run(c, ["messages", "delete", "--event", id.clone()], "")? }
+pub fn bz_react(c: Config, id: str, emoji: str) needs { Chat } fails { ChatError } { if !emoji.is_empty() { let _ = bz_run(c, ["reactions", "add", "--event", id.clone(), "--emoji", emoji.clone()], "")? } }
+
+// ---- what comes in --------------------------------------------------------------------------
+
+/// A channel we watch: until when it was read, and who said what there lately.
+priv struct BzPlace { pub dm: bool = false, pub named: str = "", pub last: i64 = 0, pub seen: Vec<str> = [], pub said: Map<str, (str, str)> = Map.new() }
+
+priv struct BzSelf { pub id: str = "", pub name: str = "", pub places: Map<str, BzPlace> = Map.new() }
+
+/// The thread of a message and the message it answers, by its "e" tags.
+priv fn bz_roots(v: std.json.Value) -> (str, str) {
+    let (root, reply, last) = ("", "", "")
+    for t in json_items(json_member(v, "tags")) {
+        let p = json_strings(t)
+        if p.len() < 2 || p[0] != "e" || p[1].is_empty() { continue }
+        last = p[1].clone()
+        match if p.len() > 3 { p[3].clone() } else { "" } { "root" => root = last.clone(), "reply" => reply = last.clone(), _ => {} }
+    }
+    let thread = if !root.is_empty() { root.clone() } else if !reply.is_empty() { reply.clone() } else { last.clone() }
+    (thread, if !reply.is_empty() { reply } else if !root.is_empty() { root } else { last })
+}
+
+priv fn bz_tags(v: std.json.Value, pk: str) -> bool {
+    for t in json_items(json_member(v, "tags")) { let p = json_strings(t); if p.len() > 1 && p[0] == "p" && std.text.ascii_lower_str(p[1]) == pk { return true } }
+    false
+}
+
+/// A direct message is a channel named "DM" without a description.
+priv fn bz_dm(ch: std.json.Value) -> bool { json_text(ch, "name").trim() == "DM" && json_text(ch, "description").trim().is_empty() }
+
+/// The words without our name at their beginning, and whether they name us.
+priv fn bz_own(me: BzSelf, text: str) -> (str, bool) {
+    let low = std.text.ascii_lower_str(text)
+    let called = !me.name.is_empty() && bz_names(low, "@${std.text.ascii_lower_str(me.name)}") || bz_names(low, me.id)
+    let t = text.trim()
+    for n in ["@${me.name}", "@${me.id}", me.id.clone()] {
+        if n.len() > 1 && std.text.is_char_boundary(t, n.len()) && std.text.eq_ignore_ascii_case(t[..n.len()], n) && !is_wordy(t, n.len()) {
+            let rest = t[n.len()..].clone()
+            while rest.starts_with(" ") || rest.starts_with(":") || rest.starts_with(",") { rest = rest[1..].clone() }
+            return (rest, true)
+        }
+    }
+    (t, called)
+}
+
+priv fn bz_message(c: Config, me: BzSelf, chat: str, mut p: BzPlace, v: std.json.Value) needs { Chat, Api, GwHub } {
+    let id = json_text(v, "id")
+    if id.is_empty() || p.seen.contains(id) { return }
+    p.seen.push(id.clone())
+    if p.seen.len() > 500 { let _: Option<str> = try p.seen.remove(0) }
+    p.last = std.num.max(p.last, arg_i64(v, "created_at", 0))
+    // Chat messages, forum posts and the comments on them.
+    match arg_i64(v, "kind", 0) { 9 | 45_001 | 45_003 => {}, _ => return }
+    let who = std.text.ascii_lower_str(json_text(v, "pubkey"))
+    let words = json_text(v, "content")
+    p.said.insert(id.clone(), (who.clone(), clip(words, 500)))
+    if p.said.len() > 1000 { p.said = Map.new() }
+    if who.is_empty() || who == me.id { return }
+    let (thread, back) = bz_roots(v)
+    let parent = p.said.lookup(back) ?? ("", "")
+    let (text, called) = bz_own(me, words)
+    let e = Event {
+        src: Source { platform: "buzz", chat_id: chat.clone(), chat_name: p.named.clone(), chat_type: if p.dm { "dm" } else { "group" }, user_id: who.clone(), user_name: bz_name(c, who), thread_id: thread }
+        id: id.clone(), text, quoted: parent.1.clone(), to_me: p.dm || called || bz_tags(v, me.id) || parent.0 == me.id
+    }
+    if may_talk(c, e) { bz_files(c, mut e, v) } else if chat_list(c, "buzz", "reaction_only_users", "BUZZ_REACTION_ONLY_USERS").contains(who) && called {
+        let _: Option<()> = try bz_react(c, id, "👀")
+        return
+    }
+    if !e.text.is_empty() || !e.files.is_empty() { GwHub.push(e) }
+}
+
+/// Fetches what a message names in its "imeta" tags: from the relay or a listed host, with the size and
+/// the checksum that the tag promises.
+priv fn bz_files(c: Config, mut e: Event, v: std.json.Value) needs { Chat, Api } {
+    let hosts = chat_list(c, "buzz", "attachment_origins", "BUZZ_ATTACHMENT_ORIGINS").map({ h => bz_host(h) })
+    hosts.push(bz_host(bz_relay(c)))
+    let bad: u64 = 0
+    for t in json_items(json_member(v, "tags")) {
+        let p = json_strings(t)
+        if p.is_empty() || p[0] != "imeta" { continue }
+        let f: Map<str, str> = Map.new()
+        for x in p { if (try std.text.find(x, " ")).ok() is .Some(i) { let _ = f.insert(x[..i].clone(), x[i + 1..].trim()) } }
+        let url = f.lookup("url") ?? ""
+        let size = parsed_u64(f.lookup("size") ?? "") ?? 0
+        let local = url.starts_with("http://127.0.0.1:") && bz_relay(c).starts_with("http://127.0.0.1:")
+        if e.files.len() >= 4 || size == 0 || size > 20 * 1_048_576 || !url.starts_with("https://") && !local || !hosts.contains(bz_host(url)) {
+            bad += 1
+            continue
+        }
+        let got: std.Result<ApiReply, ChatError> = try chat_download(url, [], [])
+        let kept: Option<str> = .None
+        if got is .Ok(r) && r.body.len() == size && std.text.to_hex(std.crypto.sha256(r.body).to_vec()) == std.text.ascii_lower_str(f.lookup("x") ?? "") { kept = try keep_incoming(c, f.lookup("filename") ?? "", f.lookup("m") ?? "", r.body) }
+        if kept is .Some(path) { e.files.push(path) } else { bad += 1 }
+    }
+    if bad > 0 { e.text = "${e.text}\n[$bad Buzz attachment(s) could not be downloaded or failed integrity checks.]".trim() }
+}
+
+/// "host:port" of an address, without anything that could make another host look like it.
+priv fn bz_host(url: str) -> str {
+    let s = std.text.ascii_lower_str(url)
+    let s2 = if (try std.text.find(s, "://")).ok() is .Some(i) { s[i + 3..].clone() } else { s.clone() }
+    let end = s2.len()
+    for cut in ["/", "?", "#", "\\"] { if (try std.text.find(s2, cut)).ok() is .Some(i) { end = std.num.min(end, i) } }
+    let h = s2[..end].clone()
+    if h.contains("@") { "" } else if h.ends_with(":443") { h[..h.len() - 4].clone() } else { h }
+}
+
+priv fn bz_cursor_file(c: Config) -> str { "${chat_home(c)}/platforms/buzz-cursors.json" }
+
+priv fn bz_keep(c: Config, me: BzSelf) needs { Chat } {
+    let all = Obj.new()
+    for (id, p) in me.places.entries() {
+        let o = Obj.new()
+        o.num("last", p.last)
+        o.flag("dm", p.dm)
+        o.raw("seen", json_array(p.seen.map({ x => std.json.encode<str>(x) })))
+        all.raw(id, o.done())
+    }
+    if (try gw_write_private(bz_cursor_file(c), std.bytes.of_str("{\"me\":\"${me.id}\",\"relay\":${std.json.encode<str>(bz_relay(c))},\"places\":${all.done()}}"))) is .Err(e) { gw_log("buzz: the place in the channels could not be kept: $e") }
+}
+
+/// Starts to watch what is new among the channels. What was said there before stays unanswered, except
+/// where an earlier run left its place.
+priv fn bz_find(c: Config, mut me: BzSelf, kept: std.json.Value, began: bool) needs { Chat } fails { ChatError } {
+    let only = chat_list(c, "buzz", "channels", "BUZZ_CHANNELS")
+    let all: Vec<(str, str, bool)> = []
+    let dms: Option<std.json.Value> = try bz_run(c, ["dms", "list"], "")
+    for d in json_items(dms ?? std.json.Value.Null) { if !json_text(d, "dm_id").is_empty() { all.push((json_text(d, "dm_id"), "DM", true)) } }
+    for ch in json_items(bz_run(c, ["channels", "list"], "")?) {
+        let id = json_text(ch, "channel_id")
+        if !id.is_empty() && (only.is_empty() || only.contains(id) || bz_dm(ch)) { all.push((id, json_text(ch, "name"), bz_dm(ch))) }
+    }
+    for x in all {
+        if me.places.lookup(x.0) is .Some(old) {
+            if x.2 && !old.dm {
+                old.dm = true
+                me.places.insert(x.0.clone(), old)
+            }
+            continue
+        }
+        let p = BzPlace { dm: x.2, named: x.1.clone() }
+        let was = json_member(json_member(kept, "places"), x.0)
+        if !was.is_null() && json_text(kept, "me") == me.id && json_text(kept, "relay") == bz_relay(c) {
+            p.last = arg_i64(was, "last", 0)
+            p.seen = json_strings(json_member(was, "seen"))
+        } else if began || !x.2 {
+            p.last = now_ms() / 1000
+            let got: Option<std.json.Value> = try bz_run(c, ["messages", "get", "--channel", x.0.clone(), "--limit", "50"], "")
+            for v in json_items(got ?? std.json.Value.Null) {
+                p.seen.push(json_text(v, "id"))
+                p.said.insert(json_text(v, "id"), (std.text.ascii_lower_str(json_text(v, "pubkey")), clip(json_text(v, "content"), 500)))
+            }
+        }
+        me.places.insert(x.0.clone(), p)
+    }
+}
+
+pub fn bz_listen(c0: Config) needs { Chat, Api, GwHub } {
+    let wait: u64 = 2000
+    let me = BzSelf {}
+    let round: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let c = fresh_config(c0)
+        let end: std.Result<(), ChatError> = try {
+            if GwHub.get("up:buzz") != "connected" {
+                let own = json_items(bz_run(c, ["users", "get"], "")?)
+                if own.is_empty() || json_text(own[0], "pubkey").is_empty() { fail ChatError { why: "the relay knows no profile for this key: is it a member of the community?", retry: true, wait_ms: 60_000 } }
+                me.id = std.text.ascii_lower_str(json_text(own[0], "pubkey"))
+                me.name = json_text(own[0], "display_name").trim()
+                GwHub.set("bz:me", me.id)
+                bz_find(c, mut me, json_value(std.sys.Fs.read_text(bz_cursor_file(c)) ?? ""), me.places.len() == 0)?
+                if me.places.len() == 0 { fail ChatError { why: "there is no channel to watch: set BUZZ_CHANNELS or join one", wait_ms: 60_000 } }
+                chat_up("buzz", if me.name.is_empty() { clip(me.id, 16) } else { me.name.clone() })
+                bz_keep(c, me)
+                wait = 2000
+            }
+            let pause = std.num.max((parsed_f64(bz_opt(c, "poll_interval", "4")) ?? 4.0) * 1000.0, if bz_relay(c).starts_with("http://127.0.0.1:") { 100.0 } else { 1000.0 }).to_i64()
+            let until = now_ms() + pause
+            while now_ms() < until && !std.tasks.scope_cancelled() { gw_nap(100) }
+            if std.tasks.scope_cancelled() { return }
+            round += 1
+            if round % 5 == 0 { bz_find(c, mut me, json_value(""), false)? }
+            let moved = false
+            for id in me.places.keys().map({ k => k.clone() }) {
+                let .Some(p) = me.places.remove(id) else { continue }
+                let args: Vec<str> = ["messages", "get", "--channel", id.clone(), "--limit", "50"]
+                if p.last > 0 { for a in ["--since", "${p.last}"] { args.push(a.clone()) } }
+                let got: std.Result<std.json.Value, ChatError> = try bz_run(c, args, "")
+                let before = p.seen.len().to_i64() + p.last
+                if got is .Ok(v) {
+                    let rows = json_items(v)
+                    rows.sort_by({ a, b => arg_i64(a, "created_at", 0).cmp(arg_i64(b, "created_at", 0)) })
+                    for x in rows { bz_message(c, me, id, mut p, x) }
+                }
+                if p.seen.len().to_i64() + p.last != before { moved = true }
+                me.places.insert(id.clone(), p)
+                if got is .Err(e) { if e.retry { fail e } }
+            }
+            if moved { bz_keep(c, me) }
+        }
+        if end is .Err(e) {
+            if std.tasks.scope_cancelled() { return }
+            chat_down("buzz", ChatError { why: e.why.clone(), wait_ms: e.wait_ms }, mut wait)
+        }
+    }
+}
+
+test "how Buzz messages are read" {
+    assert bz_hex("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6") == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d" && bz_hex("AB") == "ab"
+    let me = BzSelf { id: "ab12", name: "Chip" }
+    assert bz_own(me, "@chip: /whoami") == ("/whoami", true) && bz_own(me, "ask @Chip!") == ("ask @Chip!", true) && !bz_own(me, "mail@Chip or @Chipper").1
+    assert bz_own(me, "ééé") == ("ééé", false) && bz_own(me, "@ch") == ("@ch", false)
+    let v = json_value("{\"tags\":[[\"e\",\"r1\",\"\",\"root\"],[\"e\",\"p1\",\"\",\"reply\"],[\"p\",\"AB12\"]]}")
+    assert bz_roots(v) == ("r1", "p1") && bz_tags(v, "ab12") && bz_roots(json_value("{\"tags\":[[\"e\",\"x\"]]}")) == ("x", "x")
+    assert bz_host("https://Relay.example:443/a") == "relay.example" && bz_host("https://relay.example@evil.example/") == "" && bz_host("https://evil.example\\@relay.example") == "evil.example"
+}

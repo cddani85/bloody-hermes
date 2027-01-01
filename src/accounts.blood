@@ -1,0 +1,652 @@
+/// Accounts at model providers that are used through a sign-in instead of an API key: who they are,
+/// how their tokens are kept fresh, and how a sign-in of another program on this machine is shared
+/// with that program. Endpoints, token rules and file layouts follow Hermes Agent's
+/// `hermes_cli/auth*.py` and `agent/credential_pool*.py` (MIT, Nous Research).
+///
+/// There is no client ID in here: each one belongs to whoever registered it. See `client_for`.
+namespace bhermes
+
+/// id | name | flow | sign-in server | where a device flow begins | where tokens come from | browser page | scope | who registers programs
+const ACCOUNTS: str = """
+nous|Nous Portal|device|https://portal.nousresearch.com|/api/oauth/device/code|/api/oauth/token||inference:invoke|Nous Research
+openai-codex|ChatGPT plan|codex|https://auth.openai.com|/api/accounts/deviceauth/usercode|/oauth/token|/oauth/authorize|openid profile email offline_access|OpenAI
+xai-oauth|xAI account|device|https://auth.x.ai|/oauth2/device/code|/oauth2/token|/oauth2/authorize|openid profile email offline_access api:access|xAI
+minimax-oauth|MiniMax plan|minimax|https://api.minimax.io|/oauth/code|/oauth/token||group_id profile model.completion|MiniMax
+qwen-oauth|Qwen account|none|||||||
+copilot|GitHub Copilot|device|https://github.com|/login/device/code|/login/oauth/access_token||read:user|GitHub
+openrouter|OpenRouter|paste|https://openrouter.ai||/api/v1/auth/keys|/auth||
+"""
+
+const REFRESH_WAIT: i64 = 40
+
+pub struct Account {
+    pub id: str
+    pub name: str
+    /// "device", "codex" and "minimax" show a code; "paste" makes an API key in the browser; "none"
+    /// only uses a sign-in made elsewhere.
+    pub flow: str
+    pub server: str
+    pub begin: str
+    pub token: str
+    pub page: str
+    pub scope: str
+    pub issuer: str
+}
+
+pub fn all_accounts() -> Vec<Account> {
+    let out: Vec<Account> = []
+    for l in ACCOUNTS.lines() {
+        let f = l.split("|")
+        if f.len() < 9 { continue }
+        out.push(Account { id: f[0].clone(), name: f[1].clone(), flow: f[2].clone(), server: f[3].clone(), begin: f[4].clone(), token: f[5].clone(), page: f[6].clone(), scope: f[7].clone(), issuer: f[8].clone() })
+    }
+    out
+}
+
+pub fn find_account(id: str) -> Option<Account> {
+    for a in all_accounts() { if a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+/// Providers that have no API key at all, so that nothing else may be sent there.
+pub fn only_account(id: str) -> bool { is_one(id, ["openai-codex", "xai-oauth", "minimax-oauth", "qwen-oauth", "copilot"]) }
+
+priv fn account_env(id: str, what: str) -> str { "BHERMES_${std.text.ascii_upper_str(id).replace("-", "_")}_$what" }
+
+/// The sign-in server. It can be set, for a staging server or a test.
+pub fn account_server(c: Config, a: Account) -> str {
+    let set = c.secret(account_env(a.id, "AUTH_URL"))
+    if set.is_empty() && a.id == "nous" { set = first_text([c.secret("HERMES_PORTAL_BASE_URL"), c.secret("NOUS_PORTAL_BASE_URL")]) }
+    no_slash(if set.is_empty() { a.server } else { set })
+}
+
+/// The ID of the app that a new sign-in is for. Only the user can name one: an ID that a vendor
+/// registered for its own program, or for Hermes Agent, is not ours to use.
+pub fn client_for(c: Config, id: str) -> str { first_text([c.secret(account_env(id, "CLIENT_ID")), c.at("auth.client_ids.$id", "")]) }
+
+/// What to do without a client ID.
+pub fn no_client_text(a: Account) -> str {
+    let other = match a.id {
+        "nous" => "NOUS_API_KEY with a key from the Portal works today, and so does 'bhermes auth import' when Hermes Agent is signed in on this machine"
+        "openai-codex" => "'bhermes auth import' works today when Codex CLI or Hermes Agent is signed in on this machine, and so does OPENAI_API_KEY"
+        "xai-oauth" => "XAI_API_KEY works today, and so does 'bhermes auth import' when Hermes Agent is signed in on this machine"
+        "minimax-oauth" => "MINIMAX_API_KEY takes the key of a coding plan today, and 'bhermes auth import' works when Hermes Agent is signed in on this machine"
+        "copilot" => "'bhermes auth import gh' works today when the GitHub CLI is signed in on this machine, and so does a fine-grained token with Copilot access in COPILOT_GITHUB_TOKEN"
+        _ => "an API key works today"
+    }
+    "Signing in to ${a.name} needs the client ID of an app registered with ${a.issuer}, in auth.client_ids.${a.id} in config.yaml or in ${account_env(a.id, "CLIENT_ID")}. ${std.text.ascii_upper_str(other[0..1].clone())}${other[1..]}."
+}
+
+/// What a sign-in gave: the tokens and what is needed to renew them.
+pub struct Grant {
+    pub access: str
+    pub refresh: str = ""
+    pub client: str = ""
+    /// Unix seconds when `access` ends, or 0 when nobody said.
+    pub ends: i64 = 0
+    pub since: i64 = 0
+    pub scope: str = ""
+    /// The sign-in server, when it is not the usual one.
+    pub server: str = ""
+    pub token_url: str = ""
+    /// Where the models are, when it is not the usual place.
+    pub base: str = ""
+    /// When the whole sign-in ends, if the server told.
+    pub over_at: str = ""
+}
+
+/// In the year 2255. Later ones do not fit into a timestamp in nanoseconds.
+const LAST_SECOND: i64 = 9_000_000_000
+
+/// Unix seconds as the other programs write them.
+pub fn iso_of(at: i64) -> str {
+    let t = std.time.format_rfc3339(std.time.Timestamp { ns: std.num.clamp(at, 0, LAST_SECOND) * 1_000_000_000 })
+    "${t[0..19]}Z"
+}
+
+priv fn unix_of(v: std.json.Value) -> i64 {
+    if v.as_str() is .Some(s) {
+        let t: Option<std.time.Timestamp> = try std.time.parse_rfc3339(s)
+        if t is .Some(x) { return x.ns / 1_000_000_000 }
+        return std.num.clamp(parsed_i64(s) ?? 0, 0, LAST_SECOND)
+    }
+    let n = (v.as_f64() ?? 0.0).to_i64()
+    // Milliseconds, as Qwen's file has them.
+    std.num.clamp(if n > 100_000_000_000 { n / 1000 } else { n }, 0, LAST_SECOND)
+}
+
+/// Reads a sign-in out of any of the files: flat, with `tokens` inside, or a row of a pool.
+pub fn grant_of(v: std.json.Value) -> Grant {
+    let t = json_member(v, "tokens")
+    if !t.is_object() { t = v.clone() }
+    let g = Grant { access: arg_str(t, "access_token", "").trim(), refresh: arg_str(t, "refresh_token", "").trim() }
+    g.client = arg_str(v, "client_id", "")
+    g.since = unix_of(json_member(v, "obtained_at"))
+    g.ends = unix_of(json_member(v, "expires_at"))
+    if g.ends == 0 { g.ends = unix_of(json_member(v, "expiry_date")) }
+    g.scope = arg_str(v, "scope", "")
+    g.server = arg_str(v, "portal_base_url", "")
+    g.token_url = arg_str(v, "token_url", arg_str(json_member(v, "discovery"), "token_endpoint", ""))
+    g.base = first_text([arg_str(v, "base_url", ""), arg_str(v, "inference_base_url", ""), arg_str(v, "resource_url", "")])
+    g.over_at = arg_str(v, "refresh_expires_at", "")
+    g
+}
+
+/// When the access token ends. What the token says about itself comes first, counted from when it
+/// was given to us: this machine's clock may be off.
+pub fn grant_end(g: Grant) -> i64 {
+    let v = jwt_claims(g.access)
+    let exp = unix_of(json_member(v, "exp"))
+    let iat = unix_of(json_member(v, "iat"))
+    if exp > 0 { return if g.since > 0 && iat > 0 && exp > iat { g.since + exp - iat } else { exp } }
+    g.ends
+}
+
+/// How long before its end a token is renewed.
+priv fn grant_margin(id: str, g: Grant) -> i64 {
+    match id {
+        "minimax-oauth" => 60
+        "xai-oauth" => {
+            let v = jwt_claims(g.access)
+            if unix_of(json_member(v, "exp")) - unix_of(json_member(v, "iat")) > 2700 { 3600 } else { 120 }
+        }
+        _ => 120
+    }
+}
+
+/// Whether the token can be used now. A Nous token also has to be one for models.
+pub fn grant_fresh(id: str, g: Grant, now: i64) -> bool {
+    if g.access.is_empty() { return false }
+    if id == "nous" && !for_models(g) { return false }
+    let end = grant_end(g)
+    end == 0 || end - now > grant_margin(id, g)
+}
+
+/// The Portal gives tokens for several things. Only one with this scope is for models.
+priv fn for_models(g: Grant) -> bool {
+    let v = jwt_claims(g.access)
+    if !v.is_object() { return false }
+    let said = json_member(v, "scope").as_str() ?? (json_member(v, "scp").as_str() ?? std.text.join(json_strings(json_member(v, "scp")), " "))
+    (if said.is_empty() { g.scope } else { said }).split(" ").contains("inference:invoke")
+}
+
+/// The address for models that a sign-in names, when a token may go there. "" for any other one.
+pub fn account_base(c: Config, id: str, said: str) -> str {
+    let url = no_slash(said)
+    if url.is_empty() { return "" }
+    if !url.contains("://") { url = "https://$url" }
+    let set = match find_provider(id) { .Some(p) => no_slash(c.secret(p.base_var)), .None => "" }
+    if !set.is_empty() && origin_of(set) is .Some(a) && origin_of(url) is .Some(b) && a == b { return url }
+    // An address that the user set wins over what a sign-in says.
+    if !set.is_empty() || !url.starts_with("https://") { return "" }
+    let hosts: Vec<str> = match id {
+        "nous" => ["inference-api.nousresearch.com"]
+        "minimax-oauth" => ["api.minimax.io", "api.minimaxi.com"]
+        "qwen-oauth" => ["portal.qwen.ai", "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"]
+        "xai-oauth" => ["api.x.ai"]
+        "openai-codex" => ["chatgpt.com"]
+        "copilot" => ["api.githubcopilot.com", "api.individual.githubcopilot.com", "api.business.githubcopilot.com", "api.enterprise.githubcopilot.com"]
+        _ => []
+    }
+    if origin_of(url) is .Some(o) && hosts.contains(o.replace("https://", "").replace(":443", "")) { if id == "qwen-oauth" && !url.ends_with("/v1") { "$url/v1" } else { url } } else { "" }
+}
+
+/// Where a provider's tokens may go: to the address its own variable sets, or to its own.
+priv fn account_home(c: Config, id: str) -> str {
+    match find_provider(id) { .Some(p) => no_slash(if c.secret(p.base_var).is_empty() { p.base } else { c.secret(p.base_var) }), .None => "" }
+}
+
+priv fn token_address(c: Config, a: Account, g: Grant) -> str needs { Api } fails { AuthFault } {
+    let server = account_server(c, a)
+    // An address that the server itself gave earlier, or that the other program is set to.
+    if a.id == "xai-oauth" {
+        if at_xai(server, g.token_url) { return g.token_url.clone() }
+        let found = arg_str(xai_about(server), "token_endpoint", "")
+        if at_xai(server, found) { return found }
+    }
+    if !g.server.is_empty() && is_one(a.id, ["nous", "minimax-oauth"]) && server == a.server { return "${no_slash(g.server)}${a.token}" }
+    "$server${a.token}"
+}
+
+/// Whether xAI's sign-in server may name `u` as one of its addresses.
+pub fn at_xai(server: str, u: str) -> bool { u.starts_with("https://") && host_is(u, "x.ai") || !u.is_empty() && url_origin(u) == url_origin(server) }
+
+/// What xAI's sign-in server says about its own addresses.
+pub fn xai_about(server: str) -> std.json.Value needs { Api } {
+    let r: Option<ApiReply> = try Api.call(ApiCall { url: "$server/.well-known/openid-configuration", headers: [("Accept", "application/json"), ("User-Agent", OUR_AGENT)], timeout_ms: 15_000, max_bytes: 1_000_000 })
+    match r { .Some(x) if x.status == 200 => x.json(), _ => .Null }
+}
+
+/// What a token answer holds, on top of what was known.
+pub fn grant_from(c: Config, a: Account, v: std.json.Value, old: Grant, now: i64) -> Grant {
+    let g = old.clone()
+    g.access = arg_str(v, "access_token", "").trim()
+    let next = arg_str(v, "refresh_token", "").trim()
+    if !next.is_empty() { g.refresh = next }
+    g.since = now
+    let life = json_member(v, "expires_in")
+    if life.is_null() { life = json_member(v, "expired_in") }
+    let n = unix_of(life)
+    g.ends = if n <= 0 { 0 } else if n > 1_000_000_000 { n } else { now + n }
+    g.scope = arg_str(v, "scope", g.scope)
+    let base = account_base(c, a.id, first_text([arg_str(v, "inference_base_url", ""), if a.id == "minimax-oauth" { arg_str(v, "resource_url", "") } else { "" }]))
+    if !base.is_empty() { g.base = base }
+    let left = unix_of(json_member(v, "refresh_token_expires_in"))
+    if left > 0 && left < 1_000_000_000 { g.over_at = iso_of(now + left) }
+    g
+}
+
+/// Trades the refresh token for new tokens. Most servers take each refresh token once, so whoever
+/// calls this holds the lock and saves the answer at once.
+pub fn renew_grant(c: Config, a: Account, g: Grant) -> Grant needs { Api, std.sys.Clock } fails { AuthFault } {
+    if g.refresh.is_empty() { fail AuthFault { why: "The sign-in to ${a.name} has ended", over: true } }
+    // A token names the app it was given to. That app alone can renew it.
+    let said = jwt_claims(g.access)
+    let client = first_text([g.client.clone(), arg_str(said, "client_id", ""), arg_str(said, "azp", ""), client_for(c, a.id)])
+    if client.is_empty() { fail AuthFault { why: "The sign-in to ${a.name} does not say which app it belongs to, so it cannot be renewed here", over: true } }
+    let url = token_address(c, a, g)?
+    let pairs: Vec<(str, str)> = [("grant_type", "refresh_token"), ("client_id", client.clone())]
+    let more: Vec<(str, str)> = []
+    if a.id == "nous" { more.push(("x-nous-refresh-token", g.refresh.clone())) } else { pairs.push(("refresh_token", g.refresh.clone())) }
+    let r = auth_post(url, more, pairs, "")?
+    let v = r.json()
+    if r.status < 300 && !arg_str(v, "access_token", "").is_empty() && arg_str(v, "status", "success") == "success" {
+        let n = grant_from(c, a, v, g, unix_now())
+        n.client = client
+        return n
+    }
+    let code = auth_code(r)
+    let words = std.text.ascii_lower_str(r.text())
+    let gone = has_any(code, ["invalid_grant", "token_invalidated", "token_revoked", "invalid_token", "unauthorized_client", "refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated"]) || has_any(words, ["invalid_grant", "refresh_token_reused", "invalid_refresh_token"])
+    // xAI answers 403 when the plan does not include this, which says nothing about the token.
+    let over = gone || !auth_busy(r) && (r.status == 401 || r.status == 403 && a.id != "xai-oauth")
+    fail AuthFault { why: "${a.name} did not renew the sign-in: ${auth_words(r)}", over }
+}
+
+// ── Our own rows ────────────────────────────────────────────────────────────────────────────────
+
+priv fn account_row(c: Config, id: str, key: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let auth: Option<std.json.Value> = try read_auth(c)
+    for e in pool_of(auth ?? std.json.Value.Null, id) { if arg_str(e, "id", "") == key { return .Some(e.clone()) } }
+    .None
+}
+
+/// A row with the tokens of `g`.
+pub fn with_grant(e: std.json.Value, g: Grant, now: i64) -> std.json.Value {
+    let x = e.clone()
+    for p in [("access_token", g.access.clone()), ("refresh_token", g.refresh.clone()), ("client_id", g.client.clone()), ("scope", g.scope.clone()), ("base_url", g.base.clone()), ("portal_base_url", g.server.clone()), ("token_url", g.token_url.clone()), ("refresh_expires_at", g.over_at.clone())] {
+        x = if p.1.is_empty() { without_key(x, p.0) } else { with_field(x, p.0, quoted(p.1)) }
+    }
+    x = if g.ends > 0 { with_field(x, "expires_at", quoted(iso_of(g.ends))) } else { without_key(x, "expires_at") }
+    x = with_field(x, "obtained_at", quoted(iso_of(now)))
+    with_field(x, "last_refresh", quoted(iso_of(now)))
+}
+
+priv fn save_row(c: Config, id: str, key: str, f: |std.json.Value| -> std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { AuthFault } {
+    match try edit_pool(c, id, |rows| {
+        let out: Vec<std.json.Value> = []
+        for e in rows { out.push(if arg_str(e, "id", "") == key { f(e) } else { e.clone() }) }
+        out
+    }) {
+        .Ok(_) => {}
+        .Err(e) => fail AuthFault { why: "The sign-in could not be saved: ${e.why}" }
+    }
+}
+
+/// Notes that only a new sign-in helps. The tokens go: a used refresh token must not be sent again.
+priv fn end_row(c: Config, id: str, key: str, why: str, now: i64) needs { std.sys.Fs, std.sys.Random } {
+    let _: Option<()> = try save_row(c, id, key, |e| {
+        let x = e.clone()
+        for k in ["access_token", "refresh_token"] { x = without_key(x, k) }
+        x = with_field(x, "last_status", "\"dead\"")
+        x = with_field(x, "last_status_at", "$now")
+        with_field(x, "last_error_message", quoted(clip(why, 300)))
+    })
+}
+
+priv fn again_text(a: Account) -> str { "Sign in again with: bhermes auth login ${a.id}" }
+
+/// The token of one stored account, renewed when it is about to end or when the provider has just
+/// `refused` it. Only one process renews at a time; the others take what it got.
+pub fn account_key(c: Config, id: str, k: Key, refused: str) -> Key needs { Api, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthFault } {
+    let .Some(a) = find_account(id) else { fail AuthFault { why: "'$id' has no account sign-in", over: true } }
+    let .Some(row) = account_row(c, id, k.id) else { fail AuthFault { why: "This sign-in is no longer stored", over: true } }
+    let out = k.clone()
+    let g = if arg_str(row, "link", "").is_empty() { own_grant(c, a, k.id, grant_of(row), refused)? } else { linked_grant(c, a, row, refused)? }
+    out.value = g.access
+    out.base = account_base(c, id, g.base)
+    out
+}
+
+priv fn own_grant(c: Config, a: Account, key: str, g: Grant, refused: str) -> Grant needs { Api, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthFault } {
+    if grant_fresh(a.id, g, unix_now()) && g.access != refused { return g.clone() }
+    let lock = match try std.sys.Fs.lock_path_within("${c.home}/auth-${a.id}", std.time.seconds(REFRESH_WAIT)) { .Ok(l) => l, .Err(_) => fail AuthFault { why: "Another process is still renewing the sign-in to ${a.name}" } }
+    defer std.sys.Fs.Lock.release(move lock)
+    let .Some(row) = account_row(c, a.id, key) else { fail AuthFault { why: "This sign-in is no longer stored", over: true } }
+    let now = unix_now()
+    let held = grant_of(row)
+    if grant_fresh(a.id, held, now) && held.access != refused { return held }
+    if arg_str(row, "last_status", "") == "dead" { fail AuthFault { why: "The sign-in to ${a.name} has ended. ${again_text(a)}", over: true } }
+    // A token that cannot be saved must not be asked for: the old one would be spent.
+    save_row(c, a.id, key, |e| e.clone())?
+    match try renew_grant(c, a, held) {
+        .Ok(n) => {
+            save_row(c, a.id, key, |e| with_field(with_grant(e, n, now), "last_status", "\"ok\""))?
+            n
+        }
+        .Err(e) => {
+            if e.over {
+                end_row(c, a.id, key, e.why, now)
+                fail AuthFault { why: "${e.why}. ${again_text(a)}", over: true }
+            }
+            // The old token may still have its last minutes.
+            if grant_end(held) > now && held.access != refused { return held }
+            fail e
+        }
+    }
+}
+
+/// `auth.json` for another profile. It borrows the sign-ins in place of copying them, because two
+/// owners of one refresh token sign each other out.
+pub fn borrowed_auth(text: str, path: str) -> str {
+    let v = json_value(text)
+    let pools = json_member(v, "credential_pool")
+    if !pools.is_object() { return text.clone() }
+    for id in json_keys_providers(pools) {
+        let rows: Vec<str> = []
+        for e in pool_of(v, id) {
+            if arg_str(e, "auth_type", "api_key") == "api_key" || !arg_str(e, "link", "").is_empty() {
+                rows.push(e.encode())
+                continue
+            }
+            let o = Obj.new()
+            for k in ["id", "label"] { o.text(k, arg_str(e, k, "")) }
+            o.text("auth_type", "oauth")
+            o.text("source", "profile")
+            o.num("priority", arg_i64(e, "priority", 0))
+            o.text("link", path)
+            o.text("place", "own:${arg_str(e, "id", "")}")
+            rows.push(o.done())
+        }
+        pools = with_field(pools, id, json_array(rows))
+    }
+    with_field(v, "credential_pool", pools.encode()).encode()
+}
+
+// ── Sign-ins of other programs ──────────────────────────────────────────────────────────────────
+
+/// One sign-in found on this machine. `place` says where in the file `path` it is.
+pub struct SignFound { pub id: str, pub place: str, pub path: str, pub label: str, pub source: str, pub note: str = "" }
+
+/// Hermes's folder, when it is not our own.
+pub fn hermes_root(c: Config) -> str {
+    let set = c.secret("HERMES_HOME")
+    if set.is_empty() || set == c.home { "${c.user_home}/.hermes" } else { full_path(c, c.user_home, set) }
+}
+
+priv fn grant_at(v: std.json.Value, place: str) -> Option<Grant> {
+    let parts = place.split(":")
+    let at = match parts[0] {
+        "state" if parts.len() == 2 => json_member(json_member(v, "providers"), parts[1])
+        "pool" if parts.len() == 3 => {
+            let x = std.json.Value.Null
+            for e in pool_of(v, parts[1]) { if arg_str(e, "id", "") == parts[2] { x = e.clone() } }
+            x
+        }
+        _ => v.clone()
+    }
+    if at.is_object() { .Some(grant_of(at)) } else { .None }
+}
+
+/// The name of the account a token is for, or "".
+pub fn account_label(g: Grant) -> str {
+    let v = jwt_claims(g.access)
+    clip(first_text([arg_str(v, "email", ""), arg_str(json_member(v, "https://api.openai.com/profile"), "email", ""), arg_str(v, "preferred_username", ""), arg_str(v, "upn", "")]), 120)
+}
+
+/// What can be taken over, without asking any server.
+pub fn find_sign_ins(c: Config) -> Vec<SignFound> needs { std.sys.Fs } {
+    let out: Vec<SignFound> = []
+    let hermes = "${hermes_root(c)}/auth.json"
+    let v = json_value(std.sys.Fs.read_text(hermes) ?? "")
+    let seen: Vec<str> = []
+    for a in all_accounts() {
+        let st = json_member(json_member(v, "providers"), a.id)
+        let g = grant_of(st)
+        // A guest of the Portal belongs to Hermes's own trial.
+        if !g.access.is_empty() && arg_str(st, "auth_method", "") != "anonymous" {
+            out.push(SignFound { id: a.id.clone(), place: "state:${a.id}", path: hermes.clone(), label: account_label(g), source: "hermes" })
+            seen.push(g.refresh.clone())
+            seen.push(g.access.clone())
+        }
+        for e in pool_of(v, a.id) {
+            let g = grant_of(e)
+            if arg_str(e, "auth_type", "api_key") == "api_key" || g.access.is_empty() || arg_str(e, "last_status", "") == "dead" || arg_str(e, "auth_method", "") == "anonymous" { continue }
+            if seen.contains(g.access) || !g.refresh.is_empty() && seen.contains(g.refresh) { continue }
+            out.push(SignFound { id: a.id.clone(), place: "pool:${a.id}:${arg_str(e, "id", "")}", path: hermes.clone(), label: first_text([account_label(g), arg_str(e, "label", "")]), source: "hermes" })
+        }
+    }
+    let codex = "${first_text([c.secret("CODEX_HOME"), "${c.user_home}/.codex"])}/auth.json"
+    let g = grant_of(json_value(std.sys.Fs.read_text(codex) ?? ""))
+    if !g.access.is_empty() { out.push(SignFound { id: "openai-codex", place: "codex", path: codex, label: account_label(g), source: "codex" }) }
+    let qwen = "${c.user_home}/.qwen/oauth_creds.json"
+    let g = grant_of(json_value(std.sys.Fs.read_text(qwen) ?? ""))
+    if !g.access.is_empty() { out.push(SignFound { id: "qwen-oauth", place: "qwen", path: qwen, label: account_label(g), source: "qwen", note: "Qwen stopped this service for its free accounts in April 2026" }) }
+    let gh = "${first_text([c.secret("GH_CONFIG_DIR"), "${first_text([c.secret("XDG_CONFIG_HOME"), "${c.user_home}/.config"])}/gh"])}/hosts.yml"
+    if (std.sys.Fs.read_text(gh) ?? "").contains("github.com:") && find_program(c, "gh", mcp_child_env(c, [])) is .Some(p) { out.push(SignFound { id: "copilot", place: "gh", path: p, label: "GitHub CLI", source: "gh" }) }
+    out
+}
+
+/// Starts using a sign-in of another program. Only the place is stored, never a copy of its tokens:
+/// two owners of one refresh token sign each other out.
+pub fn link_sign_in(c: Config, f: SignFound) -> str needs { std.sys.Fs, std.sys.Random } fails { AuthFault } {
+    let id = clip(new_id(), 6)
+    let o = Obj.new()
+    o.text("id", id)
+    o.text("auth_type", "oauth")
+    o.text("source", f.source)
+    o.text("link", f.path)
+    o.text("place", f.place)
+    o.text("last_status", "ok")
+    let row = json_of(o.done())
+    let known = ""
+    match try edit_pool(c, f.id, |rows| {
+        let out: Vec<std.json.Value> = []
+        for e in rows { if arg_str(e, "link", "") == f.path && arg_str(e, "place", "") == f.place { known = arg_str(e, "id", "") } else { out.push(e.clone()) } }
+        row = with_field(with_field(row, "label", quoted(if f.label.is_empty() { f.source } else { f.label })), "priority", "${out.len()}")
+        if !known.is_empty() { row = with_field(row, "id", quoted(known)) }
+        out.push(row.clone())
+        out
+    }) { .Ok(_) => arg_str(row, "id", id), .Err(e) => fail AuthFault { why: e.why } }
+}
+
+priv fn read_linked(path: str, place: str, name: str) -> (std.json.Value, Grant) needs { std.sys.Fs } fails { AuthFault } {
+    let v = json_value(std.sys.Fs.read_text(path) ?? "")
+    match grant_at(v, place) {
+        .Some(g) if !g.access.is_empty() || !g.refresh.is_empty() => (v, g)
+        _ => fail AuthFault { why: "$name is no longer signed in there ($path)", over: true }
+    }
+}
+
+priv fn linked_grant(c: Config, a: Account, row: std.json.Value, refused: str) -> Grant needs { Api, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthFault } {
+    let path = arg_str(row, "link", "")
+    let place = arg_str(row, "place", "")
+    if place == "gh" {
+        let cmd = std.sys.Command { program: path, args: ["auth", "token", "--hostname", "github.com"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+        let ran: Option<Ran> = try run_bounded(cmd, 15_000_000_000)
+        let token = match ran { .Some(r) if r.code == 0 => r.out.trim(), _ => "" }
+        if token.is_empty() || token.contains(" ") || token.contains("\n") { fail AuthFault { why: "The GitHub CLI is not signed in. Run: gh auth login", over: true } }
+        if token == refused { fail AuthFault { why: "GitHub Copilot refused the GitHub CLI's sign-in. Check that this account has Copilot", over: true } }
+        return Grant { access: token }
+    }
+    if place.starts_with("own:") {
+        // Another profile of ours: it keeps the tokens and its lock counts.
+        let d = c.clone()
+        d.home = path[0..path.len() - "/auth.json".len()].clone()
+        let key = place[4..].clone()
+        let .Some(x) = account_row(d, a.id, key) else { fail AuthFault { why: "The profile this sign-in came from no longer has it", over: true } }
+        return if arg_str(x, "link", "").is_empty() { own_grant(d, a, key, grant_of(x), refused)? } else if arg_str(x, "place", "").starts_with("own:") { fail AuthFault { why: "The profile this sign-in came from only borrows it", over: true } } else { linked_grant(d, a, x, refused)? }
+    }
+    let (_, g) = read_linked(path, place, a.name)?
+    if grant_fresh(a.id, g, unix_now()) && g.access != refused { return g }
+    if place == "codex" || place == "qwen" {
+        // These files have no lock that we could share, so their own program renews them.
+        if grant_end(g) > unix_now() && g.access != refused { return g }
+        let who = if place == "codex" { "Codex CLI ('codex')" } else { "Qwen CLI ('qwen')" }
+        fail AuthFault { why: "The sign-in of ${if place == "codex" { "Codex CLI" } else { "Qwen CLI" }} has ended. Start $who once, which renews it", over: true }
+    }
+    hermes_grant(c, a, path, place, refused)?
+}
+
+/// Takes a whole-file lock as Hermes does, waiting up to `secs`.
+priv fn take_flock(path: str, secs: u64) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AuthFault } {
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) { .Ok(x) => x, .Err(e) => fail AuthFault { why: "$path cannot be locked: $e" } }
+    let end = std.sys.Clock.now() + secs * 1_000_000_000
+    loop {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_) { return move fd }
+        if std.sys.Clock.now() > end || std.tasks.scope_cancelled() { break }
+        mcp_pause(50)
+    }
+    let _: Option<()> = try std.sys.Fs.close(move fd)
+    fail AuthFault { why: "Hermes Agent is busy with its sign-ins ($path)" }
+}
+
+/// `v` with the tokens of `new` wherever those of `old` were.
+priv fn swap_tokens(v: std.json.Value, old: Grant, new: Grant, now: i64) -> std.json.Value {
+    let t = json_member(v, "tokens")
+    let spot = if t.is_object() { t } else { v.clone() }
+    let same = !old.refresh.is_empty() && arg_str(spot, "refresh_token", "") == old.refresh || !old.access.is_empty() && arg_str(spot, "access_token", "") == old.access
+    if !same { return v.clone() }
+    spot = with_field(with_field(spot, "access_token", quoted(new.access)), "refresh_token", quoted(new.refresh))
+    if t.is_object() { return with_field(with_field(v, "tokens", spot.encode()), "last_refresh", quoted(iso_of(now))) }
+    let x = spot.clone()
+    if arg_str(v, "agent_key", "") == old.access && !old.access.is_empty() {
+        x = with_field(with_field(x, "agent_key", quoted(new.access)), "agent_key_obtained_at", quoted(iso_of(new.since)))
+        if new.ends > 0 { x = with_field(x, "agent_key_expires_at", quoted(iso_of(new.ends))) }
+    }
+    for p in [("scope", new.scope.clone()), ("obtained_at", iso_of(new.since)), ("expires_at", if new.ends > 0 { iso_of(new.ends) } else { "" }), ("refresh_expires_at", new.over_at.clone())] { if !p.1.is_empty() { x = with_field(x, p.0, quoted(p.1)) } }
+    if new.ends > 0 { x = with_field(x, "expires_in", "${std.num.max(new.ends - new.since, 0)}") }
+    if has_arg(v, "last_refresh") { x = with_field(x, "last_refresh", quoted(iso_of(now))) }
+    if has_arg(v, "last_status") { x = with_field(x, "last_status", "null") }
+    x
+}
+
+priv fn write_hermes(path: str, v: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { AuthFault } {
+    if (try write_private(path, v.encode())) is .Err(e) { fail AuthFault { why: "Hermes's sign-in could not be written back ($path): $e" } }
+}
+
+/// The file profiles of Hermes share for the Portal, which may hold the newest tokens.
+priv fn shared_nous(c: Config, path: str) -> str {
+    let set = c.secret("HERMES_SHARED_AUTH_DIR")
+    let root = main_home(path[0..path.len() - "/auth.json".len()].clone())
+    "${if set.is_empty() { "$root/shared" } else { full_path(c, c.user_home, set) }}/nous_auth.json"
+}
+
+/// Renews a sign-in inside Hermes's own file, the way Hermes does: under its locks, from the newest
+/// copy, and written back to every place that had the old tokens.
+priv fn hermes_grant(c: Config, a: Account, link: str, place: str, refused: str) -> Grant needs { Api, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AuthFault } {
+    let path = std.sys.Fs.resolve(link) ?? link.clone()
+    let dot: u64 = if path.ends_with(".json") { 5 } else { 0 }
+    let lock = take_flock("${path[0..path.len() - dot]}.lock", 30)?
+    defer { let _: Option<()> = try std.sys.Fs.close(move lock) }
+    let other = shared_nous(c, link)
+    let has_other = a.id == "nous" && (std.sys.Fs.exists(other) ?? false)
+    if !has_other { return hermes_renew(c, a, path, place, refused, "")? }
+    let lock2 = take_flock("${other[0..other.len() - 5]}.lock", 30)?
+    defer { let _: Option<()> = try std.sys.Fs.close(move lock2) }
+    hermes_renew(c, a, path, place, refused, other)?
+}
+
+/// Hermes's file `v` with the new tokens in every place that had the old ones.
+priv fn put_back(v: std.json.Value, id: str, old: Grant, new: Grant, now: i64) -> std.json.Value {
+    let all = v.clone()
+    let states = json_member(all, "providers")
+    let st = json_member(states, id)
+    if st.is_object() { all = with_field(all, "providers", with_field(states, id, swap_tokens(st, old, new, now).encode()).encode()) }
+    let pools = json_member(all, "credential_pool")
+    let rows: Vec<str> = []
+    for e in pool_of(all, id) { rows.push(swap_tokens(e, old, new, now).encode()) }
+    if !rows.is_empty() { all = with_field(all, "credential_pool", with_field(pools, id, json_array(rows)).encode()) }
+    with_field(all, "updated_at", quoted(iso_of(now)))
+}
+
+priv fn hermes_renew(c: Config, a: Account, path: str, place: str, refused: str, other: str) -> Grant needs { Api, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { AuthFault } {
+    let (v, g) = read_linked(path, place, a.name)?
+    let now = unix_now()
+    let first = g.clone()
+    let shared = if other.is_empty() { std.json.Value.Null } else { json_value(std.sys.Fs.read_text(other) ?? "") }
+    let who = arg_str(jwt_claims(g.access), "sub", "")
+    for x in [shared.clone(), json_member(shared, "renewal")] {
+        let s = grant_of(x)
+        // A newer token of the same person: the one here has been used up already.
+        if !s.refresh.is_empty() && s.refresh != g.refresh && !who.is_empty() && arg_str(jwt_claims(s.access), "sub", "") == who && grant_end(s) > grant_end(g) { g = s }
+    }
+    if grant_fresh(a.id, g, now) && g.access != refused {
+        if g.access != first.access { write_hermes(path, put_back(v, a.id, first, g, now))? }
+        return g
+    }
+    // Asked for only when it can be saved.
+    write_hermes(path, v)?
+    let n = match try renew_grant(c, a, g) {
+        .Ok(n) => n
+        .Err(e) => {
+            if !e.over && grant_end(g) > now && g.access != refused { return g }
+            fail AuthFault { why: if e.over { "${e.why}. Sign in again in Hermes Agent: hermes auth add ${a.id}" } else { e.why }, over: e.over }
+        }
+    }
+    write_hermes(path, put_back(v, a.id, first, n, now))?
+    if shared.is_object() {
+        let x = swap_tokens(shared, g, n, now)
+        let r = json_member(x, "renewal")
+        if r.is_object() { x = with_field(x, "renewal", swap_tokens(r, g, n, now).encode()) }
+        if x != shared { write_hermes(other, with_field(x, "updated_at", quoted(iso_of(now))))? }
+    }
+    n
+}
+
+priv fn test_token(body: str) -> str { "e30.${std.enc.base64_str(std.bytes.of_str(body).view_of(), .UrlNoPad)}.s" }
+
+test "sign-ins are read from every kind of file" {
+    let now = 2_000_000_000
+    let t = test_token("{\"iat\":1000,\"exp\":4600,\"scope\":\"inference:invoke\"}")
+    // Counted from when it was given, because this machine's clock may be off.
+    let g = grant_of(json_of("{\"access_token\":\"$t\",\"refresh_token\":\"r\",\"obtained_at\":\"${iso_of(now)}\"}"))
+    assert grant_end(g) == now + 3600 && grant_fresh("nous", g, now + 3000) && !grant_fresh("nous", g, now + 3500)
+    let g = grant_of(json_of("{\"tokens\":{\"access_token\":\"x\",\"refresh_token\":\"y\"},\"last_refresh\":\"z\"}"))
+    assert g.access == "x" && g.refresh == "y" && grant_fresh("copilot", g, now) && !grant_fresh("nous", g, now)
+    assert grant_end(grant_of(json_of(r#"{"access_token":"q","expiry_date":2000000000123}"#))) == now
+    // Times that no clock reaches, from a file or a server.
+    for x in ["99999999999", "1e300", "-1e300", "\"99999999999\"", "\"9999-12-31T00:00:00Z\""] {
+        let g = grant_of(json_of("{\"access_token\":\"${test_token("{\"exp\":$x,\"iat\":5}")}\",\"obtained_at\":$x,\"expires_at\":$x}"))
+        assert iso_of(grant_end(g)).ends_with("Z") && iso_of(g.ends).len() == 20 && iso_of(g.since).len() == 20
+        let _ = grant_fresh("xai-oauth", g, now)
+    }
+    // A Portal token for something else is not one for models.
+    assert !grant_fresh("nous", Grant { access: test_token("{\"exp\":2000009999,\"scope\":\"tool:invoke\"}") }, now)
+}
+
+test "a token only goes to addresses of its provider" {
+    let c = test_config("accounts")
+    assert account_base(c, "nous", "https://inference-api.nousresearch.com/v1/") == "https://inference-api.nousresearch.com/v1"
+    for bad in ["https://evil.example/v1", "http://inference-api.nousresearch.com/v1", "https://inference-api.nousresearch.com@evil.example/v1", "https://inference-api.nousresearch.com:444/v1", "https://inference-api.nousresearch.com.evil.example"] { assert account_base(c, "nous", bad).is_empty() }
+    assert account_base(c, "qwen-oauth", "portal.qwen.ai") == "https://portal.qwen.ai/v1" && account_base(c, "minimax-oauth", "https://api.minimaxi.com/anthropic").contains("minimaxi")
+    assert at_xai("https://auth.x.ai", "https://auth.x.ai/t") && !at_xai("https://auth.x.ai", "https://x.ai.evil.example/t") && !at_xai("https://auth.x.ai", "http://auth.x.ai/t") && !at_xai("https://auth.x.ai", "")
+    c.env_text = "NOUS_BASE_URL=http://127.0.0.1:9/v1\n"
+    assert account_base(c, "nous", "http://127.0.0.1:9/v2") == "http://127.0.0.1:9/v2" && account_base(c, "nous", "https://inference-api.nousresearch.com/v1").is_empty()
+    c.yaml_text = "auth: {client_ids: {nous: mine}}\n"
+    assert client_for(c, "nous") == "mine" && client_for(c, "copilot").is_empty() && all_accounts().len() == 7
+    c.env_text = "BHERMES_NOUS_CLIENT_ID=other\n"
+    assert client_for(c, "nous") == "other"
+}
+
+test "new tokens replace the old ones in each place and nothing else" {
+    let old = Grant { access: "a1", refresh: "r1" }
+    let new = Grant { access: "a2", refresh: "r2", since: 1000, ends: 4600 }
+    let v = put_back(json_of(r#"{"n":1.50,"providers":{"nous":{"access_token":"a1","refresh_token":"r1","agent_key":"a1"},"z":{"refresh_token":"r1"}},"credential_pool":{"nous":[{"id":"1","refresh_token":"r1"},{"id":"2","refresh_token":"r9","access_token":"a9"}]}}"#), "nous", old, new, 1000)
+    let st = at_path(v, "providers.nous")
+    let rows = pool_of(v, "nous")
+    assert arg_str(st, "access_token", "") == "a2" && arg_str(st, "agent_key", "") == "a2" && arg_str(st, "expires_at", "") == iso_of(4600)
+    assert arg_str(rows[0], "refresh_token", "") == "r2" && arg_str(rows[1], "refresh_token", "") == "r9" && arg_str(at_path(v, "providers.z"), "refresh_token", "") == "r1" && v.encode().contains("1.50")
+    let b = borrowed_auth(r#"{"credential_pool":{"nous":[{"id":"1","label":"l","auth_type":"oauth","access_token":"AA","refresh_token":"RR"}],"zai":[{"id":"2","auth_type":"api_key","access_token":"KK"}]}}"#, "/h/auth.json")
+    assert !b.contains("AA") && !b.contains("RR") && b.contains("KK") && b.contains("own:1")
+}

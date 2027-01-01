@@ -34,56 +34,128 @@ pub fn review_after_turn(ag: Agent, steps: i64) needs { Sys, sql.Db } {
     if ag.depth > 0 || ag.origin != "foreground" || c.at("auxiliary.background_review.enabled", "true") == "false" { return }
     let _: Option<()> = try sql.exec_script(REVIEW_TABLES)
     let _: Option<i64> = try sql"INSERT INTO reviews(session, turns, steps) VALUES(${ag.sid}, 1, ${steps}) ON CONFLICT(session) DO UPDATE SET turns = turns + 1, steps = steps + ${steps}".exec()
+    // What the turn did itself needs no review.
+    for i in 0..ag.msgs.len() {
+        let m = ag.msgs[ag.msgs.len() - 1 - i].clone()
+        if person_wrote(m) { break }
+        for k in sign_calls(m) {
+            if k.1 == "memory" { let _: Option<i64> = try sql"UPDATE reviews SET turns = 0 WHERE session = ${ag.sid}".exec() }
+            if k.1 == "skill_manage" { let _: Option<i64> = try sql"UPDATE reviews SET steps = 0 WHERE session = ${ag.sid}".exec() }
+        }
+    }
     let rows: Option<Vec<ReviewRow>> = try sql"SELECT turns, steps, pid FROM reviews WHERE session = ${ag.sid}".query_as<ReviewRow>()
     let .Some(r) = rows else { return }
     if r.is_empty() || child_alive(r[0].pid) { return }
     let every = parsed_i64(c.at("memory.nudge_interval", "10")) ?? 10
     let each = parsed_i64(c.at("skills.creation_nudge_interval", "10")) ?? 10
-    // In a long conversation most of the history has been looked at before.
-    if ag.msgs.len() > 80 { each *= 4 }
-    let for_memory = every > 0 && r[0].turns >= every && (memory_enabled(c, "memory") || memory_enabled(c, "user"))
-    let for_skills = each > 0 && r[0].steps >= each
+    let own = every > 0 && r[0].turns >= every && (memory_enabled(c, "memory") || memory_enabled(c, "user"))
+    let sign = skills_due(ag.msgs, r[0].steps, each)
+    let for_skills = sign.due
+    let for_memory = own || for_skills && memory_enabled(c, "memory") && memory_joins(ag.msgs, every)
     if !for_memory && !for_skills { return }
+    let hooks = session_hooks(c)
+    if for_skills && hooks.any({ h => h.event == "pre_background_review" }) {
+        let routed = c.at("auxiliary.background_review.model", "")
+        let other = review_routed(c)
+        let o = Obj.new()
+        o.text("model", if other { routed.clone() } else { c.model.clone() })
+        o.text("provider", c.at("auxiliary.background_review.provider", c.at("model.provider", "custom")))
+        o.flag("routed", other)
+        o.text("parent_model", c.model)
+        o.text("parent_provider", c.at("model.provider", "custom"))
+        o.flag("review_memory", for_memory)
+        o.text("session_id", ag.sid)
+        o.text("platform", c.platform)
+        if fire_hooks(c, hooks, "pre_background_review", o.done(), ag.cwd).any({ s => s.action == "skip_skills" }) {
+            for_skills = false
+            for_memory = own
+            let _: Option<i64> = try sql"UPDATE reviews SET steps = 0 WHERE session = ${ag.sid}".exec()
+            if !for_memory { return }
+        }
+    }
     let what = if for_memory && for_skills { "both" } else if for_memory { "memory" } else { "skills" }
     let _: Option<()> = try make_private_dir("${c.home}/logs")
-    let pid = start_self(c, ["review-run", ag.sid.clone(), what, ag.cwd.clone()], "${c.home}/logs/review.log").to_i64()
-    if for_memory { let _: Option<i64> = try sql"UPDATE reviews SET turns = 0 WHERE session = ${ag.sid}".exec() }
+    let pid = start_self(c, ["review-run", ag.sid.clone(), what, ag.cwd.clone(), if !for_skills || !sign.ask { "" } else if own { "ask-memory" } else { "ask" }], "${c.home}/logs/review.log").to_i64()
+    if own { let _: Option<i64> = try sql"UPDATE reviews SET turns = 0 WHERE session = ${ag.sid}".exec() }
     if for_skills { let _: Option<i64> = try sql"UPDATE reviews SET steps = 0 WHERE session = ${ag.sid}".exec() }
     let _: Option<i64> = try sql"UPDATE reviews SET pid = ${pid} WHERE session = ${ag.sid}".exec()
 }
 
-/// What the review saved, as short lines for the user.
-priv fn review_actions(msgs: Vec<Msg>, from: u64) -> Vec<str> {
+/// One thing that happened to memory, with a look at the text. "" when there is none.
+priv fn memory_line(label: str, op: std.json.Value) -> str {
+    let (mark, text) = match arg_str(op, "action", "") {
+        "add" => ("➕", short_of(arg_str(op, "content", ""), 120))
+        "replace" | "patch" => ("✏️", short_of(arg_str(op, "content", ""), 120))
+        "remove" => ("➖", short_of(arg_str(op, "old_text", ""), 60))
+        _ => ("", "")
+    }
+    if text.is_empty() { "" } else { "$label $mark $text" }
+}
+
+priv fn short_of(s: str, most: u64) -> str {
+    let t = clip(s.replace("\n", " "), most)
+    if t.len() < s.len() { "$t…" } else { t }
+}
+
+priv fn skill_line(op: std.json.Value, verbose: bool) -> str {
+    let name = arg_str(op, "name", "")
+    let act = arg_str(op, "action", "")
+    if verbose && act == "patch" { return "📝 Skill '$name' patched: \"${short_of(arg_str(op, "old_string", ""), 80)}\" → \"${short_of(arg_str(op, "new_string", ""), 80)}\"" }
+    let did = match act { "create" => "created", "patch" => "patched", "edit" => "rewritten", "write_file" => "written", "remove_file" => "removed", "delete" => "deleted", _ => "updated" }
+    if verbose && (act == "create" || act == "edit") {
+        for l in arg_str(op, "content", "").split("\n") { if l.starts_with("description:") { return "📝 Skill '$name' $did: ${short_of(l[12..].trim(), 120)}" } }
+    }
+    let file = arg_str(op, "file_path", "")
+    "Skill '$name' $did${if file.is_empty() { "" } else { " ($file)" }}"
+}
+
+/// What the review saved, as short lines for the user; `verbose` shows the texts.
+priv fn review_actions(msgs: Vec<Msg>, from: u64, verbose: bool) -> Vec<str> {
     let out: Vec<str> = []
     let calls: Map<str, (str, str)> = Map.new()
     for i in from..msgs.len() {
-        let v = std.json.Value.parse(msgs[i].json) ?? std.json.Value.Null
-        let list = v.get("tool_calls") ?? std.json.Value.Null
-        for n in 0..list.len() { if list.at_view(n) is .Some(k) && k.get_view("function") is .Some(f) { calls.insert(arg_str(k, "id", ""), (arg_str(f, "name", ""), arg_str(f, "arguments", ""))) } }
+        let v = json_value(msgs[i].json)
+        for k in json_items(json_member(v, "tool_calls")) {
+            let f = json_member(k, "function")
+            calls.insert(arg_str(k, "id", ""), (arg_str(f, "name", ""), arg_str(f, "arguments", "")))
+        }
         if msgs[i].role != "tool" { continue }
         let text = arg_str(v, "content", "")
         if !text.contains("\"success\":true") { continue }
         let (name, args) = calls.lookup(arg_str(v, "tool_call_id", "")) ?? ("", "")
-        let a = std.json.Value.parse(args) ?? std.json.Value.Null
-        let staged = if text.contains("\"staged\":true") { " (waits for your approval: /${if name == "memory" { "memory" } else { "skills" }} pending)" } else { "" }
-        let line = ""
-        if name == "memory" { line = "${if arg_str(a, "target", "") == "user" { "User profile" } else { "Memory" }} updated$staged" }
-        if name == "skill_manage" && a.get_view("operations") is .Some(ops) {
-            for n in 0..ops.len() {
-                if ops.at_view(n) is .Some(op) {
-                    let did = match arg_str(op, "action", "") { "create" => "created", "delete" => "archived", _ => "updated" }
-                    line = "Skill '${arg_str(op, "name", "")}' $did$staged"
-                }
-            }
+        let a = json_value(args)
+        let ops = json_items(json_member(a, "operations"))
+        let lines: Vec<str> = []
+        if name == "memory" {
+            let label = if arg_str(a, "target", "") == "user" { "User profile" } else { "Memory" }
+            if verbose { for op in ops { lines.push(memory_line(label, op)) } }
+            if !lines.any({ l => !l.is_empty() }) { lines.push("$label updated") }
         }
-        if !line.is_empty() && !out.contains(line) { out.push(line) }
+        if name == "skill_manage" { for op in ops { lines.push(skill_line(op, verbose)) } }
+        let staged = if text.contains("\"staged\":true") { " (waits for your approval: /${if name == "memory" { "memory" } else { "skills" }} pending)" } else { "" }
+        for l in lines { if !l.is_empty() && !out.contains("$l$staged") { out.push("$l$staged") } }
     }
     out
 }
 
+/// How many tokens a review may send in all: three quarters of the window unless
+/// `auxiliary.background_review.max_input_tokens` says otherwise. 0 is no limit.
+priv fn review_budget(c: Config) -> i64 {
+    let window = c.context_length.to_i64()
+    let usual = if window <= 0 { 120_000 } else { std.num.min(600_000, std.num.max(1, window * 3 / 4)) }
+    std.num.max(parsed_i64(c.at("auxiliary.background_review.max_input_tokens", "$usual")) ?? usual, 0)
+}
+
+/// Whether the review has a model of its own. Then the history is new to it, and goes in short form.
+priv fn review_routed(c: Config) -> bool {
+    let p = c.at("auxiliary.background_review.provider", "").trim()
+    let m = c.at("auxiliary.background_review.model", "").trim()
+    !p.is_empty() && p != "auto" && !m.is_empty() && !(m == c.model && p == c.at("model.provider", ""))
+}
+
 /// The older part of a conversation in short lines, and the rest as it was.
-priv fn digest(msgs: Vec<Msg>) -> Vec<Msg> {
-    let from = keep_from(msgs, 200_000)
+priv fn digest(msgs: Vec<Msg>, room: u64) -> Vec<Msg> {
+    let from = keep_from(msgs, room)
     if from == 0 { return msgs.clone() }
     let text = "[Earlier conversation digest — older turns summarised. Recent turns follow verbatim below.]"
     for i in 0..from {
@@ -100,8 +172,9 @@ priv fn digest(msgs: Vec<Msg>) -> Vec<Msg> {
 /// An agent for work the program starts by itself: few tools, no questions, and marked as such.
 pub fn background_agent(c: Config, sid: str, cwd: str, prompt: str) -> Agent {
     let mine = c.clone()
-    let model = c.at("auxiliary.background_review.model", "")
-    if !model.is_empty() && model != "auto" { mine.model = model }
+    let model = c.at("auxiliary.background_review.model", "").trim()
+    let alone = c.at("auxiliary.background_review.provider", "").trim()
+    if !model.is_empty() && model != "auto" && (alone.is_empty() || alone == "auto") { mine.model = model }
     mine.max_turns = 16
     let ag = Agent.new(mine, sid, cwd, .Deny, prompt)
     ag.origin = "background_review"
@@ -110,28 +183,50 @@ pub fn background_agent(c: Config, sid: str, cwd: str, prompt: str) -> Agent {
     ag
 }
 
-/// `bhermes review-run SESSION memory|skills|both CWD`
-pub fn review_run(c: Config, args: Vec<str>) -> u8 needs { Sys, sql.Db, Llm, Web, Api, Front } {
+/// `bhermes review-run SESSION memory|skills|both CWD [ask|ask-memory]`: with `ask` the review ends, and
+/// with `ask-memory` only looks at memory, when the person taught nothing.
+pub fn review_run(c: Config, given: Vec<str>) -> u8 needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let args = given.clone()
     if args.len() < 3 { return 2 }
     let sid = args[0].clone()
     let past = Agent.new(c, sid, args[2], .Deny, "")
     let loaded: std.Result<(), sql.Error> = try past.load()
     if loaded is .Err(_) || past.msgs.is_empty() { return 1 }
+    if args.len() > 3 && args[3].starts_with("ask") && taught_nothing(c, past.msgs) {
+        log_line(c, "INFO", sid, "Background skill review skipped: the user's messages hold nothing to keep")
+        if args[3] == "ask" { return 0 }
+        args[1] = "memory"
+    }
     let ag = background_agent(c, "$sid-r${new_id()}", args[2], system_prompt(c, args[2]))
     ag.parent = sid.clone()
+    let extra = json_strings(json_value(c.at("auxiliary.background_review.extra_tools", "[]")))
+    // Only a review of memory may change memory.
+    let names: Vec<str> = ["read_file", "search_files"]
+    if args[1] != "skills" { names.push("memory") }
+    for x in extra { names.push(x.trim().clone()) }
+    ag.tools = only_tools(Agent.new(c, sid, args[2], .Deny, "").known_tools(), names, ["skills"])
+    let routed = review_routed(c)
+    if routed { ag.task = "background_review" }
+    ag.most_input = review_budget(c)
     ag.start("background review")
-    ag.msgs = digest(past.msgs)
+    ag.msgs = digest(past.msgs, if routed { 24_000 } else { std.num.min(200_000, std.num.max(ag.most_input.to_u64() / 2, 20_000)) })
     let from = ag.msgs.len()
-    let said = try ag.turn(match args[1] { "memory" => REVIEW_MEMORY, "skills" => REVIEW_SKILLS, _ => REVIEW_BOTH })
+    let only = match args[1] { "memory" => "memory ", "skills" => "skill ", _ => "memory and skill " }
+    let more = if extra.is_empty() { "" } else { " Exception — these configured tools are also allowed: ${std.text.join(extra, ", ")}." }
+    let what = match args[1] { "memory" => REVIEW_MEMORY, "skills" => REVIEW_SKILLS, _ => REVIEW_BOTH }
+    let said = try ag.turn("$what\n\nYou can only call ${only}management tools. Other tools will be denied at runtime — do not attempt them.$more")
     close_shell(c, ag.sid)
-    let did = review_actions(ag.msgs, from)
-    if !did.is_empty() && c.at("display.memory_notifications", "on") != "off" { add_notice(sid, "💾 Self-improvement review: ${std.text.join(did, " · ")}") }
+    let how = std.text.ascii_lower_str(c.at("display.memory_notifications", "on"))
+    let did = review_actions(ag.msgs, from, how == "verbose")
+    log_line(c, "INFO", sid, "Background review complete: calls=${ag.api_calls} in=${ag.tokens_in} out=${ag.tokens_out} cache_read=${ag.tokens_cached} result=${if did.is_empty() { "none" } else { "${did.len()} changes" }}")
+    if !did.is_empty() && how != "off" { add_notice(sid, "💾 Self-improvement review: ${std.text.join(did, " · ")}") }
     if said is .Ok(_) { 0 } else { 1 }
 }
 
 test "a review tells what it saved" {
     let call = text_message("user", "x")
-    let r = Reply { calls: [Call { id: "1", name: "memory", args: "{\"target\":\"user\",\"operations\":[]}" }, Call { id: "2", name: "skill_manage", args: "{\"operations\":[{\"name\":\"a\",\"action\":\"patch\"}]}" }] }
+    let r = Reply { calls: [Call { id: "1", name: "memory", args: "{\"target\":\"user\",\"operations\":[{\"action\":\"add\",\"content\":\"likes tea\"}]}" }, Call { id: "2", name: "skill_manage", args: "{\"operations\":[{\"name\":\"a\",\"action\":\"patch\",\"old_string\":\"x\",\"new_string\":\"y\"}]}" }] }
     let msgs = [Msg { id: 1, role: "user", json: call }, Msg { id: 2, role: "assistant", json: assistant_message(r) }, Msg { id: 3, role: "tool", json: tool_message("1", "memory", "{\"success\":true}") }, Msg { id: 4, role: "tool", json: tool_message("2", "skill_manage", "{\"success\":true}") }]
-    assert review_actions(msgs.to_vec(), 0) == ["User profile updated", "Skill 'a' updated"]
+    assert review_actions(msgs.to_vec(), 0, false) == ["User profile updated", "Skill 'a' patched"]
+    assert review_actions(msgs.to_vec(), 0, true) == ["User profile ➕ likes tea", "📝 Skill 'a' patched: \"x\" → \"y\""]
 }

@@ -7,6 +7,8 @@ http.createServer((q,r)=>{
   if(q.url==='/log'){r.end(JSON.stringify(reqs));return}
   if(q.method==='GET'){r.setHeader('content-type','application/json');r.end('{"data":[{"id":"m"}]}');return}
   const b=[];q.on('data',d=>b.push(d));q.on('end',async()=>{
+    if(q.url.endsWith('/transcriptions')){r.end('{"text":"spoken words"}');return}
+    if(q.url.endsWith('/speech')){const n=12000,w=Buffer.alloc(44+n*2);w.write('RIFF',0);w.writeUInt32LE(36+n*2,4);w.write('WAVEfmt ',8);w.writeUInt32LE(16,16);w.writeUInt16LE(1,20);w.writeUInt16LE(1,22);w.writeUInt32LE(24000,24);w.writeUInt32LE(48000,28);w.writeUInt16LE(2,32);w.writeUInt16LE(16,34);w.write('data',36);w.writeUInt32LE(n*2,40);for(let i=0;i<n;i++)w.writeInt16LE(Math.round(9000*Math.sin(i/9)),44+i*2);reqs.push({messages:[],speech:JSON.parse(Buffer.concat(b)).input});r.setHeader('content-type','audio/wav');r.end(w);return}
     const j=JSON.parse(Buffer.concat(b)); reqs.push(j); j._path=q.url; j._auth=q.headers.authorization
     const ms=j.messages; let ui=ms.length-1; while(ui>=0&&ms[ui].role!=='user')ui--
     let text=T(ms[ui]?.content); const bare=text.replace(/^\[.*?\]\s*/s,'')
@@ -22,7 +24,7 @@ http.createServer((q,r)=>{
       if(m[1]==='run') return res.length?{t:'result: '+res[res.length-1].slice(0,300)}:{pre:'Let me run that.',...call('terminal',{command:m[2]})}
       if(m[1]==='call') {const [,n,a]=m[2].match(/^(\w+) ?(.*)$/s); return res.length?{t:'got: '+res[res.length-1].slice(0,900)}:call(n,JSON.parse(a||'{}'))}
       if(m[1]==='two') return res.length<2?call('terminal',{command:`sleep 1; echo step${res.length+1}`}):{t:'both done'}
-      if(m[1]==='ask') return res.length?{t:'you chose: '+res[0].slice(0,300)}:call('clarify',{question:'Which one?',choices:['Red','Blue']})
+      if(m[1]==='ask') return res.length?{t:'you chose: '+res[0].slice(0,300)}:call('clarify',{questions:[{question:'Which one?',choices:['Red','Blue']}]})
       if(m[1]==='long') return {t:Array.from({length:+(m[2]||200)},(_,i)=>`Line **${i}** of a long answer.`).join('\n')}
       if(m[1]==='slow') return {t:Array.from({length:30},(_,i)=>`word${i}`).join(' '),d:100}
       if(m[1]==='file') return {t:`Here it is.\nMEDIA:${m[2]}`}

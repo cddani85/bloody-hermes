@@ -1,0 +1,176 @@
+/// The earlier contents of one file: what the snapshots hold of it, one of them, and putting it back.
+/// Shapes, rules and messages are Hermes Agent's `gateway/session_file_versions.py` and
+/// `agent/checkpoints/file_versions.py` (MIT, Nous Research).
+namespace bhermes
+
+const VERSION_BYTES: i64 = 4 * 1024 * 1024
+const VERSION_LARGE: str = "This version is too large to preview."
+
+priv struct FileVersion { hash: str, time: i64, reason: str, blob: str }
+
+/// A regular file of the session's folder, and the snapshot folder it belongs to.
+priv struct Versioned { dir: str, rel: str, path: str }
+
+priv fn versioned(c: Config, cwd: str, path: str) -> std.Result<Versioned, str> needs { std.sys.Fs } {
+    if path.trim().is_empty() || path.contains("\u{0}") || path.split("/").contains("..") { return .Err("This is not a valid file path.") }
+    let root = real_path(cwd)
+    let full = if path.starts_with("~/") { "${c.user_home}${path[1..]}" } else if path.starts_with("/") { path.clone() } else { "$root/$path" }
+    full = std.path.normalize(full)
+    if !is_inside(full, root) && is_inside(full, cwd) { full = "$root${full[cwd.len()..]}" }
+    if !is_inside(full, root) || full == root { return .Err("This file is outside the session's folder.") }
+    // A link has no versions of its own, and what it points to may be anywhere.
+    let at = root.clone()
+    for part in full[root.len()..].clone().split("/") {
+        if part.is_empty() { continue }
+        at = std.path.join(at, part)
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(at)
+        let .Some(st) = st else { return .Err("This file is no longer on disk.") }
+        if st.kind is .Symlink { return .Err("Symbolic links have no file versions.") }
+        if at == full && !(st.kind is .File) { return .Err("Only regular files have versions.") }
+    }
+    let no = read_refusal(c, full)
+    if !no.is_empty() { return .Err(no) }
+    let dir = checkpoint_dir(c, root)
+    if !is_inside(full, dir) { dir = root }
+    .Ok(Versioned { dir: dir.clone(), rel: full[if dir == "/" { 1 } else { dir.len() + 1 }..].clone(), path: full })
+}
+
+/// Each content the snapshots still hold, newest first, named by the first snapshot that has it.
+priv fn file_versions(c: Config, f: Versioned) -> Vec<FileVersion> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<FileVersion> = []
+    if !(std.sys.Fs.exists("${checkpoint_store(c)}/HEAD") ?? false) { return out }
+    let r = snapshot_git(c, f.dir, r#"GIT_LITERAL_PATHSPECS=1 git log "$ref" --root --raw --no-abbrev --no-renames --no-color --format='%x01%H %at %s' -- "$4" 2>/dev/null"#, [f.rel.clone()], .None)
+    if r.code != 0 { return out }
+    for part in r.out.split("\u{1}") {
+        let lines = part.split("\n")
+        let head = lines[0].split(" ")
+        if head.len() < 2 { continue }
+        for l in lines {
+            // `:<old mode> <new mode> <old blob> <new blob> <status>\t<path>`
+            if !l.starts_with(":") { continue }
+            let w = before(l, "\t").split(" ")
+            if w.len() < 5 || !w[1].starts_with("100") || w[2] == w[3] { break }
+            let why = head.clone()
+            out.push(FileVersion { hash: head[0].clone(), time: parsed_i64(head[1]) ?? 0, reason: std.text.join(why[2..].to_vec(), " "), blob: w[3].clone() })
+            break
+        }
+    }
+    out
+}
+
+/// The bytes that a checkout of `blob` at this place would write.
+priv fn version_bytes(c: Config, f: Versioned, blob: str) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let r = snapshot_git(c, f.dir, r#"set -o pipefail; git cat-file --filters --path="$4" "$5" | base64 | tr -d '\n'"#, [f.rel.clone(), blob.clone()], .None)
+    if r.code != 0 { return .None }
+    let b: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(r.out.trim()).view_of(), .Standard)
+    b
+}
+
+priv fn plain_bytes(b: Vec<u8>) -> Option<str> {
+    if b.contains(0) { return .None }
+    let t: Option<str> = try std.text.from_utf8(b.clone())
+    t
+}
+
+priv fn uncompared(text: str, why: str) -> str { "{\"text\":${js(text)},\"unavailable\":${js(why)}}" }
+
+priv fn version_preview(c: Config, f: Versioned, v: FileVersion) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let size = parsed_i64(snapshot_git(c, f.dir, r#"git cat-file -s "$4""#, [v.blob.clone()], .None).out.trim()) ?? 0
+    if size > VERSION_BYTES { return "{\"unavailable\":${js(VERSION_LARGE)}}" }
+    let .Some(data) = version_bytes(c, f, v.blob) else { return "{\"unavailable\":${js("This version could not be read.")}}" }
+    if data.len().to_i64() > VERSION_BYTES { return "{\"unavailable\":${js(VERSION_LARGE)}}" }
+    let kind = image_kind(data.view_of())
+    if !kind.is_empty() { return "{\"image\":\"data:$kind;base64,${std.enc.base64_str(data.view_of(), .Standard)}\"}" }
+    let .Some(text) = plain_bytes(data) else { return "{\"unavailable\":${js("This file type has no preview.")}}" }
+    let now: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(f.path, VERSION_BYTES.to_u64())
+    let .Some(now) = now else { return uncompared(text, "The current file is too large to compare.") }
+    if plain_bytes(now.view_of().to_vec()) is .None { return uncompared(text, "The current file is not text, so it cannot be compared.") }
+    let r = snapshot_git(c, f.dir, r#"t=$(mktemp -d "$s/version.XXXXXX") || exit 9; trap 'rm -rf -- "$t"' EXIT
+git cat-file --filters --path="$4" "$5" > "$t/selected" && cat -- "$6" > "$t/current" || exit 9
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; cd -- "$t" || exit 9
+git diff --no-index --no-ext-diff --no-textconv --no-color --text -- current selected"#, [f.rel.clone(), v.blob.clone(), f.path.clone()], .None)
+    if r.code != 0 && r.code != 1 { return uncompared(text, "The comparison could not be made.") }
+    if r.out.len() > 1_000_000 { return uncompared(text, "The comparison is too large to show.") }
+    let at = (try r.out.find("\n@@ ")).ok()
+    "{\"text\":${js(text)},\"diff\":${js(match at { .Some(n) => "--- a/${f.rel}\n+++ b/${f.rel}${r.out[n..]}", .None => "" })}}"
+}
+
+/// Writes one version, or says why the file was left alone. `seen` is the digest of the content the
+/// person compared: anything else on disk is work they have not looked at.
+priv fn version_back(c: Config, f: Versioned, hash: str, seen: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let moved = "The file changed on disk since you opened this version. Compare it again."
+    let .Some(fd) = store_lock(c) else { return "The checkpoint store cannot be used" }
+    defer { let _: Option<()> = try std.sys.Fs.close(move fd) }
+    if file_sum(f.path) != seen { return moved }
+    let pick: Option<FileVersion> = .None
+    for v in file_versions(c, f) { if v.hash == hash { pick = .Some(v.clone()) } }
+    let .Some(v) = pick else { return "This version is no longer kept. Reload the file's versions." }
+    let .Some(data) = version_bytes(c, f, v.blob) else { return "This version could not be read." }
+    if sum_hex(data.view_of()) == seen { return "" }
+    let _ = take_checkpoint(c, f.dir, "pre-rollback snapshot (restoring ${f.rel} to ${clip(hash, 8)})")
+    // Ignored and very large files are in no snapshot: only the stored bytes prove that what is there now can come back.
+    let held = false
+    let all = file_versions(c, f)
+    if !all.is_empty() && version_bytes(c, f, all[0].blob) is .Some(b) { held = sum_hex(b.view_of()) == seen }
+    if !held { return "The current file could not be backed up, so it was not replaced." }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(f.path)
+    let .Some(st) = st else { return moved }
+    if !(st.kind is .File) || file_sum(f.path) != seen { return moved }
+    // Its own copy first, which keeps the owner and the permissions.
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data.view_of())
+    let r = snapshot_git(c, f.dir, r#"t="$(dirname -- "$4")/.bhermes-$$"; trap 'rm -f -- "$t"' EXIT; cp -p -- "$4" "$t" && cat > "$t" && mv -f -- "$t" "$4""#, [f.path.clone()], .Some(b))
+    if r.code != 0 { return "The file could not be written" }
+    if file_sum(f.path) != sum_hex(data.view_of()) { return "The restored file does not match the selected version." }
+    trim_checkpoints(c, f.dir, false)
+    ""
+}
+
+/// `rollback.file_history` and `rollback.file_restore`.
+priv fn versions_rpc(w: Caller, method: str, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let rid = live_id(p)?
+    let (c, cwd) = live_place(rid)?
+    let back = method == "rollback.file_restore"
+    let path = arg_str(p, "path", "")
+    if path.trim().is_empty() { fail rpc_err(4004, "path is required") }
+    let hash = arg_str(p, "hash", "")
+    if !checkpoints_on(c) { return if back { "{\"ok\":false,\"error\":\"Checkpoints are off for this session.\"}" } else { "{\"enabled\":false,\"versions\":[],\"current_hash\":\"\"}" } }
+    if backend(c) != "local" {
+        if back { return "{\"ok\":false,\"error\":\"Checkpoint restore needs the local terminal backend.\"}" }
+        fail rpc_err(4004, "Checkpoints need the local terminal backend.")
+    }
+    let f = match versioned(c, cwd, path) { .Ok(x) => x, .Err(why) => if back { return "{\"ok\":false,\"error\":${js(why)}}" } else { fail rpc_err(4004, why) } }
+    if back {
+        let seen = arg_str(p, "current_hash", "")
+        if hash.is_empty() || seen.is_empty() { fail rpc_err(4004, "hash and current_hash are required") }
+        let no = write_refusal(c, f.path)
+        let why = if no.is_empty() { version_back(c, f, hash, seen) } else { no }
+        if why.is_empty() {
+            // The agent must not take its old view of this file for the truth.
+            let (ag, held) = live_agent(w, rid)?
+            if held {
+                provide { Front.Wire(rid) } { ag.files_back("/rollback ${clip(hash, 8)}", "Files: ${f.rel}") }
+                Hub.give_agent(rid, ag)
+            }
+            return "{\"ok\":true}"
+        }
+        return "{\"ok\":false,\"error\":${js(why)}}"
+    }
+    let all = file_versions(c, f)
+    let digest = file_sum(f.path)
+    let rows: Vec<str> = []
+    for v in all { rows.push("{\"hash\":${js(v.hash)},\"timestamp\":${v.time},\"reason\":${js(v.reason)}}") }
+    let o = Obj.new()
+    o.flag("enabled", true)
+    o.text("current_hash", digest)
+    o.raw("versions", json_array(rows))
+    let blob = snapshot_git(c, f.dir, r#"git hash-object --path="$4" -- "$5""#, [f.rel.clone(), f.path.clone()], .None).out.trim()
+    for v in all { if v.blob == blob { o.text("matches", v.hash); break } }
+    if !hash.is_empty() {
+        let pick: Option<FileVersion> = .None
+        for v in all { if v.hash == hash { pick = .Some(v.clone()) } }
+        let .Some(v) = pick else { fail rpc_err(4015, "This version is no longer kept. Reload the file's versions.") }
+        o.raw("preview", version_preview(c, f, v))
+    }
+    o.done()
+}

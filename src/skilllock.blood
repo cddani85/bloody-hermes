@@ -1,0 +1,226 @@
+/// Locks on skills: what the user locked with `bhermes curator lock` cannot be changed by the agent,
+/// whether by skill_manage, by a file tool or by a command. The check of a command is a policy, not a
+/// sandbox: a script that writes there by its own logic is not seen. Texts and rules are Hermes
+/// Agent's (MIT, Nous Research).
+namespace bhermes
+
+const LOCK_RECORD_TEXT: str = "skills/.usage.json holds the user's skill locks, so the agent cannot change it while any skill is locked."
+const UNLOCK_TEXT: str = "Only the user can unlock a skill. Ask them to run `bhermes curator unlock <skill>` themselves."
+const WRITES_ALL: str = "rm rmdir unlink truncate shred touch chmod chown chgrp chattr setfacl mkdir mv patch dos2unix unix2dos xattr ed ex vi vim nvim nano emacs tee"
+const WRITES_LAST: str = "cp install ln rsync scp"
+const REACHES_IN: str = "rm mv chmod chown chgrp chattr setfacl rsync find"
+const GIT_CHANGES: str = "add am apply checkout clean commit merge mv pull rebase reset restore revert rm stash switch cherry-pick"
+const CODE_WRITES: str = "(?i)open\\s*\\([^)]*['\"][rbt]*[wax+][^'\"]*['\"]|\\.write(?:_text|_bytes|lines)?\\s*\\(|\\b(?:unlink|rmtree|removedirs|remove|rmdir|rename|truncate|chmod|chown|mkdir|makedirs|symlink|copyfile|copytree|copy2?|move|touch)\\s*\\(|\\bos\\.replace\\s*\\(|\\.replace\\s*\\(\\s*(?:Path|['\"]/)|(?:write|append)File(?:Sync)?|(?:rm|unlink|rename|mkdir|copyFile|cp)Sync|(?:^|[\\s;|&])>{1,2}|\\bsed\\s+-i|\\b(?:mv|rm|cp|tee|touch)\\s"
+
+/// The locked skills as (name, real folder), the record that says so, and why it cannot be read.
+priv struct Locks { skills: Vec<(str, str)> = [], record: str = "", damaged: bool = false }
+
+pub fn lock_text(name: str) -> str { "Skill '$name' is locked by the user, so the agent cannot change it: skill_manage, write_file, patch and terminal all refuse. Don't retry or work around it (no copying it under another name); tell the user what you would change. They can unlock it with `bhermes curator unlock $name`." }
+
+/// False when the record of the skills exists but is not readable: then nobody knows what is locked.
+pub fn usage_readable(c: Config) -> bool needs { std.sys.Fs } {
+    let p = "${c.home}/skills/.usage.json"
+    if !(std.sys.Fs.exists(p) ?? true) { return true }
+    let text: Option<str> = try std.sys.Fs.read_text(p)
+    let v: Option<std.json.Value> = try std.json.Value.parse(text ?? "")
+    v is .Some(x) && x is .Object { .. }
+}
+
+priv fn skill_locks(c: Config) -> Locks needs { std.sys.Fs } {
+    let out: Locks = .{ record: std.sys.Fs.resolve("${c.home}/skills/.usage.json") ?? "${c.home}/skills/.usage.json", damaged: !usage_readable(c) }
+    let names: Vec<str> = []
+    if !out.damaged { for u in load_usage(c) { if u.locked { names.push(u.name.clone()) } } }
+    if names.is_empty() && !out.damaged { return out }
+    for s in skills_with(c, true) {
+        if s.place == "project" || !out.damaged && !names.contains(s.name) && !names.contains(ends_part(s.dir)) { continue }
+        out.skills.push((s.name.clone(), std.sys.Fs.resolve(s.dir) ?? s.dir.clone()))
+    }
+    out
+}
+
+priv fn damaged_text(c: Config) -> str { "skills/.usage.json holds the user's skill locks but cannot be read right now, so the agent cannot tell which skills are locked and refuses to change any of them. Don't retry or work around it (no copying a skill under another name); tell the user their lock record is damaged: repairing or deleting ${c.home}/skills/.usage.json restores the guards." }
+
+/// Why `skill_manage` may not change a skill, or "".
+pub fn locked_skill(c: Config, name: str) -> str needs { std.sys.Fs } {
+    if !usage_readable(c) { return damaged_text(c) }
+    let .Some(s) = skill_named(c, name) else { return if skill_usage_of(c, name).locked { lock_text(name) } else { "" } }
+    if skill_usage_of(c, s.name).locked || skill_usage_of(c, ends_part(s.dir)).locked { lock_text(s.name) } else { "" }
+}
+
+/// The real path of something that may not exist yet.
+priv fn real_spot(path: str) -> str needs { std.sys.Fs } {
+    let up = std.path.normalize(path)
+    let tail = ""
+    loop {
+        let r: Option<str> = try std.sys.Fs.resolve(up)
+        if r is .Some(x) { return if tail.is_empty() { x } else { "${if x == "/" { "" } else { x }}$tail" } }
+        if up == "/" || !up.contains("/") { return std.path.normalize(path) }
+        tail = "/${ends_part(up)}$tail"
+        up = std.path.parent(up) ?? "/"
+    }
+}
+
+/// `above` is "" for the path alone, "any" when everything below it is changed too, or "skills" when
+/// a folder above a skill counts only inside the skills folders.
+priv fn lock_hit(c: Config, k: Locks, path: str, above: str) -> str needs { std.sys.Fs } {
+    let real = real_spot(path)
+    if real == k.record || above == "any" && real != "/" && is_inside(k.record, real) { return LOCK_RECORD_TEXT }
+    for s in k.skills {
+        if is_inside(real, s.1) { return lock_text(s.0) }
+        if above.is_empty() || real == "/" || !is_inside(s.1, real) { continue }
+        if above == "any" { return lock_text(s.0) }
+        for r in skill_roots(c) { if is_inside(real, std.sys.Fs.resolve(r.0) ?? r.0) { return lock_text(s.0) } }
+    }
+    ""
+}
+
+/// Why a file tool may not write there, or "".
+pub fn lock_path(c: Config, path: str) -> str needs { std.sys.Fs } {
+    let k = skill_locks(c)
+    if k.skills.is_empty() && !k.damaged { return "" }
+    let why = lock_hit(c, k, path, "")
+    if !why.is_empty() && k.damaged { damaged_text(c) } else { why }
+}
+
+/// The places a word of a command means: variables of the home folders filled in, and `*` matched.
+priv fn lock_word(c: Config, cwd: str, word: str) -> Vec<str> needs { std.sys.Fs } {
+    let w = word.clone()
+    for v in [("HERMES_HOME", c.home.clone()), ("BHERMES_HOME", c.home.clone()), ("HOME", c.user_home.clone())] { w = w.replace("$${${v.0}}", v.1).replace("$$${v.0}", v.1) }
+    let p = full_path(c, cwd, w)
+    let at = p.len()
+    for i in 0..p.len() { if at == p.len() && (p.byte(i) == '*' || p.byte(i) == '?' || p.byte(i) == '[') { at = i } }
+    if at == p.len() { return [p] }
+    // One level of matching is enough to find the skill; deeper patterns are judged by their folder.
+    let dir = std.path.parent("${p[0..at]}x") ?? "/"
+    let out: Vec<str> = []
+    let below = p[if dir == "/" { 1 } else { dir.len() + 1 }..].clone()
+    let part = below.split("/")[0].clone()
+    let rest = p[std.num.min(p.len(), dir.len() + 1 + part.len())..].clone()
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in rows ?? [] { if glob_match(part, e.name) { out.push("$dir/${e.name}${if rest.contains("*") { "" } else { rest }}") } }
+    if out.is_empty() { out.push(dir) }
+    out
+}
+
+priv fn lock_words(c: Config, k: Locks, cwd: str, words: Vec<str>, above: str) -> str needs { std.sys.Fs } {
+    for w in words { for p in lock_word(c, cwd, w) { let why = lock_hit(c, k, p, above); if !why.is_empty() { return why } } }
+    ""
+}
+
+priv fn lock_operands(a: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..a.len() { if !a[i].is_empty() && !a[i].starts_with("-") { out.push(a[i].clone()) } }
+    out
+}
+
+/// Inline code that looks like it writes and names a locked skill, or runs inside one.
+priv fn lock_code(c: Config, k: Locks, cwd: str, code: str) -> str needs { std.sys.Fs } {
+    let m: Option<regex.PcreMatcher> = try regex.compile_pcre(CODE_WRITES)
+    if m is .Some(m) { if !((try m.try_is_match(code)).ok() ?? true) { return "" } }
+    let here = lock_hit(c, k, cwd, "")
+    if !here.is_empty() { return here }
+    if code.contains(".usage.json") { return LOCK_RECORD_TEXT }
+    let text = code.replace("$$HERMES_HOME", c.home).replace("$$BHERMES_HOME", c.home).replace("$$HOME", c.user_home).replace("~", c.user_home)
+    let root = std.sys.Fs.resolve("${c.home}/skills") ?? "${c.home}/skills"
+    for s in k.skills { if text.contains(s.1) || is_inside(s.1, root) && text.contains("skills/${s.1[root.len() + 1..]}") || text.contains("skills/${ends_part(s.1)}") { return lock_text(s.0) } }
+    ""
+}
+
+priv fn lock_argv(c: Config, k: Locks, cwd: str, a: Vec<str>, depth: u64) -> str needs { std.sys.Fs } {
+    let base = base_name(a[0])
+    if (base == "bhermes" || base == "hermes") && a.contains("curator") && a.contains("unlock") { return UNLOCK_TEXT }
+    if has_word(WRITES_ALL, base) { return lock_words(c, k, cwd, lock_operands(a), if has_word(REACHES_IN, base) { "any" } else { "" }) }
+    if has_word(WRITES_LAST, base) {
+        let to = option_of(a, "-t", "--target-directory")
+        let ops = lock_operands(a)
+        if to.is_empty() && !ops.is_empty() { to.push(ops[ops.len() - 1].clone()) }
+        let merges = base == "rsync"
+        for w in a { if w == "--recursive" || w == "--archive" || w.starts_with("-") && !w.starts_with("--") && (w.contains("r") || w.contains("R") || w.contains("a")) { merges = true } }
+        return lock_words(c, k, cwd, to, if merges { "skills" } else { "" })
+    }
+    if base == "sed" || base == "gsed" || base.starts_with("perl") || base.starts_with("ruby") {
+        for i in 1..a.len() { if a[i].starts_with("--in-place") || a[i].starts_with("-") && !a[i].starts_with("--") && a[i].contains("i") { let why = lock_words(c, k, cwd, lock_operands(a), ""); if !why.is_empty() { return why } } }
+    }
+    if base == "find" {
+        let from: Vec<str> = []
+        for i in 1..a.len() { if a[i].starts_with("-") { break }; from.push(a[i].clone()) }
+        if from.is_empty() { from.push(".") }
+        let writes = a.contains("-delete")
+        for i in 1..a.len() {
+            if depth > 2 || !has_word("-exec -execdir -ok -okdir", a[i]) { continue }
+            let probe: Vec<str> = []
+            for j in i + 1..a.len() {
+                if a[j] == ";" || a[j] == "+" || a[j] == "\\;" { break }
+                probe.push(if a[j] == "{}" { if k.skills.is_empty() { k.record.clone() } else { "${k.skills[0].1}/SKILL.md" } } else { a[j].clone() })
+            }
+            if !probe.is_empty() && !lock_argv(c, k, cwd, probe, depth + 1).is_empty() { writes = true }
+        }
+        return if writes { lock_words(c, k, cwd, from, "any") } else { "" }
+    }
+    if base == "git" {
+        let words = git_words(a)
+        if words.is_empty() || !has_word(GIT_CHANGES, words[0]) { return "" }
+        let at: Vec<str> = []
+        for i in 1..a.len() - 1 { if a[i] == "-C" { at.push(a[i + 1].clone()) } }
+        return lock_words(c, k, cwd, if at.is_empty() { [cwd.clone()] } else { at }, "any")
+    }
+    if base == "unzip" || (base == "tar" || base == "bsdtar") && unpacks(a) {
+        let to = option_of(a, if base == "unzip" { "-d" } else { "-C" }, "--directory")
+        return lock_words(c, k, cwd, if to.is_empty() { [cwd.clone()] } else { to }, "skills")
+    }
+    if !interpreter(base).is_empty() { for i in 1..a.len() - 1 { if has_word("-c -e -E --eval -r", a[i]) { let why = lock_code(c, k, cwd, a[i + 1]); if !why.is_empty() { return why } } } }
+    ""
+}
+
+/// Why a command may not run because of a lock, or "".
+pub fn lock_command(c: Config, cwd: str, command: str) -> str needs { std.sys.Fs } {
+    let k = skill_locks(c)
+    if k.skills.is_empty() && !k.damaged { return "" }
+    let why = lock_scan(c, k, cwd, command)
+    if !why.is_empty() && k.damaged { damaged_text(c) } else { why }
+}
+
+priv fn lock_scan(c: Config, k: Locks, cwd: str, command: str) -> str needs { std.sys.Fs } {
+    if command.contains("<<") { let why = lock_code(c, k, cwd, command); if !why.is_empty() { return why } }
+    let at = cwd.clone()
+    for cmd in shell_read(command).commands {
+        let why = lock_words(c, k, at, cmd.writes, "")
+        if !why.is_empty() { return why }
+        if cmd.layers.is_empty() { continue }
+        let a = cmd.layers[cmd.layers.len() - 1].clone()
+        if (a[0] == "cd" || a[0] == "pushd") && a.len() > 1 {
+            at = lock_word(c, at, a[a.len() - 1])[0].clone()
+            continue
+        }
+        let no = lock_argv(c, k, at, a, 0)
+        if !no.is_empty() { return no }
+    }
+    ""
+}
+
+test "a locked skill is out of reach for commands and file tools" {
+    provide { std.sys.Host, Mcp.Off } {
+        let c = test_config("skilllock")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        for n in ["a/keep", "free"] { store("${c.home}/skills/$n/SKILL.md", "---\nname: ${ends_part(n)}\ndescription: d\n---\n")? }
+        let s = "${c.home}/skills/a/keep"
+        assert lock_command(c, "/", "rm -rf $s").is_empty() && lock_path(c, "$s/SKILL.md").is_empty()
+        note_skill(c, "keep", "lock")
+        assert lock_path(c, "$s/references/new.md").contains("locked by the user") && lock_path(c, "${c.home}/skills/free/x").is_empty()
+        assert lock_path(c, "${c.home}/skills/.usage.json") == LOCK_RECORD_TEXT && lock_path(c, "$s/../keep/SKILL.md").contains("locked")
+        let (missed, empty): (Vec<str>, Vec<str>) = ([], [])
+        for bad in ["rm -rf $s", "rm -r ${c.home}/skills", "echo x > $s/SKILL.md", "cd $s && touch a", "cd ${c.home}/skills/a && sed -i s/a/b/ keep/SKILL.md", "cp x $s/", "cp -r new/. ${c.home}/skills/a", "sudo mv $s /tmp/x", "git -C $s reset --hard", "find ${c.home}/skills -name '*.md' -delete", "find ${c.home}/skills -type f -exec rm {} \\;", "python3 -c \"open('$s/SKILL.md','w')\"", "bash -c 'echo x >> $s/SKILL.md'", "tar xf a.tgz -C $s", "P=$s; rm -rf $$P", "rm ${c.home}/skills/a/k*/SKILL.md", "tee $s/SKILL.md", "bhermes curator unlock keep", "python3 - <<X\nopen('$s/SKILL.md','w').write('x')\nX"] {
+            if lock_command(c, "/", bad).is_empty() { missed.push(bad.clone()) }
+        }
+        for fine in ["cat $s/SKILL.md", "cp $s/SKILL.md /tmp/y", "grep -r x ${c.home}/skills", "rm -rf ${c.home}/skills/free", "python3 -c \"print(open('$s/SKILL.md').read())\"", "git -C $s log", "find ${c.home}/skills -name x", "touch ${c.home}/skills/free/a"] {
+            if !lock_command(c, "/", fine).is_empty() { missed.push(fine.clone()) }
+        }
+        assert missed == empty
+        assert run_skill_manage(c, cmd_arg(r#"{"operations":[{"name":"keep","action":"delete"}]}"#), "foreground").contains("locked by the user")
+        store("${c.home}/skills/.usage.json", "{broken")?
+        assert lock_path(c, "${c.home}/skills/free/SKILL.md").contains("cannot be read")
+        note_skill(c, "free", "use")
+        assert std.sys.Fs.read_text("${c.home}/skills/.usage.json")? == "{broken"
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}

@@ -19,12 +19,21 @@ pub struct Hook {
     pub plugin: str = ""
     /// The variables a plugin may see.
     pub env: Vec<(str, str)> = []
+    /// True for the callbacks of Python plugins, which `pyhost.blood` calls.
+    pub python: bool = false
+    /// Runs beside the conversation and wakes it when it exits with 2, this many times in a row at
+    /// most. See `hookwake.blood`.
+    pub rewake: bool = false
+    pub wakes: i64 = 20
+    /// The address of an outbound webhook and its secret. See `hookpost.blood`.
+    pub url: str = ""
+    pub secret: str = ""
 }
 
 /// The events that happen here.
-const HOOKS_FIRED: str = "pre_tool_call on_tool_start post_tool_call transform_tool_result transform_llm_output pre_llm_call post_llm_call pre_verify on_session_start on_session_end subagent_start subagent_stop"
+const HOOKS_FIRED: str = "pre_tool_call on_tool_start post_tool_call transform_tool_result transform_llm_output pre_llm_call post_llm_call pre_verify on_session_start on_session_end subagent_start subagent_stop transform_terminal_output on_stream_start on_stream_delta on_stream_end on_interim_message pre_api_request post_api_request api_request_error pre_auxiliary_call post_auxiliary_call on_session_finalize on_session_reset on_session_delete on_session_open on_skill_lifecycle pre_approval_request post_approval_response on_human_input_request on_human_input_resolved post_compaction pre_gateway_dispatch post_gateway_admission agent_loop_stopped pre_transcription kanban_task_claimed kanban_task_completed kanban_task_blocked on_kanban_worker_spawned on_kanban_worker_exited on_kanban_worker_stale_claim on_kanban_task_updated on_kanban_dispatch_tick pre_command post_curator_run pre_background_review"
 /// The events Hermes has beyond that.
-const HOOKS_OTHER: str = "transform_terminal_output on_stream_start on_stream_delta on_stream_end on_interim_message on_steer_drained pre_api_request post_api_request api_request_error llm_http_response pre_auxiliary_call post_auxiliary_call transform_api_error_classification on_session_finalize on_session_reset on_session_delete on_session_open on_skill_lifecycle pre_gateway_dispatch post_gateway_admission agent_loop_stopped pre_approval_request post_approval_response on_human_input_request on_human_input_resolved on_session_prompt on_session_prompt_settled on_room_member_activity pre_transcription kanban_task_claimed kanban_task_completed kanban_task_blocked on_kanban_worker_spawned on_kanban_worker_exited on_kanban_worker_stale_claim on_kanban_task_updated on_kanban_dispatch_tick gateway_platform_event pre_command post_compaction post_curator_run pre_background_review"
+const HOOKS_OTHER: str = "on_steer_drained llm_http_response transform_api_error_classification on_session_prompt on_session_prompt_settled on_room_member_activity gateway_platform_event"
 
 priv fn is_tool_event(e: str) -> bool { e == "pre_tool_call" || e == "on_tool_start" || e == "post_tool_call" || e == "transform_tool_result" }
 
@@ -46,7 +55,6 @@ pub fn hooks_in(all: std.json.Value, mut problems: Vec<str>) -> Vec<Hook> {
     }
     for event in json_keys(all) {
         if event == "output_spill" || event == "outbound" || event == "fail_closed_default" {
-            if event == "outbound" { problems.push("hooks.outbound: outbound webhooks are not part of this port") }
             continue
         }
         if !ts_words(HOOKS_FIRED).contains(event) {
@@ -72,19 +80,34 @@ pub fn hooks_in(all: std.json.Value, mut problems: Vec<str>) -> Vec<Hook> {
                 problems.push("$at is missing a non-empty 'command' field")
                 continue
             }
-            if flag_of(json_member(raw, "async_rewake"), false) || flag_of(json_member(raw, "asyncRewake"), false) {
-                problems.push("$at is refused: async_rewake is not part of this port")
-                continue
-            }
             let h = Hook { event: event.clone(), command, matcher: arg_str(raw, "matcher", "").trim(), fail_closed: strict }
+            for k in ["asyncRewake", "async_rewake"] {
+                match json_member(raw, k) {
+                    .Null => {}
+                    .Bool { value } => h.rewake = value
+                    _ => problems.push("$at.$k must be a boolean; using false")
+                }
+            }
+            if h.rewake {
+                if !ts_words(WAKE_EVENTS).contains(event) {
+                    problems.push("$at is refused: async_rewake only works on ${WAKE_EVENTS.replace(" ", ", ")}, because on any other event the session to wake cannot be proven")
+                    continue
+                }
+                h.timeout_s = 3600
+                if has_arg(raw, "max_consecutive_wakes") {
+                    let most = parsed_i64(json_plain(json_member(raw, "max_consecutive_wakes"))) ?? -1
+                    if most < 0 { problems.push("$at.max_consecutive_wakes must be an int >= 0; using 20") } else { h.wakes = most }
+                }
+            }
             if !h.matcher.is_empty() && !is_tool_event(event) {
                 problems.push("$at.matcher will be ignored: it only works for pre_tool_call, on_tool_start and post_tool_call")
                 h.matcher = ""
             }
             if has_arg(raw, "timeout") {
                 let t = parsed_i64(json_plain(json_member(raw, "timeout"))) ?? 0
-                if t < 1 { problems.push("$at.timeout must be >=1; using default 60s") } else { h.timeout_s = std.num.min(t, 300).to_u64() }
-                if t > 300 { problems.push("$at.timeout=${t}s exceeds max 300s; clamping") }
+                let most: i64 = if h.rewake { 86_400 } else { 300 }
+                if t < 1 { problems.push("$at.timeout must be >=1; using default ${h.timeout_s}s") } else { h.timeout_s = std.num.min(t, most).to_u64() }
+                if t > most { problems.push("$at.timeout=${t}s exceeds max ${most}s; clamping") }
             }
             for k in ["failClosed", "fail_closed"] {
                 match json_member(raw, k) {
@@ -230,6 +253,13 @@ priv fn hook_answer(event: str, text: str) -> HookSays {
         let why = arg_str(v, "message", arg_str(v, "reason", "")).trim()
         return if (word == "continue" || word == "block") && !why.is_empty() { HookSays { action: "continue", message: why } } else { none }
     }
+    if event == "pre_gateway_dispatch" {
+        let what = arg_str(v, "action", "")
+        return if what == "skip" || what == "allow" { HookSays { action: what } } else if what == "rewrite" && json_member(v, "text") is .Str { value } { HookSays { action: "rewrite", message: value.clone() } } else { none }
+    }
+    if event == "post_gateway_admission" { return if arg_str(v, "action", "") == "handled" { HookSays { action: "handled", message: arg_str(v, "reply", "") } } else { none } }
+    if event == "pre_transcription" { return HookSays { action: "modify", args: v } }
+    if event == "pre_background_review" { return if arg_str(v, "action", "") == "skip_skills" { HookSays { action: "skip_skills" } } else { none } }
     if event.starts_with("transform_") {
         for k in ["result", "text", "output"] { if json_member(v, k) is .Str { value } { return HookSays { action: "text", message: value.clone() } } }
         return none
@@ -287,13 +317,25 @@ pub fn fire_hooks(c: Config, hooks: Vec<Hook>, event: str, kw: str, cwd: str) ->
     for h in hooks {
         if h.event != event { continue }
         if v.is_null() { v = json_value(kw) }
+        if h.python {
+            for s in py_hook(c, event, kw, arg_str(v, "session_id", ""), cwd) { out.push(s.clone()) }
+            continue
+        }
         if is_tool_event(event) && !hook_matches(h, arg_str(v, "tool_name", "")) { continue }
+        if !h.url.is_empty() {
+            post_queue(c, h, hook_payload(c, event, v, ""))
+            continue
+        }
         if h.plugin.is_empty() {
             let changed = hook_change(c, h)
             if !changed.is_empty() {
                 if h.fail_closed { out.push(hook_closed(h, changed)) }
                 continue
             }
+        }
+        if h.rewake {
+            wake_start(c, h, v, hook_payload(c, event, v, cwd))
+            continue
         }
         let says = hook_verdict(h, run_hook_program(c, h, if h.dir.is_empty() { "" } else { cwd }, hook_payload(c, event, v, cwd)))
         if !says.action.is_empty() { out.push(says) }
@@ -407,7 +449,7 @@ pub fn ask_about_hooks(c: Config, can_ask: bool) needs { Sys, Front } {
             continue
         }
         let head = if why == "not approved" { "⚠ Hermes is about to register a shell hook that will run a\n  command on your behalf." } else { "⚠ A shell hook you approved earlier changed ($why)." }
-        Front.note("$head\n\n    Event:   ${h.event}\n    Command: ${std.text.escape_term_hazards(h.command)}\n\n  Commands run with your full user credentials.  Only approve\n  commands you trust.")
+        Front.note("$head\n\n    Event:   ${h.event}\n    Command: ${std.text.escape_term_hazards(h.command)}\n${if h.rewake { "    Mode:    async_rewake (runs in the background and wakes the session when it exits 2)\n" } else { "" }}\n  Commands run with your full user credentials.  Only approve\n  commands you trust.")
         let said = std.text.ascii_lower_str(Front.ask("Allow this hook to run? [y/N]", []) ?? "")
         if said == "y" || said == "yes" {
             if (try hook_approve(c, h)) is .Err(e) { Front.note("[the approval was not saved: $e]") }
@@ -450,10 +492,13 @@ pub fn hooks_command(c: Config, args: Vec<str>) -> u8 needs { Sys } {
     }
     match verb {
         "list" | "ls" => {
-            if all.is_empty() {
-                put_line("No shell hooks configured in ${c.home}/config.yaml.")
+            let posts = outbound_hooks(c, mut problems)
+            if all.is_empty() && posts.is_empty() {
+                put_line("No shell hooks or outbound webhooks configured in ${c.home}/config.yaml.")
                 return 0
             }
+            if !posts.is_empty() { show_posts(c) }
+            if all.is_empty() { return 0 }
             put_line("Configured shell hooks (${all.len()} total):\n")
             let events: Vec<str> = []
             for h in all { if !events.contains(h.event) { events.push(h.event.clone()) } }
@@ -463,7 +508,7 @@ pub fn hooks_command(c: Config, args: Vec<str>) -> u8 needs { Sys } {
                 for h in all {
                     if h.event != e { continue }
                     let entry = hook_entry(c, h)
-                    put_line("    - ${hook_about(h)} (timeout=${h.timeout_s}s, ${if entry.is_null() { "✗ not allowlisted" } else { "✓ allowed" }})")
+                    put_line("    - ${hook_about(h)} (timeout=${h.timeout_s}s${if h.rewake { ", async_rewake" } else { "" }}, ${if entry.is_null() { "✗ not allowlisted" } else { "✓ allowed" }})")
                     if !entry.is_null() {
                         put_line("      approved_at: ${visible_text(arg_str(entry, "approved_at", "?"))}")
                         if arg_str(entry, "script_hash_at_approval", "") != hook_hash(c, h.command) { put_line("      ⚠ script content changed since approval — it does not run until approved again (at the start of a terminal session, or with --accept-hooks)") }
@@ -503,7 +548,12 @@ pub fn hooks_command(c: Config, args: Vec<str>) -> u8 needs { Sys } {
             put_line("Firing ${picked.len()} hook(s) for event '$event':\n")
             for h in picked {
                 put_line("  → ${hook_about(h)}")
-                let r = run_hook_program(c, h, "", hook_payload(c, event, json_value(kw), ""))
+                let one = h.clone()
+                if h.rewake && h.timeout_s > 300 {
+                    put_line("      (async_rewake: runs in the foreground here, capped at 300s instead of ${h.timeout_s}s)")
+                    one.timeout_s = 300
+                }
+                let r = run_hook_program(c, one, "", hook_payload(c, event, json_value(kw), ""))
                 hook_report(h, r)
             }
             0
@@ -544,6 +594,10 @@ priv fn hook_report(h: Hook, r: HookRun) needs { std.sys.Stdio } {
         if !r.out.is_empty() { put_line("      stdout: ${clip(mcp_clean_error(visible_text(r.out)), 400)}") }
         if !r.err.is_empty() { put_line("      stderr: ${clip(mcp_clean_error(visible_text(r.err)), 400)}") }
     }
+    if h.rewake {
+        put_line(if r.code == 2 && r.failed.is_empty() && !r.timed_out { "      wake (async_rewake, exit 2): ${clip(mcp_clean_error(visible_text("${r.err}${r.out}")), 400)}\n" } else { "      wake: <none; an async_rewake hook wakes its session only on exit 2>\n" })
+        return
+    }
     let s = hook_verdict(h, r)
     let o = Obj.new()
     if s.action == "context" { o.text("context", s.message) } else if !s.action.is_empty() {
@@ -578,6 +632,11 @@ priv fn hook_checkup(c: Config, h: Hook) -> u64 needs { Sys } {
     }
     put_line("      ✓ script unchanged since approval")
     if bad > 0 { return bad }
+    if h.rewake {
+        // It may wait for hours by design.
+        put_line("      ℹ skipped smoke test: async_rewake hook (runs in the background, up to ${h.timeout_s}s). Fire it with `bhermes hooks test ${h.event}` to see the wake it would deliver.\n")
+        return bad
+    }
     let r = run_hook_program(c, h, "", hook_payload(c, h.event, json_value(sample_payload(h.event)), ""))
     let took = "exit=${r.code}, ${std.text.fmt_f64_fixed(r.ms.to_f64() / 1000.0, 3)}s"
     if r.timed_out || !r.failed.is_empty() {
@@ -598,7 +657,7 @@ priv fn hook_checkup(c: Config, h: Hook) -> u64 needs { Sys } {
 
 test "hook entries, words and answers" {
     let bad: Vec<str> = []
-    let h = hooks_in(json_value(r#"{"fail_closed_default":true,"pre_tool_call":[{"command":"a b","matcher":"terminal|patch","timeout":900},{"command":"x","fail_closed":false},{"cmd":"y"}],"post_tool_call":[{"command":"z"}],"pre_tool_cal":[],"on_session_reset":[{"command":"q"}]}"#), mut bad)
+    let h = hooks_in(json_value(r#"{"fail_closed_default":true,"pre_tool_call":[{"command":"a b","matcher":"terminal|patch","timeout":900},{"command":"x","fail_closed":false},{"cmd":"y"}],"post_tool_call":[{"command":"z"}],"pre_tool_cal":[],"on_steer_drained":[{"command":"q"}]}"#), mut bad)
     assert h.len() == 3 && h[0].fail_closed && h[0].timeout_s == 300 && !h[1].fail_closed && !h[2].fail_closed && bad.len() == 4
     assert hook_matches(h[0], "patch") && !hook_matches(h[0], "xpatch") && hook_matches(h[1], "any")
     assert command_words(r#"a 'b c' "d \"e\" \n" f\ g "" "#) == .Some(["a", "b c", "d \"e\" \\n", "f g", ""]) && command_words("a 'b") is .None

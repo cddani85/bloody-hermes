@@ -1,0 +1,540 @@
+/// Gateway features around a turn: profiles behind one bot, prompts, models and skills of one channel,
+/// commands and hooks of the owner, the guard against bots that talk to each other, answers that
+/// survive a crash, and the notices of home channels. Keys, limits and texts are Hermes Agent's (MIT,
+/// Nous Research), `gateway/`.
+namespace bhermes
+
+// ---- profiles -------------------------------------------------------------------------------
+
+/// The profile that `gateway.profile_routes` names for `s`, "" for our own. All that a route names
+/// has to fit; the most exact one wins. A route that belongs to the bot of another profile is not ours.
+pub fn routed_profile(c: Config, s: Source) -> str {
+    let best: i64 = -1
+    let name = ""
+    for r in json_items(c.section(["gateway", "profile_routes"])) {
+        let bot = json_text(r, "bot_profile").trim()
+        if json_text(r, "platform") != s.platform || json_text(r, "enabled") == "false" || !bot.is_empty() && bot != "default" { continue }
+        let (user, thread, chat, guild) = (json_text(r, "user_id"), json_text(r, "thread_id"), json_text(r, "chat_id"), json_text(r, "guild_id"))
+        if !user.is_empty() && user != s.user_id || !thread.is_empty() && thread != s.thread_id || !guild.is_empty() && guild != s.scope_id { continue }
+        if !chat.is_empty() && chat != s.chat_id && chat != s.parent_id && !(s.platform.starts_with("whatsapp") && s.chat_type == "dm" && plain_id(s.platform, chat) == plain_id(s.platform, s.chat_id)) { continue }
+        let score = (if user.is_empty() { 0 } else { 16 }) + (if thread.is_empty() { 0 } else { 8 }) + (if chat.is_empty() { 0 } else { 4 }) + (if guild.is_empty() { 0 } else { 2 })
+        if score > best {
+            best = score
+            name = json_text(r, "profile").trim()
+        }
+    }
+    if name == "default" { "" } else { name }
+}
+
+/// The settings of profile `name` with the chat connections from ours, since our bot speaks for it.
+/// `.None` for a profile that does not exist.
+pub fn chat_config(c: Config, name: str) -> Option<Config> needs { std.sys.Fs } {
+    if name.is_empty() { return .Some(c.clone()) }
+    let .Some(d) = profile_config(c, name) else { return .None }
+    let mine = ""
+    for l in c.env_text.split("\n") { for p in chat_platforms() { if l.starts_with("${env_name(p)}_") { mine.push("$l\n") } } }
+    d.env_text = "BHERMES_CHAT_HOME=${c.home}\n$mine${d.env_text}"
+    let v = yaml_to_json(d.yaml_text) ?? json_value("{}")
+    if !v.is_object() { v = json_value("{}") }
+    for k in "platforms gateway $CHAT_PLATFORMS".split(" ") {
+        let from = c.section([k.clone()])
+        v = json_value(json_with(v, [k.clone()], if from.is_null() { .None } else { .Some(from.encode()) }))
+    }
+    d.yaml_text = v.encode()
+    .Some(d)
+}
+
+/// Where the sign-ins of the bots are kept, which another profile borrows with them.
+pub fn chat_home(c: Config) -> str { let h = c.secret("BHERMES_CHAT_HOME"); if h.is_empty() { c.home.clone() } else { h } }
+
+/// The settings of every profile that a route names.
+pub fn routed_configs(c: Config) -> Vec<Config> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for r in json_items(c.section(["gateway", "profile_routes"])) { let n = json_text(r, "profile").trim(); if !n.is_empty() && n != "default" && !names.contains(n) { names.push(n) } }
+    let out: Vec<Config> = []
+    for n in names { if chat_config(c, n) is .Some(d) { out.push(d) } }
+    out
+}
+
+/// With `gateway.multiplex_profiles` the default profile's gateway runs one for every other profile.
+pub fn serves_profiles(c: Config) -> bool { c.home == main_home(c.home) && is_yes(c.at("gateway.multiplex_profiles", c.secret("GATEWAY_MULTIPLEX_PROFILES"))) }
+
+/// Keeps the gateways of the other profiles alive. Each is a process with its own keys, sessions and
+/// bots. A bot whose credentials are the same as ours stays with us. One that somebody started by hand
+/// is left alone.
+pub fn profiles_task(c: Config) needs { Chat, GwHub } {
+    let all: Vec<(Config, str)> = []
+    for p in profile_configs(c) {
+        if p.home == c.home { continue }
+        let skip: Vec<str> = []
+        for x in chat_platforms() {
+            let keys = setup_vars(x).filter({ k => k.secret })
+            if chat_enabled(c, x) && chat_enabled(p, x) && !keys.is_empty() && p.secret(keys[0].name) == c.secret(keys[0].name) { skip.push(x.clone()) }
+        }
+        all.push((p.clone(), std.text.join(skip, ",")))
+    }
+    let tries: u64 = 0
+    while !std.tasks.scope_cancelled() && GwHub.get("drain").is_empty() {
+        for p in all {
+            if !gateway_pid(p.0).is_empty() { continue }
+            gw_log("profile ${file_leaf(p.0.home)}: its gateway starts${if p.1.is_empty() { "" } else { ", without ${p.1}, which this one serves" }}")
+            let _: Option<()> = try gw_write_private("${p.0.home}/gateway/multiplexed", std.bytes.of_str("1"))
+            let _ = spawn_gateway_as(c, p.0, p.1)
+            let _ = await_start(p.0)
+        }
+        // One that ends at once is not started again and again.
+        tries += 1
+        let rest = std.num.min(tries * 5000, 60_000) / 500
+        for _i in 0..rest { if GwHub.get("drain").is_empty() && !std.tasks.scope_cancelled() { gw_nap(500) } }
+    }
+    for p in all {
+        let mark = "${p.0.home}/gateway/multiplexed"
+        if !(std.sys.Fs.exists(mark) ?? false) { continue }
+        let _: Option<()> = try std.sys.Fs.remove(mark)
+        let pid = gateway_pid(p.0)
+        if !pid.is_empty() { let _ = run_host("kill", ["-TERM", pid]) }
+    }
+}
+
+// ---- one channel's own rules ----------------------------------------------------------------
+
+/// The ids under which a setting for the place of `s` can stand, the most exact one first.
+fn place_ids(s: Source, thread_first: bool) -> Vec<str> {
+    let ids: Vec<str> = if thread_first { [s.thread_id.clone(), s.chat_id.clone(), s.parent_id.clone()] } else { [s.chat_id.clone(), s.thread_id.clone(), s.parent_id.clone()] }
+    ids.filter({ x => !x.is_empty() })
+}
+
+fn platform_parts(c: Config, platform: str, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for at in ["platforms/$platform/extra", "platforms/$platform", platform.clone(), "gateway/platforms/$platform/extra", "gateway/platforms/$platform"] {
+        let v = json_member(c.section(at.split("/")), key)
+        if !v.is_null() { out.push(v) }
+    }
+    out
+}
+
+/// `channel_overrides.ID`: `model`, `provider`, `system_prompt` of one channel. "" when unset.
+pub fn channel_override(c: Config, s: Source, key: str) -> str {
+    for v in platform_parts(c, s.platform, "channel_overrides") {
+        for id in place_ids(s, false) {
+            let t = json_text(json_member(v, id), key)
+            if !t.trim().is_empty() { return t }
+        }
+    }
+    ""
+}
+
+/// The words of `channel_prompts` and `channel_overrides` for the place of `s`.
+pub fn channel_prompt(c: Config, s: Source) -> str {
+    let out = ""
+    for v in platform_parts(c, s.platform, "channel_prompts") {
+        for id in place_ids(s, true) { if out.is_empty() { out = json_plain(json_member(v, id)).trim() } }
+    }
+    let more = channel_override(c, s, "system_prompt").trim()
+    if out.is_empty() { more } else if more.is_empty() { out } else { "$out\n\n$more" }
+}
+
+/// The skills that `channel_skill_bindings` ties to the place of `s`.
+pub fn channel_skills(c: Config, s: Source) -> Vec<str> {
+    for v in platform_parts(c, s.platform, "channel_skill_bindings") {
+        for id in place_ids(s, true) {
+            for x in json_items(v) {
+                if json_plain(json_member(x, "id")) != id { continue }
+                let many = json_strings(json_member(x, "skills"))
+                return if many.is_empty() { json_strings(json_member(x, "skill")) } else { many }
+            }
+        }
+    }
+    []
+}
+
+/// What a new session in this place starts with: the texts of its skills.
+pub fn bound_skills_text(c: Config, names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let out = ""
+    for n in names {
+        let .Some(k) = skill_named(c, n) else {
+            gw_log("the skill $n of a channel was not found")
+            continue
+        }
+        let body = std.sys.Fs.read_text("${k.dir}/SKILL.md") ?? ""
+        out.push("[IMPORTANT: The \"${k.name}\" skill is auto-loaded. Follow its instructions for this session.]\n\n${clip(body, 200_000)}\n\n[Skill directory: ${k.dir}]\n\n")
+    }
+    out
+}
+
+/// `quick_commands.NAME`: a command line or another command, which the owner wrote down.
+pub fn quick_has(c: Config, name: str) -> bool { c.names("quick_commands").contains(name) }
+
+pub fn quick_target(c: Config, name: str) -> str {
+    let q = json_member(c.section(["quick_commands"]), name)
+    if json_text(q, "type") == "alias" { json_text(q, "target").trim() } else { "" }
+}
+
+/// Runs such a command line. It takes nothing from the chat: what follows the name is not used.
+pub fn quick_run(c: Config, name: str) -> str needs { Chat } {
+    let q = json_member(c.section(["quick_commands"]), name)
+    match json_text(q, "type") {
+        "exec" => {}
+        "alias" => return "Quick command '/$name' has no target defined."
+        _ => return "Quick command '/$name' has unsupported type (supported: 'exec', 'alias')."
+    }
+    let line = json_text(q, "command")
+    if line.trim().is_empty() { return "Quick command '/$name' has no command defined." }
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", line.clone()]
+    cmd.cwd = chat_cwd(c)
+    cmd.env = .Some(mcp_child_env(c, []).map({ e => "${e.0}=${e.1}" }))
+    match try run_bounded(cmd, 30_000_000_000) {
+        .Err(e) => "Quick command error: $e"
+        .Ok(r) => if r.timed_out { "Quick command timed out (30s)." } else {
+            let out = redact_output(c, r.out, line).trim()
+            if out.is_empty() { "Command returned no output." } else { clip(out, 20_000) }
+        }
+    }
+}
+
+// ---- hooks of the owner ---------------------------------------------------------------------
+
+/// The folders `hooks/NAME/` whose `HOOK.yaml` lists `event`. Each holds a `handler.py` with
+/// `handle(event_type, context)`.
+fn gw_hooks(c: Config, event: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for d in std.sys.Fs.list("${c.home}/hooks") ?? [] {
+        let dir = "${c.home}/hooks/${d.name}"
+        let about = yaml_to_json(std.sys.Fs.read_text("$dir/HOOK.yaml") ?? "") ?? std.json.Value.Null
+        let fits = json_strings(json_member(about, "events")).any({ x => x == event || x.ends_with(":*") && event.starts_with(x[0..x.len() - 1].clone()) })
+        if fits && (std.sys.Fs.exists("$dir/handler.py") ?? false) { out.push(dir) }
+    }
+    out.sort()
+    out
+}
+
+const GW_HOOK_RUNNER: str = """
+import asyncio, importlib.util, inspect, json, sys
+spec = importlib.util.spec_from_file_location('hook', sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+r = m.handle(sys.argv[2], json.loads(sys.argv[3]))
+if inspect.isawaitable(r):
+    async def wait(): return await r
+    r = asyncio.run(wait())
+print('\\n@@hook@@' + json.dumps(r, default=str))
+"""
+
+/// Runs the hooks for `event` and answers what they return. A hook that fails stops nothing.
+fn gw_emit(c: Config, event: str, context: str, secs: u64) -> Vec<std.json.Value> needs { Chat } {
+    let out: Vec<std.json.Value> = []
+    for dir in gw_hooks(c, event) {
+        let env = mcp_child_env(c, [("BHERMES_HOME", c.home.clone())])
+        let cmd = std.sys.command(find_program(c, "python3", env) ?? "python3")
+        cmd.args = ["-c", GW_HOOK_RUNNER, "$dir/handler.py", event.clone(), context.clone()]
+        cmd.cwd = dir.clone()
+        cmd.env = .Some(env.map({ e => "${e.0}=${e.1}" }))
+        match try run_bounded(cmd, secs * 1_000_000_000) {
+            .Err(e) => gw_log("hook ${file_leaf(dir)}: $e")
+            .Ok(r) => {
+                let at = (try r.out.rfind("@@hook@@")).ok()
+                if r.code != 0 || r.timed_out { gw_log("hook ${file_leaf(dir)} failed: ${if r.timed_out { "no end after $secs s" } else { clip_tail(redact_output(c, r.out.trim(), ""), 300) }}") } else if at is .Some(i) {
+                    let v = json_value(r.out[i + 8..].trim())
+                    if !v.is_null() { out.push(v) }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn gw_hook_context(s: Source, sid: str, text: str) -> Obj {
+    let o = Obj.new()
+    o.text("platform", s.platform)
+    o.text("user_id", s.user_id)
+    o.text("chat_id", s.chat_id)
+    o.text("thread_id", s.thread_id)
+    o.text("chat_type", s.chat_type)
+    o.text("session_id", sid)
+    if !text.is_empty() { o.text("message", clip(text, 500)) }
+    o
+}
+
+/// Leaves an event for the task that runs hooks, so that nobody waits for them.
+pub fn gw_tell(c: Config, event: str, context: Obj) needs { std.sys.Fs, GwHub } {
+    if gw_hooks(c, event).is_empty() { return }
+    let o = Obj.new()
+    o.text("home", c.home)
+    o.text("event", event)
+    o.text("context", context.done())
+    let _ = GwHub.hook_put("gw-hooks", o.done())
+}
+
+pub fn gw_hooks_task(c: Config) needs { Chat, GwHub } {
+    gw_tell(c, "gateway:startup", Obj.new())
+    loop {
+        let got = GwHub.hook_take("gw-hooks", 500)
+        let .Some(raw) = got else {
+            if std.tasks.scope_cancelled() { return }
+            continue
+        }
+        let v = json_value(raw)
+        let d = c.clone()
+        d.home = json_text(v, "home")
+        let _ = gw_emit(if d.home == c.home { fresh_config(c) } else { d.reload() }, json_text(v, "event"), json_text(v, "context"), 60)
+    }
+}
+
+/// Asks the hooks for `command:NAME`. "" lets the command run, "-" ends it without a word, other words
+/// are the answer. `text` changes when a hook rewrites the command.
+pub fn command_hook(c: Config, s: Source, name: str, args: str, mut text: str) -> str needs { Chat } {
+    if gw_hooks(c, "command:$name").is_empty() { return "" }
+    let o = gw_hook_context(s, "", "")
+    o.text("command", name)
+    o.text("args", args)
+    o.text("raw_args", args)
+    for v in gw_emit(c, "command:$name", o.done(), 5) {
+        let said = json_text(v, "message")
+        match json_text(v, "decision") {
+            "deny" => return if said.is_empty() { "Command `/$name` was blocked by a hook." } else { said }
+            "handled" => return if said.is_empty() { "-" } else { said }
+            "rewrite" => {
+                let to = json_text(v, "command_name").trim()
+                if to.starts_with("/") { to = to[1..].clone() }
+                if !to.is_empty() { text = "/$to ${json_text(v, "raw_args")}".trim() }
+                return ""
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+// ---- bots that talk to each other -------------------------------------------------------------
+
+fn guard_num(c: Config, key: str, usual: i64) -> i64 { parsed_i64(c.at("gateway.bot_loop_guard.$key", "$usual")) ?? usual }
+
+fn quoted_list(v: Vec<str>) -> str { json_array(v.map({ x => std.json.encode<str>(x) })) }
+
+/// True when the message of another bot may start a turn. A person's message starts the count anew.
+pub fn bot_admit(c: Config, e: Event, key: str) -> bool needs { GwHub, std.sys.Clock } {
+    let name = "bots:$key"
+    if !e.src.is_bot {
+        let _ = GwHub.take(name)
+        return true
+    }
+    if !is_yes(c.at("gateway.bot_loop_guard.enabled", "true")) { return true }
+    let v = json_value(GwHub.get(name))
+    let now = now_ms() / 1000
+    let quiet = now - arg_i64(v, "at", 0) > guard_num(c, "cooldown_seconds", 600)
+    let asks: Vec<str> = if quiet { [] } else { json_strings(json_member(v, "asks")) }
+    let told: Vec<str> = if quiet { [] } else { json_strings(json_member(v, "told")) }
+    let times: Vec<str> = []
+    for t in json_strings(json_member(v, "times")) { if now - (parsed_i64(t) ?? 0) < guard_num(c, "window_seconds", 300) { times.push(t.clone()) } }
+    let who = e.src.user_id
+    let ask = clip(std.text.to_hex(std.crypto.sha256(std.bytes.of_str("$who|${e.text.trim()}")).to_vec()), 16)
+    let answers = told.contains(who) && !is_yes(c.at("gateway.bot_loop_guard.bot_replies_expect_reply", "false"))
+    let ok = !asks.contains(ask) && !answers && asks.len().to_i64() < guard_num(c, "max_hops", 4) && times.len().to_i64() < guard_num(c, "max_events", 20)
+    if ok {
+        asks.push(ask)
+        times.push("$now")
+        if !told.contains(who) { told.push(who.clone()) }
+    }
+    let o = Obj.new()
+    o.num("at", now)
+    o.raw("asks", quoted_list(asks))
+    o.raw("told", quoted_list(told))
+    o.raw("times", quoted_list(times))
+    GwHub.set(name, o.done())
+    ok
+}
+
+/// True when `bot_users` of the platform names this sender as a bot that looks like a person.
+pub fn is_named_bot(c: Config, s: Source) -> bool { !s.user_id.is_empty() && chat_list(c, s.platform, "bot_users", "").contains(s.user_id) }
+
+// ---- answers that survive a crash -------------------------------------------------------------
+
+const GW_OUTBOX: str = "CREATE TABLE IF NOT EXISTS gw_outbox(id INTEGER PRIMARY KEY, src TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 1, next INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL)"
+
+const GW_CRASHED: str = "♻️ Recovered reply — the gateway restarted during delivery, so this may be a duplicate:\n\n"
+const GW_FAILED: str = "♻️ Recovered reply — the messaging platform reconnected after the original delivery failed, so this may be a duplicate:\n\n"
+
+/// Writes an answer down before it is sent. `outbox_end` takes it back out.
+pub fn outbox_put(to: Source, text: str) -> i64 needs { sql.Db, std.sys.Clock } {
+    let now = now_ms() / 1000
+    let src = std.json.encode<Source>(to)
+    let id: Option<i64> = try {
+        sql.exec_script(GW_OUTBOX)?
+        sql"INSERT INTO gw_outbox(src, text, state, at) VALUES(${src}, ${text}, 'sending', ${now}) RETURNING id".scalar<i64>()?
+    }
+    id ?? 0
+}
+
+pub fn outbox_end(id: i64, sent: bool) needs { sql.Db, std.sys.Clock } {
+    let next = now_ms() / 1000 + 30
+    let _: Option<()> = try {
+        if sent { let _ = sql"DELETE FROM gw_outbox WHERE id = ${id}".exec()? } else { let _ = sql"UPDATE gw_outbox SET state = 'failed', next = ${next} WHERE id = ${id}".exec()? }
+    }
+}
+
+/// After a start: what was being sent when the last gateway ended goes out again, with a mark.
+pub fn outbox_revive() needs { sql.Db } {
+    let _: Option<()> = try {
+        sql.exec_script(GW_OUTBOX)?
+        let _ = sql"UPDATE gw_outbox SET state = 'crashed', next = 0 WHERE state = 'sending'".exec()?
+    }
+}
+
+@derive(sql.Row) priv struct OutRow { id: i64, src: str, text: str, state: str, tries: i64 }
+
+/// Sends what is due once more: three tries in all, for at most a day.
+pub fn outbox_retry(c: Config) needs { Chat, Api, GwHub, sql.Db } {
+    let now = now_ms() / 1000
+    let old = now - 86_400
+    let rows: Option<Vec<OutRow>> = try {
+        let _ = sql"DELETE FROM gw_outbox WHERE at < ${old} OR tries >= 3 AND state <> 'sending'".exec()?
+        sql"SELECT id, src, text, state, tries FROM gw_outbox WHERE state <> 'sending' AND next <= ${now} ORDER BY id LIMIT 20".query_as<OutRow>()?
+    }
+    for r in rows ?? [] {
+        let to: Option<Source> = try std.json.decode<Source>(r.src)
+        let .Some(to) = to else { continue }
+        // While the platform is away a try would only be lost.
+        if GwHub.get("up:${to.platform}") != "connected" { continue }
+        let a = take_media(c, r.text)
+        let sent: Option<Vec<str>> = try send_text(c, to, "${if r.state == "crashed" { GW_CRASHED } else { GW_FAILED }}${a.text}", "", [])
+        if sent is .Some(_) { let _ = send_files(c, to, a.files, a.as_voice, a.as_document) }
+        if sent is .Some(_) || is_dead_chat(c, to) {
+            outbox_end(r.id, true)
+            gw_log("${to.platform}: an answer was ${if sent is .Some(_) { "delivered after all" } else { "given up, the chat is gone" }}")
+            continue
+        }
+        let next = now + 120
+        let _: Option<()> = try { let _ = sql"UPDATE gw_outbox SET tries = tries + 1, next = ${next} WHERE id = ${r.id}".exec()? }
+    }
+}
+
+/// True for an answer that only says that there is none, such as "*(silent)*" or a row of dots.
+pub fn says_silence(c: Config, text: str) -> bool {
+    let t = text.trim()
+    if t.len() > 64 || t.is_empty() || !is_yes(gateway_opt(c, "filter_silence_narration", "true")) { return false }
+    if t.replace("🔇", "").replace(".", "").replace("…", "").trim().is_empty() { return true }
+    matches_pattern("^[\\s*_~`]*\\(?\\s*(silent|silence|no\\s+response|no\\s+reply)\\s*\\.?\\)?[\\s*_~`]*$$", t)
+}
+
+// ---- what stands around an answer -------------------------------------------------------------
+
+/// `model · 12% · ~/project` under the last message, when `display.runtime_footer` is on.
+pub fn answer_footer(c: Config, platform: str, model: str, used: i64, most: i64, cwd: str) -> str {
+    let on = c.at("display.platforms.$platform.runtime_footer.enabled", c.at("display.runtime_footer.enabled", "false"))
+    if !is_yes(on) { return "" }
+    let want = c.names("display.platforms.$platform.runtime_footer.fields")
+    if want.is_empty() { want = c.names("display.runtime_footer.fields") }
+    if want.is_empty() { want = ["model", "context_pct", "cwd"] }
+    let out: Vec<str> = []
+    for f in want {
+        let t = match f {
+            "model" => file_leaf(model)
+            "context_pct" => if used > 0 && most > 0 { "${std.num.clamp(used * 100 / most, 0, 100)}%" } else { "" }
+            "cwd" => if cwd == c.user_home || cwd.starts_with("${c.user_home}/") { "~${cwd[c.user_home.len()..]}" } else { cwd.clone() }
+            _ => ""
+        }
+        if !t.is_empty() { out.push(t) }
+    }
+    std.text.join(out, " · ")
+}
+
+/// The model's thoughts above its answer, for `display.show_reasoning`.
+pub fn thoughts_block(c: Config, platform: str, thoughts: str) -> str {
+    let t = thoughts.trim()
+    if t.is_empty() { return "" }
+    let lines = t.split("\n")
+    let short = if lines.len() > 15 { "${std.text.join(lines.slice(0, 15), "\n")}\n... (${lines.len() - 15} more lines)" } else { t }
+    match look_opt(c, platform, "reasoning_style", if platform == "discord" { "subtext" } else { "code" }) {
+        "blockquote" => "💭 **Reasoning:**\n> ${short.replace("\n", "\n> ")}\n\n"
+        "subtext" => "-# 💭 Reasoning\n-# ${short.replace("\n", "\n-# ")}\n\n"
+        _ => "💭 **Reasoning:**\n```\n${short.replace("```", "'''")}\n```\n\n"
+    }
+}
+
+// ---- home channels and restarts ---------------------------------------------------------------
+
+/// Tells every home channel that the gateway comes or goes, unless `gateway_restart_notification` of
+/// its platform is off. `skip` holds the places that were told already.
+pub fn tell_homes(c: Config, on: Vec<str>, text: str, skip: Vec<str>) needs { Chat, GwHub } {
+    for p in on {
+        if home_chat(c, p).is_empty() || p == "a2a" || p == "email" || !chat_flag(c, p, "gateway_restart_notification", "", true) { continue }
+        match parse_target(c, p) { .Ok(to) => if !skip.contains(chat_place(to)) { say_later(to, text, "") }, .Err(_) => {} }
+    }
+}
+
+const GW_RESUMED: str = "[System note: The previous turn was interrupted by a gateway restart; the gateway is now back online. Any restart/shutdown command in the history has already run — do NOT re-execute or verify it. Review the conversation history and CONTINUE the interrupted task, answering the latest unanswered user request to completion. You may briefly mention that the session was restored, but do not stop at a restore-only acknowledgement or ask a generic question about what to do next. Do NOT re-run tool calls whose results already appear in the history — resume from the first step that has no recorded result. A tool call with no recorded result has an UNKNOWN effect: inspect current state before retrying it. If the effect cannot be verified and retrying could duplicate an external or irreversible action, stop and ask the user one specific question about that step.]"
+
+/// Turns that a restart cut off go on by themselves while they are fresh. A session that took part in
+/// three ends in a row waits for a person, since it may be the cause.
+pub fn resume_turns(c: Config, mut starts: Vec<Start>) needs { Chat, GwHub, sql.Db } {
+    let fresh = parsed_i64(c.at("agent.gateway_auto_continue_freshness", "3600")) ?? 3600
+    if fresh <= 0 { return }
+    let since = now_ms() / 1000 - fresh
+    let rows: Option<Vec<IdleRow>> = try sql"SELECT key, sid, origin FROM gw_sessions WHERE busy = 1 AND updated > ${since} AND key NOT LIKE 'agent:b%' AND key NOT LIKE '%:a2a:%' LIMIT 20".query_as<IdleRow>()
+    for r in rows ?? [] {
+        let name = "resumed:${r.sid}"
+        let n: Option<i64> = try {
+            let _ = sql"INSERT INTO gw_meta(name, value) VALUES(${name}, '1') ON CONFLICT(name) DO UPDATE SET value = CAST(value AS INTEGER) + 1".exec()?
+            sql"SELECT CAST(value AS INTEGER) FROM gw_meta WHERE name = ${name}".scalar<i64>()?
+        }
+        let src: Option<Source> = try std.json.decode<Source>(r.origin)
+        if (n ?? 9) > 3 { continue }
+        if src is .Some(s) {
+            gw_log("${r.key}: the interrupted turn goes on")
+            if claim_lane(r.key, Event { src: s.clone(), text: GW_RESUMED, op: "due:news", quoted: "resumed" }) is .Some(st) { starts.push(st) }
+        }
+    }
+}
+
+test "a route picks the profile, the most exact one wins" {
+    let c = test_config("routes")
+    c.yaml_text = "gateway:\n  profile_routes:\n    - {platform: discord, guild_id: 9, profile: guild}\n    - {platform: discord, chat_id: '5', profile: room}\n    - {platform: discord, user_id: 7, profile: ann, enabled: false}\n    - {platform: discord, chat_id: '5', bot_profile: x, thread_id: 3, profile: no}\n"
+    let s = Source { platform: "discord", chat_id: "1", scope_id: "9", user_id: "7" }
+    assert routed_profile(c, s) == "guild"
+    s.parent_id = "5"
+    s.thread_id = "3"
+    assert routed_profile(c, s) == "room"
+    s.platform = "slack"
+    assert routed_profile(c, s) == ""
+}
+
+test "a channel has its own prompt, model and skills" {
+    let c = test_config("channel")
+    c.yaml_text = "discord:\n  channel_prompts:\n    '5': Be brief.\n  channel_skill_bindings:\n    - id: '5'\n      skills: [a, b]\n    - id: '6'\n      skill: c\n  channel_overrides:\n    '5':\n      model: small\n      system_prompt: In French.\n"
+    let s = Source { platform: "discord", chat_id: "1", thread_id: "1", parent_id: "5" }
+    assert channel_prompt(c, s) == "Be brief.\n\nIn French." && channel_skills(c, s) == ["a", "b"] && channel_override(c, s, "model") == "small"
+    s.parent_id = "6"
+    assert channel_prompt(c, s) == "" && channel_skills(c, s) == ["c"]
+}
+
+test "bots get a few answers, then a person has to speak" {
+    provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, GwHub.Live } {
+        let c = test_config("bots")
+        let e = Event { src: Source { platform: "discord", chat_id: "1", user_id: "b1", is_bot: true }, text: "hi" }
+        assert bot_admit(c, e, "k") && !bot_admit(c, e, "k")
+        e.text = "thanks"
+        assert !bot_admit(c, e, "k")
+        e.src.user_id = "b2"
+        assert bot_admit(c, e, "k")
+        let p = Event { src: Source { platform: "discord", chat_id: "1", user_id: "7" }, text: "stop" }
+        assert bot_admit(c, p, "k") && bot_admit(c, e, "k")
+        c.yaml_text = "gateway:\n  bot_loop_guard:\n    bot_replies_expect_reply: true\n    max_hops: 2\n"
+        let _ = GwHub.take("bots:k")
+        e.text = "1"
+        assert bot_admit(c, e, "k")
+        e.text = "2"
+        assert bot_admit(c, e, "k")
+        e.text = "3"
+        assert !bot_admit(c, e, "k")
+    }
+}
+
+test "silence, footers and thoughts" {
+    let c = test_config("around")
+    assert says_silence(c, "*(silent)*") && says_silence(c, "...") && says_silence(c, "No response.") && !says_silence(c, "Silence is golden") && !says_silence(c, "")
+    assert answer_footer(c, "telegram", "a/b", 10, 100, "/x") == ""
+    c.yaml_text = "display:\n  runtime_footer:\n    enabled: true\n"
+    assert answer_footer(c, "telegram", "a/b", 10, 100, "${c.user_home}/p") == "b · 10% · ~/p"
+    assert thoughts_block(c, "slack", " hm ") == "💭 **Reasoning:**\n```\nhm\n```\n\n" && thoughts_block(c, "slack", "") == ""
+}

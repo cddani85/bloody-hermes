@@ -14,6 +14,8 @@ ok('split request', (await raw([...`GET /api/status HTTP/1.1\r\n${H}Connection: 
 const key = `GET /api/ws?token=${T} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`
 ok('handshake', (await raw(key, 400)).includes('s3pPLMBiTxaQ9kYGzzhZRbK+xOo='))
 for (const [n, f] of Object.entries({ unmasked: [0x81, 2, 97, 98], 'bad opcode': [0x83, 0x80, 0, 0, 0, 0], 'reserved bits': [0xf1, 0x80, 0, 0, 0, 0], 'huge frame': [0x81, 0xff, 0x7f, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0], 'long ping': [0x89, 0xfe, 0x01, 0, 0, 0, 0, 0], 'lone continuation': [0x80, 0x80, 0, 0, 0, 0], 'bad text': [0x81, 0x81, 0, 0, 0, 0, 0xff], 'short close': [0x88, 0x81, 0, 0, 0, 0, 1] })) { await raw([key, Buffer.from(f)], 400); ok('frame: ' + n, await fine()) }
+const post = (p, b) => fetch(`http://127.0.0.1:${port}${p}`, { method: 'POST', headers: { 'x-hermes-session-token': T, 'content-type': 'application/json' }, body: JSON.stringify(b) }).catch(() => ({}))
+for (const [n, f] of Object.entries({ 'export without a name': () => post('/api/profiles/export', {}), 'export to é': () => post('/api/profiles/default/export', { output: 'ééé' }), 'import of é': () => post('/api/profiles/import', { archive: 'ééé' }), 'far page': () => get('/api/profiles/sessions?offset=9223372036854775807') })) { await f().catch(() => 0); ok(n, await fine()) }
 const c = await socket(`ws://127.0.0.1:${port}/api/ws?token=${T}`); await c.event('gateway.ready')
 const deep = '{"jsonrpc":"2.0","id":9001,"method":"session.list","params":' + '['.repeat(200000) + ']'.repeat(200000) + '}'
 c.send(deep); await sleep(300); ok('deep JSON', await fine())

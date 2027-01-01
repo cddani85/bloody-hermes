@@ -24,7 +24,14 @@ pub enum RpcKind {
     Refused
 }
 
-pub struct RpcFail { pub kind: RpcKind, pub why: str }
+pub struct RpcFail {
+    pub kind: RpcKind
+    pub why: str
+    /// How long the server asked us to wait, in milliseconds.
+    pub after: u64 = 0
+    /// Trying again soon cannot help.
+    pub final: bool = false
+}
 
 impl std.Show for RpcFail {
     fn show(x: Self, mut s: str) { s.push(x.why) }
@@ -32,6 +39,8 @@ impl std.Show for RpcFail {
 
 const MCP_VERSION: str = "2025-11-25"
 const MCP_PAGES: u64 = 50
+/// One answer over HTTP may not be longer.
+const MCP_BODY_CAP: u64 = 10_485_760
 
 priv fn mcp_pause(ms: i64) needs { std.tasks.Tasks } { let _: Option<()> = try std.tasks.sleep(std.time.millis(ms)) }
 
@@ -121,7 +130,7 @@ priv fn mcp_body_text(stream: u64) -> str needs { Mcp } {
         let got: Option<Option<Vec<u8>>> = try Mcp.read(stream)
         let .Some(.Some(x)) = got else { break }
         b.push_bytes(x)
-        if b.len() > MCP_LINE_CAP { break }
+        if b.len() > MCP_BODY_CAP { break }
     }
     std.text.from_utf8_lossy(b)
 }
@@ -131,8 +140,10 @@ priv fn mcp_body_text(stream: u64) -> str needs { Mcp } {
 priv fn mcp_http(c: Config, s: McpServer, st: McpState, r: McpRequest) -> McpHead needs { Sys, Api } fails { RpcFail } {
     let again = s.oauth
     let fresh = false
+    // A call reads the entry of the server anew, and has not looked at its certificates yet.
+    let tls = if s.tls.plain() { match mcp_tls(c, s) { .Ok(t) => t, .Err(e) => fail RpcFail { kind: .NotSent, why: e, final: true } } } else { s.tls.clone() }
     loop {
-        let req = McpRequest { method: r.method.clone(), url: r.url.clone(), headers: mcp_heads(s, st), body: r.body.clone(), wait_ms: r.wait_ms, idle_ms: r.idle_ms }
+        let req = McpRequest { method: r.method.clone(), url: r.url.clone(), headers: mcp_heads(s, st), body: r.body.clone(), wait_ms: r.wait_ms, idle_ms: r.idle_ms, tls: tls.clone() }
         for h in r.headers { req.headers.push(h.clone()) }
         if s.oauth {
             let token = match try oauth_token(c, s, fresh) { .Ok(t) => t, .Err(e) => fail RpcFail { kind: .Auth, why: e.why } }
@@ -156,7 +167,8 @@ priv fn mcp_http(c: Config, s: McpServer, st: McpState, r: McpRequest) -> McpHea
         if h.status == 401 { fail RpcFail { kind: .Auth, why: what } }
         if h.status == 403 && challenge.contains("insufficient_scope") { fail RpcFail { kind: .Scope, why: challenge_part(challenge, "scope") } }
         if (h.status == 404 || h.status == 400 && std.text.ascii_lower_str(text).contains("session")) && !st.session.is_empty() { fail RpcFail { kind: .Expired, why: what } }
-        fail RpcFail { kind: .Refused, why: what }
+        let wait = if h.status == 429 || h.status == 503 { std.num.min(parsed_u64(h.header("retry-after").trim()) ?? 0, 300) * 1000 } else { 0 }
+        fail RpcFail { kind: .Refused, why: what, after: wait, final: h.status == 403 || h.status == 404 || h.status == 405 }
     }
 }
 
@@ -229,6 +241,7 @@ priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, 
         if !h.header("content-type").contains("event-stream") {
             let text = mcp_body_text(h.stream)
             Mcp.close(h.stream)
+            if text.len() > MCP_BODY_CAP { fail RpcFail { kind: .Refused, why: "MCP response body exceeds $MCP_BODY_CAP bytes (from ${clip(s.url, 200)})" } }
             let v = json_value(text)
             if v.is_array() { for x in json_items(v) { if (json_member(x, "id").as_u64() ?? 0) == id { return rpc_result(x)? } } }
             if (json_member(v, "id").as_u64() ?? 0) != id && !has_arg(v, "error") {
@@ -239,6 +252,7 @@ priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, 
         let p = http.SseParser.new()
         let broke = ""
         let slow = false
+        let event: u64 = 0
         while broke.is_empty() {
             let bytes = match try Mcp.read(h.stream) {
                 .Ok(.Some(b)) => b
@@ -252,10 +266,16 @@ priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, 
                     continue
                 }
             }
+            event += bytes.len()
+            if event > MCP_BODY_CAP {
+                Mcp.close(h.stream)
+                fail RpcFail { kind: .Refused, why: "MCP SSE event exceeds $MCP_BODY_CAP bytes (from ${clip(s.url, 200)})" }
+            }
             let at: u64 = 0
             while at < bytes.len() {
                 let got: Option<Option<http.SseEvent>> = try p.step(bytes.view_of(), mut at)
                 let .Some(.Some(ev)) = got else { break }
+                event = 0
                 if !ev.id.is_empty() { last = ev.id.clone() }
                 if ev.data.trim().is_empty() { continue }
                 let v = json_value(ev.data)
@@ -318,6 +338,7 @@ priv fn mcp_refresh(c: Config, s: McpServer, mut st: McpState) needs { Sys, Fron
     st.skipped = []
     st.tools = mcp_build_tools(s, caps, listed, mut st.skipped)
     Mcp.set_state(st)
+    mcp_save_list(c, s, caps.encode(), listed)
 }
 
 /// Opens the connection and learns what the server offers. An SSE server needs its stream read
@@ -328,10 +349,13 @@ priv fn mcp_connect(c: Config, s: McpServer, life: i64) -> McpState needs { Sys,
     if is_local(s) {
         let env = mcp_child_env(c, s.env)
         let .Some(program) = find_program(c, s.command, env) else {
-            fail RpcFail { kind: .NotSent, why: "command '${s.command}' not found. Install it or use its full path" }
+            fail RpcFail { kind: .NotSent, why: "command '${s.command}' not found. Install it or use its full path", final: true }
         }
-        let args: Vec<str> = ["-c", r#"exec "$@" 2>>"$0""#, "${c.home}/logs/mcp-stderr.log", program]
-        for a in s.args { args.push(a.clone()) }
+        let bad = mcp_vet(c, s)
+        if !bad.is_empty() { fail RpcFail { kind: .Refused, why: bad, final: true } }
+        let (own, watch) = mcp_docker(program, s.args, new_id())
+        let args: Vec<str> = ["-c", "${watch}exec \"$$@\" 2>>\"$$0\"", "${c.home}/logs/mcp-stderr.log", program]
+        for a in own { args.push(a.clone()) }
         let vars: Vec<str> = []
         for e in env { vars.push("${e.0}=${e.1}") }
         let _: Option<()> = try make_private_dir("${c.home}/logs")
@@ -341,7 +365,7 @@ priv fn mcp_connect(c: Config, s: McpServer, life: i64) -> McpState needs { Sys,
     }
     let able = Obj.new()
     if mcp_allows(s, "elicitation") { able.raw("elicitation", "{}") }
-    if mcp_allows(s, "sampling") { able.raw("sampling", "{}") }
+    if mcp_allows(s, "sampling") { able.raw("sampling", if flag_of(json_member(json_member(s.raw, "sampling"), "expose_client_tools"), false) { "{\"tools\":{}}" } else { "{}" }) }
     let hello = mcp_rpc(c, s, st, "initialize", "{\"protocolVersion\":\"$MCP_VERSION\",\"capabilities\":${able.done()},\"clientInfo\":{\"name\":\"bhermes\",\"version\":\"0.1.0\"}}", s.connect_ms, false)?
     st.version = arg_str(hello, "protocolVersion", "")
     if st.version.is_empty() { fail RpcFail { kind: .Refused, why: "the server did not answer 'initialize' properly" } }
@@ -423,27 +447,63 @@ priv fn mcp_join_url(base: str, next: str) -> Option<str> {
 }
 
 /// Keeps one server connected until the configuration is read again.
-priv fn mcp_keep(c: Config, s: McpServer, round: i64) needs { Sys, Front, Llm, Api } {
+priv fn mcp_keep(c: Config, entry: McpServer, round: i64) needs { Sys, Front, Llm, Api } {
+    let s = entry.clone()
     let fails: u64 = 0
+    let parked: u64 = 0
     let ever = false
     let life: i64 = 0
+    match mcp_tls(c, s) {
+        .Ok(t) => s.tls = t
+        .Err(e) => {
+            Mcp.set_state(McpState { name: s.name.clone(), phase: .Failed, why: e })
+            return
+        }
+    }
+    let saved = mcp_saved_tools(c, s)
+    let sleeping = s.lazy && !saved.is_empty()
+    Mcp.set_state(McpState { name: s.name.clone(), tools: saved, phase: if sleeping { .Asleep } else { .Connecting } })
+    Mcp.set_count("wake:${s.name}", 0)
     while Mcp.round() == round && !std.tasks.scope_cancelled() {
         life += 1
+        if sleeping {
+            while Mcp.count("wake:${s.name}") == 0 {
+                if Mcp.round() != round || std.tasks.scope_cancelled() { return }
+                mcp_pause(50)
+            }
+            sleeping = false
+        }
+        Mcp.set_count("wake:${s.name}", 0)
         let why = mcp_live_once(c, s, round, life)
         Mcp.stop(s.name)
         let st = Mcp.state(s.name) ?? McpState { name: s.name.clone() }
         if st.phase == .Ready {
             ever = true
             fails = 0
+            parked = 0
         }
         if Mcp.round() != round || std.tasks.scope_cancelled() { return }
+        if why.kind == .Cancelled {
+            // It ended because nobody used it. The next call starts it again.
+            st.phase = .Asleep
+            st.why = why.why.clone()
+            Mcp.set_state(st)
+            sleeping = true
+            continue
+        }
         fails += 1
         st.endpoint = ""
         st.session = ""
         st.why = why.why.clone()
-        st.phase = if why.kind == .Auth { .NeedsLogin } else if ever || fails < 3 { .Connecting } else { .Failed }
+        // After a few tries it only looks again now and then, less often each time.
+        let park = why.final || fails >= if ever { 6 } else { 3 }
+        st.phase = if why.kind == .Auth { .NeedsLogin } else if park { .Failed } else { .Connecting }
         Mcp.set_state(st)
-        let pause: u64 = if why.kind == .Auth { 30_000 } else if !ever && fails >= 3 { 300_000 } else { std.num.min(500 << std.num.min(fails, 7), 60_000) }
+        let pause: u64 = if why.kind == .Auth { 30_000 } else if park { std.num.min(300_000 << std.num.min(parked, 4), 3_600_000) } else { std.num.min(500 << std.num.min(fails, 7), 60_000) }
+        if park { parked += 1 }
+        pause = std.num.max(pause, why.after)
+        // Another process holds what it needs: only a reload or a sign-in tries it again.
+        if park && !ever && is_local(s) && flag_of(json_member(s.raw, "single_instance"), false) { pause = 1_000_000_000_000 }
         let waited: u64 = 0
         let login = Mcp.count("login:${s.name}")
         while waited < pause && Mcp.round() == round && !std.tasks.scope_cancelled() && Mcp.count("login:${s.name}") == login {
@@ -477,11 +537,25 @@ priv fn mcp_live_once(c: Config, s: McpServer, round: i64, life: i64) -> RpcFail
                 mcp_pause(10)
             }
         }
-        match try mcp_connect(c, s, life) {
+        // `mcp.discovery_concurrency`: not everything starts at once.
+        let most = parsed_i64(c.at("mcp.discovery_concurrency", "4")) ?? 4
+        while most > 0 && Mcp.bump("connecting", 1) > most && !std.tasks.scope_cancelled() {
+            let _ = Mcp.bump("connecting", -1)
+            mcp_pause(20)
+        }
+        let met = try mcp_connect(c, s, life)
+        if most > 0 { let _ = Mcp.bump("connecting", -1) }
+        match met {
             .Err(e) => end = e
             .Ok(st) => {
                 let listen = fork { if !is_local(s) && !s.sse { mcp_read_sse(c, s, round) } }
+                if !is_local(s) && !s.sse && !st.session.is_empty() {
+                    let heads = mcp_heads(s, st)
+                    if s.oauth { if (try oauth_token(c, s, false)) is .Ok(t) { heads.push(("Authorization", "Bearer $t")) } }
+                    Mcp.farewell(s.name, .Some(McpRequest { method: "DELETE", url: s.url.clone(), headers: heads, wait_ms: 2000, idle_ms: 2000, tls: s.tls.clone() }))
+                }
                 end = mcp_watch(c, s, mut st, round)
+                mcp_bye(c, s, st)
                 scope_end.cancel()
                 listen.join_ok()
             }
@@ -492,9 +566,17 @@ priv fn mcp_live_once(c: Config, s: McpServer, round: i64, life: i64) -> RpcFail
     end
 }
 
+/// Tells a streamable HTTP server that its session is over. One that does not want to know is fine.
+priv fn mcp_bye(c: Config, s: McpServer, st: McpState) needs { Sys, Api } {
+    if is_local(s) || s.sse || st.session.is_empty() || std.tasks.scope_cancelled() { return }
+    Mcp.farewell(s.name, .None)
+    if (try mcp_http(c, s, st, McpRequest { method: "DELETE", url: s.url.clone(), wait_ms: 3000, idle_ms: 3000 })) is .Ok(h) { Mcp.close(h.stream) }
+}
+
 /// Listens between calls and reads the tools again when the server says that they changed.
 priv fn mcp_watch(c: Config, s: McpServer, mut st: McpState, round: i64) -> RpcFail needs { Sys, Front, Llm, Api } {
-    let gap = seconds_ms(json_member(s.raw, "keepalive_interval"), 0)
+    let gap = s.ping_ms
+    let begun = (std.sys.Clock.now() / 1_000_000).to_i64()
     let idle: u64 = 0
     while Mcp.round() == round && !std.tasks.scope_cancelled() {
         if is_local(s) {
@@ -514,9 +596,15 @@ priv fn mcp_watch(c: Config, s: McpServer, mut st: McpState, round: i64) -> RpcF
             return RpcFail { kind: .Expired, why: "the session ended" }
         }
         if Mcp.count("stale:${s.name}") > 0 { let _: Option<()> = try mcp_refresh(c, s, mut st) }
+        let now = (std.sys.Clock.now() / 1_000_000).to_i64()
+        let used = std.num.max(Mcp.count("used:${s.name}"), begun)
+        if Mcp.count("busy:${s.name}") == 0 {
+            if s.idle_ms > 0 && now - used > s.idle_ms.to_i64() { return RpcFail { kind: .Cancelled, why: "stopped after idle_timeout_seconds; the next call starts it" } }
+            if s.life_ms > 0 && now - begun > s.life_ms.to_i64() { return RpcFail { kind: .Cancelled, why: "stopped after max_lifetime_seconds; the next call starts it" } }
+        }
         if gap > 0 && idle >= gap {
             idle = 0
-            if (try mcp_rpc(c, s, st, "ping", "", 30_000, false)) is .Err(e) { if e.kind != .Refused { return e } }
+            if (try mcp_rpc(c, s, st, "ping", "", 30_000, false)) is .Err(e) { if e.kind != .Refused || e.final { return e } }
         }
         mcp_pause(200)
         idle += 200
@@ -536,6 +624,7 @@ pub fn mcp_worker() needs { Sys, Front, Llm, Api } {
             if s.problem.is_empty() { all.push(s.clone()) } else { Mcp.set_state(McpState { name: s.name.clone(), phase: .Failed, why: s.problem.clone() }) }
         }
         let n = all.len()
+        for s in all { Mcp.set_state(McpState { name: s.name.clone() }) }
         if n > 0 { std.tasks.for_n_unordered(n, n, { i => mcp_keep(c, all[i], round) }) }
     }
 }

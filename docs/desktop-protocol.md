@@ -20,13 +20,21 @@ that only the original's contract has it. The status comes from calling each one
 - A body over 1 MB is read only when the request shows the token in a header.
 - One JSON-RPC 2.0 message per text frame. The server speaks first: the event `gateway.ready`. It does not claim `session_authority`, so the app uses its
   older, simpler way of working with sessions. `bhermes serve --stdio` speaks the same over standard input and output, one message per line.
+- `rest.call {method, path, body}` runs a REST route over the JSON-RPC connection and answers `{status, body}` (`{status, kind, base64}` for
+  a body that is not JSON). It is ours, for the native desktop app in `desktop/`, which has no HTTP connection when it starts the server itself.
+- Ours too, for the same app: `agents.board` gives the subagents of every open chat with those they started, their times and last words, and the
+  commands that still run. `GET /api/skills/archived` and `POST /api/skills/restore {name}` are for skills that were put away.
+  `POST /api/profiles/NAME/export {output}` writes an archive without keys on the server's machine, and `POST /api/profiles/import {archive, name}`
+  takes one in from there (the original moves the file through the request): its hooks, allowed commands, plugins, MCP servers and routines come
+  switched off, and the answer's `left_out` names them. `profiles.configure` also takes `display_name`, the rows of `plugins.manage` have `powers`
+  and `requires_env`, and `/api/logs?file=mcp-stderr` is what the MCP servers wrote.
 - Events: `{"method":"event","params":{"type","session_id","payload","seq"}}`, numbered per session. `session.events.since` replays what a client missed.
 - Questions to the user are requests from the server with ids `srq-...`, sent to clients that called `client.capabilities {server_requests: true}`. The first answer
   counts, then `request.cancel` closes the question for the others.
 
 ## RPC methods
 
-127 yes, 7 fixed answers, 188 no. Of the 246 that the desktop app calls itself: 95 yes, 7 fixed, 144 no.
+142 yes, 7 fixed answers, 173 no. Of the 246 that the desktop app calls itself: 102 yes, 7 fixed, 137 no.
 
 | Method | Uses | Status |
 |---|---|---|
@@ -149,7 +157,7 @@ that only the original's contract has it. The status comes from calling each one
 | groups.stop | 2 | no (group chats) |
 | groups.workspace.set | 2 | no (group chats) |
 | hermes_mail.status | 2 | no (Hermes Mail) |
-| inbox.list | 2 | no (the inbox) |
+| inbox.list | 2 | yes |
 | llm.oneshot | 2 | yes |
 | mcp.servers.status | 2 | yes |
 | pet.hatch | 2 | no (pets) |
@@ -166,7 +174,7 @@ that only the original's contract has it. The status comes from calling each one
 | prompt.recheck_detached_hold | 2 | no (only with `session_authority`, which this server does not claim) |
 | prompt.resolve_unknown | 2 | no (only with `session_authority`, which this server does not claim) |
 | prompt.send_queued_next | 2 | no |
-| provider.auth.status | 2 | no (provider sign-in) |
+| provider.auth.status | 2 | yes |
 | reload.env | 2 | fixed answer |
 | rollback.list | 2 | yes |
 | session.close | 2 | yes |
@@ -220,7 +228,7 @@ that only the original's contract has it. The status comes from calling each one
 | handoff.state | 1 | no (hand-off) |
 | hermes_mail.control | 1 | no (Hermes Mail) |
 | image.detach | 1 | yes |
-| inbox.read | 1 | no (the inbox) |
+| inbox.read | 1 | yes |
 | machine.facts | 1 | yes |
 | mcp.servers.list | 1 | yes |
 | mcp.servers.oauth.callback | 1 | yes |
@@ -245,10 +253,10 @@ that only the original's contract has it. The status comes from calling each one
 | projects.set_active | 1 | yes |
 | prompt.history.add | 1 | no (only with `session_authority`, which this server does not claim) |
 | prompt.history.list | 1 | no (only with `session_authority`, which this server does not claim) |
-| provider.auth.refresh | 1 | no (provider sign-in) |
+| provider.auth.refresh | 1 | yes |
 | rollback.diff | 1 | yes |
-| rollback.file_history | 1 | no (the history of one file) |
-| rollback.file_restore | 1 | no (the history of one file) |
+| rollback.file_history | 1 | yes |
+| rollback.file_restore | 1 | yes |
 | rollback.restore | 1 | yes |
 | session.context_breakdown | 1 | yes |
 | session.control | 1 | yes |
@@ -273,7 +281,7 @@ that only the original's contract has it. The status comes from calling each one
 | vault.lock | 1 | yes |
 | vault.remove | 1 | yes |
 | vault.source.set | 1 | no (the vault) |
-| vault.update | 1 | no (the vault) |
+| vault.update | 1 | yes |
 | wake.pause | 1 | no (the wake word) |
 | wake.resume | 1 | no (the wake word) |
 | a2a.forward | 0 | no |
@@ -295,10 +303,10 @@ that only the original's contract has it. The status comes from calling each one
 | input.detect_drop | 0 | no |
 | insights.get | 0 | yes |
 | kanban.run | 0 | no (only with `session_authority`, which this server does not claim) |
-| learning.delete | 0 | no (the learning journey) |
-| learning.detail | 0 | no (the learning journey) |
-| learning.edit | 0 | no (the learning journey) |
-| learning.frames | 0 | no (the learning journey) |
+| learning.delete | 0 | yes |
+| learning.detail | 0 | yes |
+| learning.edit | 0 | yes |
+| learning.frames | 0 | no (the app draws the graph itself) |
 | mcp.catalog | 0 | yes |
 | mcp.servers.add | 0 | yes |
 | mcp.servers.oauth.cancel | 0 | yes |
@@ -321,9 +329,9 @@ that only the original's contract has it. The status comes from calling each one
 | session.automation | 0 | no (only with `session_authority`, which this server does not claim) |
 | session.delete | 0 | yes |
 | session.events.stats | 0 | no |
-| session.foreign.import | 0 | no |
-| session.foreign.list | 0 | no |
-| session.foreign.preview | 0 | no |
+| session.foreign.import | 0 | yes |
+| session.foreign.list | 0 | yes |
+| session.foreign.preview | 0 | yes |
 | session.most_recent | 0 | yes |
 | session.prune | 0 | no (only with `session_authority`, which this server does not claim) |
 | session.set_hidden | 0 | yes |
@@ -335,11 +343,11 @@ that only the original's contract has it. The status comes from calling each one
 | spawn_tree.list | 0 | no |
 | spawn_tree.load | 0 | no |
 | spawn_tree.save | 0 | no |
-| subagent.interrupt | 0 | no (subagent control) |
+| subagent.interrupt | 0 | yes |
 | subagent.steer | 0 | yes |
 | subscription.upgrade | 0 | no (billing) |
 | system.battery | 0 | no |
-| terminal.resize | 0 | no |
+| terminal.resize | 0 | yes |
 | tools.configure | 0 | yes |
 | tools.list | 0 | yes |
 | tools.show | 0 | yes |
@@ -383,11 +391,12 @@ that only the original's contract has it. The status comes from calling each one
 | subagent.complete | 4 | yes |
 | agent.terminal.output | 3 | no |
 | cron.changed | 3 | yes |
+| inbox.changed | own | yes, when something was marked as read |
 | notification.clear | 3 | no |
 | notification.show | 3 | no |
 | onboarding.ended | 3 | no |
 | projects.changed | 3 | yes |
-| provider.auth.changed | 3 | no |
+| provider.auth.changed | 3 | yes |
 | reasoning.available | 3 | no |
 | reasoning.delta | 3 | yes |
 | reasoning.started | 3 | no |
@@ -412,7 +421,7 @@ that only the original's contract has it. The status comes from calling each one
 | reaction | 2 | no |
 | subagent.progress | 2 | no |
 | subagent.thinking | 2 | no |
-| terminal.close | 2 | no |
+| terminal.close | 2 | yes |
 | approval.cancelled | 1 | no |
 | background.complete | 1 | yes |
 | billing.step_up.verification | 1 | no |
@@ -475,7 +484,7 @@ that only the original's contract has it. The status comes from calling each one
 
 ## REST routes
 
-125 yes, 10 fixed answers, 109 no. Of the 244 that the desktop app calls itself: 125 yes, 10 fixed, 109 no.
+138 yes, 10 fixed answers, 96 no. Of the 244 that the desktop app calls itself: 138 yes, 10 fixed, 96 no.
 
 | Route | Uses | Status |
 |---|---|---|
@@ -497,7 +506,7 @@ that only the original's contract has it. The status comes from calling each one
 | /api/cloud/machines | 5 | no (the cloud) |
 | /api/cron/jobs/{} | 5 | yes |
 | /api/health | 5 | yes |
-| /api/host-terminal | 5 | no (the host terminal) |
+| /api/host-terminal | 5 | no (the app of this program uses `terminal.*`) |
 | /api/profiles/{} | 5 | yes |
 | /api/ui-preferences | 5 | yes |
 | /api/chat/media-upload | 4 | yes |
@@ -515,11 +524,11 @@ that only the original's contract has it. The status comes from calling each one
 | /api/env | 3 | yes |
 | /api/fs/rename | 3 | yes |
 | /api/fs/{} | 3 | yes |
-| /api/learning/node | 3 | no (the learning journey) |
+| /api/learning/node | 3 | yes |
 | /api/messaging/platforms | 3 | yes |
 | /api/model/options | 3 | yes |
 | /api/ops/backup/download | 3 | no (maintenance actions) |
-| /api/ops/import | 3 | no (maintenance actions) |
+| /api/ops/import | 3 | yes |
 | /api/ops/transfer/profiles/status | 3 | no (maintenance actions) |
 | /api/ops/transfer/restore | 3 | no (maintenance actions) |
 | /api/profiles/active | 3 | yes |
@@ -537,8 +546,8 @@ that only the original's contract has it. The status comes from calling each one
 | /api/cron/delivery-targets | 2 | yes |
 | /api/fs/default-cwd | 2 | yes |
 | /api/git/{} | 2 | yes |
-| /api/hermes/update | 2 | no (updates from the app) |
-| /api/hermes/update/check | 2 | no (updates from the app) |
+| /api/hermes/update | 2 | yes |
+| /api/hermes/update/check | 2 | yes |
 | /api/logs | 2 | yes |
 | /api/mcp/servers | 2 | yes |
 | /api/mcp/servers/{}/auth | 2 | yes |
@@ -557,7 +566,7 @@ that only the original's contract has it. The status comes from calling each one
 | /api/profiles/sessions/pull-requests | 2 | fixed answer |
 | /api/profiles/{}/soul | 2 | yes |
 | /api/providers/custom-endpoints | 2 | yes |
-| /api/providers/oauth | 2 | fixed answer |
+| /api/providers/oauth | 2 | yes |
 | /api/sessions/search | 2 | yes |
 | /api/skills | 2 | yes |
 | /api/skills/hub/sources | 2 | yes |
@@ -612,7 +621,7 @@ that only the original's contract has it. The status comes from calling each one
 | /api/hermes/update/active-work | 1 | no (updates from the app) |
 | /api/hermes/update/cancel | 1 | no (updates from the app) |
 | /api/hermes/update/channel | 1 | no (updates from the app) |
-| /api/learning/graph | 1 | no (the learning journey) |
+| /api/learning/graph | 1 | yes |
 | /api/linear/issue | 1 | no (Linear) |
 | /api/local-models/activate | 1 | no (local models) |
 | /api/local-models/catalog | 1 | no (local models) |
@@ -672,14 +681,14 @@ that only the original's contract has it. The status comes from calling each one
 | /api/providers/custom-endpoints/validate | 1 | yes |
 | /api/providers/custom-endpoints/{} | 1 | yes |
 | /api/providers/custom-endpoints/{}/activate | 1 | yes |
-| /api/providers/oauth/nous/handoff | 1 | no (provider sign-in) |
-| /api/providers/oauth/sessions/{} | 1 | no (provider sign-in) |
-| /api/providers/oauth/{} | 1 | no (provider sign-in) |
-| /api/providers/oauth/{}/accounts | 1 | no (provider sign-in) |
-| /api/providers/oauth/{}/accounts/{} | 1 | no (provider sign-in) |
-| /api/providers/oauth/{}/poll/{} | 1 | no (provider sign-in) |
-| /api/providers/oauth/{}/start | 1 | no (provider sign-in) |
-| /api/providers/oauth/{}/submit | 1 | no (provider sign-in) |
+| /api/providers/oauth/nous/handoff | 1 | fixed answer |
+| /api/providers/oauth/sessions/{} | 1 | yes |
+| /api/providers/oauth/{} | 1 | yes |
+| /api/providers/oauth/{}/accounts | 1 | yes |
+| /api/providers/oauth/{}/accounts/{} | 1 | yes |
+| /api/providers/oauth/{}/poll/{} | 1 | yes |
+| /api/providers/oauth/{}/start | 1 | yes |
+| /api/providers/oauth/{}/submit | 1 | yes |
 | /api/providers/validate | 1 | yes |
 | /api/sessions/owner-backfill | 1 | fixed answer |
 | /api/sessions/{}/library-items | 1 | no |

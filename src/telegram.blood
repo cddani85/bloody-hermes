@@ -45,6 +45,8 @@ priv fn tg_result(call: ApiCall, token: str) -> std.json.Value needs { Api } fai
     let why = json_text(v, "description")
     let low = std.text.ascii_lower_str(why)
     let wait = arg_i64(json_member(v, "parameters"), "retry_after", 0)
+    let moved = json_text(v, "parameters.migrate_to_chat_id")
+    if !moved.is_empty() { fail ChatError { why: "Telegram: the group was moved to $moved" } }
     let dead = (r.status == 403 || r.status == 400) && (low.contains("bot was blocked") || low.contains("user is deactivated") || low.contains("bot was kicked") || low.contains("chat not found") || low.contains("bot is not a member") || low.contains("group chat was deactivated"))
     fail ChatError { why: "Telegram ${r.status}: $why", retry: r.status == 429 || r.status >= 500, wait_ms: std.num.clamp(wait, 0, 3600).to_u64() * 1000, dead }
 }
@@ -66,11 +68,35 @@ priv fn tg_buttons(buttons: Vec<Button>) -> str {
     "{\"inline_keyboard\":${json_array(rows)}}"
 }
 
+/// The id that a group got when it became a supergroup, from the refusal of a send to the old one.
+priv fn tg_moved(e: ChatError) -> str { if (try std.text.find(e.why, "moved to ")).ok() is .Some(i) { e.why[i + 9..].trim() } else { "" } }
+
 pub fn tg_send(c: Config, to: Source, md: str, reply_to: str, buttons: Vec<Button>) -> str needs { Api } fails { ChatError } {
+    match try tg_send_at(c, to, md, reply_to, buttons) {
+        .Ok(id) => id
+        .Err(e) => {
+            let other = to.clone()
+            if !tg_moved(e).is_empty() { other.chat_id = tg_moved(e) } else if std.text.ascii_lower_str(e.why).contains("thread not found") && !to.thread_id.is_empty() { other.thread_id = "" } else { fail e }
+            tg_send_at(c, other, md, reply_to, buttons)?
+        }
+    }
+}
+
+priv fn tg_send_at(c: Config, to: Source, md: str, reply_to: str, buttons: Vec<Button>) -> str needs { Api } fails { ChatError } {
     let base = Obj.new()
     tg_target(mut base, to)
     if parsed_i64(reply_to) is .Some(n) { base.raw("reply_parameters", "{\"message_id\":$n,\"allow_sending_without_reply\":true}") }
     if !buttons.is_empty() { base.raw("reply_markup", tg_buttons(buttons)) }
+    // Only what matters rings, unless `display.platforms.telegram.notifications` is "all".
+    if to.quiet && look_opt(c, "telegram", "notifications", "important") != "all" { base.flag("disable_notification", true) }
+    tg_previews(c, mut base)
+    if chat_flag(c, "telegram", "rich_messages", "", false) && has_table(md) && md.len() < 30_000 {
+        // Newer servers draw tables themselves.
+        let o = base.clone()
+        o.raw("rich_message", "{\"markdown\":${std.json.encode<str>(md)}}")
+        let sent: std.Result<std.json.Value, ChatError> = try tg_call(c, "sendRichMessage", o.done(), 60_000)
+        if sent is .Ok(v) { return json_text(v, "message_id") }
+    }
     let rich = base.clone()
     rich.text("text", render_markup(.Telegram, md))
     rich.text("parse_mode", "HTML")
@@ -84,10 +110,16 @@ pub fn tg_send(c: Config, to: Source, md: str, reply_to: str, buttons: Vec<Butto
     }
 }
 
+priv fn tg_previews(c: Config, mut o: Obj) { if chat_flag(c, "telegram", "disable_link_previews", "", false) { o.raw("link_preview_options", "{\"is_disabled\":true}") } }
+
+/// True when the Markdown holds a table: a row of dashes between bars.
+priv fn has_table(md: str) -> bool { md.split("\n").any({ l => let t = l.trim(); t.starts_with("|") && t.contains("---") && t.replace("|", "").replace("-", "").replace(":", "").trim().is_empty() }) }
+
 pub fn tg_edit(c: Config, to: Source, id: str, md: str) needs { Api } fails { ChatError } {
     let o = Obj.new()
     tg_target(mut o, Source { platform: "telegram", chat_id: to.chat_id.clone() })
     o.num("message_id", parsed_i64(id) ?? 0)
+    tg_previews(c, mut o)
     let plain = o.clone()
     o.text("text", render_markup(.Telegram, md))
     o.text("parse_mode", "HTML")
@@ -105,6 +137,8 @@ pub fn tg_edit(c: Config, to: Source, id: str, md: str) needs { Api } fails { Ch
 pub fn tg_typing(c: Config, to: Source) needs { Api } {
     let o = Obj.new()
     tg_target(mut o, to)
+    // The topic "General" has to be named here, and only here.
+    if to.thread_id == "1" { o.num("message_thread_id", 1) }
     o.text("action", "typing")
     let _: Option<std.json.Value> = try tg_call(c, "sendChatAction", o.done(), 10_000)
 }
@@ -166,6 +200,20 @@ pub fn tg_file(c: Config, to: Source, path: str, caption: str, voice: bool, as_d
     }
 }
 
+/// Up to ten pictures and videos as one message.
+pub fn tg_album(c: Config, to: Source, paths: Vec<str>) needs { Api, std.sys.Fs, std.sys.Random } fails { ChatError } {
+    let parts: Vec<FormPart> = [text_part("chat_id", to.chat_id)]
+    if !to.thread_id.is_empty() && to.thread_id != "1" { parts.push(text_part("message_thread_id", to.thread_id)) }
+    let all: Vec<str> = []
+    for i in 0..paths.len() {
+        all.push("{\"type\":\"${if file_kind(paths[i]) == "video" { "video" } else { "photo" }}\",\"media\":\"attach://f$i\"}")
+        parts.push(file_part("f$i", paths[i])?)
+    }
+    parts.push(text_part("media", json_array(all)))
+    let token = tg_token(c)
+    let _ = tg_result(form_call(ApiCall { method: "POST", url: "${tg_base(c)}/bot$token/sendMediaGroup", timeout_ms: 300_000 }, parts), token)?
+}
+
 priv fn tg_keep(c: Config, id: str, name: str, mime: str) -> Option<str> needs { Chat, Api } {
     let v: Option<std.json.Value> = try tg_call(c, "getFile", "{\"file_id\":${std.json.encode<str>(id)}}", 30_000)
     let .Some(v) = v else { return .None }
@@ -190,10 +238,81 @@ priv fn tg_attachments(c: Config, m: std.json.Value, mut files: Vec<str>) -> str
         }
     }
     let sticker = json_member(m, "sticker")
-    if !sticker.is_null() { return "[The user sent a sticker ${json_text(sticker, "emoji")}]" }
+    if !sticker.is_null() {
+        let face = json_text(sticker, "emoji")
+        if arg_bool(sticker, "is_animated", false) || arg_bool(sticker, "is_video", false) { return if face.is_empty() { "[The user sent an animated sticker~ I can't see animated ones yet]" } else { "[The user sent an animated sticker $face~ I can't see animated ones yet, but the emoji suggests: $face]" } }
+        let set = json_text(sticker, "set_name")
+        if tg_keep(c, json_text(sticker, "file_id"), "sticker.webp", "image/webp") is .Some(p) { files.push(p) }
+        return "[The user sent a sticker $face${if set.is_empty() { "" } else { " from ${told(set)}" }}. Its picture is attached.]"
+    }
     let place = json_member(m, "location")
-    if !place.is_null() { return "[The user shared a location: latitude ${json_text(place, "latitude")}, longitude ${json_text(place, "longitude")} ${json_text(m, "venue.title")}]" }
+    if !place.is_null() {
+        let (lat, lon) = (json_text(place, "latitude"), json_text(place, "longitude"))
+        let out = "[The user shared a location pin.]"
+        for k in [("Venue", "venue.title"), ("Address", "venue.address")] { if !json_text(m, k.1).is_empty() { out.push("\n${k.0}: ${clip(json_text(m, k.1).replace("\n", " "), 200)}") } }
+        return "$out\nlatitude: $lat\nlongitude: $lon\nMap: https://www.google.com/maps/search/?api=1&query=$lat,$lon\nAsk what they'd like to find nearby (restaurants, cafes, etc.) and any preferences."
+    }
+    let dice = json_member(m, "dice")
+    if !dice.is_null() { return "[The user sent a Telegram dice: ${json_text(dice, "emoji")} rolled ${json_text(dice, "value")}.]" }
+    let who = json_member(m, "contact")
+    if !who.is_null() {
+        let out = "[The user shared a contact card.]\nName: ${json_text(who, "first_name")} ${json_text(who, "last_name")}\nPhone: ${json_text(who, "phone_number")}"
+        if !json_text(who, "user_id").is_empty() { out.push("\nTelegram user id: ${json_text(who, "user_id")}") }
+        if !json_text(who, "vcard").is_empty() { out.push("\nvCard:\n${clip(json_text(who, "vcard"), 2000)}") }
+        return out
+    }
+    let poll = json_member(m, "poll")
+    if !poll.is_null() {
+        let opts: Vec<str> = []
+        for o in json_items(json_member(poll, "options")) { opts.push(json_text(o, "text")) }
+        return "[The user shared a poll: ${json_text(poll, "question")} Options: ${std.text.join(opts, ", ")}]"
+    }
     ""
+}
+
+/// Where UTF-16 unit `n` of `s` stands in bytes.
+priv fn unit_at(s: str, n: u64) -> u64 {
+    let units: u64 = 0
+    let at: u64 = 0
+    for b in std.bytes.of_str(s).view_of() {
+        if b < 128 || b >= 192 {
+            if units >= n { return at }
+            units += if b >= 240 { 2 } else { 1 }
+        }
+        at += 1
+    }
+    at
+}
+
+/// Links that hide behind words keep their address: "docs" becomes "[docs](https://x.y)".
+priv fn tg_links(text: str, entities: std.json.Value) -> str {
+    let out = text.clone()
+    let all = json_items(entities)
+    // From the back, so that the places before stay right.
+    for k in 0..all.len() {
+        let x = all[all.len() - 1 - k]
+        if json_text(x, "type") != "text_link" { continue }
+        let from = unit_at(text, arg_i64(x, "offset", 0).to_u64())
+        let to = unit_at(text, (arg_i64(x, "offset", 0) + arg_i64(x, "length", 0)).to_u64())
+        if from >= to || to > out.len() { continue }
+        out = "${out[..from]}[${out[from..to]}](${json_text(x, "url")})${out[to..]}"
+    }
+    out
+}
+
+/// Who else the text names with "@": "bot", "user" or nobody.
+priv fn tg_others(text: str, me: str) -> str {
+    let found = ""
+    for w in std.text.split_whitespace(text) {
+        if !w.starts_with("@") || w.len() < 4 { continue }
+        let name = ""
+        for b in std.bytes.of_str(w[1..].clone()).view_of() { if std.text.is_ascii_alnum(b) || b == '_' { name.push_byte(b) } else { break } }
+        name = std.text.ascii_lower_str(name)
+        if name == me || name.is_empty() { continue }
+        if name.ends_with("bot") { return "bot" }
+        found = "user"
+    }
+    found
 }
 
 /// Turns one update into a message for the gateway.
@@ -215,6 +334,12 @@ priv fn tg_update(c: Config, me: str, bot_name: str, u: std.json.Value) needs { 
         is_bot: arg_bool(from, "is_bot", false)
     }
     if src.user_id == me { return }
+    let moved = json_text(m, "migrate_to_chat_id")
+    if !moved.is_empty() {
+        GwHub.push(Event { src, text: moved, op: "moved" })
+        return
+    }
+    for t in json_items(c.section(["telegram", "group_topics"])) { if json_text(t, "chat_id") == src.chat_id { for x in json_items(json_member(t, "topics")) { if json_text(x, "thread_id") == src.thread_id { src.topic = json_text(x, "name") } } } }
     let e = Event { src, id: json_text(m, "message_id") }
     if !press.is_null() {
         e.press = json_text(press, "data")
@@ -224,12 +349,14 @@ priv fn tg_update(c: Config, me: str, bot_name: str, u: std.json.Value) needs { 
         return
     }
     let text = json_text(m, "text")
-    if text.is_empty() { text = json_text(m, "caption") }
+    if text.is_empty() { text = tg_links(json_text(m, "caption"), json_member(m, "caption_entities")) } else { text = tg_links(text, json_member(m, "entities")) }
     let low = std.text.ascii_lower_str(text)
     let at = "@${std.text.ascii_lower_str(bot_name)}"
     let reply = json_member(m, "reply_to_message")
     let answers_me = json_text(reply, "from.id") == me
-    e.to_me = kind == "private" || answers_me || low.contains(at)
+    e.named = low.contains(at)
+    e.to_me = kind == "private" || answers_me || e.named
+    e.other = tg_others(text, std.text.ascii_lower_str(bot_name))
     if !reply.is_null() && json_member(reply, "forum_topic_created").is_null() {
         let quote = json_text(m, "quote.text")
         e.quoted = if quote.is_empty() { json_text(reply, "text") } else { quote }
@@ -249,6 +376,8 @@ priv fn tg_update(c: Config, me: str, bot_name: str, u: std.json.Value) needs { 
     e.more = !json_text(m, "media_group_id").is_empty() || chat_len(text, true) >= 4000
     // A stranger gets an answer about that, and nothing of theirs is fetched or kept.
     let note = if may_talk(c, e) { tg_attachments(c, m, mut e.files) } else { "" }
+    // "What is this?" as an answer to a picture means the picture.
+    if e.files.is_empty() && e.to_me && !reply.is_null() && !answers_me && may_talk(c, e) { let _ = tg_attachments(c, reply, mut e.files) }
     e.text = if note.is_empty() { text } else { "$note\n$text".trim() }
     if !e.text.is_empty() || !e.files.is_empty() || kind == "private" && !may_talk(c, e) { GwHub.push(e) }
 }
@@ -288,9 +417,10 @@ pub fn tg_listen(c: Config) needs { Chat, Api, GwHub } {
         while !std.tasks.scope_cancelled() { if GwHub.hook_take("telegram", 1000) is .Some(b) { tg_update(c, me, name, json_value(b)) } }
         return
     }
-    let _: Option<std.json.Value> = try tg_call(c, "deleteWebhook", "{}", 30_000)
+    let _: Option<std.json.Value> = try tg_call(c, "deleteWebhook", if chat_flag(c, "telegram", "drop_pending_on_cold_boot", "", false) { "{\"drop_pending_updates\":true}" } else { "{}" }, 30_000)
+    tg_named_topics(c)
     // The next update to ask for survives a restart, so that "/restart" is not read twice.
-    let mark = "${c.home}/platforms/telegram-$me.offset"
+    let mark = "${chat_home(c)}/platforms/telegram-$me.offset"
     let _: Option<()> = try std.sys.Fs.make_dir_all("${c.home}/platforms")
     let next = parsed_i64((std.sys.Fs.read_text(mark) ?? "").trim()) ?? 0
     let fine = false
@@ -317,4 +447,51 @@ pub fn tg_listen(c: Config) needs { Chat, Api, GwHub } {
     }
 }
 
+/// Opens the topics that `telegram.dm_topics` names, once. Their ids are kept in a file.
+priv fn tg_named_topics(c: Config) needs { Chat, Api } {
+    let file = "${chat_home(c)}/platforms/telegram-topics.json"
+    let have = json_value(std.sys.Fs.read_text(file) ?? "{}")
+    if !have.is_object() { have = json_value("{}") }
+    for t in json_items(c.section(["telegram", "dm_topics"])) {
+        let chat = json_text(t, "chat_id")
+        for x in json_items(json_member(t, "topics")) {
+            let name = json_text(x, "name")
+            let key = "$chat:$name"
+            if name.is_empty() || !json_text(x, "thread_id").is_empty() || !json_member(have, key).is_null() { continue }
+            let o = Obj.new()
+            tg_target(mut o, Source { platform: "telegram", chat_id: chat.clone() })
+            o.text("name", clip(name, 128))
+            if parsed_i64(json_text(x, "icon_color")) is .Some(n) { o.num("icon_color", n) }
+            match try tg_call(c, "createForumTopic", o.done(), 30_000) {
+                .Ok(v) => have = json_value(json_with(have, [key], .Some(std.json.encode<str>(json_text(v, "message_thread_id")))))
+                .Err(e) => gw_log("telegram: the topic \"$name\" was not opened: ${e.why}")
+            }
+        }
+    }
+    if !json_keys(have).is_empty() { let _: Option<()> = try gw_write_private(file, std.bytes.of_str(have.encode())) }
+}
+
+/// The skill that a topic is bound to by its name or id.
+pub fn tg_topic_skills(c: Config, s: Source) -> Vec<str> needs { std.sys.Fs } {
+    if s.thread_id.is_empty() { return [] }
+    let have = json_value(std.sys.Fs.read_text("${chat_home(c)}/platforms/telegram-topics.json") ?? "{}")
+    for k in ["group_topics", "dm_topics"] {
+        for t in json_items(c.section(["telegram", k.clone()])) {
+            if json_text(t, "chat_id") != s.chat_id { continue }
+            for x in json_items(json_member(t, "topics")) {
+                let id = json_text(x, "thread_id")
+                if id.is_empty() { id = json_plain(json_member(have, "${s.chat_id}:${json_text(x, "name")}")) }
+                if id == s.thread_id { return json_strings(json_member(x, "skill")) }
+            }
+        }
+    }
+    []
+}
+
 const TG_UPDATES: str = "[\"message\",\"channel_post\",\"callback_query\"]"
+
+test "hidden links show, and others are told apart" {
+    assert tg_links("é😀 docs now", json_value("[{\"type\":\"text_link\",\"offset\":4,\"length\":4,\"url\":\"https://x.y\"}]")) == "é😀 [docs](https://x.y) now"
+    assert tg_others("@other_bot hi", "my_bot") == "bot" && tg_others("@ann hi", "my_bot") == "user" && tg_others("hi @My_Bot, a@b.c", "my_bot") == ""
+    assert has_table("a\n|a|b|\n|---|:-:|\n|1|2|") && !has_table("a | b\n---")
+}
