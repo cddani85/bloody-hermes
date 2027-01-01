@@ -1,0 +1,207 @@
+/// Signal over the HTTP interface of signal-cli (`signal-cli daemon --http`). Settings and rules
+/// follow Hermes Agent's adapter (MIT, Nous Research).
+namespace bhermes
+
+pub fn sg_caps() -> Caps { Caps { label: "Signal", limit: 8000, utf16: true, typing_ms: 8000, tier: "low" } }
+
+priv fn sg_account(c: Config) -> str { chat_opt(c, "signal", "account", "SIGNAL_ACCOUNT", "") }
+priv fn sg_base(c: Config) -> str {
+    let b = chat_opt(c, "signal", "http_url", "SIGNAL_HTTP_URL", "http://127.0.0.1:8080")
+    if b.ends_with("/") { b[..b.len() - 1].clone() } else { b }
+}
+
+pub fn sg_problem(c: Config) -> str { if sg_account(c).is_empty() { "SIGNAL_ACCOUNT is not set" } else { "" } }
+
+priv fn sg_call(c: Config, method: str, params: Obj, wait_ms: u64) -> std.json.Value needs { Api, std.sys.Random } fails { ChatError } {
+    let p = params.clone()
+    p.text("account", sg_account(c))
+    let o = Obj.new()
+    o.text("jsonrpc", "2.0")
+    o.text("method", method)
+    o.raw("params", p.done())
+    o.text("id", new_id())
+    let call = json_call("POST", "${sg_base(c)}/api/v1/rpc", "", o.done())
+    call.timeout_ms = wait_ms
+    let v = chat_call(call, [])?.json()
+    let bad = json_member(v, "error")
+    if !bad.is_null() {
+        let why = json_text(bad, "message")
+        let low = std.text.ascii_lower_str(why)
+        let slow = low.contains("rate limit") || low.contains("[429]") || low.contains("retry after")
+        fail ChatError { why: "signal-cli $method: ${clip(why, 300)}", retry: slow, wait_ms: if slow { 30_000 } else { 0 }, dead: low.contains("unregistered user") || low.contains("user is not registered") }
+    }
+    json_member(v, "result")
+}
+
+priv fn sg_to(mut o: Obj, to: Source) {
+    if to.chat_id.starts_with("group:") { o.text("groupId", to.chat_id[6..]) } else { o.raw("recipient", "[${std.json.encode<str>(to.chat_id)}]") }
+}
+
+/// Markdown as plain text with Signal's style ranges ("start:length:BOLD", in UTF-16 units).
+pub fn signal_styles(md: str) -> (str, Vec<str>) {
+    let html = render_markup(.Telegram, md)
+    let out = ""
+    let at: u64 = 0
+    let styles: Vec<str> = []
+    let open: Vec<(str, u64)> = []
+    let links: Vec<str> = []
+    let i: u64 = 0
+    while i < html.len() {
+        let from = html[i..].clone()
+        if from.starts_with("<") && (try std.text.find(from, ">")).ok() is .Some(n) {
+            let tag = from[1..n].clone()
+            i += n + 1
+            let name = std.text.trim_bytes(tag.split(" ")[0], |b| b == '/')
+            let style = match name { "b" | "strong" => "BOLD", "i" | "em" => "ITALIC", "s" | "del" => "STRIKETHROUGH", "code" | "pre" => "MONOSPACE", "tg-spoiler" => "SPOILER", _ => "" }
+            if name == "a" {
+                if tag.starts_with("/") {
+                    let url = links.pop() catch { _ => "" }
+                    if !url.is_empty() && !out.ends_with(url) {
+                        out.push(" ($url)")
+                        at += chat_len(url, true) + 3
+                    }
+                } else if (try std.text.find(tag, "href=\"")).ok() is .Some(h) { links.push(tag[h + 6..].clone().split("\"")[0].replace("&amp;", "&").replace("&quot;", "\"")) }
+                continue
+            }
+            if style.is_empty() { continue }
+            if !tag.starts_with("/") {
+                open.push((style, at))
+                continue
+            }
+            let was: Option<(str, u64)> = try open.pop()
+            if was is .Some(w) { if at > w.1 && !(w.0 == "MONOSPACE" && styles.contains("${w.1}:${at - w.1}:MONOSPACE")) { styles.push("${w.1}:${at - w.1}:${w.0}") } }
+            continue
+        }
+        let skip: u64 = if from.starts_with("<") { 1 } else { 0 }
+        let n: u64 = if (try std.text.find(from[skip..].clone(), "<")).ok() is .Some(x) { x + skip } else { from.len() }
+        let words = from[..n].clone().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#x27;", "'").replace("&#39;", "'").replace("&amp;", "&")
+        out.push(words)
+        at += chat_len(words, true)
+        i += n
+    }
+    (out, styles)
+}
+
+pub fn sg_send(c: Config, to: Source, md: str) -> str needs { Api, std.sys.Random } fails { ChatError } {
+    let (text, styles) = signal_styles(md)
+    let o = Obj.new()
+    sg_to(mut o, to)
+    o.text("message", text)
+    if styles.len() == 1 { o.text("textStyle", styles[0]) }
+    if styles.len() > 1 {
+        let all: Vec<str> = []
+        for s in styles { all.push(std.json.encode<str>(s)) }
+        o.raw("textStyles", json_array(all))
+    }
+    json_text(sg_call(c, "send", o, 60_000)?, "timestamp")
+}
+
+pub fn sg_file(c: Config, to: Source, path: str, caption: str) -> str needs { Api, std.sys.Random } fails { ChatError } {
+    let o = Obj.new()
+    sg_to(mut o, to)
+    o.text("message", caption)
+    o.raw("attachments", "[${std.json.encode<str>(path)}]")
+    json_text(sg_call(c, "send", o, 300_000)?, "timestamp")
+}
+
+pub fn sg_typing(c: Config, to: Source) needs { Api, std.sys.Random } {
+    let o = Obj.new()
+    sg_to(mut o, to)
+    let _: Option<std.json.Value> = try sg_call(c, "sendTyping", o, 10_000)
+}
+
+/// `id` is "time:author", which is how Signal names a message.
+pub fn sg_react(c: Config, to: Source, id: str, emoji: str) needs { Api, std.sys.Random } fails { ChatError } {
+    let cut = (try std.text.find(id, ":")).ok() ?? 0
+    if cut == 0 { return }
+    let o = Obj.new()
+    sg_to(mut o, to)
+    o.text("emoji", if emoji.is_empty() { "👀" } else { emoji.clone() })
+    if emoji.is_empty() { o.raw("remove", "true") }
+    o.text("targetAuthor", id[cut + 1..])
+    o.raw("targetTimestamp", "${parsed_i64(id[..cut]) ?? 0}")
+    let _ = sg_call(c, "sendReaction", o, 30_000)?
+}
+
+/// Puts names where the text has placeholders for mentions, and says whether the bot is one of them.
+priv fn sg_mentions(c: Config, text: str, all: std.json.Value) -> (str, bool) {
+    let out = text.clone()
+    let me = false
+    for m in json_items(all) {
+        let number = json_text(m, "number")
+        if !number.is_empty() && number == sg_account(c) || !json_text(m, "uuid").is_empty() && json_text(m, "uuid") == c.secret("SIGNAL_ACCOUNT_UUID") { me = true }
+        let name = json_text(m, "name")
+        if (try std.text.find(out, "\u{FFFC}")).ok() is .Some(i) { out = "${out[..i]}@${if name.is_empty() { number } else { name }}${out[i + 3..]}" }
+    }
+    (out, me)
+}
+
+priv fn sg_event(c: Config, got: std.json.Value) needs { Chat, Api, GwHub } {
+    let v = json_member(got, "envelope")
+    if v.is_null() { v = json_member(json_member(got, "params"), "envelope") }
+    if v.is_null() { return }
+    let own = sg_account(c)
+    let sender = json_text(v, "sourceNumber")
+    if sender.is_empty() { sender = json_text(v, "sourceUuid") }
+    if sender.is_empty() { sender = json_text(v, "source") }
+    let m = json_member(v, "dataMessage")
+    if m.is_null() { m = chat_json_at(v, "editMessage.dataMessage") }
+    // A note to self is the owner talking to the bot on the owner's own account.
+    let sync = chat_json_at(v, "syncMessage.sentMessage")
+    if m.is_null() && !sync.is_null() {
+        let dest = json_text(sync, "destinationNumber")
+        if dest.is_empty() { dest = json_text(sync, "destination") }
+        if dest != own || !json_member(sync, "groupInfo").is_null() || !GwHub.get("sg-sent:${json_text(sync, "timestamp")}").is_empty() { return }
+        m = sync
+    } else if sender == own { return }
+    if m.is_null() || sender.is_empty() { return }
+    let group = json_text(m, "groupInfo.groupId")
+    if !group.is_empty() {
+        let open = chat_list(c, "signal", "group_allow_from", "SIGNAL_GROUP_ALLOWED_USERS")
+        if !open.contains("*") && !open.contains(group) { return }
+    }
+    let (text, named) = sg_mentions(c, json_text(m, "message"), json_member(m, "mentions"))
+    let time = json_text(m, "timestamp")
+    if time.is_empty() { time = json_text(v, "timestamp") }
+    let name = json_text(v, "sourceName")
+    let e = Event {
+        src: Source { platform: "signal", chat_id: if group.is_empty() { sender.clone() } else { "group:$group" }, chat_type: if group.is_empty() { "dm" } else { "group" }, chat_name: json_text(m, "groupInfo.groupName"), user_id: sender.clone(), user_name: if name.is_empty() { sender.clone() } else { name } }
+        text, id: "$time:$sender", quoted: json_text(m, "quote.text")
+        to_me: group.is_empty() || named || json_text(m, "quote.author") == own || json_text(m, "quote.authorNumber") == own
+    }
+    if may_talk(c, e) { for a in json_items(json_member(m, "attachments")) { if sg_keep(c, a) is .Some(p) { e.files.push(p) } else { e.text = "${lost_file(json_text(a, "filename"))}\n${e.text}".trim() } } }
+    if !e.text.trim().is_empty() || !e.files.is_empty() { GwHub.push(e) }
+}
+
+priv fn sg_keep(c: Config, a: std.json.Value) -> Option<str> needs { Chat, Api } {
+    let o = Obj.new()
+    o.text("id", json_text(a, "id"))
+    let v: Option<std.json.Value> = try sg_call(c, "getAttachment", o, 60_000)
+    let .Some(v) = v else { return .None }
+    let data = json_text(v, "data")
+    if data.is_empty() { data = json_plain(v) }
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)
+    let .Some(b) = bytes else { return .None }
+    let kept: Option<str> = try keep_incoming(c, json_text(a, "filename"), json_text(a, "contentType"), b)
+    kept
+}
+
+pub fn sg_listen(c: Config) needs { Chat, Api, GwHub, http.Client } {
+    scope {
+        let work = fork { queue_work(c, "signal") }
+        let wait: u64 = 2000
+        while !std.tasks.scope_cancelled() {
+            let up = false
+            let end: std.Result<(), ChatError> = try follow_stream("signal", "${sg_base(c)}/api/v1/events?account=${chat_url_part(sg_account(c))}", [("Accept", "text/event-stream")], false, "", mut up)
+            if up { wait = 2000 }
+            if end is .Err(e) { chat_down("signal", ChatError { why: e.why.clone(), wait_ms: e.wait_ms }, mut wait) }
+        }
+        work.join_ok()
+    }
+}
+
+test "Signal gets plain text with style ranges" {
+    assert signal_styles("**Hi** _you_ `x`") == ("Hi you x", ["0:2:BOLD", "3:3:ITALIC", "7:1:MONOSPACE"])
+    let (t, s) = signal_styles("🙂 **a < b** [doc](https://x.y)")
+    assert t == "🙂 a < b doc (https://x.y)" && s == ["3:5:BOLD"]
+}

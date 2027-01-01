@@ -1,0 +1,124 @@
+/// iMessage through a BlueBubbles server on a Mac: its REST API and a webhook it calls. Settings
+/// follow Hermes Agent's adapter (MIT, Nous Research).
+namespace bhermes
+
+pub fn bb_caps() -> Caps { Caps { label: "BlueBubbles", limit: 4000, typing_ms: 5000, tier: "low" } }
+
+priv fn bb_base(c: Config) -> str {
+    let b = chat_opt(c, "bluebubbles", "server_url", "BLUEBUBBLES_SERVER_URL", "")
+    if b.ends_with("/") { b[..b.len() - 1].clone() } else { b }
+}
+priv fn bb_password(c: Config) -> str { chat_opt(c, "bluebubbles", "password", "BLUEBUBBLES_PASSWORD", "") }
+
+pub fn bb_problem(c: Config) -> str {
+    if !bb_base(c).starts_with("http") { return "BLUEBUBBLES_SERVER_URL is not set to an http(s) address" }
+    if bb_password(c).is_empty() { "BLUEBUBBLES_PASSWORD is not set" } else { "" }
+}
+
+pub fn bb_spots(c: Config) -> Vec<HookSpot> { [HookSpot { platform: "bluebubbles", host: chat_opt(c, "bluebubbles", "webhook_host", "BLUEBUBBLES_WEBHOOK_HOST", "127.0.0.1"), port: parsed_u64(chat_opt(c, "bluebubbles", "webhook_port", "BLUEBUBBLES_WEBHOOK_PORT", "8645")) ?? 8645, path: chat_opt(c, "bluebubbles", "webhook_path", "BLUEBUBBLES_WEBHOOK_PATH", "/bluebubbles-webhook") }] }
+
+/// What the webhook address carries, so that nobody else can call it. Not the server's password.
+priv fn bb_hook_key(c: Config) -> str { clip(std.text.to_hex(std.crypto.hmac_sha256(std.bytes.of_str(bb_password(c)), b"bhermes webhook").to_vec()), 40) }
+
+pub fn bb_hook(c: Config, h: HookCall) -> HookReply needs { GwHub } {
+    let given = h.param("password")
+    if given.is_empty() { given = h.header("x-password") }
+    if !gw_same_secret(bb_hook_key(c), given) { return hook_json(401, "{\"error\":\"unauthorized\"}") }
+    hook_accept("bluebubbles", h.text(), HookReply { body: "ok" })
+}
+
+priv fn bb_url(c: Config, path: str) -> str { "${bb_base(c)}/api/v1/$path${if path.contains("?") { "&" } else { "?" }}password=${chat_url_part(bb_password(c))}" }
+
+priv fn bb_call(c: Config, method: str, path: str, body: str) -> std.json.Value needs { Api } fails { ChatError } {
+    match try chat_call(json_call(method, bb_url(c, path), "", body), [bb_password(c)]) {
+        .Ok(r) => json_member(r.json(), "data")
+        .Err(e) => fail ChatError { why: "BlueBubbles ${e.why}", retry: e.retry, wait_ms: e.wait_ms }
+    }
+}
+
+/// The chat for an address. People in a group are no reason to answer in that group.
+priv fn bb_guid(c: Config, to: str) -> str needs { Api } {
+    if to.contains(";") { return to.clone() }
+    let v: Option<std.json.Value> = try bb_call(c, "POST", "chat/query", "{\"limit\":100,\"offset\":0}")
+    let .Some(v) = v else { return "" }
+    for x in json_items(v) { if json_text(x, "chatIdentifier") == to || json_text(x, "identifier") == to { return json_text(x, "guid") } }
+    ""
+}
+
+pub fn bb_send(c: Config, to: Source, md: str) -> str needs { Api, std.sys.Random } fails { ChatError } {
+    let text = render_markup(.Plain, md)
+    let guid = bb_guid(c, to.chat_id)
+    let o = Obj.new()
+    o.text("tempGuid", "temp-${new_id()}")
+    o.text("message", text)
+    if guid.is_empty() {
+        o.raw("addresses", "[${std.json.encode<str>(to.chat_id)}]")
+        return json_text(bb_call(c, "POST", "chat/new", o.done())?, "guid")
+    }
+    o.text("chatGuid", guid)
+    json_text(bb_call(c, "POST", "message/text", o.done())?, "guid")
+}
+
+pub fn bb_file(c: Config, to: Source, path: str, caption: str, voice: bool) -> str needs { Chat, Api } fails { ChatError } {
+    let p = file_part("attachment", path)?
+    let guid = bb_guid(c, to.chat_id)
+    if guid.is_empty() { fail ChatError { why: "BlueBubbles knows no chat with ${to.chat_id}" } }
+    let parts = [text_part("chatGuid", guid), text_part("name", p.name), text_part("tempGuid", "temp-${new_id()}"), p]
+    let all: Vec<FormPart> = []
+    for x in parts { all.push(x.clone()) }
+    if voice { all.push(text_part("isAudioMessage", "true")) }
+    let call = form_call(ApiCall { method: "POST", url: bb_url(c, "message/attachment"), timeout_ms: 300_000 }, all)
+    let id = json_text(chat_call(call, [bb_password(c)])?.json(), "data.guid")
+    if !caption.is_empty() { let _ = bb_send(c, to, caption)? }
+    id
+}
+
+pub fn bb_typing(c: Config, to: Source) needs { Api } { if to.chat_id.contains(";") { let _: Option<std.json.Value> = try bb_call(c, "POST", "chat/${chat_url_part(to.chat_id)}/typing", "{}") } }
+
+pub fn bb_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    let kind = json_text(v, "type")
+    if kind != "new-message" && kind != "message" { return }
+    let m = json_member(v, "data")
+    if m.is_null() || arg_bool(m, "isFromMe", false) { return }
+    // Tapbacks arrive as messages.
+    let tap = json_text(m, "associatedMessageType")
+    if !tap.is_empty() && tap != "0" { return }
+    let chats = json_items(json_member(m, "chats"))
+    let guid = json_text(m, "chatGuid")
+    if guid.is_empty() && !chats.is_empty() { guid = json_text(chats[0], "guid") }
+    let who = json_text(m, "handle.address")
+    if who.is_empty() { return }
+    if guid.is_empty() { guid = who.clone() }
+    let group = guid.contains(";+;") || arg_bool(m, "isGroup", false)
+    let e = Event { src: Source { platform: "bluebubbles", chat_id: guid.clone(), chat_type: if group { "group" } else { "dm" }, chat_name: if group && !chats.is_empty() { json_text(chats[0], "displayName") } else { "" }, user_id: who.clone(), user_name: who }, id: json_text(m, "guid"), text: json_text(m, "text").replace("\u{FFFC}", "").trim(), to_me: !group }
+    if may_talk(c, e) {
+        for a in json_items(json_member(m, "attachments")) {
+            let name = json_text(a, "transferName")
+            let id = json_text(a, "guid")
+            let pw = bb_password(c)
+            let got: Option<str> = if id.is_empty() || id.contains("/") || id.contains("..") { .None } else { fetch_incoming(c, bb_url(c, "attachment/${chat_url_part(id)}/download"), [], [pw.clone()], name, json_text(a, "mimeType")) }
+            if got is .Some(p) { e.files.push(p.clone()) } else { e.text = "${lost_file(name)}\n${e.text}".trim() }
+        }
+        if chat_flag(c, "bluebubbles", "send_read_receipts", "BLUEBUBBLES_SEND_READ_RECEIPTS", true) && guid.contains(";") { let _: Option<std.json.Value> = try bb_call(c, "POST", "chat/${chat_url_part(guid)}/read", "{}") }
+    }
+    if !e.text.is_empty() || !e.files.is_empty() { GwHub.push(e) }
+}
+
+/// Tells the server where to send messages, unless it knows already.
+priv fn bb_register(c: Config) needs { Api } fails { ChatError } {
+    let s = bb_spots(c)[0].clone()
+    let at = chat_opt(c, "bluebubbles", "webhook_url", "BLUEBUBBLES_WEBHOOK_URL", "http://${if s.host == "0.0.0.0" { "127.0.0.1" } else { s.host }}:${s.port}${s.path}")
+    let url = "$at${if at.contains("?") { "&" } else { "?" }}password=${bb_hook_key(c)}"
+    for x in json_items(bb_call(c, "GET", "webhook", "")?) { if json_text(x, "url") == url { return } }
+    let _ = bb_call(c, "POST", "webhook", "{\"url\":${std.json.encode<str>(url)},\"events\":[\"new-message\"]}")?
+}
+
+pub fn bb_listen(c: Config) needs { Chat, Api, GwHub } {
+    let wait: u64 = 2000
+    while (try bb_register(c)) is .Err(e) {
+        chat_down("bluebubbles", ChatError { why: e.why.clone(), wait_ms: e.wait_ms }, mut wait)
+        if std.tasks.scope_cancelled() { return }
+    }
+    chat_up("bluebubbles", "")
+    queue_work(c, "bluebubbles")
+}

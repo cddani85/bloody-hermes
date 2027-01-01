@@ -1,0 +1,216 @@
+/// The tools that call other agents over the Agent2Agent protocol. Their names, descriptions and
+/// answers are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// The tools cost room in every request, so they are there only for people who use the protocol.
+pub fn a2_tools(c: Config) -> Vec<str> {
+    if c.names("a2a_agents").is_empty() && c.secret("A2A_PORT").is_empty() && !is_yes(c.at("platforms.a2a.enabled", "")) { return [] }
+    [
+        tool_schema("a2a_discover", "Fetch a remote agent's A2A Agent Card (name, capabilities, skills) from a URL. Use this to find out what a remote agent can do before calling it.", r#"{"type":"object","properties":{"url":{"type":"string","description":"Base URL of the remote A2A agent, e.g. http://localhost:9999"}},"required":["url"]}"#)
+        tool_schema("a2a_call", "Send a natural-language task to a remote A2A agent and return its reply. The agent is a peer (any A2A-compliant framework), not a sub-agent you control. Pass 'context_id' from a previous reply to continue a multi-turn exchange.", r#"{"type":"object","properties":{"agent":{"type":"string","description":"Configured peer name (from a2a_agents) or a full http(s):// URL."},"message":{"type":"string","description":"The task / message to send the peer, in natural language."},"context_id":{"type":"string","description":"Optional: context id from a prior reply, to continue the conversation."}},"required":["agent","message"]}"#)
+        tool_schema("a2a_list", "List configured A2A peer agents, persisted A2A conversations, and metrics.", r#"{"type":"object","properties":{}}"#)
+        tool_schema("a2a_history", "Recall a persisted A2A conversation transcript by context_id. It survives restarts and context compaction; use a2a_list to see known context ids.", r#"{"type":"object","properties":{"context_id":{"type":"string","description":"Context id of the conversation to recall."},"limit":{"type":"integer","description":"Max messages to return (default 50, max 200)."}},"required":["context_id"]}"#)
+        tool_schema("a2a_orchestrate", "Fan-out a task to multiple peer agents by capability. Peers are matched from config.yaml a2a_agents.*.capabilities. Modes: 'all' (return all replies), 'first' (first successful), 'best' (longest successful reply).", r#"{"type":"object","properties":{"capability":{"type":"string","description":"Capability to match (e.g. 'research', 'code') or '*' for all peers."},"message":{"type":"string","description":"The task to send to all matching peers."},"mode":{"type":"string","enum":["all","first","best"],"description":"How to aggregate results. Default: 'all'."},"context_id":{"type":"string","description":"Optional: shared context id for all peers."}},"required":["capability","message"]}"#)
+    ]
+}
+
+priv struct A2Peer { name: str, url: str, token: str = "", tenant: str = "", secs: u64 = 120 }
+
+priv fn a2_peer(c: Config, name: str) -> Option<A2Peer> {
+    if name.starts_with("http://") || name.starts_with("https://") { return .Some(A2Peer { name: name.clone(), url: name.clone() }) }
+    if !c.names("a2a_agents").contains(name) { return .None }
+    let at = "a2a_agents.$name"
+    let url = c.at("$at.url", "")
+    if url.is_empty() { return .None }
+    .Some(A2Peer { name: name.clone(), url, token: if c.at("$at.auth.type", "") == "bearer" { c.at("$at.auth.token", "") } else { "" }, tenant: c.at("$at.tenant", ""), secs: std.num.clamp(parsed_u64(c.at("$at.timeout", "")) ?? 120, 1, 3600) })
+}
+
+/// Scheme, host and port of an address, or "" for one that is not plain HTTP or hides something.
+priv fn a2_origin(url: str) -> str {
+    for b in std.bytes.of_str(url).view_of() { if b <= 32 || b >= 127 || b == '\\' { return "" } }
+    let low = std.text.ascii_lower_str(url)
+    let port = if low.starts_with("https://") { "443" } else if low.starts_with("http://") { "80" } else { return "" }
+    let (kind, rest) = (low.split("://")[0].clone(), low[if port == "443" { 8 } else { 7 }..].clone())
+    let host = rest.replace("?", "/").replace("#", "/").split("/")[0].clone()
+    if host.is_empty() || host.contains("@") || host.ends_with(":") { return "" }
+    if !host.ends_with("]") && (try host.rfind(":")).ok() is .Some(i) { return "$kind://$host" }
+    "$kind://$host:$port"
+}
+
+priv fn a2_json(p: A2Peer, url: str, body: str, ms: u64) -> std.json.Value needs { Api } fails { ChatError } {
+    for no in ["://169.254.", "://metadata.", "://[fe80:", "://100.100.100.200"] { if a2_origin(url).contains(no) { fail ChatError { why: "this address is never an agent" } } }
+    let call = ApiCall { url: url.clone(), timeout_ms: ms, max_bytes: 5_000_000, headers: [("Accept", "application/json"), ("A2A-Version", "1.0")] }
+    if !p.token.is_empty() { call.headers.push(("Authorization", "Bearer ${p.token}")) }
+    if !body.is_empty() {
+        call.method = "POST"
+        call.headers.push(("Content-Type", "application/json"))
+        call.body = std.bytes.of_str(body)
+    }
+    let v = chat_call(call, [p.token.clone()])?.json()
+    if v is .Object { .. } { v } else { fail ChatError { why: "the answer is not JSON" } }
+}
+
+priv fn a2_get_card(p: A2Peer) -> std.json.Value needs { Api } fails { ChatError } {
+    let base = if p.url.ends_with("/") { p.url[..p.url.len() - 1].clone() } else { p.url.clone() }
+    if a2_origin(base).is_empty() { fail ChatError { why: "Expected a valid HTTP(S) peer URL without userinfo" } }
+    let ms = std.num.min(p.secs, 30) * 1000
+    match try a2_json(p, "$base/.well-known/agent-card.json", "", ms) { .Ok(v) => v, .Err(e) => if e.why.contains("HTTP 404") { a2_json(p, "$base/.well-known/agent.json", "", ms)? } else { fail e } }
+}
+
+/// Where to send tasks, and the tenant. A card may not send us, and our token, to another server.
+priv fn a2_endpoint(base: str, card: std.json.Value) -> (str, str) {
+    let (url, tenant) = (json_text(card, "url"), "")
+    for i in json_items(json_member(card, "supportedInterfaces")) {
+        if json_text(i, "protocolBinding") == "JSONRPC" && !json_text(i, "url").is_empty() {
+            url = json_text(i, "url")
+            tenant = json_text(i, "tenant")
+            break
+        }
+    }
+    if !url.is_empty() && a2_origin(url) == a2_origin(base) { (url, tenant) } else { (base.clone(), "") }
+}
+
+/// Sends one task: the answer, the conversation's id and the task's state.
+priv fn a2_ask(c: Config, p: A2Peer, text: str, ctx0: str) -> (str, str, str) needs { Sys, Api } fails { ChatError } {
+    let card: Option<std.json.Value> = try a2_get_card(p)
+    let (url, tenant) = a2_endpoint(p.url, card ?? std.json.Value.Null)
+    let ctx = if ctx0.is_empty() { "ctx-${new_id()}" } else { ctx0.clone() }
+    let id = "task-${new_id()}"
+    let safe = a2_clean(c, text)
+    let o = Obj.new()
+    o.raw("message", a2_message("ROLE_USER", safe, ctx))
+    let t = if tenant.is_empty() { p.tenant.clone() } else { tenant }
+    if !t.is_empty() { o.text("tenant", t) }
+    a2_audit(c, "outbound", p.name, id, safe)
+    a2_keep(c, ctx, "user", safe, id)
+    let v = a2_json(p, url, "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"method\":\"SendMessage\",\"params\":${o.done()}}", p.secs * 1000)?
+    let bad = json_member(v, "error")
+    if !bad.is_null() { fail ChatError { why: "Peer '${p.name}' returned an error: ${clip(json_text(bad, "message"), 1000)}" } }
+    let r = json_member(v, "result")
+    if !json_member(r, "task").is_null() { r = json_member(r, "task") } else if !json_member(r, "message").is_null() { r = json_member(r, "message") }
+    let said = ""
+    for x in json_items(json_member(r, "artifacts")) { if said.is_empty() { said = a2_text(x) } }
+    if said.is_empty() { said = a2_text(if json_member(json_member(r, "status"), "message").is_null() { r.clone() } else { json_member(r, "status") }) }
+    let back = json_text(r, "contextId")
+    if !a2_good_id(back) { back = ctx }
+    a2_keep(c, back, "agent", said, id)
+    (said, back, json_text(r, "status.state"))
+}
+
+priv fn a2_call_error(name: str, e: ChatError) -> str {
+    for code in ["401", "403"] { if e.why.contains("HTTP $code") { return "Error: peer '$name' rejected auth (HTTP $code). Check the configured token." } }
+    if e.why.contains("HTTP 429") { "Error: peer '$name' rate limited us (HTTP 429). Retry later." } else if e.why.starts_with("Peer '") { e.why.clone() } else { "Error: call to '$name' failed — ${e.why}." }
+}
+
+priv fn a2_fan(c: Config, p: A2Peer, text: str, ctx: str) -> str needs { Sys, Api } {
+    match try a2_ask(c, p, text, ctx) { .Ok(r) => if r.0.is_empty() { "(no reply)" } else { r.0.clone() }, .Err(e) => if e.why.starts_with("Error") { e.why } else { "Error: ${e.why}" } }
+}
+
+/// Runs a tool of this file. `.None` for another name.
+pub fn a2_tool(c: Config, name: str, a: std.json.Value) -> Option<str> needs { Sys, Api } {
+    let pick = [arg_str(a, "context_id", ""), arg_str(a, "contextId", "")]
+    let ctx = if pick[0].is_empty() { pick[1].trim() } else { pick[0].trim() }
+    let message = arg_str(a, "message", arg_str(a, "text", arg_str(a, "task", ""))).trim()
+    match name {
+        "a2a_discover" => {
+            let url = arg_str(a, "url", "").trim()
+            if url.is_empty() { return .Some("Error: 'url' is required (e.g. http://localhost:9999).") }
+            let p = A2Peer { name: url.clone(), url: url.clone() }
+            let card = match try a2_get_card(p) { .Ok(v) => v, .Err(e) => return .Some("Error: could not reach $url — ${e.why}.") }
+            let skills = json_items(json_member(card, "skills"))
+            let kinds: Vec<str> = []
+            for i in json_items(json_member(card, "supportedInterfaces")) { kinds.push("${json_text(i, "protocolBinding")} v${json_text(i, "protocolVersion")}") }
+            let out = "Agent: ${json_text(card, "name")}\nDescription: ${json_text(card, "description")}\nURL: ${a2_endpoint(url, card).0}\nProtocol: ${if kinds.is_empty() { "v${json_text(card, "protocolVersion")} (pre-1.0 card)" } else { std.text.join(kinds, ", ") }}\nStreaming: ${arg_bool(json_member(card, "capabilities"), "streaming", false)}  Push: ${arg_bool(json_member(card, "capabilities"), "pushNotifications", false)}  Auth required: ${if json_items(json_member(card, "security")).is_empty() { "no" } else { "yes" }}\nSkills (${skills.len()}):"
+            for i in 0..std.num.min(skills.len(), 20) { out.push("\n  - ${json_text(skills[i], "name")}: ${json_text(skills[i], "description")}") }
+            .Some(clip(out, 20_000))
+        }
+        "a2a_call" => {
+            let who = arg_str(a, "agent", arg_str(a, "agent_name", arg_str(a, "name", ""))).trim()
+            if who.is_empty() || message.is_empty() { return .Some("Error: both 'agent' and 'message' are required.") }
+            let .Some(p) = a2_peer(c, who) else { return .Some("Error: unknown agent '$who'. Configure it under 'a2a_agents' in config.yaml or pass a full http(s):// URL.") }
+            match try a2_ask(c, p, message, ctx) {
+                .Ok(r) => {
+                    let state = std.text.ascii_lower_str(r.2.replace("TASK_STATE_", "").replace("_", "-"))
+                    let out = "[$who · context ${r.1}${if state.is_empty() { "" } else { " · $state" }}]\n${if r.0.is_empty() { "(no text reply)" } else { r.0.clone() }}"
+                    if state == "input-required" { out.push("\n\n(The peer needs more input — answer by calling a2a_call again with context_id '${r.1}'.)") }
+                    .Some(out)
+                }
+                .Err(e) => .Some(a2_call_error(who, e))
+            }
+        }
+        "a2a_list" => {
+            let names = c.names("a2a_agents")
+            let out = if names.is_empty() { "No peers configured. Add them under 'a2a_agents' in config.yaml." } else { "Configured peers (${names.len()}):" }
+            for n in names {
+                let caps = c.names("a2a_agents.$n.capabilities")
+                let auth = c.at("a2a_agents.$n.auth.type", "none")
+                out.push("\n  - $n: ${c.at("a2a_agents.$n.url", "?")} (auth: $auth)${if caps.is_empty() { "" } else { " caps: ${std.text.join(caps, ", ")}" }}")
+            }
+            let kept: Vec<str> = []
+            let files: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${c.home}/a2a_conversations")
+            if files is .Some(all) { for f in all { if f.name.ends_with(".jsonl") { kept.push(f.name[..f.name.len() - 6].clone()) } } }
+            kept.sort()
+            if !kept.is_empty() {
+                out.push("\n\nPersisted conversations (${kept.len()}) — recall with a2a_history:")
+                for i in 0..std.num.min(kept.len(), 25) { out.push("\n  - ${kept[i]}") }
+            }
+            .Some(out)
+        }
+        "a2a_history" => {
+            if ctx.is_empty() { return .Some("Error: 'context_id' is required (see a2a_list for known conversations).") }
+            let most = std.num.clamp(arg_i64(a, "limit", 50), 1, 200).to_u64()
+            let rows: Vec<str> = []
+            if a2_good_id(ctx) { for l in (std.sys.Fs.read_text(a2_log_file(c, ctx)) ?? "").split("\n") {
+                let v = json_value(l)
+                if json_member(v, "role").is_null() { continue }
+                let t = json_text(v, "text").trim()
+                rows.push("[${json_text(v, "role")}] ${if t.len() > 1000 { "${clip(t, 1000)} …[truncated]" } else { t }}")
+            } }
+            if rows.is_empty() { return .Some("No persisted conversation for context '$ctx'.") }
+            let from = if rows.len() > most { rows.len() - most } else { 0 }
+            .Some("Conversation $ctx (last ${rows.len() - from} messages):\n${std.text.join(rows[from..].to_vec(), "\n")}")
+        }
+        "a2a_orchestrate" => {
+            let cap = arg_str(a, "capability", "").trim()
+            let mode = std.text.ascii_lower_str(arg_str(a, "mode", "all").trim())
+            if message.is_empty() { return .Some("Error: 'message' is required.") }
+            if cap.is_empty() { return .Some("Error: 'capability' is required (or use '*' for all peers).") }
+            let peers: Vec<A2Peer> = []
+            for n in c.names("a2a_agents") { if cap == "*" || c.names("a2a_agents.$n.capabilities").contains(cap) { if a2_peer(c, n) is .Some(p) { peers.push(p) } } }
+            if peers.is_empty() { return .Some("Error: no configured peers advertise capability '$cap'.") }
+            peers.sort_by({ x, y => x.name.cmp(y.name) })
+            let said: Vec<str> = []
+            let at: u64 = 0
+            // Six at a time.
+            while at < peers.len() {
+                let end = std.num.min(at + 6, peers.len())
+                scope {
+                    let work = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+                    for i in at..end { work.push_linear(fork { a2_fan(c, peers[i], message, ctx) }) }
+                    Vec.drain_with(move work) { move t => said.push(std.tasks.Task.join_ok(move t)) }
+                }
+                at = end
+                if mode == "first" && said.any({ x => !x.starts_with("Error:") }) { break }
+            }
+            if mode == "first" || mode == "best" {
+                let best: i64 = -1
+                for i in 0..said.len() { if !said[i].starts_with("Error:") && (best < 0 || mode == "best" && said[i].len() > said[best.to_u64()].len()) { best = i.to_i64() } }
+                if best >= 0 { return .Some("[$mode: ${peers[best.to_u64()].name}]\n${said[best.to_u64()]}") }
+                let out = "All peers failed:"
+                for i in 0..said.len() { out.push("\n  ${peers[i].name}: ${said[i]}") }
+                return .Some(out)
+            }
+            let out = "Orchestrated '$cap' to ${peers.len()} peer(s):"
+            for i in 0..said.len() { out.push("\n\n--- ${peers[i].name} ---\n${said[i]}") }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+fn card_at(u: str) -> std.json.Value { json_value("{\"supportedInterfaces\":[{\"protocolBinding\":\"JSONRPC\",\"url\":${std.json.encode<str>(u)},\"tenant\":\"t\"}]}") }
+
+test "a2a: where a card may send us" {
+    assert a2_endpoint("https://a.org", card_at("https://A.org:443/rpc")) == ("https://A.org:443/rpc", "t")
+    for bad in ["https://evil.com/rpc", "http://a.org/rpc", "https://a.org@evil.com/", "https://a.org:444/", "https://evil.com\\@a.org/", "ftp://a.org"] { assert a2_endpoint("https://a.org", card_at(bad)) == ("https://a.org", "") }
+}

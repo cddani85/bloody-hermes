@@ -1,0 +1,85 @@
+/// WebSocket connections of chat platforms, with errors a reconnect loop can use.
+namespace bhermes
+
+/// What one look at a socket brought. An empty `text` means that nothing came in time.
+pub struct SocketGot { pub text: str = "", pub idle: bool = true }
+
+/// Opens `url`. Plain `ws://` and private addresses are for servers the user configured.
+pub fn socket_open(url: str, headers: Vec<(str, str)>, own_server: bool) -> http.WsConn needs { Chat } fails { ChatError } {
+    let cfg = http.WsDialConfig { allow_insecure: own_server, allow_private_ips: own_server, connect_timeout_ms: 20_000, client: http.WsClientConfig { max_frame_bytes: 16_000_000, max_message_bytes: 32_000_000 } }
+    match try http.WsConn.connect(url, headers, .None, cfg) {
+        .Ok(c) => move c
+        .Err(e) => fail ChatError { why: "No socket: ${socket_why(e)}", retry: true }
+    }
+}
+
+fn socket_why(e: http.WsConnError) -> str { match e { .Protocol(x) => "$x", .Transport(x) => "$x" } }
+
+fn socket_end(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1_000_000 }
+
+/// Waits up to `wait_ms` for the next text. Fails when the connection has ended.
+pub fn socket_read(mut c: http.WsConn, wait_ms: u64) -> SocketGot needs { Chat } fails { ChatError } {
+    match try http.WsConn.next_event(mut c, socket_end(wait_ms)) {
+        .Ok(.Some(ev)) => match ev {
+            .Message(m) => match m { .Text(s) => SocketGot { text: s.clone(), idle: false }, .Binary(_) => SocketGot { idle: false } }
+            .Closed(x) => match x {
+                .Clean(k) => match k {
+                    .Status { code, reason } => fail ChatError { why: "closed $code ${clip(reason, 200)}".trim(), retry: true }
+                    .NoStatus => fail ChatError { why: "closed", retry: true }
+                }
+                .Abnormal => fail ChatError { why: "the connection was lost", retry: true }
+            }
+            _ => SocketGot { idle: false }
+        }
+        .Ok(.None) => fail ChatError { why: "closed", retry: true }
+        .Err(.Transport(.Timeout {})) => SocketGot {}
+        .Err(e) => fail ChatError { why: socket_why(e), retry: true }
+    }
+}
+
+pub fn socket_send(mut c: http.WsConn, text: str) needs { Chat } fails { ChatError } {
+    if (try http.WsConn.send_text(mut c, text, socket_end(15_000))) is .Err(e) { fail ChatError { why: socket_why(e), retry: true } }
+}
+
+pub fn socket_ping(mut c: http.WsConn) needs { Chat } fails { ChatError } {
+    if (try http.WsConn.send_ping(mut c, b"", socket_end(15_000))) is .Err(e) { fail ChatError { why: socket_why(e), retry: true } }
+}
+
+/// Follows a stream of server-sent events, or of JSON lines with `lines`, and leaves each one for the
+/// task of `platform`. Returns when the connection has ended.
+pub fn follow_stream(platform: str, url: str, headers: Vec<(str, str)>, lines: bool, who: str, mut up: bool) needs { Chat, GwHub, http.Client } fails { ChatError } {
+    let req = http.ClientRequest.get(url)
+    for h in headers { req = match try http.ClientRequest.with_header(move req, h.0, h.1) { .Ok(r) => r, .Err(_) => fail ChatError { why: "the header ${h.0} has characters that cannot be sent" } } }
+    req = req.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 60_000, total_ms: 86_400_000, idle_ms: 150_000 })
+    let opened = match try http.Client.open(req) { .Ok(o) => o, .Err(e) => fail ChatError { why: scrub("$e", []), retry: true } }
+    let pause = (opened.retry_after_secs() ?? 0) * 1000
+    let (status, _headers, stream) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move stream)
+    if status != 200 { fail ChatError { why: "HTTP $status", retry: true, wait_ms: pause } }
+    chat_up(platform, who)
+    up = true
+    let p = http.SseParser.new()
+    let rest = std.bytes.Bytes.new()
+    loop {
+        let chunk = match try http.Client.read_body(mut stream, 65_536) { .Ok(c) => c, .Err(e) => fail ChatError { why: scrub("$e", []), retry: true } }
+        let bytes = chunk.data.view_of()
+        if lines {
+            rest.push_bytes(bytes)
+            if rest.len() > 4_000_000 { fail ChatError { why: "a line without end", retry: true } }
+            let all = std.text.from_utf8_lossy(rest.view_of())
+            if (try all.rfind("\n")).ok() is .Some(i) {
+                for l in all[..i].clone().split("\n") { if !l.trim().is_empty() { let _ = GwHub.hook_put(platform, l.trim()) } }
+                rest = std.bytes.Bytes.new()
+                rest.push_str(all[i + 1..])
+            }
+        } else {
+            let at: u64 = 0
+            while at < bytes.len() {
+                let got = match try p.step(bytes, mut at) { .Ok(x) => x, .Err(_) => fail ChatError { why: "a broken event stream", retry: true } }
+                let .Some(ev) = got else { break }
+                if !ev.data.is_empty() { let _ = GwHub.hook_put(platform, ev.data) }
+            }
+        }
+        if chunk.done { fail ChatError { why: "the stream has ended", retry: true } }
+    }
+}

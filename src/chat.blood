@@ -1,0 +1,412 @@
+/// What every chat platform shares: who wrote where, what a platform can do, its settings, and the
+/// state the gateway's tasks have in common. Each platform is one file that `chat_ports.blood` lists.
+namespace bhermes
+
+/// Everything a platform adapter may use.
+pub layer Chat = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.Poll.Live, std.sys.Net.Live, std.tasks.PoolTasks, http.DnsLookup, std.sys.TlsRoots.Live, tls.awslc.Live, crypto.awslc.Live }
+
+/// Where a message came from, and where an answer goes. Names are untrusted text.
+@derive(std.Json)
+pub struct Source {
+    pub platform: str
+    pub chat_id: str
+    /// "dm", "group", "channel" or "thread".
+    pub chat_type: str = "dm"
+    pub chat_name: str = ""
+    pub user_id: str = ""
+    pub user_name: str = ""
+    pub thread_id: str = ""
+    pub topic: str = ""
+    /// Slack's workspace, Discord's server.
+    pub scope_id: str = ""
+    /// The channel a thread belongs to.
+    pub parent_id: str = ""
+    pub is_bot: bool = false
+}
+
+/// One message or button press from a chat. All of it is untrusted.
+pub struct Event {
+    pub src: Source
+    pub text: str = ""
+    /// Downloaded attachments on this machine.
+    pub files: Vec<str> = []
+    pub id: str = ""
+    /// The text this message answers.
+    pub quoted: str = ""
+    /// What was said before in this thread, for a bot that was called into it just now.
+    pub before: str = ""
+    /// A private chat, a mention of the bot or a reply to it.
+    pub to_me: bool = false
+    /// The value of a pressed button, and how the platform wants the press answered.
+    pub press: str = ""
+    pub press_ref: str = ""
+    /// Set by the gateway itself, never by a platform: "compress", "bg", "btw" or "again".
+    pub op: str = ""
+    /// Another part of the same message probably follows at once.
+    pub more: bool = false
+    /// The platform already knows that this sender may write (a role, a signed service call).
+    pub trusted: bool = false
+}
+
+/// `retry`: another try may help, after `wait_ms`. `dead`: the chat is gone for good.
+pub struct ChatError { pub why: str, pub retry: bool = false, pub wait_ms: u64 = 0, pub dead: bool = false }
+
+impl std.Show for ChatError {
+    fn show(x: Self, mut s: str) { s.push(x.why) }
+}
+
+/// What a platform can do. `limit` counts UTF-16 units with `utf16`, else characters.
+pub struct Caps {
+    pub label: str
+    pub limit: u64 = 4096
+    pub utf16: bool = false
+    pub edits: bool = false
+    pub buttons: bool = false
+    /// Milliseconds between typing signals, 0 for none.
+    pub typing_ms: u64 = 0
+    /// How much the bot says while it works: "high", "medium", "low" or "minimal", as Hermes ranks them.
+    pub tier: str = "low"
+    /// Markdown tables arrive as tables.
+    pub tables: bool = false
+}
+
+/// A button: its label and the value that comes back.
+pub struct Button { pub label: str, pub value: str }
+
+// ---- settings -------------------------------------------------------------------------------
+
+/// A platform setting: the environment variable first, then the places Hermes reads in `config.yaml`.
+pub fn chat_opt(c: Config, platform: str, key: str, env: str, fallback: str) -> str {
+    if !env.is_empty() {
+        let v = c.secret(env)
+        if !v.is_empty() { return v }
+    }
+    for path in ["platforms.$platform.extra.$key", "platforms.$platform.$key", "$platform.$key", "gateway.platforms.$platform.extra.$key", "gateway.platforms.$platform.$key", "gateway.$platform.$key"] {
+        let v = c.at(path, "")
+        if !v.is_empty() { return v }
+    }
+    fallback.clone()
+}
+
+/// True when `config.yaml` has the key, even as an empty list.
+pub fn chat_has(c: Config, platform: str, key: str) -> bool {
+    for path in ["platforms.$platform.extra", "platforms.$platform", "$platform", "gateway.platforms.$platform.extra", "gateway.platforms.$platform"] {
+        if c.names(path).contains(key) { return true }
+    }
+    false
+}
+
+/// A list setting: comma separated in the environment, a list or a comma separated text in YAML.
+pub fn chat_list(c: Config, platform: str, key: str, env: str) -> Vec<str> {
+    if !env.is_empty() {
+        let v = c.secret(env)
+        if !v.is_empty() { return chat_commas(v) }
+    }
+    for path in ["platforms.$platform.extra.$key", "platforms.$platform.$key", "$platform.$key", "gateway.platforms.$platform.extra.$key", "gateway.platforms.$platform.$key"] {
+        let many = c.names(path)
+        if !many.is_empty() { return many }
+        let one = c.at(path, "")
+        if !one.is_empty() { return chat_commas(one) }
+    }
+    []
+}
+
+pub fn chat_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.replace("\n", ",").replace("[", "").replace("]", "").replace("\"", "").split(",") { if !p.trim().is_empty() { out.push(p.trim()) } }
+    out
+}
+
+pub fn is_yes(s: str) -> bool {
+    match std.text.ascii_lower_str(s.trim()) { "1" | "true" | "yes" | "on" => true, _ => false }
+}
+
+pub fn chat_flag(c: Config, platform: str, key: str, env: str, fallback: bool) -> bool {
+    let v = chat_opt(c, platform, key, env, "")
+    if v.is_empty() { fallback } else { is_yes(v) }
+}
+
+/// An API address without its last slash, so that paths can be appended.
+pub fn chat_base(c: Config, platform: str, env: str, fallback: str) -> str {
+    let b = chat_opt(c, platform, "base_url", env, fallback)
+    if b.ends_with("/") { b[0..b.len() - 1].clone() } else { b }
+}
+
+pub fn chat_url_part(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+// ---- shared state ---------------------------------------------------------------------------
+
+pub struct HubState {
+    pub inbox: Vec<Event> = []
+    /// Message ids already handled, in two halves: the older one goes when the newer one is full.
+    pub seen: Map<str, bool> = Map.new()
+    pub seen_before: Map<str, bool> = Map.new()
+    pub vars: Map<str, str> = Map.new()
+    /// The messages that wait for a session whose turn is running. A key is here while it runs.
+    pub lanes: Map<str, Vec<Event>> = Map.new()
+    pub jobs: Map<str, Event> = Map.new()
+    /// Request bodies that webhook calls left for their platform's task.
+    pub hooks: Map<str, Vec<str>> = Map.new()
+    pub last: u64 = 0
+}
+
+/// The state that adapters, turns and the dispatcher share.
+pub shareable service GwHub {
+    /// Hands a message to the dispatcher.
+    fn push(e: Event);
+    /// The next message, or `.None` after about `wait_ms`.
+    fn next(wait_ms: u64) -> Option<Event>;
+    fn set(k: str, v: str);
+    fn get(k: str) -> str;
+    fn take(k: str) -> str;
+    /// True for the first caller only.
+    fn claim(k: str) -> bool;
+    /// Forgets every variable whose name starts with `prefix`.
+    fn forget(prefix: str);
+    fn names(prefix: str) -> Vec<str>;
+    /// Marks a session as running. False when it already is.
+    fn begin(key: str) -> bool;
+    fn running(key: str) -> bool;
+    fn running_keys() -> Vec<str>;
+    /// Queues a message behind the running turn. False when nothing runs.
+    fn wait_behind(key: str, e: Event, first: bool) -> bool;
+    fn waiting(key: str) -> u64;
+    fn drop_waiting(key: str) -> u64;
+    fn waiting_texts(key: str) -> Vec<str>;
+    /// The next queued message, or `.None`, and then the session is idle.
+    fn follow(key: str) -> Option<Event>;
+    /// Puts a message aside for a task that gets only its number.
+    fn stash(e: Event) -> u64;
+    fn unstash(n: u64) -> Option<Event>;
+    /// A verified webhook body for the task of `platform`. False when too many wait.
+    fn hook_put(platform: str, body: str) -> bool;
+    fn hook_take(platform: str, wait_ms: u64) -> Option<str>;
+}
+
+pub layer GwHub.Live: GwHub needs { std.tasks.Tasks } {
+    let st: std.sync.Mutex<HubState> = std.sync.Mutex.new<HubState>(HubState {})
+    defer hub_free(move st)
+
+    fn push(e: Event) { st.with { mut s => s.inbox.push(e.clone()) } }
+    fn next(wait_ms: u64) -> Option<Event> {
+        let left = wait_ms
+        loop {
+            let got: Option<Event> = st.with { mut s => pop_front(mut s.inbox) }
+            if got is .Some(_) || left == 0 || std.tasks.scope_cancelled() { return got }
+            let step = std.num.min(left, 20)
+            gw_nap(step)
+            left -= step
+        }
+    }
+    fn set(k: str, v: str) { st.with { mut s => s.vars.insert(k.clone(), v.clone()) } }
+    fn get(k: str) -> str { st.with { mut s => s.vars.lookup(k) ?? "" } }
+    fn take(k: str) -> str { st.with { mut s => s.vars.remove(k) ?? "" } }
+    fn claim(k: str) -> bool {
+        st.with { mut s =>
+            if k.starts_with("seen:") {
+                if s.seen.contains(k) || s.seen_before.contains(k) { return false }
+                if s.seen.len() >= 5000 {
+                    s.seen_before = s.seen.clone()
+                    s.seen = Map.new()
+                }
+                s.seen.insert(k.clone(), true)
+                return true
+            }
+            if s.vars.contains(k) { false } else {
+                s.vars.insert(k.clone(), "1")
+                true
+            }
+        }
+    }
+    fn forget(prefix: str) {
+        st.with { mut s =>
+            let gone: Vec<str> = []
+            for k in s.vars.keys_view() { if k.starts_with(prefix) { gone.push(k.clone()) } }
+            for k in gone { let _ = s.vars.remove(k) }
+        }
+    }
+    fn names(prefix: str) -> Vec<str> {
+        st.with { mut s =>
+            let out: Vec<str> = []
+            for k in s.vars.keys_view() { if k.starts_with(prefix) { out.push(k.clone()) } }
+            out
+        }
+    }
+    fn begin(key: str) -> bool {
+        st.with { mut s =>
+            if s.lanes.contains(key) { false } else {
+                s.lanes.insert(key.clone(), [])
+                true
+            }
+        }
+    }
+    fn running(key: str) -> bool { st.with { mut s => s.lanes.contains(key) } }
+    fn running_keys() -> Vec<str> { st.with { mut s => s.lanes.keys_view().to_vec() } }
+    fn wait_behind(key: str, e: Event, first: bool) -> bool {
+        st.with { mut s =>
+            match s.lanes.remove(key) {
+                .None => false
+                .Some(q) => {
+                    if first { q = front_of(e, q) } else { q.push(e.clone()) }
+                    s.lanes.insert(key.clone(), move q)
+                    true
+                }
+            }
+        }
+    }
+    fn waiting(key: str) -> u64 { st.with { mut s => if s.lanes.get_view(key) is .Some(q) { q.len() } else { 0 } } }
+    fn drop_waiting(key: str) -> u64 {
+        st.with { mut s =>
+            match s.lanes.remove(key) {
+                .None => 0
+                .Some(q) => {
+                    let n = q.len()
+                    s.lanes.insert(key.clone(), [])
+                    n
+                }
+            }
+        }
+    }
+    fn waiting_texts(key: str) -> Vec<str> {
+        st.with { mut s =>
+            let out: Vec<str> = []
+            if s.lanes.get_view(key) is .Some(q) { for e in q { out.push(e.text.clone()) } }
+            out
+        }
+    }
+    fn follow(key: str) -> Option<Event> {
+        st.with { mut s =>
+            match s.lanes.remove(key) {
+                .None => Option<Event>.None
+                .Some(q) => {
+                    let e = pop_front(mut q)
+                    if e is .Some(_) { s.lanes.insert(key.clone(), move q) }
+                    e
+                }
+            }
+        }
+    }
+    fn stash(e: Event) -> u64 {
+        st.with { mut s =>
+            s.last += 1
+            s.jobs.insert("${s.last}", e.clone())
+            s.last
+        }
+    }
+    fn unstash(n: u64) -> Option<Event> { st.with { mut s => s.jobs.remove("$n") } }
+    fn hook_put(platform: str, body: str) -> bool {
+        st.with { mut s =>
+            let q = s.hooks.remove(platform) ?? Vec<str>.new()
+            let ok = q.len() < 500
+            if ok { q.push(body.clone()) }
+            s.hooks.insert(platform.clone(), move q)
+            ok
+        }
+    }
+    fn hook_take(platform: str, wait_ms: u64) -> Option<str> {
+        let left = wait_ms
+        loop {
+            let got: Option<str> = st.with { mut s =>
+                let q = s.hooks.remove(platform) ?? Vec<str>.new()
+                let first = if q.is_empty() { Option<str>.None } else { Option<str>.Some(q[0].clone()) }
+                if q.len() > 1 { s.hooks.insert(platform.clone(), q.slice(1, q.len())) }
+                first
+            }
+            if got is .Some(_) || left == 0 || std.tasks.scope_cancelled() { return got }
+            let step = std.num.min(left, 50)
+            gw_nap(step)
+            left -= step
+        }
+    }
+}
+
+fn pop_front(mut q: Vec<Event>) -> Option<Event> { if q.is_empty() { Option<Event>.None } else { Option<Event>.Some(q.remove(0) catch { _ => return Option<Event>.None }) } }
+
+fn front_of(e: Event, q: Vec<Event>) -> Vec<Event> {
+    let all: Vec<Event> = [e.clone()]
+    for x in q { all.push(x.clone()) }
+    all
+}
+
+fn event_text(e: Option<Event>) -> str { if e is .Some(x) { x.text.clone() } else { "-" } }
+
+priv fn hub_free(move m: std.sync.Mutex<HubState>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+/// Sleeps, and wakes early when the task is cancelled.
+pub fn gw_nap(ms: u64) needs { std.tasks.Tasks } { let _: Option<()> = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// The gateway's log: standard error, which `gateway start` and the service manager keep in a file.
+/// Never pass message text or secrets.
+pub fn gw_log(s: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let t = std.time.format_rfc3339(std.sys.Clock.wall())
+    std.sys.Stdio.eprintln("${t[0..10]} ${t[11..19]} ${std.text.escape_term_hazards(clip(s.replace("\n", " "), 600))}")
+}
+
+/// Which conversation a message belongs to. The layout is Hermes's:
+/// `agent:main:<platform>:<chat_type>[:<slack workspace>][:<chat>][:<thread>][:<user>]`.
+pub fn session_key(c: Config, s: Source) -> str {
+    let dm = s.chat_type == "dm"
+    let per_user = is_yes(gateway_opt(c, "group_sessions_per_user", "true"))
+    let per_thread_user = is_yes(gateway_opt(c, "thread_sessions_per_user", "false"))
+    let alone = if dm { s.chat_id.is_empty() } else { per_user && (s.thread_id.is_empty() || per_thread_user) }
+    let parts: Vec<str> = ["agent", "main", s.platform.clone(), s.chat_type.clone()]
+    if s.platform == "slack" && !s.scope_id.is_empty() { parts.push(s.scope_id.clone()) }
+    if !s.chat_id.is_empty() { parts.push(s.chat_id.clone()) }
+    if dm && alone && !s.user_id.is_empty() { parts.push(s.user_id.clone()) }
+    if !s.thread_id.is_empty() { parts.push(s.thread_id.clone()) }
+    if !dm && alone && !s.user_id.is_empty() { parts.push(s.user_id.clone()) }
+    std.text.join(parts, ":")
+}
+
+/// True when several people write in the session of `s`.
+pub fn is_shared_session(c: Config, s: Source) -> bool {
+    s.chat_type != "dm" && !session_key(c, s).ends_with(":${s.user_id}")
+}
+
+/// A setting that Hermes accepts at the top level and under `gateway:`.
+pub fn gateway_opt(c: Config, key: str, fallback: str) -> str { c.at(key, c.at("gateway.$key", fallback)) }
+
+test "session keys follow Hermes's layout" {
+    let c = test_config("keys")
+    let s = Source { platform: "telegram", chat_id: "5", user_id: "9" }
+    assert session_key(c, s) == "agent:main:telegram:dm:5"
+    s.chat_type = "group"
+    assert session_key(c, s) == "agent:main:telegram:group:5:9" && !is_shared_session(c, s)
+    s.thread_id = "7"
+    assert session_key(c, s) == "agent:main:telegram:group:5:7" && is_shared_session(c, s)
+    c.yaml_text = "group_sessions_per_user: false\n"
+    s.thread_id = ""
+    assert session_key(c, s) == "agent:main:telegram:group:5"
+    let k = Source { platform: "slack", chat_id: "C1", chat_type: "group", scope_id: "T1", thread_id: "1.2", user_id: "U" }
+    assert session_key(c, k) == "agent:main:slack:group:T1:C1:1.2"
+}
+
+test "settings come from the environment, then from either place in config.yaml" {
+    let c = test_config("opts")
+    c.yaml_text = "telegram:\n  require_mention: true\n  list: [a, b]\nplatforms:\n  slack:\n    extra:\n      x: 1\n      none: []\n"
+    c.env_text = "TELEGRAM_ALLOWED_USERS=1, 2\n"
+    assert chat_flag(c, "telegram", "require_mention", "TELEGRAM_REQUIRE_MENTION", false)
+    assert chat_list(c, "telegram", "list", "") == ["a", "b"] && chat_list(c, "telegram", "x", "TELEGRAM_ALLOWED_USERS") == ["1", "2"]
+    assert chat_opt(c, "slack", "x", "", "") == "1" && chat_has(c, "slack", "none") && !chat_has(c, "slack", "other")
+}
+
+test "a lane holds messages while its turn runs" {
+    provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, GwHub.Live } {
+        let e = Event { src: Source { platform: "x", chat_id: "1" }, text: "a" }
+        assert !GwHub.wait_behind("k", e, false) && GwHub.begin("k") && !GwHub.begin("k")
+        assert GwHub.wait_behind("k", e, false) && GwHub.waiting("k") == 1
+        e.text = "b"
+        assert GwHub.wait_behind("k", e, true)
+        assert event_text(GwHub.follow("k")) == "b" && GwHub.running("k") && event_text(GwHub.follow("k")) == "a"
+        assert GwHub.follow("k") is .None && !GwHub.running("k") && GwHub.begin("k")
+        assert GwHub.claim("m") && !GwHub.claim("m") && event_text(GwHub.unstash(GwHub.stash(e))) == "b"
+        GwHub.push(e)
+        assert event_text(GwHub.next(0)) == "b" && GwHub.next(30) is .None
+    }
+}

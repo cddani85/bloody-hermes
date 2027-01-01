@@ -1,0 +1,152 @@
+/// Microsoft Teams through the Bot Framework: signed calls to our webhook, and the connector's REST
+/// API for answers. Settings follow Hermes Agent's adapter (MIT, Nous Research).
+namespace bhermes
+
+pub fn tm_caps() -> Caps { Caps { label: "Microsoft Teams", limit: 28_000, edits: true, buttons: true, typing_ms: 3000, tier: "medium" } }
+
+priv fn tm_opt(c: Config, key: str, fallback: str) -> str { chat_opt(c, "teams", key, "TEAMS_${std.text.ascii_upper_str(key)}", fallback) }
+
+pub fn tm_problem(c: Config) -> str {
+    for k in ["client_id", "client_secret", "tenant_id"] { if tm_opt(c, k, "").is_empty() { return "TEAMS_${std.text.ascii_upper_str(k)} is not set" } }
+    ""
+}
+
+pub fn tm_spots(c: Config) -> Vec<HookSpot> { [HookSpot { platform: "teams", host: tm_opt(c, "host", "0.0.0.0"), port: parsed_u64(tm_opt(c, "port", "3978")) ?? 3978, path: "/api/messages" }] }
+
+/// The signature needs Microsoft's keys, and fetching them takes time, so the platform's task checks.
+pub fn tm_hook(c: Config, h: HookCall) -> HookReply needs { GwHub } { signed_later("teams", h) }
+
+/// Leaves a call with its token for the platform's task.
+pub fn signed_later(platform: str, h: HookCall) -> HookReply needs { GwHub } {
+    let auth = h.header("authorization")
+    if h.method != "POST" || !auth.starts_with("Bearer ") || auth.len() > 8000 { return HookReply { status: 401, body: "unauthorized" } }
+    let o = Obj.new()
+    o.text("token", auth[7..].trim())
+    o.text("body", h.text())
+    hook_accept(platform, o.done(), hook_json(200, "{}"))
+}
+
+priv fn tm_service(c: Config, chat: str) -> str needs { GwHub, std.sys.Fs } {
+    let u = GwHub.get("tm:url:$chat")
+    if u.is_empty() { u = json_plain(json_member(json_value(std.sys.Fs.read_text("${c.home}/platforms/teams-chats.json") ?? ""), chat)) }
+    if u.is_empty() { u = tm_opt(c, "service_url", "https://smba.trafficmanager.net/teams/") }
+    if u.ends_with("/") { u[..u.len() - 1].clone() } else { u }
+}
+
+priv fn tm_token(c: Config) -> str needs { Chat, Api, GwHub } fails { ChatError } {
+    let url = tm_opt(c, "token_url", "https://login.microsoftonline.com/${chat_url_part(tm_opt(c, "tenant_id", ""))}/oauth2/v2.0/token")
+    access_token("teams", url, [("grant_type", "client_credentials"), ("client_id", tm_opt(c, "client_id", "")), ("client_secret", tm_opt(c, "client_secret", "")), ("scope", "https://api.botframework.com/.default")])?
+}
+
+priv fn tm_call(c: Config, method: str, to: Source, tail: str, body: str) -> std.json.Value needs { Chat, Api, GwHub } fails { ChatError } {
+    let t = tm_token(c)?
+    match try chat_call(json_call(method, "${tm_service(c, to.chat_id)}/v3/conversations/${chat_url_part(to.chat_id)}/activities$tail", t, body), [t.clone()]) {
+        .Ok(r) => r.json()
+        .Err(e) => {
+            if e.why.contains("HTTP 401") { let _ = GwHub.take("token:teams") }
+            fail ChatError { why: "Teams ${e.why}", retry: e.retry, wait_ms: e.wait_ms, dead: e.why.contains("ConversationNotFound") || e.why.contains("BotNotInConversationRoster") }
+        }
+    }
+}
+
+priv fn tm_activity(md: str, buttons: Vec<Button>) -> Obj {
+    let o = Obj.new()
+    o.text("type", "message")
+    if buttons.is_empty() {
+        o.text("text", md)
+        o.text("textFormat", "markdown")
+        return o
+    }
+    let acts: Vec<str> = []
+    for b in buttons { acts.push("{\"type\":\"Action.Submit\",\"title\":${std.json.encode<str>(clip(b.label, 80))},\"data\":{\"hermes\":${std.json.encode<str>(b.value)}}}") }
+    o.raw("attachments", "[{\"contentType\":\"application/vnd.microsoft.card.adaptive\",\"content\":{\"type\":\"AdaptiveCard\",\"version\":\"1.4\",\"body\":[{\"type\":\"TextBlock\",\"wrap\":true,\"text\":${std.json.encode<str>(md)}}],\"actions\":${json_array(acts)}}}]")
+    o
+}
+
+pub fn tm_send(c: Config, to: Source, md: str, reply_to: str, buttons: Vec<Button>) -> str needs { Chat, Api, GwHub } fails { ChatError } {
+    let o = tm_activity(md, buttons)
+    if !reply_to.is_empty() { o.text("replyToId", reply_to) }
+    json_text(tm_call(c, "POST", to, "", o.done())?, "id")
+}
+
+pub fn tm_edit(c: Config, to: Source, id: str, md: str) needs { Chat, Api, GwHub } fails { ChatError } { let _ = tm_call(c, "PUT", to, "/${chat_url_part(id)}", tm_activity(md, []).done())? }
+pub fn tm_delete(c: Config, to: Source, id: str) needs { Chat, Api, GwHub } fails { ChatError } { let _ = tm_call(c, "DELETE", to, "/${chat_url_part(id)}", "")? }
+pub fn tm_typing(c: Config, to: Source) needs { Chat, Api, GwHub } { let _: Option<std.json.Value> = try tm_call(c, "POST", to, "", "{\"type\":\"typing\"}") }
+
+/// Teams takes pictures inside a message. Other files would need the user's consent and their OneDrive.
+pub fn tm_file(c: Config, to: Source, path: str, caption: str) -> str needs { Chat, Api, GwHub } fails { ChatError } {
+    let p = file_part("file", path)?
+    if file_kind(path) != "image" { fail ChatError { why: "Teams takes only pictures from a bot" } }
+    let o = Obj.new()
+    o.text("type", "message")
+    if !caption.is_empty() { o.text("text", caption) }
+    o.raw("attachments", "[{\"contentType\":${std.json.encode<str>(p.mime)},\"name\":${std.json.encode<str>(p.name)},\"contentUrl\":\"data:${p.mime};base64,${std.enc.base64_str(p.bytes, .Standard)}\"}]")
+    json_text(tm_call(c, "POST", to, "", o.done())?, "id")
+}
+
+pub fn tm_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    let app = tm_opt(c, "client_id", "")
+    let keys = tm_opt(c, "keys_url", "https://login.botframework.com/v1/.well-known/keys")
+    let claims = match token_claims(json_text(v, "token"), keys, app, ["https://api.botframework.com"]) {
+        .Ok(x) => x
+        .Err(why) => {
+            gw_log("teams: a call was refused: $why")
+            return
+        }
+    }
+    let a = json_value(json_text(v, "body"))
+    let service = json_text(a, "serviceUrl")
+    // Our token goes to this address later, so it has to be the one Microsoft signed.
+    if json_text(claims, "serviceurl") != service || service.is_empty() {
+        gw_log("teams: a call was refused: its service address is not the signed one")
+        return
+    }
+    if json_text(a, "type") != "message" { return }
+    let chat = json_text(a, "conversation.id")
+    if chat.is_empty() { return }
+    if GwHub.get("tm:url:$chat") != service {
+        GwHub.set("tm:url:$chat", service)
+        let file = "${c.home}/platforms/teams-chats.json"
+        let all = json_with(json_value(std.sys.Fs.read_text(file) ?? "{}"), [chat.clone()], .Some(std.json.encode<str>(service)))
+        let _: Option<()> = try gw_write_private(file, std.bytes.of_str(all))
+    }
+    let bot = json_text(a, "recipient.id")
+    let user = json_text(a, "from.aadObjectId")
+    if user.is_empty() { user = json_text(a, "from.id") }
+    if json_text(a, "from.id") == bot { return }
+    let kind = json_text(a, "conversation.conversationType")
+    let e = Event { src: Source { platform: "teams", chat_id: chat, chat_type: match kind { "channel" => "channel", "groupChat" => "group", _ => "dm" }, chat_name: json_text(a, "conversation.name"), user_id: user, user_name: json_text(a, "from.name"), scope_id: json_text(a, "conversation.tenantId") }, id: json_text(a, "id"), to_me: kind == "personal" || kind.is_empty() }
+    let press = json_text(a, "value.hermes")
+    if !press.is_empty() {
+        e.press = press
+        e.press_ref = "done"
+        e.id = "press:${e.id}"
+        GwHub.push(e)
+        return
+    }
+    let text = json_text(a, "text")
+    for m in json_items(json_member(a, "entities")) { if json_text(m, "type") == "mention" && json_text(m, "mentioned.id") == bot { e.to_me = true } }
+    while (try std.text.find(text, "<at>")).ok() is .Some(i) {
+        let rest = text[i..].clone()
+        let .Some(n) = (try std.text.find(rest, "</at>")).ok() else { break }
+        text = "${text[..i]}${rest[n + 5..].trim()}"
+    }
+    e.text = text.replace("&nbsp;", " ").trim()
+    if may_talk(c, e) {
+        for x in json_items(json_member(a, "attachments")) {
+            let type_ = json_text(x, "contentType")
+            let url = json_text(x, "contentUrl")
+            if type_ == "application/vnd.microsoft.teams.file.download.info" { url = json_text(x, "content.downloadUrl") }
+            if url.is_empty() || type_.starts_with("application/vnd.microsoft.card") || type_.starts_with("text/html") { continue }
+            let got: Option<str> = .None
+            let base = if service.ends_with("/") { service[..service.len() - 1].clone() } else { service.clone() }
+            let name = json_text(x, "name")
+            if url.starts_with("$base/") {
+                let t: Option<str> = try tm_token(c)
+                if t is .Some(t) { got = fetch_incoming(c, url, [("Authorization", "Bearer $t")], [t.clone()], name, type_) }
+            } else if url_on(url, "", ["sharepoint.com", "svc.ms"]) { got = fetch_incoming(c, url, [], [], name, "") }
+            if got is .Some(p) { e.files.push(p.clone()) } else { e.text = "${lost_file(name)}\n${e.text}".trim() }
+        }
+    }
+    if !e.text.is_empty() || !e.files.is_empty() { GwHub.push(e) }
+}

@@ -1,0 +1,281 @@
+/// Email: an IMAP mailbox that is looked through at intervals, and SMTP for answers. Settings, the text
+/// of a message and the rules for trusting a sender follow Hermes Agent's adapter (MIT, Nous Research).
+namespace bhermes
+
+pub fn em_caps() -> Caps { Caps { label: "Email", limit: 50_000, tier: "minimal" } }
+
+priv fn em_opt(c: Config, key: str, fallback: str) -> str { chat_opt(c, "email", key, "EMAIL_${std.text.ascii_upper_str(key)}", fallback).trim() }
+priv fn em_me(c: Config) -> str { em_opt(c, "address", "") }
+
+pub fn em_problem(c: Config) -> str {
+    for k in ["address", "password", "imap_host", "smtp_host"] { if em_opt(c, k, "").is_empty() { return "EMAIL_${std.text.ascii_upper_str(k)} is not set" } }
+    if !is_mail_address(em_me(c)) { return "EMAIL_ADDRESS is not an address" }
+    if em_checks_sender(c) && em_opt(c, "authserv_id", "").is_empty() { return "set EMAIL_AUTHSERV_ID to the name your mail server writes at the start of its Authentication-Results headers, since any sender can be forged otherwise (EMAIL_TRUST_FROM_HEADER=true accepts that risk)" }
+    for k in ["imap_tls_verify", "smtp_tls_verify"] { if !chat_flag(c, "email", k, "EMAIL_${std.text.ascii_upper_str(k)}", true) { return "certificates are always checked here: name the server's own in EMAIL_CA_FILE instead of turning $k off" } }
+    ""
+}
+
+priv fn em_checks_sender(c: Config) -> bool { chat_flag(c, "email", "require_authenticated_sender", "", !is_yes(c.secret("EMAIL_TRUST_FROM_HEADER"))) }
+priv fn em_port(c: Config, key: str, fallback: u64) -> u64 { parsed_u64(em_opt(c, key, "")) ?? fallback }
+priv fn em_roots(c: Config) -> str { let f = em_opt(c, "ca_file", ""); if f.is_empty() { "" } else { chat_home_path(c, f) } }
+
+/// "tls", "starttls" or "plain". A word that is not known never turns the encryption off.
+priv fn em_security(c: Config, key: str, fallback: str) -> str {
+    match std.text.ascii_lower_str(em_opt(c, key, "")).replace("-", "").replace("_", "") { "tls" | "ssl" | "implicit" => "tls", "starttls" => "starttls", "plain" | "none" => "plain", _ => fallback.clone() }
+}
+
+// ---- IMAP -----------------------------------------------------------------------------------
+
+/// What a command brought: the lines of the answer, and the texts that came with their length in front.
+priv struct ImapGot { ok: bool = false, lines: Vec<str> = [], data: Vec<str> = [] }
+
+priv fn imap_do(mut w: MailWire, mut n: u64, command: str) -> ImapGot needs { Chat } fails { ChatError } {
+    n += 1
+    mail_begin(mut w)
+    mail_send(mut w, std.bytes.of_str("B$n $command\r\n"))?
+    let got = ImapGot {}
+    let size: u64 = 0
+    loop {
+        let line = mail_line(mut w)?
+        while line.ends_with("}") && (try line.rfind("{")).ok() is .Some(i) {
+            let .Some(len) = parsed_u64(line[i + 1..line.len() - 1].clone()) else { break }
+            size += len
+            if size > MAIL_MOST { fail ChatError { why: "the mail server sent more than can be read" } }
+            got.data.push(mail_take(mut w, len)?)
+            line = "${line[..i]}${mail_line(mut w)?}"
+        }
+        size += line.len()
+        if size > MAIL_MOST { fail ChatError { why: "the mail server sent more than can be read" } }
+        if line.starts_with("B$n ") {
+            got.ok = std.text.ascii_upper_str(line[2 + "$n".len()..].trim()).starts_with("OK")
+            got.lines.push(line)
+            return got
+        }
+        got.lines.push(line)
+    }
+}
+
+priv fn imap_need(g: ImapGot, what: str) fails { ChatError } {
+    if !g.ok { fail ChatError { why: "the mail server refused $what: ${clip(mail_words(if g.lines.is_empty() { "" } else { g.lines[g.lines.len() - 1] }), 200)}", retry: true } }
+}
+
+priv fn imap_quote(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "").replace("\n", "")}\"" }
+
+/// The numbers in the `* SEARCH 1 2 3` lines, from small to large.
+priv fn imap_numbers(g: ImapGot) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in g.lines { if std.text.ascii_upper_str(l).starts_with("* SEARCH") { for w in l[8..].clone().split(" ") { if parsed_u64(w) is .Some(n) { out.push(n) } } } }
+    out.sort()
+    out
+}
+
+/// Where the last look ended: the numbering of the mailbox, the highest number that was handled, and
+/// lower ones that the server would not hand over yet.
+priv struct EmMark { valid: str = "", uid: u64 = 0, open: Vec<str> = [], new: bool = true }
+
+priv fn em_mark_file(c: Config) -> str { "${c.home}/email_drain_mark.json" }
+
+priv fn em_mark(c: Config) -> EmMark needs { Chat } {
+    let v = json_value(std.sys.Fs.read_text(em_mark_file(c)) ?? "")
+    // After a longer stop, what has gathered is as old as the mail that was there from the start.
+    if json_text(v, "mailbox") != "${em_opt(c, "imap_host", "")} ${em_me(c)}" || now_ms() / 1000 - arg_i64(v, "stopped_at", 0) > 86_400 { return EmMark {} }
+    let open: Vec<str> = []
+    for x in json_items(json_member(v, "unfetched")) { open.push(json_plain(x)) }
+    EmMark { valid: json_text(v, "uidvalidity"), uid: parsed_u64(json_text(v, "uid")) ?? 0, open, new: false }
+}
+
+priv fn em_keep(c: Config, m: EmMark) needs { Chat } {
+    let o = Obj.new()
+    o.text("mailbox", "${em_opt(c, "imap_host", "")} ${em_me(c)}")
+    o.text("uidvalidity", m.valid)
+    o.num("stopped_at", now_ms() / 1000)
+    o.text("uid", "${m.uid}")
+    o.raw("unfetched", "[${std.text.join(m.open, ",")}]")
+    if (try gw_write_private(em_mark_file(c), std.bytes.of_str(o.done()))) is .Err(_) { gw_log("email: the position in the mailbox could not be saved") }
+}
+
+/// Logs in, hands over what is new, and logs out.
+priv fn em_look(c: Config) needs { Chat, GwHub } fails { ChatError } {
+    let how = em_security(c, "imap_security", "tls")
+    let w = mail_open(em_opt(c, "imap_host", ""), em_port(c, "imap_port", if how == "tls" { 993 } else { 143 }), how, em_roots(c))?
+    defer mail_close(move w)
+    let n: u64 = 0
+    mail_begin(mut w)
+    let hello = mail_line(mut w)?
+    if !std.text.ascii_upper_str(hello).starts_with("* OK") { fail ChatError { why: "the mail server turned us away: ${clip(mail_words(hello), 200)}", retry: true } }
+    if how == "starttls" {
+        imap_need(imap_do(mut w, mut n, "STARTTLS")?, "STARTTLS")?
+        mail_upgrade(mut w, em_roots(c))?
+    }
+    imap_need(imap_do(mut w, mut n, "LOGIN ${imap_quote(em_me(c))} ${imap_quote(em_opt(c, "password", ""))}")?, "the login")?
+    // Some servers (163.com) want to know who is asking; others close the connection when told unasked.
+    let can = std.text.ascii_upper_str(std.text.join(imap_do(mut w, mut n, "CAPABILITY")?.lines, " "))
+    if " $can ".contains(" ID ") { let _ = imap_do(mut w, mut n, "ID (\"name\" \"bhermes\" \"version\" \"1\")")? }
+    let box_ = imap_do(mut w, mut n, "SELECT INBOX")?
+    imap_need(box_, "the inbox")?
+    let valid = ""
+    for l in box_.lines { if (try std.text.find(l, "[UIDVALIDITY ")).ok() is .Some(i) { valid = l[i + 13..].clone().split("]")[0].trim() } }
+    let m = em_mark(c)
+    if m.new || m.valid != valid {
+        let all = imap_do(mut w, mut n, "UID SEARCH ALL")?
+        imap_need(all, "a search")?
+        let old = imap_numbers(all)
+        m = EmMark { valid, uid: if old.is_empty() { 0 } else { old[old.len() - 1] }, new: false }
+        gw_log("email: ${old.len()} messages were there already and are left alone")
+        em_keep(c, m)
+    }
+    let found = imap_do(mut w, mut n, "UID SEARCH UNSEEN")?
+    imap_need(found, "a search")?
+    for uid in imap_numbers(found) {
+        if uid <= m.uid && !m.open.contains("$uid") { continue }
+        if std.tasks.scope_cancelled() { return }
+        let done = em_take(c, mut w, mut n, uid)?
+        m.open = m.open.filter({ x => x != "$uid" }).map({ x => x.clone() })
+        if !done && m.open.len() < 200 { m.open.push("$uid") }
+        if uid > m.uid { m.uid = uid }
+        em_keep(c, m)
+    }
+    // Written at least every ten minutes, so that a crash finds a recent one.
+    let last = parsed_i64(GwHub.get("em:kept")) ?? 0
+    if now_ms() - last > 600_000 {
+        GwHub.set("em:kept", "${now_ms()}")
+        em_keep(c, m)
+    }
+    let _ = imap_do(mut w, mut n, "LOGOUT")?
+}
+
+/// Reads one message and hands it over. False when the server would not give it, so that it is asked
+/// for again. The body is fetched only for people who may talk to the bot.
+priv fn em_take(c: Config, mut w: MailWire, mut n: u64, uid: u64) -> bool needs { Chat, GwHub } fails { ChatError } {
+    let pre = imap_do(mut w, mut n, "UID FETCH $uid (RFC822.SIZE BODY.PEEK[HEADER]<0.65537>)")?
+    if !pre.ok { return false }
+    let refused = ""
+    let e = Event { src: Source { platform: "email", chat_id: "" } }
+    if pre.data.len() != 1 || pre.data[0].len() > 65_536 { refused = "its headers cannot be read" } else {
+        let h = mail_head(pre.data[0])
+        let from = mail_sender(h.first("from"))
+        let doubt = if em_checks_sender(c) { mail_doubt(h, from, em_opt(c, "authserv_id", "")) } else { "" }
+        let name = mail_words(h.first("from"))
+        if (try std.text.find(name, "<")).ok() is .Some(i) && !name[..i].trim().is_empty() { name = std.text.trim_bytes(name[..i].trim(), |b| b == '"').clone() }
+        e = Event { src: Source { platform: "email", chat_id: from.clone(), chat_name: name.clone(), user_id: from.clone(), user_name: name }, id: clip(mail_words(h.first("message-id")), 900), to_me: true }
+        if from.is_empty() || from == std.text.ascii_lower_str(em_me(c)) || is_robot_mail(from, h) { refused = "-" } else if !doubt.is_empty() { refused = if may_talk(c, e) { "its sender ($from) is not confirmed: $doubt" } else { "-" } } else {
+            for l in pre.lines { if (try std.text.find(std.text.ascii_upper_str(l), "RFC822.SIZE ")).ok() is .Some(i) { if (parsed_u64(l[i + 12..].clone().replace(")", " ").split(" ")[0]) ?? 0) > 35_000_000 { refused = "it is too large" } } }
+        }
+        let subject = mail_words(h.first("subject"))
+        if refused.is_empty() && may_talk(c, e) {
+            let full = imap_do(mut w, mut n, "UID FETCH $uid (RFC822)")?
+            if !full.ok { return false }
+            if full.data.len() == 1 {
+                let parts = mail_parts(full.data[0])
+                e.text = mail_body(parts)
+                if !subject.is_empty() && !subject.starts_with("Re:") { e.text = "[Subject: $subject]\n\n${e.text}".trim() }
+                if !chat_flag(c, "email", "skip_attachments", "", false) { for p in parts { if p.attached {
+                    let name = if p.name.is_empty() { "attachment" } else { p.name.clone() }
+                    match try keep_incoming(c, name, p.kind, p.bytes) { .Ok(f) => e.files.push(f), .Err(_) => e.text = "${lost_file(name)}\n${e.text}".trim() }
+                } } }
+                if e.text.is_empty() { e.text = "(empty email)" }
+                GwHub.set("em:subject:$from", subject)
+                GwHub.set("em:id:$from", e.id)
+                GwHub.push(e)
+                return true
+            }
+            refused = "the server's answer cannot be read"
+        } else if refused.is_empty() {
+            // A stranger: the gateway's own rule decides about a pairing code, without the body.
+            e.text = "(email)"
+            GwHub.push(e)
+        }
+    }
+    if !refused.is_empty() && refused != "-" { gw_log("email: message $uid was left alone: $refused") }
+    let _ = imap_do(mut w, mut n, "UID STORE $uid +FLAGS.SILENT (\\Seen)")?
+    true
+}
+
+pub fn em_listen(c0: Config) needs { Chat, GwHub } {
+    let wait: u64 = 2000
+    while !std.tasks.scope_cancelled() {
+        let c = fresh_config(c0)
+        let up = GwHub.get("up:email") == "connected"
+        // The first time, the way out is tried as well.
+        let r: std.Result<(), ChatError> = try {
+            if !up { em_post(c, "", "")? }
+            em_look(c)?
+        }
+        match r {
+            .Ok(_) => {
+                if !up { chat_up("email", em_me(c)) }
+                wait = 2000
+                gw_nap(em_port(c, "poll_interval", 15) * 1000)
+            }
+            .Err(e) => chat_down("email", e, mut wait)
+        }
+    }
+}
+
+// ---- SMTP -----------------------------------------------------------------------------------
+
+priv fn smtp_do(mut w: MailWire, line: str, want: str, what: str) -> str needs { Chat } fails { ChatError } {
+    mail_begin(mut w)
+    if !line.is_empty() { mail_send(mut w, std.bytes.of_str("$line\r\n"))? }
+    let all: Vec<str> = []
+    loop {
+        let l = mail_line(mut w)?
+        let more = l.len() > 3 && std.bytes.of_str(l).view_of()[3] == '-'
+        all.push(l)
+        if all.len() > 200 { fail ChatError { why: "the mail server's answer has no end" } }
+        if !more { break }
+    }
+    let end = all[all.len() - 1]
+    if !end.starts_with(want) { fail ChatError { why: "the mail server refused $what: ${clip(mail_words(end), 300)}", retry: !end.starts_with("5") } }
+    std.text.join(all, "\n")
+}
+
+priv fn text_b64(s: str) -> str { std.enc.base64_str(std.bytes.of_str(s), .Standard) }
+
+/// Sends `message` to `to`. With no address it only logs in.
+priv fn em_post(c: Config, to: str, message: str) needs { Chat } fails { ChatError } {
+    let port = em_port(c, "smtp_port", 587)
+    let how = em_security(c, "smtp_security", if port == 465 { "tls" } else { "starttls" })
+    let w = mail_open(em_opt(c, "smtp_host", ""), port, how, em_roots(c))?
+    defer mail_close(move w)
+    let _ = smtp_do(mut w, "", "220", "the connection")?
+    let can = smtp_do(mut w, "EHLO [127.0.0.1]", "250", "our greeting")?
+    if how == "starttls" {
+        // Without it the password would go out for anyone to read.
+        if !std.text.ascii_upper_str(can).contains("STARTTLS") { fail ChatError { why: "the mail server offers no STARTTLS" } }
+        let _ = smtp_do(mut w, "STARTTLS", "220", "STARTTLS")?
+        mail_upgrade(mut w, em_roots(c))?
+        can = smtp_do(mut w, "EHLO [127.0.0.1]", "250", "our greeting")?
+    }
+    let auth = ""
+    for l in std.text.ascii_upper_str(can).split("\n") { if l.starts_with("250-AUTH") || l.starts_with("250 AUTH") { auth = " ${l[8..].trim()} " } }
+    if auth.contains(" PLAIN ") || !auth.contains(" LOGIN ") {
+        let _ = smtp_do(mut w, "AUTH PLAIN ${text_b64("\0${em_me(c)}\0${em_opt(c, "password", "")}")}", "235", "the login")?
+    } else {
+        let _ = smtp_do(mut w, "AUTH LOGIN", "334", "the login")?
+        let _ = smtp_do(mut w, text_b64(em_me(c)), "334", "the login")?
+        let _ = smtp_do(mut w, text_b64(em_opt(c, "password", "")), "235", "the login")?
+    }
+    if !to.is_empty() {
+        let _ = smtp_do(mut w, "MAIL FROM:<${em_me(c)}>", "250", "our address")?
+        let _ = smtp_do(mut w, "RCPT TO:<$to>", "25", "the address $to")?
+        let _ = smtp_do(mut w, "DATA", "354", "the message")?
+        let _ = smtp_do(mut w, "${message.replace("\n.", "\n..")}.", "250", "the message")?
+    }
+    let _: Option<str> = try smtp_do(mut w, "QUIT", "2", "the end")
+}
+
+priv fn em_mail(c: Config, to: str, text: str, reply_to: str, files: Vec<FormPart>) -> str needs { Chat, GwHub } fails { ChatError } {
+    let addr = std.text.ascii_lower_str(to.trim())
+    if !is_mail_address(addr) { fail ChatError { why: "$to is not an email address" } }
+    let subject = GwHub.get("em:subject:$addr")
+    let old = if reply_to.is_empty() { GwHub.get("em:id:$addr") } else { reply_to.clone() }
+    let title = if subject.is_empty() { if old.is_empty() { "Hermes Agent" } else { "Re: Hermes Agent" } } else if subject.starts_with("Re:") { subject } else { "Re: $subject" }
+    let id = "<hermes-${clip(new_id(), 12)}@${em_me(c).split("@")[1]}>"
+    let heads: Vec<(str, str)> = [("From", em_me(c)), ("To", addr.clone()), ("Subject", title), ("In-Reply-To", old.clone()), ("References", old), ("Date", std.time.format_civil(std.time.at_offset(std.sys.Clock.wall(), 0), "%a, %d %b %Y %H:%M:%S +0000")), ("Message-ID", id.clone())]
+    em_post(c, addr, mail_build(heads, text, files, "=_${new_id()}"))?
+    id
+}
+
+pub fn em_send(c: Config, to: Source, text: str, reply_to: str) -> str needs { Chat, GwHub } fails { ChatError } { em_mail(c, to.chat_id, text, reply_to, [])? }
+pub fn em_file(c: Config, to: Source, path: str, caption: str) -> str needs { Chat, GwHub } fails { ChatError } { em_mail(c, to.chat_id, caption, "", [file_part("file", path)?])? }
