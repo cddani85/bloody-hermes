@@ -1,0 +1,198 @@
+/// When a finished turn is worth a background review of skills. Cheap signs are read from what was
+/// done, never from what was said: a file written again, a tool that failed and then worked, a failure
+/// after a skill was loaded. Rules and the question before a doubtful review are Hermes Agent's (MIT,
+/// Nous Research).
+namespace bhermes
+
+const SIGN_SHORT: u64 = 80
+
+/// Whether a review of skills is due, and whether the model is first asked if the person taught anything.
+pub struct SkillDue { pub due: bool, pub ask: bool }
+
+/// A message that a person sent, not one that the program wrote in their place.
+pub fn person_wrote(m: Msg) -> bool {
+    if m.role != "user" { return false }
+    let t = content_text(json_value(m.json)).trim()
+    for s in ["[CONTEXT COMPACTION", "[Continuing toward your standing goal", "[IMPORTANT:", "[Message from the plugin", "[System:", "[Background", "[background"] { if t.starts_with(s) { return false } }
+    !t.is_empty()
+}
+
+priv fn sign_calls(m: Msg) -> Vec<(str, str, std.json.Value)> {
+    let out: Vec<(str, str, std.json.Value)> = []
+    if m.role != "assistant" { return out }
+    for k in json_items(json_member(json_value(m.json), "tool_calls")) {
+        let f = json_member(k, "function")
+        out.push((arg_str(k, "id", ""), arg_str(f, "name", ""), json_value(arg_str(f, "arguments", "{}"))))
+    }
+    out
+}
+
+/// A line of shell or code that can write a file. Broad on purpose: only a file that is written again
+/// in a later turn counts.
+priv fn sign_writes(line: str) -> bool {
+    let t = rx_replace(r#"[0-9&]?>{1,2}\s*(/dev/null|&[0-9])|=>|->|>=|<>|>\s*-?[0-9]+(\.[0-9]+)?(\s|[);:,]|$)"#, line, " ")
+    rx_hit(r#">|['"][wa]b?['"]|\.write|write_|dump\(|\btee\b|\bsed\s+(-\w+\s+)*(-\w*i|--in-place)|\bcp\b|\bmv\b|\bto_(csv|excel|feather|html|json|latex|markdown|parquet|pickle|sql|string|xml|yaml)\("#, t)
+}
+
+priv fn sign_file(mut out: Vec<str>, path: str) {
+    let n = last_part(path.trim().replace("\\", "/"))
+    if !n.is_empty() && !out.contains(n) { out.push(n) }
+}
+
+/// The names of the files that these messages wrote; with `code`, also those that a command or a
+/// script may have written.
+priv fn sign_files(msgs: Vec<Msg>, from: u64, to: u64, code: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..to { for k in sign_calls(msgs[i]) {
+        if k.1 == "write_file" || k.1 == "patch" {
+            sign_file(mut out, arg_str(k.2, "path", ""))
+            for line in arg_str(k.2, "patch", "").split("\n") { if rx_hit(r#"^\*\*\*\s*(Update|Add)\s+File:"#, line) { if find_at(line, ":") is .Some(n) { sign_file(mut out, line[n + 1..]) } } }
+        } else if code && (k.1 == "terminal" || k.1 == "execute_code") {
+            let text = clip(arg_str(k.2, if k.1 == "terminal" { "command" } else { "code" }, ""), 20_000)
+            // A shell names what it writes on the line that writes; a script often sets the path first.
+            for part in if k.1 == "terminal" { text.split("\n") } else { text.split("\u{0}") } {
+                if !sign_writes(part) { continue }
+                for w in rx_replace(r#"[^A-Za-z0-9_.~/-]+"#, part, " ").split(" ") { if rx_hit(r#"^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9_]{0,5}$"#, last_part(w)) { sign_file(mut out, w) } }
+            }
+        }
+    } }
+    out
+}
+
+priv fn sign_failed(name: str, text: str) -> bool {
+    let v = json_value(text)
+    if name == "terminal" { return arg_i64(v, "exit_code", 0) != 0 }
+    v.is_object() && has_arg(v, "error") && !json_member(v, "error").is_null() && json_plain(json_member(v, "error")) != ""
+}
+
+/// "redo", "recovery" and "skill_trouble", as far as the last turn shows them.
+pub fn turn_signs(msgs: Vec<Msg>, code: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = msgs.len()
+    for i in 0..msgs.len() { if msgs[i].role == "user" { from = i } }
+    if from == msgs.len() { return out }
+    let before = sign_files(msgs, 0, from, code)
+    // A step of a goal that writes its file again is progress, not a correction.
+    if person_wrote(msgs[from]) && sign_files(msgs, from, msgs.len(), code).any({ f => before.contains(f) }) { out.push("redo") }
+    let names: Map<str, str> = Map.new()
+    let failed: Map<str, i64> = Map.new()
+    let loaded = false
+    for i in from..msgs.len() {
+        for k in sign_calls(msgs[i]) {
+            names.insert(k.0.clone(), k.1.clone())
+            if k.1 == "skill_view" { loaded = true }
+        }
+        if msgs[i].role != "tool" { continue }
+        let v = json_value(msgs[i].json)
+        let name = names.lookup(arg_str(v, "tool_call_id", "")) ?? ""
+        if name.is_empty() || one_of(["skill_view", "skill_manage", "skills_list", "memory"], name) { continue }
+        let n = failed.lookup(name) ?? 0
+        if sign_failed(name, content_text(v)) {
+            failed.insert(name.clone(), n + 1)
+            if loaded && !out.contains("skill_trouble") { out.push("skill_trouble") }
+        } else if n >= 2 && !out.contains("recovery") { out.push("recovery") }
+    }
+    out
+}
+
+/// A short conversation is reviewed at the first sign, after half the interval once the person has
+/// answered, or after the interval. A long one once per interval and only at a sign, and without one
+/// after four intervals.
+pub fn skills_due(msgs: Vec<Msg>, steps: i64, every: i64) -> SkillDue {
+    if every <= 0 || steps <= 0 { return SkillDue { due: false, ask: false } }
+    let short = msgs.len() <= SIGN_SHORT
+    if steps >= every * if short { 1 } else { 4 } { return SkillDue { due: true, ask: false } }
+    if !short && steps < every { return SkillDue { due: false, ask: false } }
+    let any = !turn_signs(msgs, short).is_empty()
+    if any || !short { return SkillDue { due: any, ask: false } }
+    let wrote: u64 = 0
+    for m in msgs { if person_wrote(m) { wrote += 1 } }
+    let due = steps * 2 >= every && wrote > 1
+    SkillDue { due, ask: due }
+}
+
+/// A short conversation often ends before memory's own review, which counts turns. So the review of
+/// its skills looks at memory too, unless part of it was summarized.
+pub fn memory_joins(msgs: Vec<Msg>, every: i64) -> bool {
+    if msgs.len() > SIGN_SHORT { return false }
+    let wrote: i64 = 0
+    for m in msgs {
+        if person_wrote(m) { wrote += 1 }
+        if m.role == "user" && content_text(json_value(m.json)).starts_with("[CONTEXT COMPACTION") { return false }
+    }
+    wrote < every
+}
+
+const ASK_TAUGHT: str = """
+Below are the messages a user sent to an assistant in one chat, in order. Did the user tell it anything worth keeping for FUTURE chats: a correction of how something is done, a rule or lasting preference, a fact that is missing or wrong in the files, a changed value, a way of working?
+Not worth keeping: thanks, questions, ordinary requests, choices that belong to this one item only ("make this one shorter", "leave X off this one").
+If in doubt, answer yes. Answer with one word: yes or no.
+
+"""
+
+/// What the person wrote, or "" when that would not be all they said.
+priv fn person_lines(msgs: Vec<Msg>) -> str {
+    let out = ""
+    let n: u64 = 0
+    for m in msgs {
+        for k in sign_calls(m) { if k.1 == "clarify" { return "" } }
+        if m.role == "user" && !person_wrote(m) && content_text(json_value(m.json)).starts_with("[CONTEXT COMPACTION") { return "" }
+        if !person_wrote(m) { continue }
+        for p in json_items(json_member(json_value(m.json), "content")) { if arg_str(p, "type", "text") != "text" { return "" } }
+        let t = content_text(json_value(m.json)).trim()
+        n += 1
+        if n > 20 || std.text.char_count(t) > 1500 { return "" }
+        out.push("- $t\n")
+    }
+    out.trim_end()
+}
+
+/// One small question: did the person say nothing worth keeping? Only a clear "no" counts as that.
+pub fn taught_nothing(c: Config, msgs: Vec<Msg>) -> bool needs { Sys, Llm, Front } {
+    let said = person_lines(msgs)
+    if said.is_empty() { return false }
+    match try side_ask(c, "background_review", "You answer with one word.", "$ASK_TAUGHT$said") { .Ok(t) => rx_hit(r#"^[^A-Za-z0-9]*[Nn][Oo][^A-Za-z0-9]*$"#, after_think(t).trim()), .Err(_) => false }
+}
+
+priv fn after_think(t: str) -> str { match find_at(t, "</think>") { .Some(n) => t[n + 8..].clone(), .None => t.clone() } }
+
+/// A conversation from one letter for each message.
+priv fn sign_msgs(rows: str) -> Vec<Msg> {
+    let out: Vec<Msg> = []
+    let n: i64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i..i + 1].clone()
+        n += 1
+        // The answer of a tool follows its call, and bears the next number.
+        let call = match r {
+            "w" => ("write_file", r#"{"path":"/a/report.md","content":"x"}"#)
+            "s" => ("terminal", r#"{"command":"python x.py > out.csv 2>/dev/null"}"#)
+            "l" => ("terminal", r#"{"command":"ls"}"#)
+            "v" => ("skill_view", "{}")
+            _ => ("", "")
+        }
+        let (role, json) = match r {
+            "u" => ("user", text_message("user", "do it"))
+            "c" => ("user", text_message("user", "[Continuing toward your standing goal] go"))
+            "+" => ("tool", tool_message("$n", "", r#"{"exit_code":0,"output":""}"#))
+            "-" => ("tool", tool_message("$n", "", r#"{"exit_code":1,"output":""}"#))
+            _ => ("assistant", assistant_message(Reply { calls: [Call { id: "${n + 1}", name: call.0.clone(), args: call.1.clone() }] }))
+        }
+        out.push(Msg { id: n, role: role.clone(), json })
+    }
+    out
+}
+
+test "signs of something worth learning" {
+    assert turn_signs(sign_msgs("uw+uw+"), true) == ["redo"] && turn_signs(sign_msgs("uw+"), true).is_empty()
+    assert turn_signs(sign_msgs("us+us+"), true) == ["redo"] && turn_signs(sign_msgs("us+us+"), false).is_empty()
+    assert turn_signs(sign_msgs("us-s-s+"), true) == ["recovery"] && turn_signs(sign_msgs("us-s+"), true).is_empty()
+    assert turn_signs(sign_msgs("uv+s-"), true) == ["skill_trouble"]
+    assert turn_signs(sign_msgs("uw+cw+"), true).is_empty()
+    assert sign_writes("echo a > b.txt") && !sign_writes("if x > 5: y => z 2>&1") && !sign_writes("ls -la b.txt") && sign_writes("sed -i s/a/b/ f.txt")
+    let chat = sign_msgs("us+ul+")
+    let d = skills_due(chat, 5, 10)
+    assert d.due && d.ask && !skills_due(chat, 4, 10).due && !skills_due(chat, 10, 10).ask && !skills_due(chat, 10, 0).due
+    assert memory_joins(chat, 10) && !memory_joins(chat, 2)
+    assert person_lines(chat) == "- do it\n- do it"
+}

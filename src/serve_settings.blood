@@ -1,0 +1,293 @@
+/// The settings screens of the desktop app and the web page that are not about models: actions that
+/// run beside the server, memory and its waiting writes, the curator, backups, hooks, snapshots,
+/// where commands run, and voice. The routes and their shapes are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+// ── Memory ──────────────────────────────────────────────────────────────────
+
+priv fn memory_json(c: Config) -> str needs { std.sys.Fs } {
+    let active = memory_provider(c)
+    let rows: Vec<str> = []
+    for p in MEMORY_PROVIDERS {
+        let ready = p.1.is_empty() || !c.secret(p.1).is_empty()
+        rows.push("{\"name\":${js(p.0)},\"description\":${js(p.2)},\"available\":true,\"configured\":$ready,\"status\":\"${if ready { "ready" } else { "needs_config" }}\"}")
+    }
+    let size = Obj.new()
+    for t in ["memory", "user"] {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat("${c.home}/memories/${memory_file(t)}")
+        size.num(t, match st { .Some(s) => s.len.to_i64(), .None => 0 })
+    }
+    "{\"active\":${js(active)},\"providers\":${json_array(rows)},\"builtin_files\":${size.done()},\"pending_count\":${pending_writes(c, "memory").len()},\"entries\":{\"memory\":${std.json.encode<Vec<str>>(memory_entries(c, "memory"))},\"user\":${std.json.encode<Vec<str>>(memory_entries(c, "user"))}}}"
+}
+
+/// The memory writes that wait for the person.
+priv fn waiting_json(c: Config) -> str needs { std.sys.Fs } {
+    let items: Vec<str> = []
+    for w in pending_writes(c, "memory") {
+        let v = json_of(w.payload)
+        let target = arg_str(v, "target", "memory")
+        let have = memory_entries(c, target)
+        let (ops, old): (Vec<str>, bool) = ([], false)
+        for op in jlist(v, "operations") {
+            let was = arg_str(op, "matched_entry", "")
+            // The entry it was made for may be gone by now.
+            let stale = !was.is_empty() && !have.contains(was)
+            if stale { old = true }
+            let o = Obj.new()
+            o.text("action", arg_str(op, "action", ""))
+            o.text("target", target)
+            o.raw("before", if was.is_empty() { "null" } else { js(was) })
+            // A patch changes a span of the entry: what comes after is the whole entry with it.
+            let now = arg_str(op, "content", "")
+            let span = arg_str(op, "old_text", "")
+            if arg_str(op, "action", "") == "patch" && !span.is_empty() && was.contains(span) { now = was.replace(span, now) }
+            o.raw("after", if has_arg(op, "content") { js(now) } else { "null" })
+            o.text("old_text", arg_str(op, "old_text", ""))
+            o.text("new_text", arg_str(op, "content", ""))
+            o.flag("pinned", !was.is_empty())
+            o.flag("stale", stale)
+            ops.push(o.done())
+        }
+        let o = Obj.new()
+        o.text("id", w.id)
+        o.text("origin", w.origin)
+        o.text("target", target)
+        o.text("action", if ops.len() == 1 { arg_str(json_of(ops[0]), "action", "") } else { "batch" })
+        o.raw("created_at", "${w.created}")
+        o.text("summary", w.summary)
+        o.flag("stale", old)
+        o.flag("unpinned", false)
+        o.raw("operations", json_array(ops))
+        items.push(o.done())
+    }
+    "{\"write_approval\":${is_on(c.at("memory.write_approval", ""))},\"items\":${json_array(items)}}"
+}
+
+/// Approves or drops one waiting write, or "all".
+priv fn waiting_done(c: Config, id: str, yes: bool) -> Res needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let before: Vec<str> = []
+    for w in pending_writes(c, "memory") { if id == "all" || w.id == id { before.push(w.id.clone()) } }
+    if before.is_empty() && id != "all" { return Res.fail(404, "No pending memory write with that id") }
+    let said = if before.is_empty() { "" } else { pending_command(c, "memory", [if yes { "approve" } else { "reject" }, id.clone()]) }
+    let left = pending_writes(c, "memory")
+    let failed: Vec<str> = []
+    for w in left { if before.contains(w.id) { failed.push("{\"id\":${js(w.id)},\"error\":${js(line_with(said, w.id))}}") } }
+    let n = before.len() - failed.len()
+    Res.ok("{\"ok\":${failed.is_empty()},\"${if yes { "applied" } else { "discarded" }}\":$n,\"failed\":${json_array(failed)},\"warnings\":[],\"remaining\":${left.len()}}")
+}
+
+priv fn line_with(text: str, word: str) -> str {
+    for l in text.lines() { if l.contains(word) { return l.trim() } }
+    "It could not be applied"
+}
+
+// ── Hooks ───────────────────────────────────────────────────────────────────
+
+priv fn hooks_json(c: Config) -> str needs { std.sys.Fs } {
+    let problems: Vec<str> = []
+    let rows: Vec<str> = []
+    for h in configured_hooks(c, mut problems) {
+        let e = hook_entry(c, h)
+        let same = !e.is_null() && arg_str(e, "script_hash_at_approval", "") == hook_hash(c, h.command)
+        let o = Obj.new()
+        o.text("event", h.event)
+        o.raw("matcher", if h.matcher.is_empty() { "null" } else { js(h.matcher) })
+        o.text("command", h.command)
+        o.num("timeout", h.timeout_s.to_i64())
+        o.flag("allowed", same)
+        o.raw("approved_at", if e.is_null() { "null" } else { js(arg_str(e, "approved_at", "")) })
+        o.flag("executable", hook_argv(c, h) is .Ok(_))
+        rows.push(o.done())
+    }
+    "{\"hooks\":${json_array(rows)},\"valid_events\":${std.json.encode<Vec<str>>(ts_words(HOOKS_FIRED))},\"problems\":${std.json.encode<Vec<str>>(problems)}}"
+}
+
+/// Adds a hook, or takes one away with its approval.
+priv fn shell_hook_set(c: Config, v: std.json.Value, add: bool) -> Res needs { std.sys.Fs, std.sys.Clock } {
+    let (event, command) = (arg_str(v, "event", "").trim(), arg_str(v, "command", "").trim())
+    if event.is_empty() || command.is_empty() { return Res.fail(400, "event and command are required") }
+    if add && !ts_words(HOOKS_FIRED).contains(event) { return Res.fail(400, "Unknown event '${clip(event, 60)}'. Valid: ${HOOKS_FIRED.replace(" ", ", ")}") }
+    let keep: Vec<str> = []
+    let gone = false
+    for e in json_items(c.section(["hooks", event.clone()])) { if !add && arg_str(e, "command", "") == command { gone = true } else { keep.push(e.encode()) } }
+    if add {
+        let o = Obj.new()
+        if !arg_str(v, "matcher", "").is_empty() { o.text("matcher", arg_str(v, "matcher", "")) }
+        o.text("command", command)
+        if arg_i64(v, "timeout", 0) > 0 { o.num("timeout", arg_i64(v, "timeout", 0)) }
+        keep.push(o.done())
+    } else if !gone { return Res.fail(404, "No matching hook found") }
+    let x = c.clone()
+    if (try set_config(mut x, ["hooks", event.clone()], if keep.is_empty() { .None } else { .Some(json_array(keep)) })) is .Err(e) { return Res.fail(400, e.why) }
+    if !add {
+        let _ = try hook_save(c, event, command, "")
+        return Res.ok("{\"ok\":true}")
+    }
+    let yes = false
+    if arg_bool(v, "approve", false) { yes = (try hook_approve(c, Hook { event: event.clone(), command: command.clone() })) is .Ok(_) }
+    Res.ok("{\"ok\":true,\"event\":${js(event)},\"command\":${js(command)},\"approved\":$yes}")
+}
+
+// ── Where commands run ──────────────────────────────────────────────────────
+
+const BACKENDS: Vec<(str, str, str, str)> = [
+    ("local", "Local", "Commands run on this computer", "")
+    ("docker", "Docker", "Commands run in a container", "docker")
+    ("ssh", "SSH", "Commands run on another computer", "ssh")
+    ("singularity", "Singularity", "Commands run in an Apptainer container", "singularity")
+    ("modal", "Modal", "Commands run in a Modal sandbox", "modal")
+    ("daytona", "Daytona", "Commands run in a Daytona workspace", "daytona")
+    ("vercel_sandbox", "Vercel Sandbox", "Commands run in a Vercel sandbox", "vercel")
+]
+
+/// What is missing for a backend: the program it needs, or the computer to connect to.
+priv fn backend_lack(c: Config, name: str, program: str) -> str needs { std.sys.Fs } {
+    if name == "local" { return "" }
+    if name == "ssh" && term_setting(c, "ssh_host", "").is_empty() { return "terminal.ssh_host is not set" }
+    let where_ = term_setting(c, "${program}_binary", program)
+    if find_program_media(c, where_) is .Some(_) { "" } else { "The program '$where_' is not installed" }
+}
+
+priv fn backends_json(c: Config) -> str needs { std.sys.Fs } {
+    let now = backend(c)
+    let rows: Vec<str> = []
+    for b in BACKENDS {
+        let lack = backend_lack(c, b.0, b.3)
+        rows.push("{\"name\":${js(b.0)},\"label\":${js(b.1)},\"description\":${js(b.2)},\"active\":${b.0 == now},\"status\":\"${if lack.is_empty() { "ready" } else if b.0 == "ssh" && lack.contains("ssh_host") { "needs_setup" } else { "unavailable" }}\",\"detail\":${js(lack)}}")
+    }
+    "{\"active\":${js(now)},\"backends\":${json_array(rows)}}"
+}
+
+// ── Voice ───────────────────────────────────────────────────────────────────
+
+priv fn heard(c: Config, v: std.json.Value) -> Res needs { Sys, Api } {
+    let url = arg_str(v, "data_url", "")
+    let .Some(data) = decode_upload(url) else { return Res.fail(400, "data_url must be a base64 data URL") }
+    if data.is_empty() { return Res.fail(400, "The recording is empty") }
+    if data.len() > 25_000_000 { return Res.fail(413, "The recording is too large") }
+    let kind = if arg_str(v, "mime_type", "").is_empty() { url } else { arg_str(v, "mime_type", "") }
+    let end = if kind.contains("wav") { "wav" } else if kind.contains("mp4") || kind.contains("m4a") || kind.contains("aac") { "m4a" } else if kind.contains("mpeg") || kind.contains("mp3") { "mp3" } else if kind.contains("ogg") { "ogg" } else if kind.contains("flac") { "flac" } else { "webm" }
+    let _: Option<()> = try make_private_dir("${c.home}/cache/voice")
+    let path = "${c.home}/cache/voice/take-${new_id()}.$end"
+    let w: std.Result<(), std.sys.IoError> = try std.sys.Fs.write(path, data)
+    defer drop_file(path)
+    if w is .Err(e) { return Res.fail(500, "$e") }
+    let h = transcribe(c, path, "")
+    // Silence is no fault: the app listens again.
+    if !h.error.is_empty() && !h.error.lower().contains("empty transcript") { return Res.fail(400, h.error) }
+    Res.ok("{\"ok\":true,\"transcript\":${js(h.text.trim())},\"provider\":${js(h.provider)}}")
+}
+
+priv fn spoken(c: Config, v: std.json.Value) -> Res needs { Sys, Api } {
+    let text = arg_str(v, "text", "").trim()
+    if text.is_empty() { return Res.fail(400, "Text is required") }
+    let x = ToolCtx { cfg: c.clone(), sid: "", cwd: c.home.clone(), mode: .Yolo, child: false }
+    let r = json_of(run_text_to_speech(x, json_of("{\"text\":${js(text)}}")))
+    let path = arg_str(r, "file_path", "")
+    if path.is_empty() { return Res.fail(400, arg_str(r, "error", "Speech synthesis failed")) }
+    defer drop_file(path)
+    let data: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 50_000_000)
+    let .Some(b) = data else { return Res.fail(500, "Audio file missing") }
+    let mime = if path.ends_with(".wav") { "audio/wav" } else if path.ends_with(".ogg") || path.ends_with(".opus") { "audio/ogg" } else if path.ends_with(".flac") { "audio/flac" } else if path.ends_with(".m4a") { "audio/mp4" } else { "audio/mpeg" }
+    Res.ok("{\"ok\":true,\"data_url\":\"data:$mime;base64,${std.enc.base64_str(b.view_of(), .Standard)}\",\"mime_type\":\"$mime\",\"provider\":${js(arg_str(r, "provider", ""))}}")
+}
+
+// ── Routes ──────────────────────────────────────────────────────────────────
+
+priv fn snapshots_json(c: Config) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let rows: Vec<str> = []
+    for p in checkpoint_projects(c) { rows.push("{\"session\":${js(p.dir)},\"files\":${list_checkpoints(c, p.dir).len()},\"bytes\":0}") }
+    "{\"sessions\":${json_array(rows)},\"total_bytes\":${folder_size("${c.home}/checkpoints/store")}}"
+}
+
+/// The routes of this file. `.None` for any other path.
+pub fn settings_rest(c: Config, r: Req) -> Option<Res> needs { Sys, sql.Db, Web, Api, http.Client } {
+    let get = r.method == "GET" || r.method == "HEAD"
+    let (post, put) = (r.method == "POST", r.method == "PUT")
+    let x = c.reload()
+    .Some(match r.path {
+        "/api/memory" if get => Res.ok(memory_json(x))
+        "/api/memory/pending" if get => Res.ok(waiting_json(x))
+        "/api/memory/provider" if put => {
+            let name = std.text.ascii_lower_str(arg_str(r.json(), "provider", "").trim())
+            let off = name.is_empty() || name == "builtin" || name == "none"
+            for p in MEMORY_PROVIDERS { if p.0 == name && !p.1.is_empty() && x.secret(p.1).is_empty() { return .Some(Res.fail(400, "${p.1} is not set")) } }
+            let (out, code) = cli_run(c, "memory", if off { ["off"] } else { ["setup", name.clone()] })
+            if code == 0 { Res.ok("{\"ok\":true,\"active\":${js(memory_provider(c.reload()))}}") } else { Res.fail(400, clip(out, 600)) }
+        }
+        "/api/memory/reset" if post => {
+            let t = arg_str(r.json(), "target", "all")
+            if t != "all" && t != "memory" && t != "user" { return .Some(Res.fail(400, "target must be all, memory, or user")) }
+            Res.ok("{\"ok\":true,\"deleted\":${std.json.encode<Vec<str>>(erase_memory(c, t))}}")
+        }
+        "/api/curator" if get => {
+            let s = curator_state(x)
+            Res.ok("{\"enabled\":${x.at("curator.enabled", "true") != "false"},\"paused\":${s.paused},\"interval_hours\":${parsed_i64(x.at("curator.interval_hours", "")) ?? 168},\"last_run_at\":${if s.last_run.is_empty() { "null" } else { js(s.last_run) }},\"min_idle_hours\":null,\"stale_after_days\":${parsed_i64(x.at("curator.stale_after_days", "")) ?? 14},\"archive_after_days\":${parsed_i64(x.at("curator.archive_after_days", "")) ?? 30}}")
+        }
+        "/api/curator/paused" if put => {
+            let on = arg_bool(r.json(), "paused", true)
+            let (out, code) = cli_run(c, "curator", [if on { "pause" } else { "resume" }])
+            if code == 0 { Res.ok("{\"ok\":true,\"paused\":${curator_state(c).paused}}") } else { Res.fail(400, clip(out, 600)) }
+        }
+        "/api/curator/run" if post => start_action(c, "curator-run", ["curator", "run"])
+        "/api/ops/doctor" if post => start_action(c, "doctor", ["doctor"])
+        "/api/ops/security-audit" if post => start_action(c, "security-audit", ["security", "audit"])
+        "/api/ops/backup" if post => {
+            let _: Option<()> = try make_private_dir("${c.home}/backups")
+            let out = arg_str(r.json(), "output", "").trim()
+            let own = out.is_empty()
+            if own { out = "${c.home}/backups/hermes-backup-${now_s()}-${clip(new_id(), 8)}.zip" }
+            let res = start_action(c, "backup", ["backup", "-o", out.clone()])
+            if own && res.status == 200 { Res.ok(json_with(json_of(std.text.from_utf8_lossy(res.body)), ["archive"], .Some(js(out)))) } else { res }
+        }
+        "/api/ops/import" if get => Res.ok(restore_state(x))
+        "/api/ops/import" if post => match restore_later(x, arg_str(r.json(), "archive", "").trim()) { "" => Res.ok(restore_state(x)), why => Res.fail(400, why) }
+        "/api/ops/import" if r.method == "DELETE" => {
+            let _: Option<()> = try std.sys.Fs.remove("${x.home}/restore.next")
+            Res.ok(restore_state(x))
+        }
+        "/api/hermes/update/check" if get => Res.ok(update_check(x))
+        "/api/hermes/update" if post => start_action(c, "hermes-update", ["update", "--yes"])
+        "/api/ops/hooks" if get => Res.ok(hooks_json(x))
+        "/api/ops/hooks" if post => shell_hook_set(x, r.json(), true)
+        "/api/ops/hooks" if r.method == "DELETE" => shell_hook_set(x, r.json(), false)
+        "/api/ops/checkpoints" if get => Res.ok(snapshots_json(x))
+        "/api/ops/checkpoints/prune" if post => start_action(c, "checkpoints-prune", ["checkpoints", "prune"])
+        "/api/tools/terminal/backends" if get => Res.ok(backends_json(x))
+        "/api/tools/terminal/backend" if put => {
+            let name = std.text.ascii_lower_str(arg_str(r.json(), "backend", "").trim())
+            let known = false
+            for b in BACKENDS { if b.0 == name { known = true } }
+            if !known { return .Some(Res.fail(400, "Unknown terminal backend: ${clip(name, 60)}")) }
+            let bad = save_setting_server(x, "terminal.backend", js(name))
+            if bad.is_empty() { Res.ok("{\"ok\":true,\"backend\":${js(name)}}") } else { Res.fail(400, bad) }
+        }
+        "/api/audio/transcribe" if post => heard(x, r.json())
+        "/api/audio/speak" if post => spoken(x, r.json())
+        // The keys of the speech services stay here; the app sends and gets sound.
+        "/api/audio/voice-config" if get => Res.ok("{\"ok\":true,\"stt\":{\"mode\":\"relay\"},\"tts\":{\"mode\":\"relay\"}}")
+        // Nothing here stays loaded between two sounds, so there is nothing to warm up.
+        "/api/audio/tts-lease" | "/api/audio/stt-lease" if post => {
+            let who = arg_str(r.json(), "lease", "").trim()
+            if who.is_empty() { Res.fail(400, "lease is required") } else { Res.ok("{\"ok\":true,\"lease\":${js(who)},\"active\":${arg_bool(r.json(), "active", true)},\"action\":\"none\"}") }
+        }
+        "/api/audio/elevenlabs/voices" if get => {
+            if x.secret("ELEVENLABS_API_KEY").is_empty() { return .Some(Res.ok("{\"available\":false,\"voices\":[]}")) }
+            let got = json_of(find_voices(x, json_of("{\"source\":\"account\"}")))
+            let rows: Vec<str> = []
+            for v in jlist(got, "voices") { rows.push("{\"voice_id\":${js(arg_str(v, "voice_id", ""))},\"name\":${js(arg_str(v, "name", ""))},\"label\":${js(arg_str(v, "name", ""))}}") }
+            Res.ok("{\"available\":true,\"voices\":${json_array(rows)}}")
+        }
+        _ => {
+            if path_after(r.path, "/api/actions/") is .Some(rest) && get && rest.ends_with("/status") {
+                return .Some(action_status(c, rest[..rest.len() - 7].clone(), std.num.clamp(parsed_u64(r.param("lines")) ?? 200, 1, 2000)))
+            }
+            if path_after(r.path, "/api/memory/providers/") is .Some(rest) && rest.ends_with("/config") { return .Some(memory_service(x, rest[..rest.len() - 7].clone(), r)) }
+            if path_after(r.path, "/api/memory/pending/") is .Some(rest) && post {
+                let parts = rest.split("/")
+                if parts.len() == 2 && (parts[1] == "approve" || parts[1] == "discard") { return .Some(waiting_done(x, parts[0], parts[1] == "approve")) }
+            }
+            return .None
+        }
+    })
+}

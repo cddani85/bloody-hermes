@@ -1,0 +1,559 @@
+/// Live Discord voice channels: the bot joins, hears who speaks, and says its answers there. Sound goes
+/// through `@discordjs/voice` in a helper program, as Hermes Agent uses discord.py for it; the words
+/// are Hermes Agent's (MIT, Nous Research), `gateway/run_voice.py` and `plugins/platforms/discord/`.
+namespace bhermes
+
+const DV_PACKAGE: str = r#"{"private":true,"type":"module","dependencies":{"@discordjs/voice":"0.19.2","opusscript":"0.1.1"}}"#
+
+priv fn dv_job(c: Config) -> NodeJob {
+    let fx = Obj.new()
+    fx.flag("enabled", c.flag_at("discord.voice_fx.enabled", false))
+    fx.flag("ambient_enabled", c.flag_at("discord.voice_fx.ambient_enabled", true))
+    fx.text("ambient_path", c.at("discord.voice_fx.ambient_path", ""))
+    for (k, usual) in [("ambient_gain", "0.18"), ("duck_gain", "0.06"), ("speech_gain", "1.0")] {
+        let n = json_value(c.at("discord.voice_fx.$k", usual))
+        fx.raw(k, if n is .Number(_) { n.encode() } else { usual.clone() })
+    }
+    NodeJob { name: "discord-voice", script: DV_BRIDGE.clone(), package: DV_PACKAGE.clone(), opts: "{\"fx\":${fx.done()}}" }
+}
+
+// ---- who is in which voice channel -----------------------------------------------------------
+
+/// Keeps what Discord tells about voice channels. Called by the socket's own task, so it must be quick.
+pub fn dv_event(v: std.json.Value) needs { GwHub } {
+    let d = json_member(v, "d")
+    match json_text(v, "t") {
+        "GUILD_CREATE" => {
+            let guild = json_text(d, "id")
+            GwHub.forget("dcv:in:$guild:")
+            for s in json_items(json_member(d, "voice_states")) {
+                let user = json_text(s, "user_id")
+                let who = json_member(s, "member")
+                if who.is_null() { for m in json_items(json_member(d, "members")) { if json_text(m, "user.id") == user { who = m.clone() } } }
+                dv_is_in(guild, user, json_text(s, "channel_id"), who)
+            }
+        }
+        "VOICE_STATE_UPDATE" => {
+            let guild = json_text(d, "guild_id")
+            let user = json_text(d, "user_id")
+            dv_is_in(guild, user, json_text(d, "channel_id"), json_member(d, "member"))
+            if user == GwHub.get("dcv:me") { dv_pass("state", d) }
+        }
+        "VOICE_SERVER_UPDATE" => dv_pass("server", d)
+        _ => {}
+    }
+}
+
+priv fn dv_is_in(guild: str, user: str, channel: str, member: std.json.Value) needs { GwHub } {
+    let k = "dcv:in:$guild:$user"
+    if channel.is_empty() || guild.is_empty() {
+        let _ = GwHub.take(k)
+        return
+    }
+    let o = Obj.new()
+    o.text("channel", channel)
+    o.raw("member", member.encode())
+    GwHub.set(k, o.done())
+}
+
+priv fn dv_pass(op: str, d: std.json.Value) needs { GwHub } {
+    if GwHub.get("node:discord-voice:on") != "1" { return }
+    let o = Obj.new()
+    o.text("op", op)
+    o.raw("d", d.encode())
+    let _ = GwHub.hook_put("node:discord-voice", o.done())
+}
+
+priv fn dv_name(member: std.json.Value, user: str) -> str {
+    for k in ["nick", "user.global_name", "user.username"] { if !json_text(member, k).is_empty() { return json_text(member, k) } }
+    user.clone()
+}
+
+/// The people beside the bot in the voice channel `channel`: id and what is known of them.
+priv fn dv_people(guild: str, channel: str) -> Vec<(str, std.json.Value)> needs { GwHub } {
+    let out: Vec<(str, std.json.Value)> = []
+    for k in GwHub.names("dcv:in:$guild:") {
+        let v = json_value(GwHub.get(k))
+        let user = k.split(":")[3].clone()
+        if json_text(v, "channel") == channel && user != GwHub.get("dcv:me") { out.push((user, json_member(v, "member"))) }
+    }
+    out
+}
+
+/// The voice channel that answers in the chat of `s`: its server, or "" when there is none.
+pub fn dv_guild(s: Source) -> str needs { GwHub } {
+    if s.platform != "discord" { return "" }
+    for k in GwHub.names("dcv:call:") {
+        let b = json_value(GwHub.get(k))
+        let chat = json_text(b, "source.chat_id")
+        if chat == s.chat_id || !s.thread_id.is_empty() && chat == s.thread_id { return k[9..].clone() }
+    }
+    ""
+}
+
+/// Who is there now, for the model. "" when that has not changed since the last turn of `key`.
+pub fn dv_note(s: Source, key: str) -> str needs { GwHub } {
+    if s.platform != "discord" { return "" }
+    let guild = dv_guild(s)
+    let now = if guild.is_empty() { "" } else { dv_scene(guild) }
+    if GwHub.get("dcv:told:$key") == now { return "" }
+    GwHub.set("dcv:told:$key", now)
+    "[Voice channel now: ${if now.is_empty() { "not connected to a voice channel" } else { now }}]\n\n"
+}
+
+priv fn dv_scene(guild: str) -> str needs { GwHub } {
+    let b = json_value(GwHub.get("dcv:call:$guild"))
+    let all = dv_people(guild, json_text(b, "channel"))
+    let out = "[Voice channel: #${json_text(b, "name")} — ${all.len()} participant(s)]"
+    for p in all { out.push("\n  - ${clip(dv_name(p.1, p.0).replace("\n", " "), 80)}") }
+    out
+}
+
+// ---- the command -----------------------------------------------------------------------------
+
+/// `/voice channel`, `join`, `leave` and the channel's part of `status`. None when the rest of `/voice`
+/// is meant; "" when the answer comes later.
+pub fn dv_command(s: Source, args: str, id: str) -> Option<str> needs { GwHub } {
+    let word = std.text.ascii_lower_str(args.trim())
+    if s.platform != "discord" || !is_one(word, ["channel", "join", "leave"]) { return .None }
+    if s.scope_id.is_empty() { return .Some("This command only works in a Discord server.") }
+    let o = Obj.new()
+    if word == "leave" {
+        if GwHub.get("dcv:call:${s.scope_id}").is_empty() { return .Some("Not in a voice channel.") }
+        o.text("op", "leave")
+    } else {
+        let at = json_text(json_value(GwHub.get("dcv:in:${s.scope_id}:${s.user_id}")), "channel")
+        if at.is_empty() { return .Some("You need to be in a voice channel first.") }
+        o.text("op", "join")
+        o.text("channel", at)
+    }
+    o.raw("source", std.json.encode<Source>(s))
+    o.text("id", id)
+    if !GwHub.hook_put("dcv", o.done()) { return .Some("Failed to join voice channel: too many requests wait") }
+    .Some("")
+}
+
+pub fn dv_status(s: Source) -> str needs { GwHub } {
+    let guild = dv_guild(s)
+    if guild.is_empty() { return "" }
+    let b = json_value(GwHub.get("dcv:call:$guild"))
+    let all = dv_people(guild, json_text(b, "channel"))
+    let out = "\nVoice channel: #${json_text(b, "name")}\nParticipants: ${all.len()}"
+    for p in all { out.push("\n  - ${dv_name(p.1, p.0)}") }
+    out
+}
+
+// ---- the call --------------------------------------------------------------------------------
+
+/// Waits for somebody to call the bot into a voice channel, and runs the helper program as long as it
+/// is in one.
+pub fn dv_run(c: Config) needs { Chat, Api, GwHub } {
+    while !std.tasks.scope_cancelled() {
+        let got = GwHub.hook_take("dcv", 60_000)
+        let .Some(first) = got else { continue }
+        GwHub.set("dcv:on", "1")
+        let now = fresh_config(c)
+        if !node_missing(now, dv_job(now)).is_empty() { dv_say(json_value(first), "Voice needs a few packages, which are fetched once. This can take a minute.") }
+        scope {
+            let side = std.tasks.scope_token()
+            let node = fork { dv_node(now) }
+            let ears = fork { dv_hear(c) }
+            dv_calls(c, first)
+            side.cancel()
+            node.join_ok()
+            ears.join_ok()
+        }
+        GwHub.forget("dcv:call:")
+        let _ = GwHub.take("dcv:on")
+        while GwHub.hook_take("dcv:heard", 0) is .Some(_) {}
+    }
+}
+
+priv fn dv_node(c: Config) needs { Chat, GwHub } {
+    let _ = GwHub.take("dcv:err")
+    let end: std.Result<(), ChatError> = try node_serve(c, dv_job(c), "discord")
+    if end is .Err(e) { GwHub.set("dcv:err", e.why) }
+}
+
+priv fn dv_say(ask: std.json.Value, text: str) needs { GwHub } {
+    let s: Option<Source> = try std.json.decode<Source>(json_member(ask, "source").encode())
+    if s is .Some(s) { say_later(s, text, json_text(ask, "id")) }
+}
+
+/// Joins and leaves one after the other, until the bot is in no voice channel any more.
+priv fn dv_calls(c0: Config, first: str) needs { Chat, Api, GwHub } {
+    let next: Option<str> = .Some(first.clone())
+    let since = now_ms()
+    while !std.tasks.scope_cancelled() {
+        let c = fresh_config(c0)
+        if next is .Some(raw) {
+            let ask = json_value(raw)
+            let guild = json_text(ask, "source.scope_id")
+            if json_text(ask, "op") == "leave" { dv_leave(c, guild, "Left voice channel.") } else if (try dv_join(c, ask)) is .Err(e) { dv_say(ask, "Failed to join voice channel: ${e.why}") }
+            since = now_ms()
+        }
+        let broken = GwHub.get("dcv:err")
+        let quiet = (parsed_i64(c.at("discord.voice_channel_inactivity_timeout_seconds", "300")) ?? 300) * 1000
+        for k in GwHub.names("dcv:call:") {
+            let b = json_value(GwHub.get(k))
+            if !broken.is_empty() {
+                gw_log("discord: the voice helper ended: $broken")
+                let _ = GwHub.take(k)
+                dv_say(b, "Left voice channel: the voice helper ended.")
+                continue
+            }
+            let used = parsed_i64(GwHub.get("dcv:used:${k[9..]}")) ?? 0
+            if quiet > 0 && now_ms() - used > quiet && dv_mode(c, json_text(b, "source.chat_id")) != "off" { dv_leave(c, k[9..].clone(), "Left voice channel (inactivity timeout).") }
+        }
+        if !broken.is_empty() { return }
+        if GwHub.names("dcv:call:").is_empty() && now_ms() - since > 30_000 { return }
+        next = GwHub.hook_take("dcv", 1000)
+    }
+}
+
+priv fn dv_mode(c: Config, chat: str) -> str needs { Chat } {
+    let s = Source { platform: "discord", chat_id: chat.clone() }
+    let m: Option<str> = try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { voice_mode(s) } }
+    m ?? "all"
+}
+
+priv fn dv_set_mode(c: Config, s: Source, word: str) needs { Chat, GwHub } { let _: Option<str> = try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { voice_command(s, word)? } } }
+
+priv fn dv_join(c: Config, ask: std.json.Value) needs { Chat, Api, GwHub } fails { ChatError } {
+    let who: Option<Source> = try std.json.decode<Source>(json_member(ask, "source").encode())
+    let .Some(s) = who else { fail ChatError { why: "nobody asked" } }
+    let (guild, channel) = (s.scope_id.clone(), json_text(ask, "channel"))
+    let end = now_ms() + 660_000
+    while GwHub.get("node:discord-voice:on") != "1" {
+        let why = GwHub.get("dcv:err")
+        if !why.is_empty() { fail ChatError { why } }
+        if now_ms() > end || std.tasks.scope_cancelled() { fail ChatError { why: "the voice helper did not start" } }
+        gw_nap(200)
+    }
+    let room: Option<std.json.Value> = try dc_call(c, "GET", "/channels/${chat_url_part(channel)}", "")
+    let o = Obj.new()
+    o.text("guild", guild)
+    o.text("channel", channel)
+    o.text("bound", s.chat_id)
+    let _ = node_ask(c, "discord-voice", "join", o, 40_000)?
+    let name = if room is .Some(r) { json_text(r, "name") } else { channel.clone() }
+    let b = Obj.new()
+    b.text("name", name)
+    b.text("channel", channel)
+    b.raw("source", std.json.encode<Source>(s))
+    GwHub.set("dcv:call:$guild", b.done())
+    GwHub.set("dcv:used:$guild", "${now_ms()}")
+    dv_set_mode(c, s, "tts")
+    dv_say(ask, "Joined voice channel **$name**.\nVoice pipeline: **classic transcription** (record → STT → agent → TTS).\nI'll speak my replies and listen to you. Use /voice leave to disconnect.")
+}
+
+priv fn dv_leave(c: Config, guild: str, says: str) needs { Chat, GwHub } {
+    let b = json_value(GwHub.take("dcv:call:$guild"))
+    let o = Obj.new()
+    o.text("guild", guild)
+    let _: Option<std.json.Value> = try node_ask(c, "discord-voice", "leave", o, 10_000)
+    let s: Option<Source> = try std.json.decode<Source>(json_member(b, "source").encode())
+    if s is .Some(s) { dv_set_mode(c, s, "off") }
+    dv_say(b, says)
+}
+
+/// What the helper program tells, from the task that handles Discord's events.
+pub fn dv_told(v: std.json.Value) needs { GwHub, std.sys.Clock, std.sys.Stdio } {
+    let guild = json_text(v, "guild")
+    match json_text(v, "event") {
+        "gateway" => { let _ = GwHub.hook_put("dcv:out", json_member(v, "payload").encode()) }
+        "heard" => { if !GwHub.hook_put("dcv:heard", v.encode()) { gw_log("discord: too much was said at once, one utterance was dropped") } }
+        "trouble" => gw_log("discord: the voice helper: ${clip(json_text(v, "why"), 300)}")
+        "spoke" => GwHub.set("dcv:used:$guild", "${now_ms()}")
+        "left" => {
+            let b = json_value(GwHub.take("dcv:call:$guild"))
+            dv_say(b, "Left voice channel: the connection was lost.")
+        }
+        _ => {}
+    }
+}
+
+// ---- hearing ---------------------------------------------------------------------------------
+
+/// Turns what was said into messages of the speaker in the chat that the call belongs to.
+priv fn dv_hear(c0: Config) needs { Chat, Api, GwHub } {
+    while !std.tasks.scope_cancelled() {
+        let got = GwHub.hook_take("dcv:heard", 1000)
+        let .Some(raw) = got else { continue }
+        let v = json_value(raw)
+        if json_text(v, "event") == "ack" {
+            dv_ack(fresh_config(c0), v)
+            continue
+        }
+        dv_heard(fresh_config(c0), v)
+        let _: Option<()> = try std.sys.Fs.remove(json_text(v, "path"))
+    }
+}
+
+/// Words without signs and capitals, by which the same utterance is known again.
+fn dv_plain(t: str) -> str { std.text.join(re_sub(t.lower(), r#"[^\w\s]"#, "").split(" ").filter({ w => !w.is_empty() }), " ") }
+
+priv fn dv_heard(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    let (guild, user) = (json_text(v, "guild"), json_text(v, "user"))
+    let call = json_value(GwHub.get("dcv:call:$guild"))
+    let s: Option<Source> = try std.json.decode<Source>(json_member(call, "source").encode())
+    let .Some(s) = s else { return }
+    if s.chat_id != json_text(v, "bound") { return }
+    let member = json_member(json_value(GwHub.get("dcv:in:$guild:$user")), "member")
+    s.user_id = user.clone()
+    s.user_name = dv_name(member, user)
+    s.is_bot = arg_bool(json_member(member, "user"), "bot", false)
+    let e = Event { src: s.clone(), id: "voice:${new_id()}", to_me: true, spoken: true, trusted: dc_role_ok(c, member) }
+    // A stranger is not even transcribed.
+    if s.is_bot || !may_talk(c, e) { return }
+    GwHub.set("dcv:used:$guild", "${now_ms()}")
+    let h = provide { Mcp.Off } { transcribe(c, json_text(v, "path"), "") }
+    if !h.error.is_empty() {
+        gw_log("discord: what was said was not transcribed: ${h.error}")
+        return
+    }
+    let text = h.text.trim()
+    if is_made_up(text) || json_text(json_value(GwHub.get("dcv:call:$guild")), "source.chat_id") != s.chat_id { return }
+    let same = "dcv:last:$guild:$user"
+    let last = json_value(GwHub.get(same))
+    if now_ms() - arg_i64(last, "at", 0) < 12_000 && json_text(last, "text") == dv_plain(text) { return }
+    let o = Obj.new()
+    o.raw("at", "${now_ms()}")
+    o.text("text", dv_plain(text))
+    GwHub.set(same, o.done())
+    say_later(s, "**[Voice]** <@$user>: ${clip(text, 2000).replace("@everyone", "@\u{200b}everyone").replace("@here", "@\u{200b}here")}", "")
+    e.text = text
+    GwHub.push(e)
+}
+
+// ---- speaking --------------------------------------------------------------------------------
+
+/// Says the sound file in the voice channel of this chat. False when the bot is in none.
+pub fn dv_play(c: Config, s: Source, path: str) -> bool needs { GwHub, std.sys.Clock } {
+    let guild = dv_guild(s)
+    if guild.is_empty() || GwHub.get("node:discord-voice:on") != "1" { return false }
+    let o = Obj.new()
+    o.text("op", "play")
+    o.text("guild", guild)
+    o.text("path", path)
+    o.raw("lead", "${std.num.clamp(parsed_i64(c.at("discord.voice_fx.lead_silence_ms", "200")) ?? 200, 0, 5000)}")
+    GwHub.set("dcv:used:$guild", "${now_ms()}")
+    GwHub.hook_put("node:discord-voice", o.done())
+}
+
+/// Before the first tool call of a turn a few words are said, when the sound effects are on.
+pub fn dv_wants_ack(c: Config, s: Source) needs { GwHub } {
+    if s.platform != "discord" || !c.flag_at("discord.voice_fx.enabled", false) || !c.flag_at("discord.voice_fx.ack_enabled", true) || dv_guild(s).is_empty() { return }
+    let o = Obj.new()
+    o.text("event", "ack")
+    o.raw("source", std.json.encode<Source>(s))
+    let _ = GwHub.hook_put("dcv:heard", o.done())
+}
+
+priv fn dv_ack(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    let s: Option<Source> = try std.json.decode<Source>(json_member(v, "source").encode())
+    let .Some(s) = s else { return }
+    let all = c.names("discord.voice_fx.ack_phrases")
+    if all.is_empty() { all = ["Let me look into that.", "One moment.", "Checking on that now."] }
+    let a = Obj.new()
+    a.text("text", all[now_ms().to_u64() % all.len()])
+    let made = provide { Mcp.Off } { json_of(run_text_to_speech(ToolCtx { cfg: for_platform(c, "discord"), cwd: c.home.clone(), sid: "", mode: .Deny, child: false }, json_of(a.done()))) }
+    let path = arg_str(made, "file_path", "")
+    if !path.is_empty() { let _ = dv_play(c, s, path) }
+}
+
+const DV_BRIDGE: str = r#"// Talks in Discord voice channels for bhermes. Discord's gateway stays with bhermes: this program gets
+// the two voice events from it and hands back what has to be sent there.
+import { createRequire } from 'node:module'
+import { createInterface } from 'node:readline'
+import { spawn } from 'node:child_process'
+import { Readable } from 'node:stream'
+import { mkdirSync, writeFileSync, readdirSync, unlinkSync } from 'node:fs'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+const need = createRequire(import.meta.url)
+const V = need('@discordjs/voice'), Opus = need('opusscript')
+const opts = JSON.parse(process.argv[2] || '{}'), fx = opts.fx || {}
+const heardDir = join(dirname(fileURLToPath(import.meta.url)), 'heard')
+mkdirSync(heardDir, { recursive: true, mode: 0o700 })
+for (const f of readdirSync(heardDir)) unlinkSync(join(heardDir, f))
+const tell = v => process.stdout.write(JSON.stringify(v) + '\n')
+const note = (...a) => console.error(new Date().toISOString(), ...a)
+const RATE = 48000, FRAME = 3840, SILENCE = 1500, LONGEST = 300
+const calls = new Map()
+
+const wav = pcm => {
+  // 48 kHz stereo to the 16 kHz mono that speech models want: each sample is the mean of three pairs.
+  const n = Math.floor(pcm.length / 12), out = Buffer.alloc(44 + n * 2)
+  out.write('RIFF', 0); out.writeUInt32LE(36 + n * 2, 4); out.write('WAVEfmt ', 8); out.writeUInt32LE(16, 16); out.writeUInt16LE(1, 20); out.writeUInt16LE(1, 22)
+  out.writeUInt32LE(16000, 24); out.writeUInt32LE(32000, 28); out.writeUInt16LE(2, 32); out.writeUInt16LE(16, 34); out.write('data', 36); out.writeUInt32LE(n * 2, 40)
+  for (let i = 0; i < n; i++) { let s = 0; for (let k = 0; k < 6; k++) s += pcm.readInt16LE(i * 12 + k * 2); out.writeInt16LE(Math.round(s / 6), 44 + i * 2) }
+  return out
+}
+
+const decode = path => new Promise((done, fail) => {
+  const p = spawn('ffmpeg', ['-v', 'error', '-nostdin', '-protocol_whitelist', 'file,pipe', '-i', 'file:' + path, '-f', 's16le', '-ar', String(RATE), '-ac', '2', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const all = []; let size = 0, err = ''
+  p.stdout.on('data', b => { size += b.length; if (size > RATE * 4 * 1800) p.kill(); else all.push(b) })
+  p.stderr.on('data', b => { err = (err + b).slice(-400) })
+  p.on('error', e => fail(new Error(e.code === 'ENOENT' ? 'ffmpeg is not installed' : e.message)))
+  p.on('close', c => c === 0 && size ? done(Buffer.concat(all)) : fail(new Error('ffmpeg: ' + (err.trim() || 'no sound'))))
+})
+
+// A soft chord that swells and fades, when no file of one's own is set.
+const bed = () => {
+  const n = RATE * 8, b = Buffer.alloc(n * 4)
+  for (let i = 0; i < n; i++) {
+    const t = i / RATE, swell = 0.5 - 0.5 * Math.cos(2 * Math.PI * t / 8)
+    const s = [110, 165, 220, 277.5].reduce((a, f, k) => a + Math.sin(2 * Math.PI * f * t) / (k + 1.5), 0) * swell * 5000
+    b.writeInt16LE(Math.round(s), i * 4); b.writeInt16LE(Math.round(s), i * 4 + 2)
+  }
+  return b
+}
+
+// What is said, over the bed when there is one. Without a bed the stream ends with the last word.
+class Mix extends Readable {
+  constructor (bedPcm) { super({ highWaterMark: FRAME * 4 }); this.bed = bedPcm; this.at = 0; this.clips = [] }
+  say (pcm, done) { this.clips.push({ pcm, at: 0, done }) }
+  _read () {
+    const c = this.clips[0]
+    if (!c && !this.bed) return this.push(null)
+    const out = Buffer.alloc(FRAME)
+    for (let i = 0; i < FRAME; i += 2) {
+      let s = 0
+      if (this.bed) { s += this.bed.readInt16LE(this.at) * (c ? fx.duck_gain ?? 0.06 : fx.ambient_gain ?? 0.18); this.at = (this.at + 2) % this.bed.length }
+      if (c && c.at + 1 < c.pcm.length) { s += c.pcm.readInt16LE(c.at) * (fx.speech_gain ?? 1); c.at += 2 }
+      out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(s))), i)
+    }
+    if (c && c.at + 1 >= c.pcm.length) { this.clips.shift(); setTimeout(c.done, 120) }
+    this.push(out)
+  }
+}
+
+function hear (call, user) {
+  if (call.hearing.has(user) || call.talking) return
+  const s = call.conn.receiver.subscribe(user, { end: { behavior: V.EndBehaviorType.AfterSilence, duration: SILENCE } })
+  const ears = new Opus(RATE, 2, Opus.Application.AUDIO), all = []
+  let size = 0
+  call.hearing.set(user, s)
+  s.on('data', p => {
+    // The bot hears itself through the speakers of others, so nothing counts while it talks.
+    if (call.talking) return
+    try { const b = Buffer.from(ears.decode(p)); size += b.length; all.push(b) } catch (e) { note('a packet of', user, 'is not readable:', e.message) }
+    if (size > RATE * 4 * LONGEST) s.destroy()
+  })
+  const end = () => {
+    if (call.hearing.get(user) !== s) return
+    call.hearing.delete(user); ears.delete()
+    if (size < RATE * 4 / 2 || call.deaf) return
+    const path = join(heardDir, `${Date.now()}-${user}.wav`)
+    writeFileSync(path, wav(Buffer.concat(all)), { mode: 0o600 })
+    tell({ event: 'heard', guild: call.guild, user, path, bound: call.bound })
+  }
+  s.on('end', end); s.on('close', end); s.on('error', e => { note('hearing', user, e.message); end() })
+}
+
+const DO = {
+  async join ({ guild, channel, bound }) {
+    let call = calls.get(guild)
+    if (call && call.bound !== bound) { call.deaf = true; for (const s of call.hearing.values()) s.destroy(); call.hearing.clear(); call.deaf = false; call.bound = bound }
+    if (call && call.channel === channel && call.conn.state.status === V.VoiceConnectionStatus.Ready) return {}
+    call ??= { guild, hearing: new Map(), talking: 0, line: Promise.resolve() }
+    call.bound = bound; call.channel = channel
+    calls.set(guild, call)
+    const conn = V.joinVoiceChannel({
+      guildId: guild, channelId: channel, selfDeaf: false, selfMute: false,
+      adapterCreator: a => { call.adapter = a; return { sendPayload: p => { tell({ event: 'gateway', payload: p }); return true }, destroy: () => {} } }
+    })
+    if (conn !== call.conn) {
+      call.conn = conn
+      conn.on('error', e => note('voice', guild, e.message))
+      conn.on('debug', m => { if (opts.debug) note(m) })
+      conn.receiver.speaking.on('start', u => hear(call, u))
+      conn.on(V.VoiceConnectionStatus.Disconnected, async () => {
+        // Moved to another channel, or a short break: it comes back by itself. Otherwise it was shown out.
+        try { await Promise.race([V.entersState(conn, V.VoiceConnectionStatus.Signalling, 5000), V.entersState(conn, V.VoiceConnectionStatus.Connecting, 5000)]) } catch { drop(call, 'lost') }
+      })
+      call.player = V.createAudioPlayer({ behaviors: { noSubscriber: V.NoSubscriberBehavior.Play } })
+      call.player.on('error', e => note('player', e.message))
+      conn.subscribe(call.player)
+    }
+    try { await V.entersState(conn, V.VoiceConnectionStatus.Ready, opts.wait || 20000) } catch { drop(call); throw new Error('Discord did not open the voice channel in time') }
+    if (fx.enabled && !call.mix) {
+      let pcm = null
+      if (fx.ambient_enabled !== false) { if (fx.ambient_path) try { pcm = await decode(fx.ambient_path) } catch (e) { note('the bed:', e.message) } pcm ??= bed() } else pcm = Buffer.alloc(FRAME)
+      if (pcm.length % 2) pcm = pcm.subarray(0, pcm.length - 1)
+      call.mix = new Mix(pcm)
+      call.player.play(V.createAudioResource(call.mix, { inputType: V.StreamType.Raw }))
+    }
+    return {}
+  },
+  async state ({ d }) { calls.get(d.guild_id)?.adapter?.onVoiceStateUpdate(d); return {} },
+  async server ({ d }) { calls.get(d.guild_id)?.adapter?.onVoiceServerUpdate(d); return {} },
+  async leave ({ guild }) { const c = calls.get(guild); if (!c) return { was: false }; drop(c); return { was: true } },
+  async play ({ guild, path, lead }) {
+    const call = calls.get(guild)
+    if (!call) throw new Error('not in a voice channel')
+    const pcm = Buffer.concat([Buffer.alloc((lead || 0) * 192), await decode(path)])
+    // One after the other; nobody is heard meanwhile.
+    const mine = call.line.then(() => speak(call, pcm))
+    call.line = mine.catch(() => {})
+    await mine
+    return {}
+  },
+  async end () { setTimeout(() => process.exit(0), 300); return {} },
+  async who ({ guild }) { const c = calls.get(guild); return { users: c ? [...c.hearing.keys()] : [] } }
+}
+
+async function speak (call, pcm) {
+  if (calls.get(call.guild) !== call) return
+  call.talking++
+  try {
+    const most = Math.max(120, pcm.length / RATE / 4 + 15) * 1000
+    await new Promise((done, fail) => {
+      const t = setTimeout(() => { if (!call.mix) call.player.stop(); done() }, most)
+      const end = () => { clearTimeout(t); done() }
+      call.gone = end
+      if (call.mix) return call.mix.say(pcm, end)
+      const m = new Mix(null); m.say(pcm, () => {})
+      call.player.play(V.createAudioResource(m, { inputType: V.StreamType.Raw }))
+      V.entersState(call.player, V.AudioPlayerStatus.Playing, 10000).then(() => V.entersState(call.player, V.AudioPlayerStatus.Idle, most)).then(end, e => { clearTimeout(t); fail(e) })
+    })
+  } finally { call.talking-- }
+  tell({ event: 'spoke', guild: call.guild })
+}
+
+function drop (call, why) {
+  if (calls.get(call.guild) !== call) return
+  calls.delete(call.guild)
+  for (const s of call.hearing.values()) s.destroy()
+  call.gone?.(); call.player?.stop(true)
+  if (call.conn && call.conn.state.status !== V.VoiceConnectionStatus.Destroyed) call.conn.destroy()
+  if (why) tell({ event: 'left', guild: call.guild, why })
+}
+
+createInterface({ input: process.stdin }).on('line', async l => {
+  let v; try { v = JSON.parse(l) } catch { return }
+  try { const r = await (DO[v.op] ?? (() => { throw new Error('unknown: ' + v.op) }))(v); if (v.id) tell({ re: v.id, ok: true, result: r }) } catch (e) { note(v.op, e.message); tell(v.id ? { re: v.id, ok: false, error: e.message } : { event: 'trouble', why: e.message }) }
+}).on('close', () => { for (const c of calls.values()) drop(c); setTimeout(() => process.exit(0), 200) })
+process.on('uncaughtException', e => note('error', e.stack)); process.on('unhandledRejection', e => note('error', e?.stack || e))
+"#
+
+test "who is in a voice channel, and what is said about it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, GwHub.Live } {
+        GwHub.set("dcv:me", "9")
+        dv_event(json_value(r#"{"t":"GUILD_CREATE","d":{"id":"1","voice_states":[{"user_id":"5","channel_id":"7"}],"members":[{"nick":"Ann","user":{"id":"5"}}]}}"#))
+        let s = Source { platform: "discord", chat_id: "3", scope_id: "1", user_id: "6" }
+        assert dv_command(s, "join", "") == .Some("You need to be in a voice channel first.") && dv_command(s, "leave", "") == .Some("Not in a voice channel.") && dv_command(s, "on", "") is .None
+        s.user_id = "5"
+        assert dv_command(s, "channel", "") == .Some("") && GwHub.hook_take("dcv", 0) is .Some(_)
+        let b = Obj.new()
+        b.text("name", "den")
+        b.text("channel", "7")
+        b.raw("source", std.json.encode<Source>(s))
+        GwHub.set("dcv:call:1", b.done())
+        assert dv_note(s, "k") == "[Voice channel now: [Voice channel: #den — 1 participant(s)]\n  - Ann]\n\n" && dv_note(s, "k") == "" && dv_status(s) == "\nVoice channel: #den\nParticipants: 1\n  - Ann"
+        dv_event(json_value(r#"{"t":"VOICE_STATE_UPDATE","d":{"guild_id":"1","user_id":"5","channel_id":null}}"#))
+        assert dv_note(s, "k").contains("0 participant(s)") && dv_plain("Hello,  World!") == "hello world"
+    }
+}

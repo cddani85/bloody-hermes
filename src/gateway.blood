@@ -1,0 +1,625 @@
+/// The messaging gateway: one process that listens on every chat platform and answers. Behaviour,
+/// texts and file names follow Hermes Agent's gateway (MIT, Nous Research).
+namespace bhermes
+
+const GATEWAY_USAGE: str = """
+Usage: bhermes gateway COMMAND
+
+  run                run in the foreground
+  start              start the service, or a background process without one
+  stop               stop it
+  restart            stop and start
+  status             what runs and which platforms are connected
+  setup [PLATFORM]   enter the credentials of a platform
+  install            run at login as a systemd or launchd service
+  uninstall          remove that service
+"""
+
+/// Runs once a minute for as long as the gateway lives.
+fn gateway_minute(c: Config) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client } {
+    let _done: Option<()> = try {
+        provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { sweep_minute(c)? }
+    }
+}
+
+/// Small housekeeping: old attachments go after a week (`gateway.media_cache_days`).
+fn sweep_minute(c: Config) needs { Sys, sql.Db, Chat, GwHub } fails { sql.Error } {
+    let hour = now_ms() / 3_600_000
+    if !GwHub.claim("sweep:$hour") { return }
+    curate_when_idle(c)
+    plugins_daily(c)
+    let days = parsed_i64(c.at("gateway.media_cache_days", "7")) ?? 7
+    if days <= 0 { return }
+    for d in ["images", "audio", "videos", "documents"] {
+        let dir = "${c.home}/cache/$d"
+        for f in std.sys.Fs.list(dir) ?? [] {
+            let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("$dir/${f.name}")
+            if st is .Some(st) && st.kind is .File && now_ms() - st.modified.ns / 1_000_000 > days * 86_400_000 { let _: Option<()> = try std.sys.Fs.remove("$dir/${f.name}") }
+        }
+    }
+    let old = now_ms() / 1000 - 30 * 86_400
+    let _ = sql"DELETE FROM gw_sessions WHERE key LIKE 'agent:bg:%' AND updated < ${old}".exec()?
+    // A chat that was quiet for this long starts anew. What was said stays in the store.
+    let most = parsed_i64(gateway_opt(c, "session_store_max_age_days", "90")) ?? 90
+    let quiet = now_ms() / 1000 - most * 86_400
+    if most > 0 { let _ = sql"DELETE FROM gw_sessions WHERE updated < ${quiet} AND busy = 0".exec()? }
+}
+
+// ---- which messages are for the bot ---------------------------------------------------------
+
+/// True when a group message should be answered: the bot is meant, or the chat is open to everything.
+pub fn is_addressed(c: Config, e: Event, known: bool) -> bool {
+    let s = e.src
+    if s.chat_type == "dm" { return true }
+    let p = env_name(s.platform)
+    let word = match s.platform { "telegram" | "signal" | "whatsapp" | "whatsapp_cloud" | "bluebubbles" | "line" => "chats", "matrix" => "rooms", _ => "channels" }
+    let up = std.text.ascii_upper_str(word)
+    let allowed = chat_list(c, s.platform, "allowed_$word", "${p}_ALLOWED_$up")
+    let free = in_list(chat_list(c, s.platform, "free_response_$word", "${p}_FREE_RESPONSE_$up"), s)
+    if own_rules(c, e, known, allowed.is_empty() || in_list(allowed, s), free) is .Some(yes) { return yes }
+    if !allowed.is_empty() && !in_list(allowed, s) { return false }
+    if in_list(chat_list(c, s.platform, "ignored_$word", "${p}_IGNORED_$up"), s) { return false }
+    let usual = match s.platform { "discord" | "slack" | "mattermost" | "matrix" | "teams" | "google_chat" | "buzz" => true, _ => false }
+    if !chat_flag(c, s.platform, "require_mention", "${p}_REQUIRE_MENTION", usual) { return true }
+    if e.to_me || free { return true }
+    // In a thread the bot already takes part in, people need not call it each time.
+    if known && !s.thread_id.is_empty() && !chat_flag(c, s.platform, "strict_mention", "${p}_STRICT_MENTION", false) { return true }
+    // iMessage knows no mentions, so there the name is what calls.
+    let calls = chat_list(c, s.platform, "mention_patterns", "${p}_MENTION_PATTERNS")
+    if calls.is_empty() && (s.platform == "bluebubbles" || s.platform == "photon") { calls = [IMESSAGE_NAME] }
+    for w in calls { if matches_pattern(w, e.text) { return true } }
+    false
+}
+
+fn in_list(ids: Vec<str>, s: Source) -> bool { ids.contains("*") || ids.contains(s.chat_id) || !s.parent_id.is_empty() && ids.contains(s.parent_id) || !s.thread_id.is_empty() && ids.contains(s.thread_id) || !s.chat_name.is_empty() && ids.contains(s.chat_name) }
+
+const IMESSAGE_NAME: str = r#"(?<![\w@])@?hermes\b"#
+
+fn matches_pattern(pattern: str, text: str) -> bool {
+    let m: Option<regex.Matcher> = try regex.Matcher.compile("(?i)$pattern", regex.CompileOptions { budget: .Runtime })
+    match m { .Some(m) => m.find_bytes_at(std.bytes.of_str(text).view_of(), 0) is .Some(_), .None => false }
+}
+
+// ---- gw_dispatch -------------------------------------------------------------------------------
+
+/// Sends a message on to the profile that answers in its place. Who may write is for our own settings
+/// to say, since it is our bot.
+fn gw_arrive(c: Config, got: Event, mut starts: Vec<Start>) needs { Mcp, Chat, GwHub, sql.Db } fails { sql.Error } {
+    let to = routed_profile(c, got.src)
+    if to.is_empty() || !may_talk(c, got) {
+        gw_dispatch(c, got, mut starts)?
+        return
+    }
+    let .Some(d) = chat_config(c, to) else {
+        gw_log("${got.src.platform}: a route names the profile $to, which does not exist. The message was dropped")
+        return
+    }
+    let e = got.clone()
+    e.src.profile = to
+    e.trusted = true
+    provide { sql.sqlite.Open(db_path(d), .{ trusted: true }) } {
+        gw_open()?
+        gw_dispatch(d, e, mut starts)?
+    }
+}
+
+/// Decides what happens with one message. Never waits for the network.
+fn gw_dispatch(c: Config, got: Event, mut starts: Vec<Start>) needs { Sys, Chat, GwHub, sql.Db } fails { sql.Error } {
+    let e = got.clone()
+    let s = e.src.clone()
+    if !e.id.is_empty() && !GwHub.claim("seen:${s.platform}:${s.chat_id}:${e.id}") { return }
+    if !e.press.is_empty() {
+        if may_talk(c, e) { answer_press(c, e) }
+        return
+    }
+    if e.op == "moved" {
+        // A Telegram group became a supergroup, which has another id.
+        let (from, to) = (":${s.chat_id}", ":${e.text}")
+        let _ = sql"UPDATE OR REPLACE gw_sessions SET key = replace(key, ${from}, ${to}), origin = replace(origin, ${s.chat_id}, ${e.text}) WHERE key LIKE 'agent:%:telegram:%' AND instr(key || ':', ${from} || ':') > 0".exec()?
+        let d = c.clone()
+        if home_chat(c, s.platform) == s.chat_id { let _: Option<()> = try gw_save_secret(mut d, home_var(s.platform), e.text) }
+        gw_log("${s.platform}: the group ${s.chat_id} is now ${e.text}")
+        return
+    }
+    if !gate_message(c, mut e) {
+        gw_log("${s.platform}: a plugin dropped a message")
+        return
+    }
+    let key = session_key(c, s)
+    let known = gw_find(key)?
+    let slash = slash_parts(e.text)
+    let name = if slash is .Some(x) { command_name(x.0) } else { "" }
+    if !may_talk(c, e) {
+        // In a group only someone who calls the bot is worth a line in the log.
+        if s.chat_type == "dm" || e.to_me { gw_log("${s.platform}: a message from ${s.user_id} (${clip(s.user_name, 40)}) was refused") }
+        say_later(s, stranger_reply(c, e), "")
+        return
+    }
+    if is_named_bot(c, s) {
+        e.src.is_bot = true
+        s = e.src.clone()
+    }
+    // A rewritten command is not rewritten again.
+    let second = e.op == "second"
+    if second { e.op = "" }
+    note_chat(c, s)
+    GwHub.set("place:$key", chat_place(s))
+    if slash is .None && answer_text(c, e) { return }
+    if slash is .None && !approval_word(e.text).is_empty() && waits_for_word(s) {
+        e.text = approval_word(e.text)
+        e.to_me = true
+        slash = slash_parts(e.text)
+        if slash is .Some(x) { name = command_name(x.0) }
+    }
+    if c.names("reset_triggers").contains(e.text.trim()) {
+        slash = .Some(("new", ""))
+        name = "new"
+    }
+    let for_me = is_addressed(c, e, known is .Some(_))
+    // Answers to what a running turn asked still count while the gateway ends. Nothing new starts.
+    if !GwHub.get("drain").is_empty() && !is_one(name, ["approve", "deny", "stop", "status"]) {
+        if for_me && GwHub.claim("drain-said:$key") { say_later(s, "⏳ Gateway is ${if GwHub.get("restart").is_empty() { "shutting down" } else { "restarting" }} and is not accepting another turn right now.", e.id) }
+        return
+    }
+    if !for_me && (name.is_empty() || !e.to_me) && !(s.platform == "telegram" && !name.is_empty()) {
+        observe_message(c, e)
+        return
+    }
+    if !bot_admit(c, e, key) {
+        gw_log("$key: another bot goes on and on, so its message is not answered")
+        return
+    }
+    if slash is .Some(x) {
+        let word = std.text.ascii_lower_str(x.0).replace("_", "-")
+        let other = if second || !name.is_empty() || !quick_has(c, word) { "" } else { quick_target(c, word) }
+        if !other.is_empty() { other = "${if other.starts_with("/") { "" } else { "/" }}$other ${x.1}".trim() }
+        if other.is_empty() && !second {
+            let said = command_hook(c, s, if name.is_empty() { word.clone() } else { name.clone() }, x.1, mut other)
+            if !said.is_empty() {
+                if said != "-" { say_later(s, said, e.id) }
+                return
+            }
+        }
+        if !other.is_empty() {
+            let again = e.clone()
+            again.id = ""
+            again.text = other
+            again.op = "second"
+            gw_dispatch(c, again, mut starts)?
+            return
+        }
+        if name.is_empty() && is_one(word, ["pause", "voice", "platforms", "setup-files"]) {
+            let no = chat_refusal(c, s, word)
+            if no.is_empty() && word == "setup-files" {
+                ask_outside(key, e, word, x.1, mut starts)
+                return
+            }
+            say_later(s, if !no.is_empty() { no } else if word == "pause" { pause_command(c, x.1) } else if word == "voice" { dv_command(s, x.1, e.id) ?? voice_command(s, x.1)? } else { platforms_command(c, x.1) }, e.id)
+            return
+        }
+        if name.is_empty() && is_lane_command(c, word) {
+            let no = chat_refusal(c, s, match slash_find(word) { .Some(k) => k.name.clone(), .None => word.clone() })
+            if !no.is_empty() {
+                say_later(s, no, e.id)
+                return
+            }
+            gw_log("$key: /$word")
+            if claim_lane(key, Event { src: s.clone(), text: e.text.clone(), id: e.id.clone(), op: "slash" }) is .Some(st) { starts.push(st) } else { say_later(s, "⏳ Agent is running — `/$word` can't run mid-turn. Wait for the current response or `/stop` first.", e.id) }
+            return
+        }
+        if name.is_empty() && quick_has(c, word) {
+            let no = chat_refusal(c, s, word)
+            if no.is_empty() { ask_outside(key, e, "quick", word, mut starts) } else { say_later(s, no, e.id) }
+            return
+        }
+        if name.is_empty() {
+            let skill = skill_named(c, x.0)
+            if skill is .None { skill = skill_named(c, x.0.replace("_", "-")) }
+            if skill is .Some(k) {
+                let no = chat_refusal(c, s, k.name)
+                if !no.is_empty() {
+                    say_later(s, no, e.id)
+                    return
+                }
+                e.text = "[The user invoked the skill \"${k.name}\". Load it with skill_view and follow it.]\n\n${x.1}".trim()
+            } else {
+                say_later(s, "Unknown command `/${clip(x.0, 40)}`. Type /help to see what's available, or resend without the leading slash to send as a regular message.", e.id)
+                return
+            }
+        } else {
+            let no = chat_refusal(c, s, name)
+            gw_log("$key: /$name")
+            if no.is_empty() && name == "new" { no = topic_lobby(s, true)? }
+            let caps = chat_caps(s.platform)
+            if no.is_empty() && name == "model" && x.1.trim().is_empty() && (caps.buttons || caps.marks) && !GwHub.running(key) {
+                ask_outside(key, e, name, "", mut starts)
+                return
+            }
+            if no.is_empty() && name == "topic" {
+                ask_outside(key, e, name, x.1, mut starts)
+                return
+            }
+            let args = if std.text.ascii_lower_str(x.0) == "always" { "always" } else { x.1.clone() }
+            say_later(s, if no.is_empty() { run_command(c, e, key, name, args, mut starts)? } else { no.clone() }, e.id)
+            if no.is_empty() && name == "new" { for w in ["session:end", "session:reset"] { gw_tell(c, w, gw_hook_context(s, match known { .Some(g) => g.sid.clone(), .None => "" }, "")) } }
+            return
+        }
+    }
+    if known is .Some(g) && (g.muted < 0 || g.muted > now_ms() / 1000) { return }
+    let lobby = topic_lobby(s, false)?
+    if !lobby.is_empty() {
+        say_later(s, lobby, e.id)
+        return
+    }
+    if paused_reply(c) is .Some(no) && !GwHub.running(key) {
+        say_later(s, no, e.id)
+        return
+    }
+    if known is .None && s.chat_type == "dm" && home_chat(c, s.platform).is_empty() && s.platform != "email" && s.platform != "a2a" {
+        let once = "home-hint:${s.platform}"
+        let n = sql"SELECT count(*) FROM gw_meta WHERE name = ${once}".scalar<i64>()?
+        if n == 0 {
+            let _ = sql"INSERT INTO gw_meta(name, value) VALUES(${once}, '1')".exec()?
+            say_later(s, "📬 No home channel is set for ${chat_caps(s.platform).label}. A home channel is where Hermes delivers cron job results and cross-platform messages.\n\nType /sethome to make this chat your home channel, or ignore to skip.", "")
+        }
+    }
+    if claim_lane(key, e) is .Some(st) {
+        starts.push(st)
+        return
+    }
+    busy_message(c, e, key)
+}
+
+/// A command whose answer needs the network, so it takes the place of a turn. `quoted` names it.
+fn ask_outside(key: str, e: Event, name: str, args: str, mut starts: Vec<Start>) needs { GwHub } {
+    let x = Event { src: e.src.clone(), text: args.trim(), id: e.id.clone(), op: "ask", quoted: name.clone() }
+    if claim_lane(key, x) is .Some(st) { starts.push(st) } else { say_later(e.src, "⏳ Agent is running — `/$name` can't run mid-turn. Wait for the current response or `/stop` first.", e.id) }
+}
+
+/// A message for a session whose turn still runs.
+fn busy_message(c: Config, e: Event, key: str) needs { GwHub } {
+    let s = e.src
+    let mode = if s.platform == "a2a" { "queue" } else { busy_mode(c) }
+    let tool = GwHub.get("tool:$key")
+    let detail = if tool.is_empty() || !chat_look(c, s.platform).detail { "" } else { " (running: $tool)" }
+    let quiet = s.platform == "a2a" || !is_yes(c.at("display.busy_ack_enabled", "true"))
+    if mode == "steer" && e.files.is_empty() && !e.text.is_empty() {
+        let old = GwHub.take("steer:$key")
+        GwHub.set("steer:$key", if old.is_empty() { e.text.clone() } else { "$old\n${e.text}" })
+        if !quiet { say_later(s, "⏩ Steered into current run$detail. Your message arrives after the next tool call.", e.id) }
+        return
+    }
+    let queued = GwHub.wait_behind(key, e, false)
+    // The turn ended in this very moment: start over with the same message.
+    if !queued {
+        let again = e.clone()
+        again.id = ""
+        GwHub.push(again)
+        return
+    }
+    if mode == "interrupt" && tool != "delegate_task" {
+        GwHub.set("cancel:$key", "message")
+        if !quiet { say_later(s, "⚡ Interrupting current task$detail. I'll respond to your message shortly.", e.id) }
+        return
+    }
+    if quiet { return }
+    say_later(s, if tool == "delegate_task" && mode == "interrupt" { "⏳ Subagent working$detail — your message is queued for when it finishes (use /stop to cancel everything)." } else { "⏳ Queued for the next turn$detail. I'll respond once the current task finishes." }, e.id)
+}
+
+/// Sends what the dispatcher queued for one platform.
+fn outbox_task(c: Config, platform: str) needs { Chat, Api, GwHub } {
+    // What is said at the start waits until the platform is there.
+    for _i in 0..300 { if GwHub.get("up:$platform") != "connected" && GwHub.get("drain").is_empty() && !std.tasks.scope_cancelled() { gw_nap(200) } }
+    loop {
+        let got = GwHub.hook_take("out:$platform", 500)
+        let .Some(raw) = got else {
+            if std.tasks.scope_cancelled() { return }
+            continue
+        }
+        let v = json_value(raw)
+        let parsed: Option<Source> = try std.json.decode<Source>(json_member(v, "src").encode())
+        let .Some(src) = parsed else { continue }
+        let press = json_text(v, "press_ref")
+        if !press.is_empty() {
+            chat_pressed(c, Event { src, press_ref: press }, json_text(v, "text"))
+            continue
+        }
+        match try send_text(c, src, json_text(v, "text"), json_text(v, "reply"), []) { .Ok(_) => {}, .Err(e) => gw_log("$platform: a reply was not delivered: ${e.why}") }
+    }
+}
+
+/// Albums and long texts arrive as several messages. They are joined while more keep coming.
+fn hold_parts(c: Config, e: Event, mut held: Vec<(Event, i64)>) -> bool {
+    let wait: i64 = 900
+    let key = session_key(c, e.src)
+    for i in 0..held.len() {
+        if session_key(c, held[i].0.src) == key && held[i].0.src.user_id == e.src.user_id && slash_parts(e.text) is .None && e.press.is_empty() {
+            if !e.text.is_empty() { held[i].0.text.push(if held[i].0.text.is_empty() { e.text.clone() } else { "\n${e.text}" }) }
+            for f in e.files { held[i].0.files.push(f.clone()) }
+            if e.to_me { held[i].0.to_me = true }
+            held[i].1 = wait
+            return true
+        }
+    }
+    if e.more && slash_parts(e.text) is .None {
+        held.push((e.clone(), wait))
+        return true
+    }
+    false
+}
+
+/// One of the tasks that run turns. Ends when the queue is closed.
+fn lane_task(c: Config, queue: std.sync.Channel<Start>) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client } {
+    loop {
+        match try std.sync.Channel.recv(queue) { .Ok(st) => lane_worker(c, st.key, st.job), .Err(_) => return }
+    }
+}
+
+/// Written every few seconds, so that `gateway status` can say what goes on.
+fn write_state(c: Config, pid: str, began: i64, state: str) needs { std.sys.Fs, GwHub } {
+    let all = Obj.new()
+    for n in GwHub.names("up:") { all.text(n[3..], GwHub.get(n)) }
+    let o = Obj.new()
+    o.num("pid", parsed_i64(pid) ?? 0)
+    o.num("started_at", began)
+    o.text("gateway_state", state)
+    o.raw("platforms", all.done())
+    o.num("active_agents", GwHub.running_keys().len().to_i64())
+    let text = o.done()
+    if GwHub.get("state") == text { return }
+    GwHub.set("state", text)
+    let _: Option<()> = try gw_write_private("${c.home}/gateway_state.json", std.bytes.of_str(text))
+}
+
+/// Runs until a signal or `/restart`. The exit code 75 asks the service manager to start it again.
+fn gateway_run(c0: Config, sig: i32) -> u8 needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client } {
+    let c = c0.clone()
+    let on: Vec<str> = []
+    let served = chat_commas(c.secret("BHERMES_SKIP_PLATFORMS"))
+    for p in chat_platforms() {
+        if served.contains(p) { continue }
+        if chat_enabled(c, p) { on.push(p.clone()) } else if chat_half_set(c, p) { gw_log("$p is not started: ${chat_problem(c, p)}") }
+    }
+    if on.is_empty() && !hook_enabled(c) && !serves_profiles(c) && c.secret("BHERMES_PROFILE_OF").is_empty() {
+        std.sys.Stdio.eprintln("bhermes gateway: no messaging platform is set up. Run `bhermes gateway setup`.")
+        return 1
+    }
+    let lock: Option<std.sys.Fs.Lock> = match try std.sys.Fs.try_lock_path("${c.home}/gateway.lock") { .Ok(l) => move l, .Err(_) => .None }
+    let .Some(lock) = move lock else {
+        std.sys.Stdio.eprintln("bhermes gateway: already running for ${c.home} (pid ${gateway_pid(c)}). Use `bhermes gateway restart`.")
+        return 1
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    provide { Front.Nobody } { ask_about_hooks(c, false) }
+    let pid = own_pid()
+    GwHub.set("pid", pid)
+    let _: Option<()> = try gw_write_private("${c.home}/gateway.pid", std.bytes.of_str(pid))
+    let began = now_ms() / 1000
+    gw_log("The gateway starts (pid $pid) with: ${std.text.join(on, ", ")}")
+    let code: u8 = 0
+    let ok: Option<()> = try {
+        provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+            gw_open()?
+            serve_chats(c, on, pid, began, sig)?
+        }
+    }
+    if ok is .None {
+        gw_log("The gateway ends: the session database could not be used")
+        code = 1
+    }
+    let back = GwHub.get("restart")
+    write_state(c, pid, began, "stopped")
+    let _: Option<()> = try std.sys.Fs.remove("${c.home}/gateway.pid")
+    gw_log("The gateway has stopped")
+    if back.is_empty() { return code }
+    let _: Option<()> = try gw_write_private("${c.home}/gateway/restarted.json", std.bytes.of_str(back))
+    if !c.secret("BHERMES_SUPERVISED").is_empty() { return 75 }
+    // Nobody starts it again, so it does so itself once the lock is free.
+    spawn_gateway(c, 1)
+    0
+}
+
+fn serve_chats(c: Config, on: Vec<str>, pid: str, began: i64, sig: i32) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client, sql.Db } fails { sql.Error } {
+    let ports: Vec<Vec<HookSpot>> = []
+    for s in chat_spots(c) {
+        if !on.contains(s.platform) { continue }
+        let found = false
+        for i in 0..ports.len() {
+            if ports[i][0].port == s.port {
+                ports[i].push(s.clone())
+                found = true
+            }
+        }
+        if !found { ports.push([s.clone()]) }
+    }
+    // How many chats may be answered at the same time. More wait their turn.
+    let most = std.num.clamp(parsed_u64(gateway_opt(c, "max_concurrent_sessions", "32")) ?? 32, 1, 100)
+    let queue = std.sync.Channel<Start>.unbounded()
+    defer std.sync.Channel.release(move queue)
+    scope {
+        let lanes = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..most { lanes.push_linear(fork { lane_task(c, queue) }) }
+        lanes.push_linear(fork { due_task(c, queue) })
+        chat_sides(c, on, ports, queue, pid, began, sig)
+        std.sync.Channel.close(queue)
+        Vec.drain_with(move lanes) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Everything that runs beside the turns: listeners, web addresses, services, and the dispatcher.
+fn chat_sides(c: Config, on: Vec<str>, ports: Vec<Vec<HookSpot>>, queue: std.sync.Channel<Start>, pid: str, began: i64, sig: i32) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client, sql.Db } {
+    let services = side_services(c)
+    scope {
+        let listeners = std.tasks.scope_token()
+        let side = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..on.len() { side.push_linear(fork { chat_listen(c, on[i]) }) }
+        for i in 0..ports.len() { side.push_linear(fork { serve_hooks(c, ports[i]) }) }
+        for i in 0..services.len() { side.push_linear(fork { side_service(c, services[i]) }) }
+        side.push_linear(fork { signal_task(sig) })
+        chat_rounds(c, on, queue, pid, began)
+        listeners.cancel()
+        Vec.drain_with(move side) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Hands messages to turns and answers to the senders, until the gateway is asked to end.
+fn chat_rounds(c: Config, on: Vec<str>, queue: std.sync.Channel<Start>, pid: str, began: i64) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client, sql.Db } {
+    scope {
+        let out = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let sending = std.tasks.scope_token()
+        for i in 0..on.len() { out.push_linear(fork { outbox_task(c, on[i]) }) }
+        let held: Vec<(Event, i64)> = []
+        let turns: u64 = 0
+        outbox_revive()
+        let again: Vec<Start> = []
+        resume_turns(c, mut again)
+        for d in routed_configs(c) {
+            let _: Option<()> = try {
+                provide { sql.sqlite.Open(db_path(d), .{ trusted: true }) } {
+                    gw_open()?
+                    outbox_revive()
+                    resume_turns(d, mut again)
+                }
+            }
+        }
+        for st in again { let _ = std.sync.Channel.send(queue, st.clone()) }
+        if !welcome_back(c) { tell_homes(c, on, "♻️ Gateway online — Hermes is back and ready.", []) }
+        gate_hook(c, "gateway:startup", "{\"platforms\":${std.json.encode<Vec<str>>(on)}}")
+        while GwHub.get("drain").is_empty() {
+            let begun = now_ms()
+            let got = GwHub.next(if held.is_empty() { 500 } else { 100 })
+            let ready: Vec<Event> = []
+            let now_c = if got is .None && held.is_empty() { c.clone() } else { fresh_config(c) }
+            if got is .Some(e) { if !hold_parts(now_c, e, mut held) { ready.push(e.clone()) } }
+            let still: Vec<(Event, i64)> = []
+            for h in held {
+                let left = if got is .Some(_) { h.1 } else { h.1 - std.num.max(now_ms() - begun, 1) }
+                if left <= 0 { ready.push(h.0.clone()) } else { still.push((h.0.clone(), left)) }
+            }
+            held = move still
+            for e in ready {
+                let starts: Vec<Start> = []
+                let r: std.Result<(), sql.Error> = try gw_arrive(now_c, e, mut starts)
+                if r is .Err(x) { gw_log("A message was not handled: $x") }
+                for st in starts { let _ = std.sync.Channel.send(queue, st.clone()) }
+            }
+            turns += 1
+            if turns % 4 == 0 { write_state(c, pid, began, "running") }
+            if !GwHub.get("restart").is_empty() { GwHub.set("drain", "restart") }
+        }
+        // No new messages from here on. Running turns may end, then they are stopped.
+        for h in held { GwHub.push(h.0.clone()) }
+        drain(fresh_config(c), on)
+        sending.cancel()
+        Vec.drain_with(move out) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Says goodbye in chats with a running turn, waits `agent.restart_drain_timeout` seconds and then
+/// stops what still runs. Those turns go on with the next message.
+fn drain(c: Config, on: Vec<str>) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client, sql.Db } {
+    let again = !GwHub.get("restart").is_empty()
+    let busy = GwHub.running_keys()
+    if !busy.is_empty() { gw_log("Waiting for ${busy.len()} running turn(s)") }
+    let limit = (parsed_i64(c.at("agent.restart_drain_timeout", "0")) ?? 0) * 1000
+    let begun = now_ms()
+    while !GwHub.running_keys().is_empty() && now_ms() - begun < limit { refuse_late(c, 100) }
+    let told: Vec<str> = []
+    for key in GwHub.running_keys() {
+        told.push(GwHub.get("place:$key"))
+        let g: Option<Option<GwSession>> = try gw_find(key)
+        if g is .Some(.Some(row)) {
+            let src: Option<Source> = try std.json.decode<Source>(row.origin)
+            if src is .Some(s) { say_later(s, if again { "⚠️ Hermes is restarting — your current task will be interrupted. Send any message after the restart and I'll try to resume where you left off." } else { "⚠️ Hermes is shutting down — your current task will be interrupted. When it is back online, send any message and I'll try to pick up where we left off." }, "") }
+        }
+        GwHub.set("cancel:$key", "shutdown")
+    }
+    // Who asked for the restart in a chat hears of it there.
+    if !again || GwHub.get("restart") == "-" { tell_homes(c, on, "⚠️ Hermes is ${if again { "restarting" } else { "shutting down" }} — your current task will be interrupted. ${if again { "Send any message after the restart and I'll try to resume where you left off." } else { "When it is back online, send any message and I'll try to pick up where we left off." }}", told) }
+    let stop = now_ms()
+    while !GwHub.running_keys().is_empty() && now_ms() - stop < 15_000 { refuse_late(c, 100) }
+    // The sender tasks still have to get the last words out.
+    let last = now_ms() + 600
+    while now_ms() < last { refuse_late(c, 100) }
+}
+
+/// Messages that still come in while the gateway ends. Their senders hear that nobody will answer.
+fn refuse_late(c: Config, wait_ms: u64) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client, sql.Db } {
+    let got = GwHub.next(wait_ms)
+    let .Some(e) = got else { return }
+    let none: Vec<Start> = []
+    let _: Option<()> = try gw_arrive(c, e, mut none)
+}
+
+fn minute_task(c: Config) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client } {
+    let last: i64 = 0
+    while !std.tasks.scope_cancelled() {
+        let m = now_ms() / 60_000
+        if m != last {
+            last = m
+            gateway_minute(fresh_config(c))
+        }
+        gw_nap(500)
+    }
+}
+
+fn signal_task(sig: i32) needs { std.sys.Poll, std.tasks.Tasks, GwHub } { if wait_for([sig]) is .Some(_) { GwHub.set("drain", "stop") } }
+
+/// Tells the chat that asked for a restart that it worked.
+fn welcome_back(c: Config) -> bool needs { Chat, GwHub } {
+    let file = "${c.home}/gateway/restarted.json"
+    let text: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(t) = text else { return false }
+    let _: Option<()> = try std.sys.Fs.remove(file)
+    let src: Option<Source> = try std.json.decode<Source>(t)
+    if src is .Some(s) { say_later(s, "♻ Gateway restarted successfully. Your session continues.", "") }
+    src is .Some(_)
+}
+
+/// True when some setting of the platform is there, so that a missing one is worth a word.
+fn chat_half_set(c: Config, platform: str) -> bool {
+    for k in setup_vars(platform) { if !c.secret(k.name).is_empty() { return true } }
+    false
+}
+
+pub fn own_pid() -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "echo $$PPID"]
+    match try run_bounded(cmd, 5_000_000_000) { .Ok(r) => r.out.trim(), .Err(_) => "" }
+}
+
+test "which group messages are for the bot" {
+    let c = test_config("gate")
+    let e = Event { src: Source { platform: "discord", chat_id: "9", chat_type: "group", user_id: "1" }, text: "hi" }
+    assert !is_addressed(c, e, false)
+    e.to_me = true
+    assert is_addressed(c, e, false)
+    e.to_me = false
+    c.yaml_text = "discord:\n  free_response_channels: ['9']\n"
+    assert is_addressed(c, e, false)
+    c.yaml_text = "discord:\n  ignored_channels: ['9']\n  require_mention: false\n"
+    assert !is_addressed(c, e, false)
+    c.yaml_text = "discord:\n  mention_patterns: ['\\bhey bot\\b']\n"
+    assert !is_addressed(c, e, false)
+    e.text = "Hey Bot, hi"
+    assert is_addressed(c, e, false)
+    e.src.platform = "telegram"
+    assert is_addressed(c, e, false)
+    c.yaml_text = ""
+    e.src.platform = "slack"
+    e.text = "more"
+    e.src.thread_id = "1.1"
+    assert !is_addressed(c, e, false) && is_addressed(c, e, true)
+}
+
+test "albums become one message" {
+    let c = test_config("hold")
+    let held: Vec<(Event, i64)> = []
+    let e = Event { src: Source { platform: "telegram", chat_id: "1", user_id: "1" }, text: "look", files: ["/a"], more: true }
+    assert hold_parts(c, e, mut held)
+    let f = Event { src: e.src.clone(), files: ["/b"], more: true }
+    assert hold_parts(c, f, mut held) && held.len() == 1 && held[0].0.files == ["/a", "/b"] && held[0].0.text == "look"
+    f.src.chat_id = "2"
+    f.more = false
+    assert !hold_parts(c, f, mut held)
+}

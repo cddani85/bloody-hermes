@@ -1,0 +1,252 @@
+/// Projects: named sets of folders that the desktop app groups sessions by. Tables, slugs, rules and
+/// answers are Hermes Agent's `hermes_cli/projects_db.py` (MIT, Nous Research), so both programs can
+/// read one `projects.db`. It lies in the main home and says which profiles each project is for.
+namespace bhermes
+
+const PROJECT_TABLES: str = "
+CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT, icon TEXT, color TEXT, board_slug TEXT, primary_path TEXT, created_at INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS project_folders(project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, path TEXT NOT NULL, label TEXT, is_primary INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL, PRIMARY KEY (project_id, path));
+CREATE INDEX IF NOT EXISTS idx_project_folders_path ON project_folders(path);
+CREATE TABLE IF NOT EXISTS project_agents(project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, profile TEXT NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (project_id, profile));
+CREATE INDEX IF NOT EXISTS idx_project_agents_profile ON project_agents(profile, project_id);
+CREATE TABLE IF NOT EXISTS project_active_by_profile(profile TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL);
+CREATE TABLE IF NOT EXISTS project_meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS profile_repos(profile TEXT NOT NULL, root TEXT NOT NULL, label TEXT, last_seen INTEGER NOT NULL, PRIMARY KEY (profile, root));"
+
+const PROJECT_ROW: str = "json_object('id',p.id,'slug',p.slug,'name',p.name,'description',p.description,'icon',p.icon,'color',p.color,'board_slug',p.board_slug,'primary_path',p.primary_path,'archived',json(iif(p.archived,'true','false')),'created_at',p.created_at)"
+
+priv fn project_rows(who: str) -> Vec<Rec> needs { sql.Db } fails { CronError } {
+    let out: Vec<Rec> = []
+    for p in kb_rows(sql"SELECT ${sql.unsafe_raw(PROJECT_ROW)} FROM projects p WHERE EXISTS (SELECT 1 FROM project_agents a WHERE a.project_id = p.id AND a.profile = ${who}) ORDER BY p.created_at, p.name")? { out.push(project_whole(p)?) }
+    out
+}
+
+priv fn project_whole(row: Rec) -> Rec needs { sql.Db } fails { CronError } {
+    let (p, id) = (row.clone(), row.str("id"))
+    p.put_raw("folders", recs_json(kb_rows(sql"SELECT json_object('path', path, 'label', label, 'is_primary', json(iif(is_primary, 'true', 'false')), 'added_at', added_at) FROM project_folders WHERE project_id = ${id} ORDER BY is_primary DESC, path")?))
+    p.put_raw("agents", std.json.encode<Vec<str>>(kb_strs(sql"SELECT profile FROM project_agents WHERE project_id = ${id} ORDER BY profile")?))
+    p
+}
+
+priv fn project_named(who: str, id: str) -> Rec needs { sql.Db } fails { CronError } {
+    for p in project_rows(who)? { if p.str("id") == id || p.str("slug") == id { return p.clone() } }
+    fail cron_bad("no such project")
+}
+
+priv fn projects_json(who: str) -> str needs { sql.Db } fails { CronError } {
+    let rows: Vec<str> = []
+    for p in project_rows(who)? { rows.push(p.done()) }
+    "{\"projects\":${json_array(rows)},\"active_id\":${null_or(project_active(who)?)}}"
+}
+
+priv fn project_active(who: str) -> str needs { sql.Db } fails { CronError } {
+    let a = kb_strs(sql"SELECT project_id FROM project_active_by_profile WHERE profile = ${who} AND project_id IS NOT NULL")?
+    if a.is_empty() { "" } else { a[0].clone() }
+}
+
+/// The projects of this profile, for grouping sessions. An unreadable store is no projects.
+pub fn live_projects(c: Config) -> Vec<Rec> needs { Sys } {
+    let out: Vec<Rec> = []
+    if !(std.sys.Fs.exists("${kb_root(c)}/projects.db") ?? false) { return out }
+    let all: Option<Vec<Rec>> = try { provide { sql.sqlite.Open("${kb_root(c)}/projects.db", .{ trusted: true }) } { kb_tables_projects()?; project_rows(profile_name(c))? } }
+    for p in all ?? [] { if !p.bool("archived", false) { out.push(p.clone()) } }
+    out
+}
+
+/// The project that owns a folder: the one with the longest folder around it.
+pub fn project_of(all: Vec<Rec>, cwd: str) -> Option<Rec> {
+    let (best, size): (Option<Rec>, u64) = (.None, 0)
+    for p in all { for f in recs_of(p.raw("folders")) {
+        let at = f.str("path")
+        if !cwd.is_empty() && is_inside(cwd, at) && at.len() >= size { best = .Some(p.clone()); size = at.len() }
+    } }
+    best
+}
+
+priv fn kb_tables_projects() needs { sql.Db } fails { CronError } {
+    cron_ok(try sql.exec_script(PROJECT_TABLES))?
+}
+
+priv fn project_slug(s: str) -> str {
+    let out = endpoint_id(s)
+    if out.is_empty() { "project" } else { clip(out, 60) }
+}
+
+priv fn project_folder(c: Config, cwd: str, raw: str) -> str needs { std.sys.Fs } fails { CronError } {
+    if raw.trim().is_empty() { fail cron_bad("path required") }
+    full_path(c, cwd, raw.trim())
+}
+
+/// The profiles that `agents` names; only those that exist.
+priv fn project_agents(c: Config, v: std.json.Value) -> Vec<str> needs { std.sys.Fs } fails { CronError } {
+    let out: Vec<str> = []
+    for a in json_strings(json_member(v, "agents")) {
+        let n = std.text.ascii_lower_str(a.trim())
+        if profile_home(c, n) is .None { fail cron_bad("unknown agent: ${clip(a, 80)}") }
+        if !out.contains(n) { out.push(n) }
+    }
+    if out.is_empty() { fail cron_bad("a project must be attached to at least one agent") }
+    out
+}
+
+priv fn project_add_folder(id: str, path: str, label: str, first: bool, now: i64) needs { sql.Db } fails { CronError } {
+    let _ = kb_do(sql"INSERT INTO project_folders(project_id, path, label, added_at) VALUES(${id}, ${path}, nullif(${label}, ''), ${now}) ON CONFLICT(project_id, path) DO UPDATE SET label = coalesce(excluded.label, label)")?
+    if first { project_lead(id, path)? }
+}
+
+priv fn project_lead(id: str, path: str) needs { sql.Db } fails { CronError } {
+    let _ = kb_do(sql"UPDATE project_folders SET is_primary = (path = ${path}) WHERE project_id = ${id}")?
+    let _ = kb_do(sql"UPDATE projects SET primary_path = nullif(${path}, '') WHERE id = ${id}")?
+}
+
+priv fn project_create(c: Config, cwd: str, who: str, v: std.json.Value, now: i64) -> str needs { sql.Db, std.sys.Fs, std.sys.Random } fails { CronError } {
+    let name = arg_str(v, "name", "").trim()
+    if name.is_empty() { fail cron_bad("project name must not be empty") }
+    let agents: Vec<str> = if json_strings(json_member(v, "agents")).is_empty() { [who.clone()] } else { project_agents(c, v)? }
+    if !agents.contains(who) { fail cron_bad("the creating agent '$who' must be one of the project's agents") }
+    let folders: Vec<str> = []
+    let lead = arg_str(v, "primary_path", "")
+    if !lead.trim().is_empty() { folders.push(project_folder(c, cwd, lead)?) }
+    for f in json_strings(json_member(v, "folders")) { let at = project_folder(c, cwd, f)?; if !folders.contains(at) { folders.push(at) } }
+    if !folders.is_empty() {
+        for a in agents { for p in project_rows(a)? { if p.str("primary_path") == folders[0] && !p.bool("archived", false) { fail cron_bad("folder already belongs to project '${p.str("slug")}' (${p.str("id")}); switch to it instead of creating a duplicate") } } }
+    }
+    let base = project_slug(if arg_str(v, "slug", "").is_empty() { name } else { arg_str(v, "slug", "") })
+    let (slug, n) = (base.clone(), 2u64)
+    while kb_num(sql"SELECT count(*) FROM projects WHERE slug = ${slug}")? > 0 { slug = "$base-$n"; n += 1 }
+    let id = "p_${clip(new_id(), 8)}"
+    let _ = kb_do(sql"INSERT INTO projects(id, slug, name, description, icon, color, board_slug, created_at) VALUES(${id}, ${slug}, ${name}, nullif(${arg_str(v, "description", "")}, ''), nullif(${arg_str(v, "icon", "")}, ''), nullif(${arg_str(v, "color", "")}, ''), nullif(${arg_str(v, "board_slug", "")}, ''), ${now})")?
+    for a in agents { let _ = kb_do(sql"INSERT INTO project_agents VALUES(${id}, ${a}, ${now})")? }
+    for i in 0..folders.len() { project_add_folder(id, folders[i], "", i == 0, now)? }
+    if arg_bool(v, "use", false) { project_use(who, id)? }
+    id
+}
+
+priv fn project_use(who: str, id: str) needs { sql.Db } fails { CronError } {
+    let _ = kb_do(sql"INSERT INTO project_active_by_profile VALUES(${who}, nullif(${id}, '')) ON CONFLICT(profile) DO UPDATE SET project_id = excluded.project_id")?
+}
+
+/// Which folders the app may look through for repositories.
+priv fn discovery_policy(c: Config) -> str {
+    let roots: Vec<str> = c.names("desktop.repo_scan_roots")
+    "{\"enabled\":${c.at("desktop.repo_scan_enabled", "true") != "false"},\"roots\":${std.json.encode<Vec<str>>(roots)},\"exclude_paths\":${std.json.encode<Vec<str>>(c.names("desktop.repo_scan_exclude_paths"))}}"
+}
+
+/// The repositories that the app found on this computer.
+priv fn repos_json(who: str) -> str needs { sql.Db } fails { CronError } {
+    let rows: Vec<str> = []
+    for r in kb_rows(sql"SELECT json_object('root', root, 'label', coalesce(label, ''), 'sessions', 0, 'last_active', last_seen) FROM profile_repos WHERE profile = ${who} ORDER BY root")? { rows.push(r.done()) }
+    json_array(rows)
+}
+
+/// The `projects.*` calls that are about the projects themselves. Everything one call changes is one step.
+pub fn projects_rpc(c: Config, cwd: str, method: str, v: std.json.Value) -> Option<str> needs { Sys } fails { CronError } {
+    if !["projects.list", "projects.get", "projects.create", "projects.update", "projects.delete", "projects.archive", "projects.add_folder", "projects.remove_folder", "projects.set_primary", "projects.set_active", "projects.set_agents", "projects.for_cwd", "projects.discover_repos", "projects.record_repos"].to_vec().contains(method) { return .None }
+    let r: std.Result<str, CronError> = .Err(CronError { why: "the project store did not open" })
+    let opened: Option<()> = try {
+        provide { sql.sqlite.Open("${kb_root(c)}/projects.db", .{ trusted: true }) } {
+            kb_tables_projects()?
+            let tx = cron_ok(try sql.Db.begin(sql.TxMode.Immediate))?
+            let got = provide { sql.InTx(tx) } { try project_do(c, cwd, method, v) }
+            r = try kb_close(tx, move got)
+        }
+    }
+    if opened is .None { fail cron_bad("Could not open ${kb_root(c)}/projects.db") }
+    match move r { .Ok(s) => .Some(s), .Err(e) => fail e }
+}
+
+priv fn project_do(c: Config, cwd: str, method: str, v: std.json.Value) -> str needs { Sys, sql.Db } fails { CronError } {
+    let (who, now) = (profile_name(c), now_s())
+    let given = arg_str(v, "id", "")
+    let id = if given.is_empty() { "" } else { project_named(who, given)?.str("id") }
+    if id.is_empty() && !["projects.list", "projects.create", "projects.set_active", "projects.for_cwd", "projects.discover_repos", "projects.record_repos"].to_vec().contains(method) { fail cron_bad("no such project") }
+    match method {
+        "projects.list" => return projects_json(who)?
+        "projects.create" => { id = project_create(c, cwd, who, v, now)? }
+        "projects.update" => {
+            if has_arg(v, "name") && arg_str(v, "name", "").trim().is_empty() { fail cron_bad("project name must not be empty") }
+            if has_arg(v, "name") { let _ = kb_do(sql"UPDATE projects SET name = ${arg_str(v, "name", "").trim()} WHERE id = ${id}")? }
+            for k in ["description", "icon", "color", "board_slug"] { if has_arg(v, k) { let _ = kb_do(sql"UPDATE projects SET ${sql.unsafe_raw(k)} = nullif(${arg_str(v, k, "")}, '') WHERE id = ${id}")? } }
+        }
+        "projects.delete" | "projects.archive" => {
+            if method == "projects.delete" {
+                for t in ["project_folders", "project_agents", "project_active_by_profile"] { let _ = kb_do(sql"DELETE FROM ${sql.unsafe_raw(t)} WHERE project_id = ${id}")? }
+                let _ = kb_do(sql"DELETE FROM projects WHERE id = ${id}")?
+            } else {
+                let on: i64 = if arg_bool(v, "restore", false) { 0 } else { 1 }
+                let _ = kb_do(sql"UPDATE projects SET archived = ${on} WHERE id = ${id}")?
+                if on == 1 { let _ = kb_do(sql"UPDATE project_active_by_profile SET project_id = NULL WHERE project_id = ${id}")? }
+            }
+            return projects_json(who)?
+        }
+        "projects.add_folder" => project_add_folder(id, project_folder(c, cwd, arg_str(v, "path", ""))?, arg_str(v, "label", ""), arg_bool(v, "is_primary", false) || project_named(who, id)?.str("primary_path").is_empty(), now)?
+        "projects.remove_folder" => {
+            let at = arg_str(v, "path", "")
+            let _ = kb_do(sql"DELETE FROM project_folders WHERE project_id = ${id} AND path = ${at}")?
+            if project_named(who, id)?.str("primary_path") == at {
+                let left = kb_strs(sql"SELECT path FROM project_folders WHERE project_id = ${id} ORDER BY added_at, path LIMIT 1")?
+                project_lead(id, if left.is_empty() { "" } else { left[0].clone() })?
+            }
+        }
+        "projects.set_primary" => {
+            let at = arg_str(v, "path", "")
+            if kb_num(sql"SELECT count(*) FROM project_folders WHERE project_id = ${id} AND path = ${at}")? == 0 { fail cron_bad("that folder is not part of the project") }
+            project_lead(id, at)?
+        }
+        "projects.set_active" => {
+            project_use(who, id)?
+            return "{\"active_id\":${null_or(id)}}"
+        }
+        "projects.set_agents" => {
+            let all = project_agents(c, v)?
+            let _ = kb_do(sql"DELETE FROM project_agents WHERE project_id = ${id}")?
+            for a in all { let _ = kb_do(sql"INSERT INTO project_agents VALUES(${id}, ${a}, ${now})")? }
+            let _ = kb_do(sql"UPDATE project_active_by_profile SET project_id = NULL WHERE project_id = ${id} AND profile NOT IN (SELECT profile FROM project_agents WHERE project_id = ${id})")?
+            let rows = kb_rows(sql"SELECT ${sql.unsafe_raw(PROJECT_ROW)} FROM projects p WHERE p.id = ${id}")?
+            return "{\"project\":${if rows.is_empty() { "null" } else { project_whole(rows[0])?.done() }}}"
+        }
+        "projects.for_cwd" => {
+            let at = full_path(c, cwd, arg_str(v, "cwd", cwd))
+            let live: Vec<Rec> = []
+            for p in project_rows(who)? { if !p.bool("archived", false) { live.push(p.clone()) } }
+            let found = match project_of(live, at) { .Some(p) => p.done(), .None => "null" }
+            return "{\"project\":$found,\"cwd\":${js(at)},\"branch\":${js(git_branch(at))}}"
+        }
+        "projects.discover_repos" => return "{\"repos\":${repos_json(who)?},\"discovery_policy\":${discovery_policy(c)}}"
+        "projects.record_repos" => {
+            let _ = kb_do(sql"DELETE FROM profile_repos WHERE profile = ${who}")?
+            let n: u64 = 0
+            for x in json_items(json_member(v, "repos")) {
+                let at = if x is .Str { value } { value.clone() } else { arg_str(x, "root", "") }
+                if n >= 500 || !at.starts_with("/") { continue }
+                n += 1
+                let _ = kb_do(sql"INSERT OR REPLACE INTO profile_repos VALUES(${who}, ${at}, ${arg_str(x, "label", "")}, ${now})")?
+            }
+            return "{\"repos\":${repos_json(who)?},\"discovery_policy\":${discovery_policy(c)},\"accepted\":true}"
+        }
+        _ => {}
+    }
+    "{\"project\":${project_named(who, id)?.done()}}"
+}
+
+priv fn project_said(c: Config, method: str, v: str) -> str needs { Sys } {
+    match try projects_rpc(c, c.home, method, json_of(v)) { .Ok(.Some(s)) => s, .Ok(.None) => "", .Err(e) => e.why }
+}
+
+test "projects own folders, and only for their profiles" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Mcp.Off } {
+        let c = test_config("projects")
+        let _: Option<()> = try std.sys.Fs.remove("${c.home}/projects.db")
+        let made = project_said(c, "projects.create", "{\"name\":\"Tea Shop\",\"folders\":[\"${c.home}/tea\",\"${c.home}/cups\"],\"use\":true}")
+        let p = json_member(json_of(made), "project")
+        let id = arg_str(p, "id", made)
+        assert arg_str(p, "slug", made) == "tea-shop"
+        assert project_said(c, "projects.create", "{\"name\":\"Again\",\"primary_path\":\"${c.home}/tea\"}").starts_with("folder already belongs")
+        assert project_of(live_projects(c), "${c.home}/tea/green") is .Some(p) && p.str("id") == id
+        assert project_of(live_projects(c), "${c.home}/teapot") is .None
+        let _ = project_said(c, "projects.remove_folder", "{\"id\":\"$id\",\"path\":\"${c.home}/tea\"}")
+        assert project_said(c, "projects.get", "{\"id\":\"tea-shop\"}").contains("\"primary_path\":\"${c.home}/cups\"")
+        let _ = project_said(c, "projects.archive", "{\"id\":\"$id\"}")
+        assert live_projects(c).is_empty() && project_said(c, "projects.list", "{}").contains("\"active_id\":null")
+    }
+}

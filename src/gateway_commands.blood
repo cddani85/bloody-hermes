@@ -1,0 +1,598 @@
+/// Slash commands in chats. Names, texts and who may use them follow Hermes Agent (MIT, Nous
+/// Research): `hermes_cli/commands.py`, `gateway/slash_commands.py` and `locales/en.yaml`.
+namespace bhermes
+
+/// What Telegram and Discord show in their command menus, and `/help` lists.
+pub const CHAT_MENU: str = """
+new|Start a new session (fresh session ID + history)
+stop|Stop the current task and everything queued
+model|Switch the model for this session
+status|Show session info
+help|Show available commands
+resume|Resume a previously-named session
+sessions|Browse and resume previous sessions
+retry|Retry the last message (resend to agent)
+undo|Back up N user turns and re-prompt (default 1)
+title|Set a title for the current session
+branch|Branch the current session (explore a different path)
+compress|Compress conversation context
+usage|Show token usage
+context|Show how full the context window is
+approve|Approve a pending dangerous command
+deny|Deny a pending dangerous command
+background|Run a prompt in the background
+btw|Ask a side question without interrupting
+queue|Queue a prompt for the next turn
+steer|Inject a message after the next tool call
+agents|Show active agents and running tasks
+busy|Control how messages behave while Hermes is working
+yolo|Toggle YOLO mode (skip dangerous command approvals)
+personality|Set a predefined personality
+mute|Ignore this chat until unmuted
+topic|Enable or inspect Telegram DM topic sessions
+sethome|Set this chat as the home channel
+whoami|Show your slash command access
+restart|Gracefully restart the gateway after draining active runs
+"""
+
+/// A turn that has to start: the lane that was just claimed and the number of its first message.
+pub struct Start { pub key: str, pub job: u64 }
+
+/// The command a word stands for, "" when nobody knows it.
+pub fn command_name(word: str) -> str {
+    let w = std.text.ascii_lower_str(word).replace("_", "-")
+    match w {
+        "reset" => "new", "bg" => "background", "q" => "queue", "s" => "steer", "tasks" => "agents", "ctx" => "context", "fork" => "branch", "compact" => "compress", "set-home" => "sethome", "always" => "approve", "cancel" => "deny", "interrupt" => "stop"
+        "start" | "commands" | "verbose" => w
+        _ => if CHAT_MENU.contains("\n$w|") || CHAT_MENU.starts_with("$w|") { w } else { "" }
+    }
+}
+
+/// "/name rest" as (name, rest), or `.None` for ordinary text such as "/usr/bin/x is gone".
+pub fn slash_parts(text: str) -> Option<(str, str)> {
+    let t = text.trim()
+    if !t.starts_with("/") || t.len() < 2 { return .None }
+    let end = std.text.skip_bytes(t, 1, |b| std.text.is_ascii_alnum(b) || b == '-' || b == '_')
+    if end == 1 || end < t.len() && !std.text.is_ascii_space(std.text.byte(t, end)) { return .None }
+    .Some((t[1..end].clone(), t[end..].trim()))
+}
+
+/// Queues an answer for the sender task of its platform, so that the dispatcher never waits.
+pub fn say_later(src: Source, text: str, reply_to: str) needs { GwHub } {
+    if text.is_empty() { return }
+    let o = Obj.new()
+    o.raw("src", std.json.encode<Source>(src))
+    o.text("text", text)
+    o.text("reply", reply_to)
+    let _ = GwHub.hook_put("out:${src.platform}", o.done())
+}
+
+fn press_later(e: Event, note: str) needs { GwHub } {
+    if e.press_ref.is_empty() { return }
+    let o = Obj.new()
+    o.raw("src", std.json.encode<Source>(e.src))
+    o.text("press_ref", e.press_ref)
+    o.text("text", note)
+    let _ = GwHub.hook_put("out:${e.src.platform}", o.done())
+}
+
+/// Claims a lane and puts its first message aside. `.None` when the lane runs already.
+pub fn claim_lane(key: str, e: Event) -> Option<Start> needs { GwHub } {
+    if !GwHub.begin(key) { return .None }
+    .Some(Start { key: key.clone(), job: GwHub.stash(e) })
+}
+
+// ---- answers to open questions --------------------------------------------------------------
+
+pub struct OpenAsk { pub id: str, pub lane: str, pub kind: str, pub user: str, pub labels: Vec<str>, pub at: i64 }
+
+/// Where a question was asked, so that an answer from another chat does not count.
+fn ask_place(lane: str) -> str needs { GwHub } { GwHub.get("place:$lane") }
+
+pub fn chat_place(s: Source) -> str { "${s.platform}|${s.chat_id}|${s.thread_id}" }
+
+/// The questions that wait in the chat of `s`, oldest first.
+pub fn open_asks(s: Source) -> Vec<OpenAsk> needs { GwHub } { asks_in(s, false) }
+
+/// `near` also takes what the same person caused in other threads of the chat. In Slack a command
+/// outside a thread has no other way to get there.
+fn asks_in(s: Source, near: bool) -> Vec<OpenAsk> needs { GwHub } {
+    let out: Vec<OpenAsk> = []
+    for name in GwHub.names("ask:") {
+        let cut = (try name.rfind("|")).ok() ?? 0
+        let lane = name[4..cut].clone()
+        let place = ask_place(lane)
+        let v = json_value(GwHub.get(name))
+        if v.is_null() || place != chat_place(s) && !(near && place.starts_with("${s.platform}|${s.chat_id}|") && json_text(v, "user") == s.user_id) { continue }
+        out.push(OpenAsk { id: name[cut + 1..].clone(), lane, kind: json_text(v, "kind"), user: json_text(v, "user"), labels: json_strings(json_member(v, "labels")), at: arg_i64(v, "at", 0) })
+    }
+    out.sort_by({ a, b => a.at.cmp(b.at) })
+    out
+}
+
+/// True when the sender may answer a question that `a.user` caused.
+fn may_answer(c: Config, s: Source, a: OpenAsk) -> bool { s.chat_type == "dm" || a.user.is_empty() || a.user == s.user_id || is_named_admin(c, s) || s.platform == "matrix" && std.text.ascii_lower_str(c.secret("MATRIX_APPROVAL_REQUIRE_SENDER")) == "false" }
+
+/// A pressed button: "ea:<id>:once". Everything in it came over the network, so all of it is checked.
+pub fn answer_press(c: Config, e: Event) needs { GwHub } {
+    let p = e.press.split(":")
+    if p.len() == 3 {
+        for a in open_asks(e.src) {
+            if !gw_same_secret(a.id, p[1]) || a.kind != p[0] { continue }
+            if !may_answer(c, e.src, a) {
+                press_later(e, "Only the person who asked can answer this.")
+                return
+            }
+            let who = clip(if e.src.user_name.is_empty() { e.src.user_id.clone() } else { e.src.user_name.clone() }, 60)
+            let note = match (a.kind, p[2]) {
+                ("ea", "once") => "✅ Approved once by $who", ("ea", "session") => "✅ Approved for this session by $who", ("ea", "always") => "✅ Approved permanently by $who"
+                ("cl", x) => {
+                    let n = parsed_u64(x) ?? 0
+                    "✅ answered: ${if n >= 1 && n <= a.labels.len() { a.labels[n - 1].clone() } else { x.clone() }}"
+                }
+                _ => "❌ Denied by $who"
+            }
+            GwHub.set("answered:${a.id}", note)
+            GwHub.set("answer:${a.id}", clip(p[2], 20))
+            press_later(e, note)
+            return
+        }
+    }
+    press_later(e, "⏳ This prompt expired — please send a new request.")
+}
+
+/// Takes plain text as the answer to an open question. False when there is none for this person.
+pub fn answer_text(c: Config, e: Event) -> bool needs { GwHub } {
+    for a in open_asks(e.src) {
+        if a.kind != "cl" || a.user != e.src.user_id || e.text.trim().is_empty() { continue }
+        let said = e.text.trim()
+        for i in 0..a.labels.len() { if std.text.eq_ignore_ascii_case(a.labels[i], said) { said = "${i + 1}" } }
+        GwHub.set("answer:${a.id}", clip(said, 20_000))
+        return true
+    }
+    false
+}
+
+/// "/approve ..." or "/deny" for a typed word that means it, "" for anything else. The words are
+/// Hermes's (`approval.inputs` in `locales/en.yaml`).
+pub fn approval_word(text: str) -> str {
+    match std.text.ascii_lower_str(text.trim()) {
+        "approve" | "yes" | "ok" | "okay" | "confirm" | "y" | "👍" => "/approve"
+        "deny" | "no" | "reject" | "cancel" | "n" | "👎" => "/deny"
+        "always" | "approve always" | "always approve" => "/approve always"
+        "session" | "approve session" | "session approve" => "/approve session"
+        _ => ""
+    }
+}
+
+/// True when a command of this very person waits for a yes or no, so that their bare "yes" is one.
+pub fn waits_for_word(s: Source) -> bool needs { GwHub } { !s.is_bot && open_asks(s).any({ a => (a.kind == "ea" || a.kind == "ed") && (s.chat_type == "dm" || a.user == s.user_id) }) }
+
+fn run_approval(c: Config, e: Event, yes: bool, args: str) -> str needs { GwHub } {
+    let waiting: Vec<OpenAsk> = []
+    for a in asks_in(e.src, e.src.platform == "slack") { if (a.kind == "ea" || a.kind == "ed" && !yes) && may_answer(c, e.src, a) { waiting.push(a.clone()) } }
+    if waiting.is_empty() { return if yes { "No pending command to approve." } else { "No pending command to deny." } }
+    let words = std.text.split_whitespace(std.text.ascii_lower_str(args))
+    let all = words.contains("all")
+    let scope_ = if words.contains("always") || words.contains("permanent") { "always" } else if words.contains("session") { "session" } else { "once" }
+    let pick: Vec<OpenAsk> = []
+    if all { pick = waiting.clone() } else if waiting.len() == 1 { pick.push(waiting[0].clone()) } else {
+        for w in words { if parsed_u64(w) is .Some(n) && n >= 1 && n <= waiting.len() { pick.push(waiting[n - 1].clone()) } }
+        if pick.is_empty() && !yes { pick.push(waiting[0].clone()) }
+        if pick.is_empty() { return "Nothing was approved, because I can't tell which of the ${waiting.len()} requests you mean. Use its buttons if it has any, send `/approve NUMBER` (1 is the oldest), or `/approve all` for all of them. `/deny` still denies the oldest one." }
+    }
+    // Some commands are only ever allowed once, and then that is what a longer yes means.
+    if !pick.all({ a => a.labels.contains("Allow Session") }) { scope_ = "once" }
+    for a in pick { GwHub.set("answer:${a.id}", if yes { scope_ } else { "deny" }) }
+    let many = if pick.len() > 1 { " (${pick.len()} commands)" } else { "" }
+    if !yes { return "❌ Command${if many.is_empty() { "" } else { "s" }} denied$many." }
+    "✅ Command${if many.is_empty() { "" } else { "s" }} approved${match scope_ { "session" => " (pattern approved for this session)", "always" => " (pattern approved permanently)", _ => "" }}$many. The agent is resuming..."
+}
+
+// ---- commands -------------------------------------------------------------------------------
+
+/// What a command may do while the chat's turn runs.
+fn runs_while_busy(name: str) -> bool {
+    match name { "model" | "retry" | "undo" | "compress" | "branch" | "resume" | "sessions" | "personality" => false, _ => true }
+}
+
+fn stop_lane(key: str) -> u64 needs { GwHub } {
+    let n = GwHub.drop_waiting(key)
+    let _ = GwHub.take("steer:$key")
+    if GwHub.running(key) { GwHub.set("cancel:$key", "stop") }
+    n
+}
+
+/// `CHAT_MENU` and the commands that chats share with the terminal, as (name, what it does).
+pub fn chat_menu() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for l in CHAT_MENU.trim().split("\n") { let p = l.split("|"); if p.len() == 2 { out.push((p[0].clone(), p[1].clone())) } }
+    for k in slash_table() { if k.on != .Cli && command_name(k.name).is_empty() { out.push((k.name.clone(), k.help.clone())) } }
+    out
+}
+
+fn help_text(page: u64) -> str {
+    let rows: Vec<str> = []
+    for l in chat_menu() { rows.push("`/${l.0}` — ${l.1}") }
+    let per: u64 = 15
+    let pages = (rows.len() + per - 1) / per
+    let n = std.num.clamp(page, 1, pages)
+    let part = rows.slice((n - 1) * per, std.num.min(n * per, rows.len()))
+    let nav: Vec<str> = []
+    if n > 1 { nav.push("`/help ${n - 1}` ← prev") }
+    if n < pages { nav.push("next → `/help ${n + 1}`") }
+    "📖 **Hermes Commands** (${rows.len()} total, page $n/$pages)\n\n${std.text.join(part, "\n")}\n\n${std.text.join(nav, " | ")}".trim_end()
+}
+
+fn when_text(secs: i64) -> str { let t = day_text(secs); "${t[0..10]} ${t[11..16]} UTC" }
+
+fn thousands(n: i64) -> str {
+    let d = "$n"
+    let out = ""
+    for i in 0..d.len() {
+        if i > 0 && (d.len() - i) % 3 == 0 && !(i == 1 && d.starts_with("-")) { out.push(",") }
+        out.push(d[i..i + 1])
+    }
+    out
+}
+
+fn gw_percent(a: i64, b: i64) -> i64 { if b <= 0 { 0 } else { a * 100 / b } }
+
+fn gw_title_of(sid: str) -> str needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT title FROM sessions WHERE id = ${sid}".query_as<TitleRow>()?
+    if rows.is_empty() { "" } else { rows[0].title.clone() }
+}
+
+@derive(sql.Row) pub struct TitleRow { pub title: str }
+@derive(sql.Row) pub struct PastRow { pub id: str, pub title: str, pub started: i64, pub n: i64 }
+
+/// Past sessions of this chat (or of every chat, for a named admin), newest first.
+fn past_sessions(key: str, s: Source, all: bool) -> Vec<PastRow> needs { sql.Db } fails { sql.Error } {
+    if all { return sql"SELECT s.id, s.title, s.started, (SELECT count(*) FROM messages m WHERE m.session = s.id AND m.role IN ('user','assistant') AND m.content <> '') AS n FROM sessions s WHERE s.parent = '' ORDER BY s.started DESC, s.rowid DESC LIMIT 200".query_as<PastRow>()? }
+    sql"SELECT s.id, s.title, s.started, (SELECT count(*) FROM messages m WHERE m.session = s.id AND m.role IN ('user','assistant') AND m.content <> '') AS n FROM sessions s JOIN gw_chats g ON g.sid = s.id WHERE g.key = ${key} OR (${s.chat_type} = 'dm' AND g.platform = ${s.platform} AND g.user = ${s.user_id} AND g.key LIKE 'agent:%:' || g.platform || ':dm:%') ORDER BY s.started DESC, s.rowid DESC LIMIT 200".query_as<PastRow>()?
+}
+
+fn run_resume(c: Config, e: Event, key: str, sid: str, args: str) -> str needs { Sys, Chat, GwHub, sql.Db } fails { sql.Error } {
+    let all = args.split(" ").contains("--all")
+    let want = std.text.trim_bytes(args.replace("--all", "").trim(), |b| b == '"' || b == ' ' || b == '<' || b == '>')
+    let note = ""
+    if all && !is_named_admin(c, e.src) {
+        all = false
+        note = "_Note: `--all` (cross-chat listing) requires a configured admin; showing this chat's sessions only._\n\n"
+    }
+    let rows = past_sessions(key, e.src, all)?
+    if want.is_empty() {
+        if rows.is_empty() { return "${note}No named sessions found.\nUse `/title My Session` to name your current session, then `/resume My Session` to return to it later." }
+        let out = "${note}📋 **Sessions**\n"
+        for i in 0..std.num.min(rows.len(), 10) { out.push("\n${i + 1}. **${clip(rows[i].title.replace("*", ""), 60)}** — _${when_text(rows[i].started)}, ${rows[i].n} messages_${if rows[i].id == sid { " (current)" } else { "" }}") }
+        return "$out\n\nUsage: `/resume <session name>` or `/resume <number>` (e.g. `/resume 1` for the most recent)"
+    }
+    let hit: Option<PastRow> = .None
+    if parsed_u64(want) is .Some(n) && want.len() < 4 {
+        if n < 1 || n > std.num.min(rows.len(), 10) { return "Resume index $n is out of range.\nUse `/resume` with no arguments to see available sessions." }
+        hit = .Some(rows[n - 1].clone())
+    }
+    for r in rows { if hit is .None && (r.id == want || std.text.eq_ignore_ascii_case(r.title, want)) { hit = .Some(r.clone()) } }
+    for r in rows { if hit is .None && std.text.lower(r.title).starts_with(std.text.lower(want)) { hit = .Some(r.clone()) } }
+    let .Some(r) = hit else { return "No session found matching '**${clip(want, 80)}**'.\nUse `/resume` with no arguments to see available sessions." }
+    if r.id == sid { return "📌 Already on session **${r.title}**." }
+    // Another chat may be using it: two lanes must not write one history.
+    let _ = sql"UPDATE gw_sessions SET sid = ${new_session_id()}, prompt = '' WHERE sid = ${r.id} AND key <> ${key}".exec()?
+    gw_point(c, key, e.src, r.id)?
+    "↻ Resumed session **${r.title}** (${r.n} message${if r.n == 1 { "" } else { "s" }}). Conversation restored."
+}
+
+fn run_branch(c: Config, e: Event, key: str, g: GwSession, args: str) -> str needs { Sys, Chat, sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM messages WHERE session = ${g.sid}".scalar<i64>()?
+    if n == 0 { return "No conversation to branch — send a message first." }
+    let old = gw_title_of(g.sid)?
+    let title = if args.is_empty() { "${clip(old, 70)} #2" } else { clip(args.replace("\n", " "), 80) }
+    let sid = new_session_id()
+    add_session(sid, chat_cwd(c), c.model, title, "")?
+    let from: i64 = 0
+    if last_compaction(g.sid)? is .Some(x) {
+        from = x.upto
+        add_compaction(sid, 0, x.json)?
+    }
+    let _ = sql"INSERT INTO messages(session, role, content, json, at) SELECT ${sid}, role, content, json, at FROM messages WHERE session = ${g.sid} AND id > ${from} ORDER BY id".exec()?
+    gw_point(c, key, e.src, sid)?
+    "⑂ Branched to **$title** ($n message${if n == 1 { "" } else { "s" }} copied)\nOriginal: `${g.sid}`\nBranch: `$sid`\nUse `/resume` to switch back to the original."
+}
+
+@derive(sql.Row) pub struct AskedRow { pub id: i64, pub content: str }
+
+/// Takes the last `n` things the person said, and everything after them, out of the history.
+fn cut_turns(sid: str, n: u64) -> (u64, i64, str) needs { sql.Db } fails { sql.Error } {
+    let after: i64 = if last_compaction(sid)? is .Some(x) { x.upto } else { 0 }
+    let asked = sql"SELECT id, content FROM messages WHERE session = ${sid} AND role = 'user' AND content <> '' AND id > ${after} AND json NOT LIKE '%[OUT-OF-BAND USER MESSAGE%' ORDER BY id DESC LIMIT ${n.to_i64()}".query_as<AskedRow>()?
+    if asked.is_empty() { return (0, 0, "") }
+    let first = asked[asked.len() - 1].clone()
+    let gone = sql"SELECT count(*) FROM messages WHERE session = ${sid} AND id >= ${first.id}".scalar<i64>()?
+    let _ = sql"DELETE FROM messages WHERE session = ${sid} AND id >= ${first.id}".exec()?
+    (asked.len(), gone, first.content)
+}
+
+fn mute_until(args: str, now: i64) -> Option<i64> {
+    let t = std.text.ascii_lower_str(args.trim())
+    if t.is_empty() || t == "on" { return .Some(-1) }
+    let unit: i64 = if t.ends_with("m") { 60 } else if t.ends_with("h") { 3600 } else if t.ends_with("d") { 86_400 } else { 0 }
+    let .Some(n) = parsed_i64(if unit == 0 { t.clone() } else { t[..t.len() - 1].clone() }) else { return .None }
+    if n < 1 || n > 100_000 { return .None }
+    .Some(now + n * if unit == 0 { 60 } else { unit })
+}
+
+/// Runs `/name args` and answers what to say. Turns that have to start go into `starts`.
+pub fn run_command(c: Config, e: Event, key: str, name: str, args: str, mut starts: Vec<Start>) -> str needs { Sys, Chat, GwHub, sql.Db } fails { sql.Error } {
+    let s = e.src
+    tell_command(c, "gateway", name, name, args, key)
+    gate_hook(c, "command:$name", "{\"platform\":${js(s.platform)},\"user_id\":${js(s.user_id)},\"command\":${js(name)},\"args\":${js(args)}}")
+    let busy = GwHub.running(key)
+    let now = now_ms() / 1000
+    if busy && !runs_while_busy(name) {
+        return if name == "model" { "Agent is running — wait or /stop first, then switch models." } else { "⏳ Agent is running — `/$name` can't run mid-turn. Wait for the current response or `/stop` first." }
+    }
+    match name {
+        "start" => "👋 Hi! Send me a message to start, or /help to see what I can do."
+        "help" | "commands" => help_text(parsed_u64(args) ?? 1)
+        "whoami" => whoami_text(c, s)
+        "approve" => run_approval(c, e, true, args)
+        "deny" => run_approval(c, e, false, args)
+        "stop" => {
+            let asked = open_asks(s)
+            if GwHub.running(key) { gate_stopped(c, key, s.platform, "stop_command") }
+            let gone = stop_lane(key)
+            let killed: u64 = 0
+            if gw_find(key)? is .Some(g) {
+                killed = kill_processes(c, g.sid).to_u64()
+                if killed > 0 { close_shell(c, g.sid) }
+            }
+            if !busy && killed == 0 && asked.is_empty() { return "No active task to stop." }
+            "⚡ Stopped. You can continue this session.${if killed > 0 { "\nAlso stopped $killed background process(es) this chat started." } else { "" }}${if gone > 0 { "\n$gone queued message(s) were dropped." } else { "" }}"
+        }
+        "new" => {
+            let _ = stop_lane(key)
+            GwHub.forget("ok:$key|")
+            let sid = new_session_id()
+            gw_point(c, key, s, sid)?
+            let head = topic_head(s)?
+            if args.is_empty() { return if head.is_empty() { "✨ Session reset! Starting fresh." } else { head.trim() } }
+            let title = clip(args.replace("\n", " ").trim(), 80)
+            add_session(sid, chat_cwd(c), c.model, title, "")?
+            "$head✨ New session started: $title"
+        }
+        "model" => {
+            let g = gw_session_for(c, key, s)?
+            let cur = if g.model.is_empty() { c.model.clone() } else { g.model.clone() }
+            let global = args.split(" ").contains("--global")
+            let want = args.replace("--global", "").trim()
+            if want.is_empty() { return "Current: `$cur` on ${c.base_url}\n\n`/model <name>` — switch model\n`/model <name> --global` — persist\n`/model reset` — clear this session's override" }
+            if want.contains(" ") || want.len() > 200 { return "Error: `${clip(want, 80)}` is not a model name." }
+            if want == "reset" {
+                let _ = sql"UPDATE gw_sessions SET model = '', prompt = '' WHERE key = ${key}".exec()?
+                return if g.model.is_empty() { "No session model override is active — already using `${c.model}` (the channel/global default)." } else { "Session model override cleared — now using `${c.model}` (the channel/global default). Conversation history kept." }
+            }
+            let _ = sql"UPDATE gw_sessions SET model = ${want}, prompt = '' WHERE key = ${key}".exec()?
+            if !global { return "Model switched to `$want`\n_(session only — add `--global` to persist)_" }
+            let d = c.clone()
+            match try set_config(mut d, ["model", "default"], .Some(std.json.encode<str>(want))) {
+                .Ok(_) => "Model switched to `$want`\nSaved to config.yaml (`--global`)"
+                .Err(x) => "Model switched to `$want`\nconfig.yaml not updated (${x.why})"
+            }
+        }
+        "status" => {
+            let g = gw_session_for(c, key, s)?
+            let title = gw_title_of(g.sid)?
+            let up: Vec<str> = []
+            for n in GwHub.names("up:") { if GwHub.get(n) == "connected" { up.push(n[3..].clone()) } }
+            up.sort()
+            let out = "📊 **Hermes Gateway Status**\n\n**Session ID:** `${g.sid}`\n"
+            if !title.is_empty() { out.push("**Title:** $title\n") }
+            out.push("**Created:** ${when_text(g.created)}\n**Last Activity:** ${when_text(g.updated)}\n**Model:** `${if g.model.is_empty() { c.model.clone() } else { g.model.clone() }}`\n")
+            if g.last_prompt > 0 { out.push("**Context:** ${thousands(g.last_prompt)} / ${thousands(c.context_length.to_i64())} (${gw_percent(g.last_prompt, c.context_length.to_i64())}%)\n") }
+            out.push("**Lifetime tokens billed:** ${thousands(g.tokens_in + g.tokens_out)} _(not your current context size; use `/context`)_\n**Agent Running:** ${if busy { "Yes ⚡" } else { "No" }}\n")
+            if GwHub.waiting(key) > 0 { out.push("**Queued follow-ups:** ${GwHub.waiting(key)}\n") }
+            "${out}**Connected Platforms:** ${std.text.join(up, ", ")}"
+        }
+        "usage" => {
+            let found = gw_find(key)?
+            let .Some(g) = found else { return "No usage data available for this session." }
+            if g.calls == 0 { return "No usage data available for this session." }
+            "📊 **Session Token Usage**\nModel: `${if g.model.is_empty() { c.model.clone() } else { g.model.clone() }}`\nInput tokens: ${thousands(g.tokens_in)}\nOutput tokens: ${thousands(g.tokens_out)}\nTotal: ${thousands(g.tokens_in + g.tokens_out)}\nAPI calls: ${g.calls}\nContext: ${thousands(g.last_prompt)} / ${thousands(c.context_length.to_i64())} (${gw_percent(g.last_prompt, c.context_length.to_i64())}%)"
+        }
+        "context" => {
+            let found = gw_find(key)?
+            let .Some(g) = found else { return "No context data available yet. Send a message to start a session." }
+            let most = c.context_length.to_i64()
+            if g.last_prompt == 0 { return "No context data available yet. Send a message to start a session." }
+            let p = std.num.clamp(gw_percent(g.last_prompt, most), 0, 100)
+            let full = (p / 5).to_u64()
+            "🧠 **Context Window**\nModel: `${if g.model.is_empty() { c.model.clone() } else { g.model.clone() }}`\nIn use: ${thousands(g.last_prompt)} / ${thousands(most)} ($p%)\n`${std.text.repeat("█", full)}${std.text.repeat("░", 20 - full)}`\nHeadroom to limit: ${thousands(most - g.last_prompt)} tokens\nAuto-compresses at: ${thousands(most / 2)} (50%)\n\nSession totals (cumulative across ${g.calls} API calls)\nInput ${thousands(g.tokens_in)} · Output ${thousands(g.tokens_out)}"
+        }
+        "title" => {
+            let g = gw_session_for(c, key, s)?
+            let have = gw_title_of(g.sid)?
+            if args.is_empty() { return if have.is_empty() { "📌 Session: `${g.sid}`\nNo title set. Usage: `/title My Session Name`" } else { "📌 Session: `${g.sid}`\nTitle: **$have**" } }
+            let title = clip(std.text.join(std.text.split_whitespace(args), " "), 80)
+            let n = sql"SELECT count(*) FROM sessions WHERE id = ${g.sid}".scalar<i64>()?
+            if n == 0 { add_session(g.sid, chat_cwd(c), c.model, title, "")? } else { let _ = sql"UPDATE sessions SET title = ${title} WHERE id = ${g.sid}".exec()? }
+            "✏️ Session title set: **$title**"
+        }
+        "resume" | "sessions" => {
+            let g = gw_session_for(c, key, s)?
+            run_resume(c, e, key, g.sid, args)?
+        }
+        "branch" => {
+            let g = gw_session_for(c, key, s)?
+            run_branch(c, e, key, g, args)?
+        }
+        "undo" => {
+            let n = if args.is_empty() { 1 } else { parsed_u64(args) ?? 0 }
+            if n < 1 || n > 1000 { return "Invalid count \"${clip(args, 20)}\" — use /undo or /undo N." }
+            let found = gw_find(key)?
+            let .Some(g) = found else { return "Nothing to undo." }
+            let (turns, gone, text) = cut_turns(g.sid, n)?
+            if turns == 0 { return "Nothing to undo." }
+            "↩️ Undid $turns turn(s) ($gone message(s)).\nBacked up to: \"${clip(text, 200)}\"\nCopy/edit the text above and send it to re-prompt from here."
+        }
+        "retry" => {
+            let found = gw_find(key)?
+            let .Some(g) = found else { return "No previous message to retry." }
+            let (turns, _gone, text) = cut_turns(g.sid, 1)?
+            if turns == 0 { return "No previous message to retry." }
+            let again = Event { src: s.clone(), text, op: "again" }
+            if claim_lane(key, again) is .Some(x) { starts.push(x) }
+            ""
+        }
+        "compress" => {
+            let g = gw_session_for(c, key, s)?
+            let n = sql"SELECT count(*) FROM messages WHERE session = ${g.sid}".scalar<i64>()?
+            if n < 4 { return "Not enough conversation to compress (need at least 4 messages)." }
+            let _ = sql"UPDATE gw_sessions SET last_prompt = 0 WHERE key = ${key}".exec()?
+            if claim_lane(key, Event { src: s.clone(), op: "compress" }) is .Some(x) { starts.push(x) }
+            ""
+        }
+        "queue" => {
+            if args.is_empty() { return "Usage: /queue <prompt>" }
+            let x = Event { src: s.clone(), text: args.clone(), id: e.id.clone(), files: e.files.clone(), to_me: true }
+            if GwHub.wait_behind(key, x, false) { return "⏳ Queued for the next turn. I'll respond once the current task finishes." }
+            if claim_lane(key, x) is .Some(st) { starts.push(st) }
+            ""
+        }
+        "steer" => {
+            if args.is_empty() { return "Usage: /steer <prompt>" }
+            if busy {
+                let old = GwHub.take("steer:$key")
+                GwHub.set("steer:$key", if old.is_empty() { args.clone() } else { "$old\n$args" })
+                return "⏩ Steered into current run. Your message arrives after the next tool call."
+            }
+            if claim_lane(key, Event { src: s.clone(), text: args.clone(), id: e.id.clone(), to_me: true }) is .Some(st) { starts.push(st) }
+            ""
+        }
+        "background" => {
+            if args.is_empty() { return "Usage: /bg <prompt>\nExample: /bg Summarize the top HN stories today\n\nRuns the prompt in a separate session. You can keep chatting — the result will appear here when done." }
+            let id = "bg_${clip(new_id(), 8)}"
+            let lane = "agent:bg:$id"
+            GwHub.set("place:$lane", chat_place(s))
+            if claim_lane(lane, Event { src: s.clone(), text: args.clone(), files: e.files.clone(), op: "bg" }) is .Some(st) { starts.push(st) }
+            "🔄 Background task started: \"${clip(args, 60)}${if args.len() > 60 { "..." } else { "" }}\"\nTask ID: $id\nYou can keep chatting — results will appear when done."
+        }
+        "btw" => {
+            if args.is_empty() { return "Usage: /btw <question>\nExample: /btw which file was that error in?\n\nAnswers a quick side question about this conversation without interrupting it. For an independent background task, use /bg <prompt>." }
+            let found = gw_find(key)?
+            let .Some(g) = found else { return "No conversation yet — send your question as a normal message instead." }
+            let lane = "agent:btw:${clip(new_id(), 8)}"
+            if claim_lane(lane, Event { src: s.clone(), text: args.clone(), id: g.sid, op: "btw" }) is .Some(st) { starts.push(st) }
+            "💬 Side question: \"${clip(args, 60)}\"\nAnswering from a snapshot of this conversation — the current work continues."
+        }
+        "agents" => {
+            let keys = GwHub.running_keys()
+            if keys.is_empty() { return "No active agents or running tasks." }
+            let out = "🤖 **Active Agents & Tasks**\n\n**Active agents:** ${keys.len()}"
+            for k in keys {
+                let tool = GwHub.get("tool:$k")
+                // Other chats' names stay out of it, except for a named admin.
+                let mine = k == key || GwHub.get("place:$k") == chat_place(s)
+                out.push("\n- ${if mine || is_named_admin(c, s) { "`$k`" } else { "another chat" }}${if k == key { " · this chat" } else { "" }}${if tool.is_empty() { "" } else { " · $tool" }}")
+            }
+            out
+        }
+        "busy" => {
+            let mode = busy_mode(c)
+            let want = std.text.ascii_lower_str(args.trim())
+            if want.is_empty() || want == "status" { return "**Busy input mode:** `$mode`\n_${busy_mode_words(mode)}_\nChange with `/busy queue`, `/busy steer`, or `/busy interrupt`." }
+            if want != "queue" && want != "steer" && want != "interrupt" { return "Unknown mode `${clip(want, 30)}`. Use `/busy queue`, `/busy steer`, or `/busy interrupt`." }
+            let d = c.clone()
+            match try set_config(mut d, ["display", "busy_input_mode"], .Some(std.json.encode<str>(want))) {
+                .Ok(_) => "**Busy input mode:** `$want`\n_${busy_mode_words(want)}_"
+                .Err(x) => "⚠️ Could not save config: ${x.why}"
+            }
+        }
+        "verbose" => {
+            if !is_yes(c.at("display.tool_progress_command", "false")) { return "The `/verbose` command is not enabled for messaging platforms.\n\nEnable it in `config.yaml`:\n```yaml\ndisplay:\n  tool_progress_command: true\n```" }
+            let order = ["off", "new", "all", "verbose"]
+            let cur = chat_look(c, s.platform).tools
+            let next = std.text.ascii_lower_str(args.trim())
+            if next.is_empty() { for i in 0..4 { if order[i] == cur { next = order[(i + 1) % 4].clone() } } }
+            if next != "off" && next != "new" && next != "all" && next != "verbose" { return "Usage: `/verbose` cycles tool progress; `/verbose off|new|all|verbose` sets it." }
+            let d = c.clone()
+            match try set_config(mut d, ["display", "platforms", s.platform.clone(), "tool_progress"], .Some(std.json.encode<str>(next))) {
+                .Ok(_) => "⚙️ Tool progress: **${std.text.ascii_upper_str(next)}**\n_(saved for **${s.platform}** — takes effect on next message)_"
+                .Err(x) => "_(could not save to config: ${x.why})_"
+            }
+        }
+        "yolo" => {
+            let g = gw_session_for(c, key, s)?
+            let want = match std.text.ascii_lower_str(args.trim()) { "on" => true, "off" => false, "" => g.yolo == 0, _ => return "Usage: /yolo [on|off]" }
+            if want && !is_chat_admin(c, s) { return "Only gateway admins can turn on YOLO mode." }
+            if want && is_shared_session(c, s) { return "YOLO mode can't be turned on in a shared chat or thread — other members would inherit it. Use a DM." }
+            let _ = sql"UPDATE gw_sessions SET yolo = ${if want { 1i64 } else { 0i64 }} WHERE key = ${key}".exec()?
+            if want { "⚡ YOLO mode **ON** for this session — all commands auto-approved. Use with caution." } else { "⚠️ YOLO mode **OFF** for this session — dangerous commands will require approval." }
+        }
+        "personality" => {
+            let names = c.names("agent.personalities")
+            let want = args.trim()
+            if names.is_empty() { return "No personalities configured in `${c.home}/config.yaml`" }
+            if want.is_empty() {
+                let out = "🎭 **Available Personalities**\n\n• `none` — (no personality overlay)"
+                for n in names { out.push("\n• `$n` — ${clip(persona_text(c, n).replace("\n", " "), 60)}") }
+                return "$out\n\nUsage: `/personality <name>`"
+            }
+            let _ = gw_session_for(c, key, s)?
+            if want == "none" || want == "default" {
+                let _ = sql"UPDATE gw_sessions SET persona = '', prompt = '' WHERE key = ${key}".exec()?
+                return "🎭 Personality cleared — using base agent behavior.\n_(takes effect on next message)_"
+            }
+            if !names.contains(want) { return "Unknown personality: `${clip(want, 40)}`\n\nAvailable: ${std.text.join(names, ", ")}" }
+            let text = persona_text(c, want)
+            let _ = sql"UPDATE gw_sessions SET persona = ${text}, prompt = '' WHERE key = ${key}".exec()?
+            "🎭 Personality set to **$want**\n_(takes effect on next message)_"
+        }
+        "mute" => {
+            let g = gw_session_for(c, key, s)?
+            if g.muted != 0 && (g.muted < 0 || g.muted > now) && args.is_empty() || args == "off" {
+                let _ = sql"UPDATE gw_sessions SET muted = 0 WHERE key = ${key}".exec()?
+                return "🔊 Unmuted — I'm listening to this chat again."
+            }
+            let .Some(until) = mute_until(args, now) else { return "Usage: `/mute [duration]` — e.g. `/mute`, `/mute 30m`, `/mute 2h`." }
+            let _ = sql"UPDATE gw_sessions SET muted = ${until} WHERE key = ${key}".exec()?
+            if until < 0 { "🔇 Muted. I'll ignore messages in this chat until you send `/mute` again — slash commands still work." } else { "🔇 Muted for ${(until - now) / 60} minutes. I'll ignore messages in this chat until then — slash commands still work, and `/mute` again lifts it early." }
+        }
+        "sethome" => {
+            let place = if s.thread_id.is_empty() || s.platform == "slack" { s.chat_id.clone() } else { "${s.chat_id}:${s.thread_id}" }
+            let d = c.clone()
+            match try gw_save_secret(mut d, home_var(s.platform), place) {
+                .Ok(_) => "✅ Home channel set to **${if s.chat_name.is_empty() { "this chat" } else { s.chat_name.clone() }}** (ID: $place).\nCron jobs and cross-platform messages will be delivered here."
+                .Err(x) => "Failed to save home channel: ${x.why}"
+            }
+        }
+        "restart" => {
+            if !GwHub.get("restart").is_empty() { return "⏳ Gateway restart already in progress..." }
+            GwHub.set("restart", std.json.encode<Source>(s))
+            "♻ Restarting gateway. If you aren't notified within 60 seconds, restart from the console with `bhermes gateway restart`."
+        }
+        _ => "Unknown command `/$name`. Type /help to see what's available, or resend without the leading slash to send as a regular message."
+    }
+}
+
+/// A personality is a text, or a map with a `system_prompt`.
+fn persona_text(c: Config, name: str) -> str {
+    let v = json_member(c.section(["agent", "personalities"]), name)
+    if v.is_object() { json_text(v, "system_prompt") } else { json_plain(v) }
+}
+
+/// "interrupt", "queue" or "steer".
+pub fn busy_mode(c: Config) -> str {
+    let env = c.secret("HERMES_GATEWAY_BUSY_INPUT_MODE")
+    match std.text.ascii_lower_str(if env.is_empty() { c.at("display.busy_input_mode", "interrupt") } else { env }) { "queue" => "queue", "steer" => "steer", _ => "interrupt" }
+}
+
+fn busy_mode_words(m: str) -> str {
+    match m { "queue" => "Messages will be queued for the next turn while Hermes is busy.", "steer" => "Messages will be steered into the current run (after the next tool call).", _ => "Messages will interrupt the current run while Hermes is busy." }
+}
+
+test "what counts as a command" {
+    assert slash_parts("/new  My title") == .Some(("new", "My title")) && slash_parts("/usr/bin/x is gone") is .None && slash_parts("/") is .None && slash_parts("hi /new") is .None
+    assert command_name("Reset") == "new" && command_name("set_home") == "sethome" && command_name("nope") == "" && command_name("model") == "model" && command_name("new") == "new"
+    assert mute_until("30m", 0) == .Some(1800) && mute_until("", 5) == .Some(-1) && mute_until("soon", 0) is .None && mute_until("-5m", 0) is .None
+    assert help_text(1).contains("next → `/help 2`") && help_text(99).contains("← prev") && thousands(1234567) == "1,234,567" && thousands(12) == "12"
+}

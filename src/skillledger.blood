@@ -1,0 +1,254 @@
+/// The ledger of skill changes: each one is a line in `skills/.curator_ledger.jsonl`, with the files
+/// before and after kept by content in `.curator_backups/blobs/`, so that a single change can be
+/// taken back. Format, rules and texts are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// One file of a skill at one moment.
+pub struct LedgerFile { pub path: str, pub sha: str }
+
+const LEDGER_SKIPS: Vec<str> = [".venv", "venv", "env", ".env", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".git"]
+
+priv fn ledger_file(c: Config) -> str { "${c.home}/skills/.curator_ledger.jsonl" }
+priv fn ledger_blobs(c: Config) -> str { "${c.home}/.curator_backups/blobs" }
+pub fn ledger_on(c: Config) -> bool { c.at("skills.ledger", "true") != "false" }
+
+priv fn ledger_store(c: Config, data: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let sum = sum_hex(data)
+    let p = "${ledger_blobs(c)}/$sum"
+    if ledger_blob(c, sum) is .Some(_) { return .Some(sum) }
+    let w: Option<()> = try std.sys.Fs.write_atomic(p, data)
+    if w is .Some(_) { .Some(sum) } else { .None }
+}
+
+/// The content of a blob, if it is whole.
+priv fn ledger_blob(c: Config, sum: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if sum.len() != 64 { return .None }
+    for b in std.bytes.of_str(sum) { if !(std.text.is_ascii_digit(b) || b >= 'a' && b <= 'f') { return .None } }
+    let d: Option<Vec<u8>> = try std.sys.Fs.read("${ledger_blobs(c)}/$sum")
+    if d is .Some(x) && sum_hex(x.view_of()) == sum { return .Some(x.clone()) }
+    .None
+}
+
+priv fn ledger_walk(c: Config, dir: str, mut out: Vec<LedgerFile>) -> bool needs { std.sys.Fs } {
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(all) = rows else { return false }
+    for e in all {
+        if e.kind is .Dir { if !LEDGER_SKIPS.contains(e.name) && !ledger_walk(c, "$dir/${e.name}", mut out) { return false } }
+        if e.kind is .File {
+            let d: Option<Vec<u8>> = try std.sys.Fs.read("$dir/${e.name}")
+            let .Some(x) = d else { return false }
+            let .Some(sum) = ledger_store(c, x.view_of()) else { return false }
+            out.push(LedgerFile { path: "$dir/${e.name}", sha: sum })
+        }
+    }
+    true
+}
+
+/// The files below `dir` now, or `.None` when they could not all be kept.
+pub fn ledger_now(c: Config, dir: str) -> Option<Vec<LedgerFile>> needs { std.sys.Fs } {
+    let out: Vec<LedgerFile> = []
+    if !ledger_on(c) { return .None }
+    if dir.is_empty() || !(std.sys.Fs.exists(dir) ?? false) { return .Some(out) }
+    let _: Option<()> = try make_private_dir("${c.home}/.curator_backups")
+    let _: Option<()> = try std.sys.Fs.make_dir_all(ledger_blobs(c))
+    if ledger_walk(c, dir, mut out) { .Some(out) } else { .None }
+}
+
+priv fn ledger_json(files: Vec<LedgerFile>, other: Vec<LedgerFile>) -> str {
+    let rows: Vec<str> = []
+    for f in files {
+        let same = false
+        for o in other { if o.path == f.path && o.sha == f.sha { same = true } }
+        if !same { rows.push("{\"path\":${js(f.path)},\"sha256\":\"${f.sha}\"}") }
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// Writes one line. `evidence` is a JSON object. Answers the line's id, or "" when nothing was written.
+pub fn ledger_add(c: Config, action: str, skill: str, before: Vec<LedgerFile>, after: Vec<LedgerFile>, actor: str, evidence: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !ledger_on(c) { return "" }
+    let id = clip(new_id().replace("-", ""), 12)
+    let whole = action == "pre-rollback"
+    let none: Vec<LedgerFile> = []
+    let line = "{\"id\":\"$id\",\"ts\":${js(now_text())},\"actor\":${js(actor)},\"action\":${js(action)},\"skill\":${js(skill)},\"evidence\":${if evidence.is_empty() { "{}" } else { evidence }},\"before\":${ledger_json(before, if whole { none.clone() } else { after.clone() })},\"after\":${ledger_json(after, if whole { none } else { before.clone() })}}"
+    let most = parsed_u64(c.at("skills.ledger_max_bytes", "5242880")) ?? 5_242_880
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let _: Option<()> = try std.sys.Fs.make_dir_all("${c.home}/skills/.locks")
+    let held: Option<bool> = try std.sys.Fs.with_lock("${c.home}/skills/.locks/ledger.lock", .Exclusive, { =>
+        let text = ledger_text(c) ?? ""
+        let next = "$text$line\n"
+        if most > 0 && next.len() > most { next = ledger_trim(next, most / 10 * 8) }
+        let w: Option<()> = try std.sys.Fs.write_atomic(ledger_file(c), next)
+        w is .Some(_)
+    })
+    let done = held ?? false
+    if done && most > 0 { let _ = ledger_sweep(c, now) }
+    if done { id } else { "" }
+}
+
+priv fn ledger_text(c: Config) -> Option<str> needs { std.sys.Fs } {
+    let t: Option<str> = try std.sys.Fs.read_text(ledger_file(c))
+    t
+}
+
+/// The newest lines that fit. The very newest always stays.
+priv fn ledger_trim(text: str, most: u64) -> str {
+    let rows = text.split("\n")
+    let from = rows.len()
+    let size: u64 = 0
+    while from > 0 {
+        let n = rows[from - 1].len() + 1
+        if size > 1 && size + n > most { break }
+        size += n
+        from -= 1
+    }
+    std.text.join(rows[from..].to_vec(), "\n")
+}
+
+/// Removes blobs that no line names. Nothing goes while a line is damaged, or younger than an hour.
+priv fn ledger_sweep(c: Config, now: i64) -> (i64, i64) needs { std.sys.Fs } {
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(ledger_blobs(c))
+    let text = ledger_text(c) ?? ""
+    for l in text.split("\n") {
+        let v: Option<std.json.Value> = try std.json.Value.parse(l)
+        if !l.trim().is_empty() && v is .None { return (0, 0) }
+    }
+    let n: i64 = 0
+    let bytes: i64 = 0
+    for e in rows ?? [] {
+        if text.contains(e.name) { continue }
+        let p = "${ledger_blobs(c)}/${e.name}"
+        let s: Option<std.sys.Stat> = try std.sys.Fs.stat(p)
+        let .Some(x) = s else { continue }
+        if now - x.modified.ns / 1_000_000_000 < 3600 { continue }
+        let gone: Option<()> = try std.sys.Fs.remove(p)
+        if gone is .Some(_) {
+            n += 1
+            bytes += x.len.to_i64()
+        }
+    }
+    (n, bytes)
+}
+
+/// The ledger's lines, newest first.
+pub fn ledger_rows(c: Config, skill: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    for l in (ledger_text(c) ?? "").split("\n") {
+        let v: Option<std.json.Value> = try std.json.Value.parse(l)
+        if v is .Some(x) && x is .Object { .. } && (skill.is_empty() || arg_str(x, "skill", "") == skill) { out.push(x.clone()) }
+    }
+    out.reverse()
+    out
+}
+
+priv fn ledger_files(v: std.json.Value, key: str) -> Vec<LedgerFile> {
+    let out: Vec<LedgerFile> = []
+    let list = v.get(key) ?? std.json.Value.Null
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(LedgerFile { path: arg_str(x, "path", ""), sha: arg_str(x, "sha256", "") }) } }
+    out
+}
+
+/// Puts the files of one change back to what they were. Everything is checked and the present state is
+/// kept before the first file changes.
+pub fn ledger_rollback(c: Config, id: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let hit: Option<std.json.Value> = .None
+    for r in ledger_rows(c, "") { if arg_str(r, "id", "") == id { hit = .Some(r.clone()) } }
+    let .Some(e) = hit else { return (false, "no ledger entry with id '$id'") }
+    let before = ledger_files(e, "before")
+    let after = ledger_files(e, "after")
+    let skill = arg_str(e, "skill", "?")
+    let home = std.sys.Fs.resolve(c.home) ?? c.home.clone()
+    let all: Vec<str> = []
+    for part in [before.clone(), after.clone()] {
+        for f in part {
+            // A ledger edited by hand must not become a way to write anywhere.
+            if !f.path.starts_with("/") || std.path.normalize(f.path) != f.path || !is_inside(real_spot(f.path), home) { return (false, "refusing rollback: entry references a path outside ${c.home}: ${f.path}") }
+            if !all.contains(f.path) { all.push(f.path.clone()) }
+        }
+    }
+    let data: Vec<(str, Vec<u8>)> = []
+    for f in before {
+        let .Some(d) = ledger_blob(c, f.sha) else { return (false, "missing blob ${f.sha} for ${f.path} (absent or corrupt); rollback aborted, nothing was changed") }
+        data.push((f.path.clone(), d))
+    }
+    let now: Vec<LedgerFile> = []
+    for p in all {
+        if !(std.sys.Fs.exists(p) ?? false) { continue }
+        let d: Option<Vec<u8>> = try std.sys.Fs.read(p)
+        let kept: Option<str> = if d is .Some(x) { ledger_store(c, x.view_of()) } else { .None }
+        let .Some(sum) = kept else { return (false, "pre-rollback safety capture failed; rollback aborted and current skills were not changed") }
+        now.push(LedgerFile { path: p.clone(), sha: sum })
+    }
+    let why = "{\"rollback_target\":${js(id)}}"
+    if ledger_add(c, "pre-rollback", skill, now, now, "user", why).is_empty() { return (false, "pre-rollback safety capture failed (ledger disabled or unwritable); rollback aborted and current skills were not changed") }
+    for d in data {
+        let _: Option<()> = try std.sys.Fs.make_dir_all(std.path.parent(d.0) ?? "/")
+        if (try std.sys.Fs.write_atomic(d.0, d.1.view_of())) is .Err(x) { return (false, "could not write ${d.0}: $x") }
+    }
+    let gone: u64 = 0
+    for f in after {
+        let was = false
+        for b in before { if b.path == f.path { was = true } }
+        if was { continue }
+        let r: Option<()> = try std.sys.Fs.remove(f.path)
+        if r is .Some(_) { gone += 1 }
+        // Folders that are empty now go too, up to the skills folder.
+        let up = std.path.parent(f.path) ?? "/"
+        while up.starts_with("${c.home}/skills/") {
+            let left: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(up)
+            if !(left is .Some(x) && x.is_empty()) { break }
+            let _: Option<()> = try std.sys.Fs.remove_tree(up)
+            up = std.path.parent(up) ?? "/"
+        }
+    }
+    let undo = ledger_add(c, "rollback", skill, now, before, "user", "{\"rollback_target\":${js(id)},\"restored\":${before.len()},\"removed\":$gone}")
+    (true, "rolled back entry $id (${arg_str(e, "action", "?")} on '$skill'): ${before.len()} file(s) restored, $gone removed. ${if undo.is_empty() { "No undo entry was retained for this rollback." } else { "Undo this rollback: bhermes curator rollback $undo" }}")
+}
+
+/// `bhermes curator ledger`.
+pub fn ledger_show(c: Config, skill: str, limit: u64, compact: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if compact {
+        let size = (ledger_text(c) ?? "").len()
+        let (n, bytes) = ledger_sweep(c, std.sys.Clock.wall().ns / 1_000_000_000)
+        return "curator: ledger compacted: ${ledger_rows(c, "").len()} entries, $size bytes; $n unreferenced blob(s) removed ($bytes bytes)"
+    }
+    let rows = ledger_rows(c, skill)
+    if rows.is_empty() { return "curator: ledger is empty (or skills.ledger is disabled)." }
+    let out = "${pad_after("id", 14)} ${pad_after("when", 12)} ${pad_after("actor", 8)} ${pad_after("action", 12)} skill"
+    for i in 0..std.num.min(rows.len(), limit) {
+        let r = rows[i].clone()
+        let e = r.get("evidence") ?? std.json.Value.Null
+        let more = if !arg_str(e, "absorbed_into", "").is_empty() { "  → absorbed into '${arg_str(e, "absorbed_into", "")}'" } else if !arg_str(e, "rollback_target", "").is_empty() { "  → rollback of ${arg_str(e, "rollback_target", "")}" } else { "" }
+        out.push("\n${pad_after(arg_str(r, "id", "?"), 14)} ${pad_after(stamp_ago(arg_str(r, "ts", "")), 12)} ${pad_after(arg_str(r, "actor", "?"), 8)} ${pad_after(arg_str(r, "action", "?"), 12)} ${arg_str(r, "skill", "?")}$more")
+    }
+    out.push("\n\nRoll back a single mutation with `bhermes curator rollback <id>`; whole-tree snapshots remain available via `bhermes curator rollback --list`.")
+    out
+}
+
+/// "3h ago" for an RFC 3339 stamp, "never" for none.
+pub fn stamp_ago(stamp: str) -> str needs { std.sys.Clock } {
+    let t: Option<std.time.Timestamp> = try std.time.parse_rfc3339(stamp)
+    match t { .Some(x) => ago_text((std.sys.Clock.wall().ns - x.ns) / 1_000_000_000), .None => if stamp.is_empty() { "never" } else { stamp.clone() } }
+}
+
+test "a single change of a skill can be taken back" {
+    provide { std.sys.Host, Mcp.Off } {
+        let c = test_config("ledger")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        assert run_skill_manage(c, cmd_arg(r#"{"operations":[{"name":"s1","action":"create","content":"---\nname: s1\ndescription: d\n---\none\n"}]}"#), "foreground").contains("success")
+        assert run_skill_manage(c, cmd_arg(r#"{"operations":[{"name":"s1","action":"patch","old_string":"one","new_string":"two"},{"name":"s1","action":"write_file","file_path":"references/a.md","file_content":"x"}]}"#), "foreground").contains("success")
+        let rows = ledger_rows(c, "s1")
+        assert rows.len() == 3 && arg_str(rows[0], "actor", "") == "agent" && arg_str(rows[2], "action", "") == "create"
+        assert ledger_rollback(c, arg_str(rows[1], "id", "")).1.contains("1 file(s) restored, 0 removed. Undo this rollback")
+        assert std.sys.Fs.read_text("${c.home}/skills/s1/SKILL.md")?.contains("one")
+        assert ledger_rollback(c, arg_str(rows[0], "id", "")).0
+        assert !(std.sys.Fs.exists("${c.home}/skills/s1/references")?)
+        let _ = run_skill_manage(c, cmd_arg(r#"{"operations":[{"name":"s1","action":"delete"}]}"#), "foreground")
+        assert all_skills(c).is_empty()
+        assert ledger_rollback(c, arg_str(ledger_rows(c, "s1")[0], "id", "")).0 && all_skills(c).len() == 1
+        assert !ledger_rollback(c, "nope").0
+        store(ledger_file(c), "{\"id\":\"evil\",\"before\":[{\"path\":\"/etc/passwd\",\"sha256\":\"x\"}],\"after\":[]}\n")?
+        assert ledger_rollback(c, "evil").1.contains("outside")
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}

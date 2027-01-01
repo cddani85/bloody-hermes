@@ -1,0 +1,311 @@
+/// Encrypted Matrix rooms. The keys are kept by the Matrix project's own library in a small Node
+/// program beside the gateway; this file passes messages through it. Modes, settings and warnings follow
+/// Hermes Agent's adapter (MIT, Nous Research), which uses a library in the same way.
+namespace bhermes
+
+const MK_PACKAGE: str = r#"{"name":"bhermes-matrix-bridge","version":"1.0.0","private":true,"type":"module","dependencies":{"@matrix-org/matrix-sdk-crypto-nodejs":"0.8.0"}}
+"#
+
+/// "off", "optional" (rooms without encryption work when it cannot start) or "required".
+pub fn mx_mode(c: Config) -> str {
+    let old = if chat_flag(c, "matrix", "encryption", "MATRIX_ENCRYPTION", false) { "required" } else { "off" }
+    match std.text.ascii_lower_str(chat_opt(c, "matrix", "e2ee_mode", "MATRIX_E2EE_MODE", old)) { "required" | "require" | "true" | "1" | "yes" | "on" => "required", "optional" | "prefer" | "preferred" => "optional", _ => "off" }
+}
+
+priv fn mk_job(c: Config) -> NodeJob needs { std.sys.Fs, GwHub } {
+    let o = Obj.new()
+    o.text("base", mx_base(c))
+    o.text("user", GwHub.get("mx:me"))
+    o.text("device", GwHub.get("mx:device"))
+    o.text("dir", "${chat_home(c)}/platforms/matrix-keys")
+    let out = c.secret("MATRIX_RECOVERY_KEY_OUTPUT_FILE")
+    o.text("keyfile", if out.is_empty() { "" } else { chat_home_path(c, out) })
+    let s = Obj.new()
+    s.text("token", mx_token(c))
+    s.text("password", mx_password(c))
+    s.text("recovery", chat_opt(c, "matrix", "recovery_key", "MATRIX_RECOVERY_KEY", ""))
+    NodeJob { name: "matrix", script: MK_BRIDGE, package: MK_PACKAGE, opts: o.done(), secret: s.done(), after: "node_modules/@matrix-org/matrix-sdk-crypto-nodejs/download-lib.js", loads: "@matrix-org/matrix-sdk-crypto-nodejs" }
+}
+
+/// Runs the program as long as the gateway runs.
+pub fn mk_serve(c0: Config) needs { Chat, Api, GwHub } {
+    let wait: i64 = 5000
+    while !std.tasks.scope_cancelled() {
+        if GwHub.get("mx:device").is_empty() {
+            gw_nap(200)
+            continue
+        }
+        let began = now_ms()
+        let c = fresh_config(c0)
+        let end: std.Result<(), ChatError> = try node_serve(c, mk_job(c), "matrix")
+        let _ = GwHub.take("mx:keys")
+        if std.tasks.scope_cancelled() { return }
+        if end is .Err(e) {
+            GwHub.set("mx:keys:why", e.why)
+            gw_log("matrix: the encryption helper ended: ${e.why}")
+            if now_ms() - began > 60_000 { wait = 5000 }
+            let until = now_ms() + std.num.max(wait, e.wait_ms.to_i64())
+            wait = std.num.min(wait * 2, 300_000)
+            while now_ms() < until && !std.tasks.scope_cancelled() { gw_nap(200) }
+        }
+    }
+}
+
+/// What the program tells by itself.
+pub fn mk_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    match json_text(v, "event") {
+        "ready" => {
+            let _ = GwHub.take("mx:keys:why")
+            GwHub.set("mx:keys", "1")
+            gw_log("matrix: encrypted rooms can be read (device ${GwHub.get("mx:device")})")
+        }
+        "late" => mx_late(c, json_text(v, "room"), json_member(v, "data"))
+        "lost" => gw_log("matrix: a message in ${json_text(v, "room")} could not be read: its key never came")
+        "trust" => gw_log("matrix: this device could not be verified: ${json_text(v, "why")}")
+        "recovery" => gw_log("matrix: new cross-signing keys were made. The recovery key is in ${json_text(v, "path")} (mode 0600): keep it in a safe place and set MATRIX_RECOVERY_KEY")
+        _ => {}
+    }
+}
+
+/// Waits until the keys are there. With "optional" it gives up when the program cannot run.
+pub fn mk_wait(c: Config) -> bool needs { Chat, GwHub } {
+    let mode = mx_mode(c)
+    if mode == "off" { return false }
+    while GwHub.get("mx:keys").is_empty() && !std.tasks.scope_cancelled() {
+        let why = GwHub.get("mx:keys:why")
+        if !why.is_empty() && mode == "optional" && GwHub.get("mx:keys:had").is_empty() {
+            if GwHub.claim("mx:keys:without") { gw_log("matrix: goes on without encrypted rooms: $why") }
+            return false
+        }
+        GwHub.set("up:matrix", if why.is_empty() { "waiting for the encryption keys" } else { "encryption: $why" })
+        gw_nap(200)
+    }
+    GwHub.set("mx:keys:had", "1")
+    !std.tasks.scope_cancelled()
+}
+
+/// Hands the keys of a sync to the program, before its messages are read.
+pub fn mk_sync(c: Config, v: std.json.Value) needs { Chat, GwHub } fails { ChatError } {
+    let o = Obj.new()
+    for (name, at) in [("to_device", "to_device"), ("lists", "device_lists"), ("counts", "device_one_time_keys_count"), ("fallback", "device_unused_fallback_key_types")] {
+        let x = json_member(v, at)
+        let y = if name == "to_device" { json_member(x, "events") } else { x }
+        if !y.is_null() { o.raw(name, y.encode()) }
+    }
+    let _ = node_ask(c, "matrix", "sync", o, 120_000)?
+}
+
+/// The readable form of an encrypted event, or null while its key is on the way.
+pub fn mk_open(c: Config, room: str, v: std.json.Value) -> std.json.Value needs { Chat, GwHub } fails { ChatError } {
+    let o = Obj.new()
+    o.text("room", room)
+    o.raw("event", v.encode())
+    json_member(node_ask(c, "matrix", "decrypt", o, 60_000)?, "event")
+}
+
+/// The rules of an encrypted room, or `.None`. When the server does not say, nothing is sent: a room
+/// that may be encrypted never gets readable words.
+pub fn mk_room(c: Config, room: str) -> Option<str> needs { Chat, Api, GwHub } fails { ChatError } {
+    let kept = GwHub.get("mx:enc:$room")
+    if kept == "no" { return .None }
+    if !kept.is_empty() { return .Some(kept) }
+    match try mx_call(c, "GET", "rooms/${chat_url_part(room)}/state/m.room.encryption", "", 30_000) {
+        .Ok(v) => {
+            GwHub.set("mx:enc:$room", v.encode())
+            .Some(v.encode())
+        }
+        .Err(e) => {
+            if !e.why.contains("M_NOT_FOUND") { fail e }
+            GwHub.set("mx:enc:$room", "no")
+            .None
+        }
+    }
+}
+
+/// The event to send: as it is, or encrypted for everyone who is in the room.
+pub fn mk_seal(c: Config, room: str, content: str) -> (str, str) needs { Chat, Api, GwHub } fails { ChatError } {
+    let .Some(rules) = mk_room(c, room)? else { return ("m.room.message", content.clone()) }
+    if mx_mode(c) == "off" { fail ChatError { why: "the room is encrypted. Set MATRIX_ENCRYPTION=true and restart the gateway" } }
+    let o = Obj.new()
+    o.text("room", room)
+    o.text("type", "m.room.message")
+    o.raw("content", content)
+    o.raw("rules", rules)
+    let users: Vec<str> = []
+    for u in json_keys(json_member(mx_call(c, "GET", "rooms/${chat_url_part(room)}/joined_members", "", 30_000)?, "joined")) { users.push(std.json.encode<str>(u)) }
+    o.raw("users", json_array(users))
+    let out = json_text(node_ask(c, "matrix", "encrypt", o, 120_000)?, "content")
+    if out.is_empty() { fail ChatError { why: "the message could not be encrypted" } }
+    ("m.room.encrypted", out)
+}
+
+/// Encrypts a file. Answers where the sealed copy is and how to open it.
+pub fn mk_seal_file(c: Config, path: str) -> (str, std.json.Value) needs { Chat, GwHub } fails { ChatError } {
+    let o = Obj.new()
+    o.text("path", path)
+    let v = node_ask(c, "matrix", "seal", o, 120_000)?
+    (json_text(v, "path"), json_member(v, "info"))
+}
+
+/// Opens a file of an encrypted room that lies at `path`, in place.
+pub fn mk_open_file(c: Config, path: str, info: std.json.Value) needs { Chat, GwHub } fails { ChatError } {
+    let o = Obj.new()
+    o.text("path", path)
+    o.raw("info", info.encode())
+    let _ = node_ask(c, "matrix", "open", o, 120_000)?
+}
+
+const MK_BRIDGE: str = r#"import { createRequire } from 'node:module'
+import { createInterface } from 'node:readline'
+import fs from 'node:fs'
+import path from 'node:path'
+const opts = JSON.parse(process.argv[2]), need = createRequire(import.meta.url)
+const tell = o => process.stdout.write(JSON.stringify(o) + '\n')
+const note = (...x) => console.error(new Date().toISOString(), ...x)
+const end = why => { tell({ event: 'exit', why }); setTimeout(() => process.exit(1), 50) }
+process.on('unhandledRejection', e => note('unhandled', e?.message))
+let lib, secret, m
+const me = opts.user
+// ---- the home server
+async function api (method, where, body) {
+  const r = await fetch(`${opts.base}/_matrix/client/v3/${where}`, { method, signal: AbortSignal.timeout(60000), headers: { Authorization: `Bearer ${secret.token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) })
+  const text = await r.text()
+  if (!r.ok) { const e = new Error(`${method} ${where.split('?')[0]}: HTTP ${r.status} ${text.slice(0, 300)}`); e.status = r.status; try { e.data = JSON.parse(text) } catch {}; throw e }
+  return text
+}
+const part = encodeURIComponent
+async function carry (q) {
+  const T = lib.RequestType
+  const sent = (out) => m.markRequestAsSent(q.id, q.type, out)
+  switch (q.type) {
+    case T.KeysUpload: return sent(await api('POST', 'keys/upload', q.body))
+    case T.KeysQuery: return sent(await api('POST', 'keys/query', q.body))
+    case T.KeysClaim: return sent(await api('POST', 'keys/claim', q.body))
+    case T.SignatureUpload: return sent(await signed(q.body))
+    case T.ToDevice: { const b = JSON.parse(q.body); return sent(await api('PUT', `sendToDevice/${part(q.eventType ?? b.event_type)}/${part(q.txnId ?? b.txn_id)}`, { messages: b.messages ?? b })) }
+    default: note('a request of an unknown kind was left out', q.type)
+  }
+}
+// One failed request does not hold up the others; it comes again with the next sync.
+async function drain (strict) { for (const q of await m.outgoingRequests()) { try { await carry(q) } catch (e) { if (strict) throw e; note(e.message) } } }
+const signed = body => { const v = JSON.parse(body); return api('POST', 'keys/signatures/upload', v.signed_keys ?? v) }
+// ---- who we are
+const account = async type => { try { return JSON.parse(await api('GET', `user/${part(me)}/account_data/${part(type)}`)) } catch (e) { if (e.status === 404) return null; throw e } }
+const SIGNERS = { masterKey: 'm.cross_signing.master', selfSigningKey: 'm.cross_signing.self_signing', userSigningKey: 'm.cross_signing.user_signing' }
+async function trust () {
+  await carry(m.queryKeysForUsers([new lib.UserId(me)]))
+  const device = await m.getDevice(new lib.UserId(me), new lib.DeviceId(opts.device))
+  if (device?.isCrossSignedByOwner()) return
+  if (secret.recovery) {
+    const def = await account('m.secret_storage.default_key')
+    const info = def?.key && await account(`m.secret_storage.key.${def.key}`)
+    if (!info) throw new Error('the account has no recovery key set up')
+    const key = lib.SecretStorageKey.fromAccountData(secret.recovery, `m.secret_storage.key.${def.key}`, JSON.stringify(info))
+    const items = {}
+    for (const [k, s] of Object.entries(SIGNERS)) { const v = await account(s); if (v) items[k] = JSON.stringify(v) }
+    const q = await m.importSecretsFromSecretStorage(key, new lib.SecretStorageItems(items))
+    await signed(q.body)
+    return note('this device is verified with the recovery key')
+  }
+  const known = JSON.parse(await api('POST', 'keys/query', { device_keys: { [me]: [] } }))
+  if (known.master_keys?.[me]) return note('this device is not verified: set MATRIX_RECOVERY_KEY')
+  if (!opts.keyfile) return note('the account has no cross-signing keys; set MATRIX_RECOVERY_KEY_OUTPUT_FILE to make them')
+  if (fs.existsSync(opts.keyfile)) return note('MATRIX_RECOVERY_KEY_OUTPUT_FILE is there already and stays as it is')
+  const b = await m.bootstrapCrossSigning(true)
+  if (b.uploadKeysReq) await carry(b.uploadKeysReq)
+  const body = JSON.parse(b.uploadSigningKeysReq)
+  try { await api('POST', 'keys/device_signing/upload', body) } catch (e) {
+    if (e.status !== 401 || !e.data?.session || !secret.password) throw e
+    await api('POST', 'keys/device_signing/upload', { ...body, auth: { type: 'm.login.password', identifier: { type: 'm.id.user', user: me }, password: secret.password, session: e.data.session } })
+  }
+  await signed(b.uploadSignaturesReq.body)
+  const key = lib.SecretStorageKey.createRandomKey()
+  fs.mkdirSync(path.dirname(opts.keyfile), { recursive: true })
+  fs.writeFileSync(opts.keyfile, key.toBase58() + '\n', { mode: 0o600, flag: 'wx' })
+  const put = (type, v) => api('PUT', `user/${part(me)}/account_data/${part(type)}`, v)
+  await put(key.eventType().startsWith('m.') ? key.eventType() : `m.secret_storage.key.${key.keyId()}`, key.accountDataContent())
+  const out = await m.exportSecretsForSecretStorage(key)
+  for (const [k, s] of Object.entries(SIGNERS)) await put(s, out[k])
+  await put('m.secret_storage.default_key', { key: key.keyId() })
+  tell({ event: 'recovery', path: opts.keyfile })
+}
+// ---- what is asked
+let waiting = []
+const known = new Set()
+async function plain (room, ev) {
+  const d = await m.decryptRoomEvent(JSON.stringify(ev), new lib.RoomId(room))
+  const x = JSON.parse(d.event)
+  // Who sent it and when is what the server said about the outer event; the words come from inside.
+  return { ...ev, type: x.type, content: x.content }
+}
+async function late () {
+  const old = Date.now() - 300000, rest = []
+  for (const w of waiting) { try { tell({ event: 'late', room: w.room, data: await plain(w.room, w.ev) }) } catch { if (w.at > old) rest.push(w); else tell({ event: 'lost', room: w.room }) } }
+  waiting = rest
+}
+const ops = {
+  async sync (q) {
+    const users = l => (l ?? []).map(u => new lib.UserId(u))
+    await m.receiveSyncChanges(JSON.stringify(q.to_device ?? []), new lib.DeviceLists(users(q.lists?.changed), users(q.lists?.left)), q.counts ?? {}, q.fallback ?? [])
+    await drain(false)
+    if (waiting.length) await late()
+    return {}
+  },
+  async decrypt (q) {
+    try { return { event: await plain(q.room, q.event) } } catch (e) {
+      if (!waiting.some(w => w.ev.event_id === q.event.event_id)) waiting.push({ room: q.room, ev: q.event, at: Date.now() })
+      if (waiting.length > 100) waiting.shift()
+      return { event: null, why: e.message }
+    }
+  },
+  async encrypt (q) {
+    const users = q.users.map(u => new lib.UserId(u)), room = new lib.RoomId(q.room), s = new lib.EncryptionSettings()
+    if (q.rules?.rotation_period_ms > 0) s.rotationPeriod = BigInt(q.rules.rotation_period_ms) * 1000n
+    if (q.rules?.rotation_period_msgs > 0) s.rotationPeriodMessages = BigInt(q.rules.rotation_period_msgs)
+    await m.updateTrackedUsers(users)
+    await drain(false)
+    // What changed while we were away is not in any sync, so each person is looked up once per run.
+    const stale = q.users.filter(u => !known.has(u))
+    if (stale.length) { await carry(m.queryKeysForUsers(stale.map(u => new lib.UserId(u)))); stale.forEach(u => known.add(u)) }
+    const claim = await m.getMissingSessions(users)
+    if (claim) await carry(claim)
+    for (const r of await m.shareRoomKey(room, users, s)) await carry(r)
+    return { content: await m.encryptRoomEvent(room, q.type, JSON.stringify(q.content)) }
+  },
+  async seal (q) {
+    const e = lib.Attachment.encrypt(fs.readFileSync(q.path)), out = path.join(opts.dir, 'tmp', q.id)
+    fs.writeFileSync(out, e.encryptedData, { mode: 0o600 })
+    return { path: out, info: JSON.parse(e.mediaEncryptionInfo) }
+  },
+  async open (q) {
+    const info = { v: q.info.v ?? 'v2', key: q.info.key, iv: q.info.iv, hashes: q.info.hashes }
+    fs.writeFileSync(q.path, lib.Attachment.decrypt(new lib.EncryptedAttachment(fs.readFileSync(q.path), JSON.stringify(info))), { mode: 0o600 })
+    return {}
+  }
+}
+let line = Promise.resolve()
+const rl = createInterface({ input: process.stdin })
+rl.on('close', () => { try { m?.close() } catch {} ; process.exit(0) })
+rl.on('line', text => {
+  let q; try { q = JSON.parse(text) } catch { return }
+  if (!secret) { secret = q; line = start().catch(e => end(e.message)); return }
+  // One after the other: a room's key must be out before the next message uses it.
+  line = line.then(async () => {
+    try { tell({ re: q.id, ok: true, result: await ops[q.op](q) }) } catch (e) { note(q.op, e?.message); tell({ re: q.id, ok: false, error: e?.message ?? 'failed', retry: !e.status || e.status >= 500 || e.status === 429 }) }
+  })
+})
+async function start () {
+  lib = need('@matrix-org/matrix-sdk-crypto-nodejs')
+  fs.rmSync(path.join(opts.dir, 'tmp'), { recursive: true, force: true })
+  const store = path.join(opts.dir, 'keys-' + opts.device.replace(/[^A-Za-z0-9_-]/g, '_'))
+  for (const d of [store, path.join(opts.dir, 'tmp')]) fs.mkdirSync(d, { recursive: true, mode: 0o700 })
+  m = await lib.OlmMachine.initialize(new lib.UserId(me), new lib.DeviceId(opts.device), store, undefined, lib.StoreType.Sqlite)
+  // The server may hold keys of this device that are not ours, when our store was lost.
+  const own = JSON.parse(await api('POST', 'keys/query', { device_keys: { [me]: [opts.device] } })).device_keys?.[me]?.[opts.device]
+  const there = own?.keys?.[`ed25519:${opts.device}`]
+  if (there && there !== m.identityKeys.ed25519.toBase64()) return end(`the server knows other keys for device ${opts.device}. Sign that device out and use a new access token`)
+  await drain(true)
+  try { await trust() } catch (e) { note('verifying this device did not work:', e.message); tell({ event: 'trust', why: e.message }) }
+  tell({ event: 'ready' })
+}
+"#

@@ -1,0 +1,541 @@
+/// Where skills come from: Hermes's own collection, GitHub repositories ("taps"), Hermes's public
+/// index, sites that list skills under `/.well-known/skills`, and single addresses. This file finds
+/// and downloads; `skillinstall.blood` checks and installs. Sources, identifiers and texts are
+/// Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+pub struct HubSkill { pub name: str, pub about: str, pub source: str, pub id: str, pub trust: str, pub group: str = "" }
+
+pub struct HubBundle {
+    pub name: str
+    pub source: str
+    pub id: str
+    pub trust: str
+    pub files: Vec<(str, Vec<u8>)> = []
+    /// Files that should be executable.
+    pub programs: Vec<str> = []
+    /// The third-party repository that an official entry points to.
+    pub upstream: str = ""
+}
+
+priv struct TreeRow { path: str, mode: str }
+priv struct RepoTree { branch: str, rows: Vec<TreeRow> }
+
+const HERMES_REPO: str = "NousResearch/hermes-agent"
+const HUB_INDEX_URLS: Vec<str> = ["https://hermes-assets.nousresearch.com/api/skills-index.json", "https://hermes-agent.nousresearch.com/docs/api/skills-index.json"]
+const DEFAULT_TAPS: Vec<str> = [
+    "openai/skills skills/.curated/", "openai/skills skills/.system/", "anthropics/skills skills/", "huggingface/skills skills/", "NVIDIA/skills skills/"
+    "wandb/skills skills/", "qdrant/skills skills/", "pinecone-io/skills skills/", "makenotion/skills skills/", "Airtable/skills plugins/airtable/skills/"
+    "Shopify/Shopify-AI-Toolkit skills/", "garrytan/gstack ", "K-Dense-AI/scientific-agent-skills skills/", "synthetic-sciences/openscience backend/cli/skills/"
+]
+const SUPPORT_DIRS: Vec<str> = ["references", "templates", "scripts", "assets", "examples"]
+
+priv fn hub_dir(c: Config) -> str { "${c.home}/skills/.hub" }
+priv fn github_api(c: Config) -> str { c.at("skills.github_api", "https://api.github.com") }
+priv fn github_raw(c: Config) -> str { c.at("skills.github_raw", "https://raw.githubusercontent.com") }
+
+/// `https://host:port` of an address.
+priv fn hub_origin(url: str) -> str {
+    let at: Option<u64> = try url.find_from("://", 0)
+    let .Some(i) = at else { return "" }
+    let rest = url[i + 3..].clone()
+    let end = rest.len()
+    for mark in ["/", "?", "#"] {
+        let j: Option<u64> = try rest.find_from(mark, 0)
+        if j is .Some(k) { end = std.num.min(end, k) }
+    }
+    std.text.ascii_lower_str(url[0..i + 3 + end].clone())
+}
+
+priv fn hub_path(path: str) -> str {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        let s = ""
+        std.url.encode_component(mut s, part)
+        out.push(s)
+    }
+    std.text.join(out, "/")
+}
+
+/// The GitHub token: a variable, else the one of the `gh` program.
+priv fn github_token(c: Config) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    for n in ["GITHUB_TOKEN", "GH_TOKEN"] { if !c.secret(n).is_empty() { return c.secret(n) } }
+    if github_api(c) != "https://api.github.com" { return "" }
+    let cmd = std.sys.command("gh")
+    cmd.args = ["auth", "token"]
+    let r: Option<Ran> = try run_bounded(cmd, 5_000_000_000)
+    match r { .Some(x) => if x.code == 0 { x.out.trim() } else { "" }, .None => "" }
+}
+
+/// One GET for the hub. Redirects are followed only to encrypted addresses, without the token once
+/// they leave the host it belongs to.
+priv fn hub_get(c: Config, url: str, token: str, accept: str) -> std.Result<ApiReply, str> needs { Api } {
+    let at = url.clone()
+    let key = token.clone()
+    for _ in 0..6i32 {
+        let call = ApiCall { url: at.clone(), timeout_ms: 60_000, max_bytes: 80_000_000 }
+        call.headers.push(("User-Agent", "bhermes"))
+        if !accept.is_empty() { call.headers.push(("Accept", accept.clone())) }
+        if !key.is_empty() { call.headers.push(("Authorization", "Bearer $key")) }
+        let r = match try Api.call(call) { .Ok(r) => r, .Err(e) => return .Err("$e") }
+        if r.status == 401 && !key.is_empty() {
+            key = ""
+            continue
+        }
+        if r.status >= 300 && r.status < 400 && r.status != 304 {
+            let to = r.header("location")
+            if to.starts_with("/") { to = "${hub_origin(at)}$to" }
+            if !to.starts_with("https://") && hub_origin(to) != hub_origin(at) { return .Err("$at redirects to an address that is not encrypted") }
+            if hub_origin(to) != hub_origin(at) { key = "" }
+            at = to
+            continue
+        }
+        if r.status == 429 || r.status == 403 && r.header("x-ratelimit-remaining") == "0" { return .Err("GitHub API rate limit exhausted (unauthenticated: 60 requests/hour). Set GITHUB_TOKEN in ${c.home}/.env or run `gh auth login`.") }
+        if r.status != 200 { return .Err("HTTP ${r.status} from $url") }
+        return .Ok(r)
+    }
+    .Err("Too many redirects from $url")
+}
+
+priv fn hub_cached(c: Config, key: str, seconds: i64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let p = "${hub_dir(c)}/index-cache/$key.json"
+    let s: Option<std.sys.Stat> = try std.sys.Fs.stat(p)
+    if !(s is .Some(x) && (std.sys.Clock.wall().ns - x.modified.ns) / 1_000_000_000 < seconds) { return "" }
+    std.sys.Fs.read_text(p) ?? ""
+}
+
+priv fn hub_keep(c: Config, key: str, text: str) needs { std.sys.Fs } { let _: Option<()> = try store("${hub_dir(c)}/index-cache/$key.json", text) }
+
+priv fn is_repo(s: str) -> bool {
+    let p = s.split("/")
+    if p.len() != 2 { return false }
+    for x in p {
+        if x.is_empty() || x.starts_with(".") || x.starts_with("-") { return false }
+        for b in std.bytes.of_str(x) { if !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_' || b == '.') { return false } }
+    }
+    true
+}
+
+/// Every file of a repository's main branch.
+priv fn repo_tree(c: Config, repo: str) -> std.Result<RepoTree, str> needs { Api, Sys } {
+    let key = "tree-${std.text.ascii_lower_str(repo.replace("/", "-"))}"
+    let text = hub_cached(c, key, 3600)
+    let token = github_token(c)
+    let branch = ""
+    if text.is_empty() {
+        let info = match hub_get(c, "${github_api(c)}/repos/$repo", token, "application/vnd.github+json") { .Ok(r) => r.json(), .Err(e) => return .Err(e) }
+        branch = arg_str(info, "default_branch", "main")
+        let all = match hub_get(c, "${github_api(c)}/repos/$repo/git/trees/${hub_path(branch)}?recursive=1", token, "application/vnd.github+json") { .Ok(r) => r.json(), .Err(e) => return .Err(e) }
+        let rows: Vec<str> = []
+        let t = all.get("tree") ?? std.json.Value.Null
+        for i in 0..t.len() {
+            let .Some(x) = t.at_view(i) else { continue }
+            if arg_str(x, "type", "") == "blob" { rows.push("[${std.json.encode<str>(arg_str(x, "path", ""))},${std.json.encode<str>(arg_str(x, "mode", ""))}]") }
+        }
+        text = "{\"branch\":${std.json.encode<str>(branch)},\"rows\":[${std.text.join(rows, ",")}]}"
+        hub_keep(c, key, text)
+    }
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    let out = RepoTree { branch: arg_str(v, "branch", "main"), rows: [] }
+    let t = v.get("rows") ?? std.json.Value.Null
+    for i in 0..t.len() {
+        let .Some(x) = t.at_view(i) else { continue }
+        let p: Option<std.json.Value> = try x.at(0)
+        let m: Option<std.json.Value> = try x.at(1)
+        out.rows.push(TreeRow { path: (p ?? std.json.Value.Null).as_str() ?? "", mode: (m ?? std.json.Value.Null).as_str() ?? "" })
+    }
+    .Ok(out)
+}
+
+/// Files that are never part of a skill.
+priv fn is_clutter(rel: str) -> bool {
+    for p in rel.split("/") { match p { ".git" | "node_modules" | "__pycache__" | ".DS_Store" | ".venv" | "venv" => return true, _ => {} } }
+    rel.ends_with(".pyc")
+}
+
+/// A relative path that stays inside its folder on every system, or "".
+pub fn safe_rel(raw: str) -> str {
+    let p = raw.trim().replace("\\", "/")
+    if p.is_empty() || p.starts_with("/") || p.contains(":") { return "" }
+    let out: Vec<str> = []
+    for part in p.split("/") {
+        if part == ".." { return "" }
+        for b in std.bytes.of_str(part) { if b < 32 || b == 127 { return "" } }
+        if !part.is_empty() && part != "." { out.push(part.clone()) }
+    }
+    std.text.join(out, "/")
+}
+
+/// Downloads `path` of `repo`. When there is no such folder, a skill folder of that name anywhere.
+priv fn repo_skill(c: Config, repo: str, path: str) -> std.Result<HubBundle, str> needs { Api, Sys } {
+    if !is_repo(repo) { return .Err("'$repo' is not a repository (owner/repo)") }
+    let tree = match repo_tree(c, repo) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let dir = safe_rel(path)
+    if !path.trim().is_empty() && dir.is_empty() && path != "/" { return .Err("Unsafe path: $path") }
+    if dir.ends_with("/SKILL.md") { dir = dir[0..dir.len() - 9].clone() }
+    if dir == "SKILL.md" { dir = "" }
+    let head = if dir.is_empty() { "" } else { "$dir/" }
+    let found = false
+    for r in tree.rows { if r.path == "${head}SKILL.md" { found = true } }
+    if !found {
+        let hits: Vec<str> = []
+        for r in tree.rows { if !dir.is_empty() && r.path.ends_with("/${ends_part(dir)}/SKILL.md") { hits.push(r.path[0..r.path.len() - 9].clone()) } }
+        if hits.len() != 1 {
+            let some: Vec<str> = []
+            for r in tree.rows { if r.path.ends_with("/SKILL.md") && some.len() < 20 { some.push("$repo/${r.path[0..r.path.len() - 9]}") } }
+            return .Err(if hits.len() > 1 { "Several skills match: ${std.text.join(hits, ", ")}" } else if some.is_empty() { "No SKILL.md in $repo" } else { "No skill at '$repo/$dir'. It has:\n  ${std.text.join(some, "\n  ")}" })
+        }
+        dir = hits[0].clone()
+        head = "$dir/"
+    }
+    let b = HubBundle { name: if dir.is_empty() { ends_part(repo) } else { ends_part(dir) }, source: "github", id: if dir.is_empty() { repo.clone() } else { "$repo/$dir" }, trust: repo_trust(repo) }
+    let token = github_token(c)
+    let total: u64 = 0
+    for r in tree.rows {
+        if !r.path.starts_with(head) { continue }
+        let rel = r.path[head.len()..].clone()
+        // A skill at the top of a repository is the whole repository; its own parts are enough.
+        let part = (rel.split("/"))[0].clone()
+        if dir.is_empty() && rel != "SKILL.md" && !SUPPORT_DIRS.contains(part) { continue }
+        if is_clutter(rel) { continue }
+        if r.mode == "120000" { return .Err("$repo/$dir contains a symbolic link ($rel), which is not allowed") }
+        if b.files.len() >= 400 { return .Err("$repo/$dir has more than 400 files") }
+        let got = match hub_get(c, "${github_raw(c)}/$repo/${hub_path(tree.branch)}/${hub_path(r.path)}", if github_raw(c).starts_with("https://") { token.clone() } else { "" }, "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        total += got.body.len()
+        if total > 50_000_000 { return .Err("$repo/$dir is larger than 50 MB") }
+        if r.mode == "100755" { b.programs.push(rel.clone()) }
+        b.files.push((rel, got.body.clone()))
+    }
+    .Ok(b)
+}
+
+priv fn ends_part(path: str) -> str {
+    let p = without_tail(path, "/").split("/")
+    p[p.len() - 1].clone()
+}
+
+/// A checkout of Hermes Agent on this computer, or "".
+priv fn hermes_checkout(c: Config) -> str {
+    let p = c.at("skills.official_dir", c.secret("BHERMES_SKILLS_SOURCE"))
+    if p.is_empty() { "" } else { full_path(c, "/", p) }
+}
+
+/// Hermes's own skills as paths below its root: "optional-skills/..." and "skills/...".
+priv fn official_paths(c: Config) -> std.Result<Vec<str>, str> needs { Api, Sys } {
+    let out: Vec<str> = []
+    let here = hermes_checkout(c)
+    if !here.is_empty() {
+        for top in ["optional-skills", "skills"] {
+            let found: Vec<Skill> = []
+            find_skills("$here/$top", "", 0, "official", mut found)
+            for s in found { out.push(s.dir[here.len() + 1..].clone()) }
+        }
+        return .Ok(out)
+    }
+    let t = match repo_tree(c, HERMES_REPO) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    for top in ["optional-skills/", "skills/"] {
+        for r in t.rows { if r.path.starts_with(top) && r.path.ends_with("/SKILL.md") { out.push(r.path[0..r.path.len() - 9].clone()) } }
+    }
+    .Ok(out)
+}
+
+/// "official/CATEGORY/NAME" for both of Hermes's folders.
+priv fn official_id(path: str) -> str {
+    let at: Option<u64> = try path.find_from("/", 0)
+    "official/${path[(at ?? 0) + 1..]}"
+}
+
+priv fn read_bundle(root: str, rel: str, mut b: HubBundle) needs { std.sys.Fs } {
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(if rel.is_empty() { root.clone() } else { "$root/$rel" })
+    for e in rows ?? [] {
+        let p = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if is_clutter(p) { continue }
+        if e.kind is .Dir { read_bundle(root, p, mut b) }
+        if e.kind is .File {
+            let s: Option<std.sys.Stat> = try std.sys.Fs.stat("$root/$p")
+            if s is .Some(x) && (x.mode & 73) != 0 { b.programs.push(p.clone()) }
+            b.files.push((p, std.sys.Fs.read("$root/$p") ?? []))
+        }
+    }
+}
+
+/// One of Hermes's own skills by "CATEGORY/NAME" or "NAME". `bundled` looks in `skills/` first.
+pub fn official_skill(c: Config, want: str, bundled: bool) -> std.Result<HubBundle, str> needs { Api, Sys } {
+    let all = match official_paths(c) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let hit = ""
+    for p in all { if official_id(p) == "official/$want" && (hit.is_empty() || bundled && p.starts_with("skills/")) { hit = p.clone() } }
+    if hit.is_empty() {
+        for p in all { if ends_part(p) == ends_part(want) && (hit.is_empty() || bundled && p.starts_with("skills/")) { hit = p.clone() } }
+    }
+    if hit.is_empty() { return .Err("Hermes has no skill '$want'") }
+    let here = hermes_checkout(c)
+    let b = HubBundle { name: ends_part(hit), source: "official", id: official_id(hit), trust: "builtin" }
+    if here.is_empty() {
+        match repo_skill(c, HERMES_REPO, hit) {
+            .Ok(x) => {
+                b.files = x.files.clone()
+                b.programs = x.programs.clone()
+            }
+            .Err(e) => return .Err(e)
+        }
+    } else { read_bundle("$here/$hit", "", mut b) }
+    // Some entries only point to the repository of the product they are for.
+    let d = skill_doc(bundle_text(b, "SKILL.md"))
+    let repo = yaml_at(d, ["metadata", "hermes", "upstream", "repo"]) ?? ""
+    let path = yaml_at(d, ["metadata", "hermes", "upstream", "path"]) ?? ""
+    if repo.is_empty() || path.is_empty() { return .Ok(b) }
+    match repo_skill(c, repo, path) {
+        .Ok(x) => .Ok(HubBundle { name: x.name.clone(), source: "official", id: b.id.clone(), trust: "trusted", files: x.files.clone(), programs: x.programs.clone(), upstream: repo })
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn bundle_text(b: HubBundle, path: str) -> str {
+    for f in b.files { if f.0 == path { return std.text.from_utf8_lossy(f.1.view_of()) } }
+    ""
+}
+
+/// Files in the usual folders that a SKILL.md mentions.
+priv fn mentioned_files(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in SUPPORT_DIRS {
+        let at: u64 = 0
+        loop {
+            let i: Option<u64> = try text.find_from("$d/", at)
+            let .Some(s) = i else { break }
+            let b = std.bytes.of_str(text)
+            let e = s
+            while e < b.len() && (std.text.is_ascii_alpha(b[e]) || std.text.is_ascii_digit(b[e]) || b[e] == '/' || b[e] == '.' || b[e] == '-' || b[e] == '_') { e += 1 }
+            let before = if s == 0 { ' ' } else { b[s - 1] }
+            let p = without_tail(text[s..e].clone(), ".")
+            at = std.num.max(e, s + 1)
+            let fresh = before != '/' && before != '-' && !std.text.is_ascii_alpha(before) && !std.text.is_ascii_digit(before) || s >= 2 && text[s - 2..s] == "./"
+            if fresh && !p.ends_with("/") && !safe_rel(p).is_empty() && ends_part(p).contains(".") && !out.contains(p) { out.push(p) }
+        }
+    }
+    out
+}
+
+/// A SKILL.md at an address, with the files it mentions beside it.
+priv fn url_skill(url: str, source: str, id: str, more: Vec<str>) -> std.Result<HubBundle, str> needs { Web } {
+    let page = match try Web.fetch(url) { .Ok(p) => p, .Err(e) => return .Err(e.why) }
+    if page.status != 200 { return .Err("HTTP ${page.status} from $url") }
+    let text = page.body.clone()
+    if !text.trim_start().starts_with("---") { return .Err("$url is not a skill: it has no front matter") }
+    let dir = url[0..url.len() - ends_part(url).len() - 1].clone()
+    let name = slug_of_skill(skill_meta(text).0)
+    if name.is_empty() { name = slug_of_skill(ends_part(dir)) }
+    let b = HubBundle { name, source: source.clone(), id: id.clone(), trust: "community" }
+    b.files.push(("SKILL.md", std.bytes.of_str(text)))
+    let list = mentioned_files(text)
+    for m in more { if !safe_rel(m).is_empty() && m != "SKILL.md" && !list.contains(m) { list.push(safe_rel(m)) } }
+    for p in list {
+        if b.files.len() >= 60 { break }
+        let got: Option<Page> = try Web.fetch("$dir/${hub_path(p)}")
+        // An address that answers every path with a web page has no such file.
+        if got is .Some(g) && g.status == 200 && !(g.kind.contains("text/html") && !p.ends_with(".html")) { b.files.push((p.clone(), std.bytes.of_str(g.body))) }
+    }
+    .Ok(b)
+}
+
+priv fn known_index(base: str) -> std.Result<std.json.Value, str> needs { Web } {
+    let page = match try Web.fetch("$base/index.json") { .Ok(p) => p, .Err(e) => return .Err(e.why) }
+    if page.status != 200 { return .Err("HTTP ${page.status} from $base/index.json") }
+    let v: Option<std.json.Value> = try std.json.Value.parse(page.body)
+    match v { .Some(x) => .Ok(x.get("skills") ?? std.json.Value.Null), .None => .Err("$base/index.json is not JSON") }
+}
+
+/// `https://host/.well-known/skills` for any address on that host.
+priv fn known_base(url: str) -> str {
+    let at: Option<u64> = try url.find_from("/.well-known/skills", 0)
+    if at is .Some(i) { url[0..i + 19].clone() } else { "${without_tail(url, "/")}/.well-known/skills" }
+}
+
+/// Hermes stopped taking skills from some registries.
+priv fn closed_source(id: str) -> str {
+    let low = std.text.ascii_lower_str(id)
+    let host = hub_origin(low).replace("https://", "").replace("http://", "").replace("www.", "")
+    let name = if low.starts_with("skills-sh/") || low.starts_with("skills.sh/") || host == "skills.sh" { "skills.sh" } else if low.starts_with("@") || low.starts_with("clawhub/") || host == "clawhub.ai" { "ClawHub" } else { "" }
+    if name.is_empty() { "" } else { "Hermes no longer sources skills from $name. Existing installed copies are left unchanged." }
+}
+
+/// Downloads the skill that an identifier names.
+pub fn hub_fetch(c: Config, raw: str) -> std.Result<HubBundle, str> needs { Api, Web, Sys } {
+    let id = without_tail(raw.trim(), "/")
+    let no = closed_source(id)
+    if !no.is_empty() { return .Err(no) }
+    if id.starts_with("official/") { return official_skill(c, id[9..].clone(), false) }
+    if id.starts_with("lobehub/") { return lobehub_skill(c, id[8..].clone()) }
+    if id.starts_with("browse-sh/") { return browse_sh_skill(c, id[10..].clone()) }
+    if id.starts_with("well-known:") {
+        let rest = id[11..].clone()
+        let name = ends_part(rest)
+        let base = rest[0..rest.len() - std.num.min(name.len() + 1, rest.len())].clone()
+        let list = match known_index(base) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) && arg_str(x, "name", "") == name { return url_skill("$base/${hub_path(name)}/SKILL.md", "well-known", id, names_at(x, "files")) } }
+        return .Err("$base lists no skill '$name'")
+    }
+    for p in ["https://github.com/", "http://github.com/", "https://www.github.com/"] {
+        if !id.starts_with(p) { continue }
+        let parts = id[p.len()..].clone().split("/")
+        if parts.len() < 2 { return .Err("'$id' is not a repository address") }
+        let repo = "${parts[0]}/${without_tail(parts[1], ".git")}"
+        return repo_skill(c, repo, if parts.len() > 4 && (parts[2] == "tree" || parts[2] == "blob") { std.text.join(parts[4..].to_vec(), "/") } else { "" })
+    }
+    if id.starts_with("https://") || id.starts_with("http://") {
+        if id.contains("/.well-known/skills/") && !id.ends_with(".md") && !id.ends_with(".json") { return hub_fetch(c, "well-known:$id") }
+        if !id.ends_with(".md") { return .Err("Give the address of a SKILL.md file. To see what a site offers: bhermes skills search $id") }
+        return url_skill(id, "url", id, [])
+    }
+    let parts = id.split("/")
+    if parts.len() < 2 { return .Err("'$id' is not a full identifier") }
+    repo_skill(c, "${parts[0]}/${parts[1]}", std.text.join(parts[2..].to_vec(), "/"))
+}
+
+/// A list of words in a JSON object, whether they are text or not.
+pub fn names_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = v.get(key) ?? std.json.Value.Null
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+/// "REPO PATH" rows that the person added.
+pub fn own_taps(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(std.sys.Fs.read_text("${hub_dir(c)}/taps.json") ?? "") ?? std.json.Value.Null
+    let list = v.get("taps") ?? std.json.Value.Null
+    for i in 0..list.len() { if list.at_view(i) is .Some(t) && !arg_str(t, "repo", "").is_empty() { out.push("${arg_str(t, "repo", "")} ${arg_str(t, "path", "skills/")}") } }
+    out
+}
+
+priv fn matches_query(q: str, text: str) -> bool { q.is_empty() || std.text.ascii_lower_str(text).contains(q) }
+
+/// How good a hit is: 0 for the very name.
+priv fn hit_rank(q: str, h: HubSkill) -> u64 {
+    let n = std.text.ascii_lower_str(h.name)
+    let r: u64 = if n == q { 0 } else if n.starts_with(q) { 1 } else if n.contains(q) { 2 } else { 3 }
+    r * 10 + match h.trust { "builtin" => 0, "trusted" => 1, _ => 2 }
+}
+
+/// Skills that match, best first, and what went wrong on the way. An empty query lists everything.
+/// `source` is all, official, github, index, lobehub, browse-sh or well-known.
+pub fn hub_search(c: Config, query: str, source: str, limit: u64) -> (Vec<HubSkill>, Vec<str>) needs { Api, Web, Sys } {
+    let out: Vec<HubSkill> = []
+    let bad: Vec<str> = []
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.starts_with("https://") || q.starts_with("http://") {
+        let base = known_base(query.trim())
+        match known_index(base) {
+            .Ok(list) => for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(HubSkill { name: arg_str(x, "name", ""), about: arg_str(x, "description", ""), source: "well-known", id: "well-known:$base/${arg_str(x, "name", "")}", trust: "community" }) } }
+            .Err(e) => bad.push(e)
+        }
+        return (out, bad)
+    }
+    let seen: Vec<str> = []
+    if source == "all" || source == "official" {
+        match official_paths(c) {
+            .Ok(all) => {
+                let here = hermes_checkout(c)
+                for p in all {
+                    let about = if here.is_empty() { "" } else { skill_meta(std.sys.Fs.read_text("$here/$p/SKILL.md") ?? "").1 }
+                    if !matches_query(q, "$p $about") { continue }
+                    seen.push(official_id(p))
+                    out.push(HubSkill { name: ends_part(p), about, source: "official", id: official_id(p), trust: "builtin" })
+                }
+            }
+            .Err(e) => bad.push("official: $e")
+        }
+    }
+    if source == "all" && !q.is_empty() || source == "lobehub" { lobehub_search(c, q, limit, mut out, mut bad) }
+    if source == "all" && !q.is_empty() || source == "browse-sh" { browse_sh_search(c, q, limit, mut out, mut bad) }
+    let indexed = false
+    if source != "official" && source != "github" && source != "lobehub" && source != "browse-sh" {
+        let text = hub_cached(c, "hermes-index", 21_600)
+        if text.is_empty() {
+            for u in HUB_INDEX_URLS {
+                let at = c.at("skills.index_url", u)
+                match hub_get(c, at, "", "") {
+                    .Ok(r) => {
+                        text = r.text()
+                        hub_keep(c, "hermes-index", text)
+                        break
+                    }
+                    .Err(e) => bad.push("index: $e")
+                }
+                if at != u { break }
+            }
+        }
+        let v = std.json.Value.parse(text) ?? std.json.Value.Null
+        let list = v.get("skills") ?? std.json.Value.Null
+        indexed = list.len() > 0
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { continue }
+            let from = arg_str(x, "source", "index")
+            let repo = arg_str(x, "repo", "")
+            let path = arg_str(x, "path", "")
+            let id = if from == "official" { arg_str(x, "identifier", "") } else if is_repo(repo) { if path.is_empty() { repo.clone() } else { "$repo/$path" } } else { "" }
+            if id.is_empty() || seen.contains(id) || from == "clawhub" || from == "skills.sh" || from == "skills-sh" { continue }
+            if !matches_query(q, "${arg_str(x, "name", "")} ${arg_str(x, "description", "")} $id ${std.text.join(names_at(x, "tags"), " ")}") { continue }
+            seen.push(id.clone())
+            out.push(HubSkill { name: arg_str(x, "name", ""), about: arg_str(x, "description", ""), source: from.clone(), id, trust: if from == "official" { arg_str(x, "trust_level", "trusted") } else { repo_trust(repo) } })
+        }
+    }
+    if source == "all" || source == "github" {
+        let taps = own_taps(c)
+        if !indexed || source == "github" { for t in DEFAULT_TAPS { taps.push(t.clone()) } }
+        for t in taps {
+            let parts = t.split(" ")
+            let tree = match repo_tree(c, parts[0]) {
+                .Ok(x) => x
+                .Err(e) => {
+                    bad.push("${parts[0]}: $e")
+                    if e.starts_with("GitHub API rate limit") { break }
+                    continue
+                }
+            }
+            let groups = repo_groups(c, parts[0], tree)
+            for r in tree.rows {
+                if !r.path.starts_with(parts[1]) || !r.path.ends_with("/SKILL.md") { continue }
+                let p = r.path[0..r.path.len() - 9].clone()
+                let group = groups.lookup(ends_part(p)) ?? ""
+                if seen.contains("${parts[0]}/$p") || !matches_query(q, "$p $group") { continue }
+                seen.push("${parts[0]}/$p")
+                out.push(HubSkill { name: ends_part(p), about: "", source: "github", id: "${parts[0]}/$p", trust: repo_trust(parts[0]), group })
+            }
+        }
+    }
+    if !q.is_empty() { out.sort_by { a, b => hit_rank(q, a).cmp(hit_rank(q, b)) } }
+    if out.len() > limit { out.truncate(limit) }
+    (out, bad)
+}
+
+/// A full identifier for what the person typed, which may be only a name.
+pub fn full_identifier(c: Config, raw: str) -> std.Result<str, str> needs { Api, Web, Sys } {
+    let id = raw.trim()
+    if id.contains("/") || id.contains(":") || id.starts_with("@") { return .Ok(id) }
+    let (rows, bad) = hub_search(c, id, "all", 30)
+    let exact: Vec<str> = []
+    let official = ""
+    for r in rows {
+        if std.text.ascii_lower_str(r.name) != std.text.ascii_lower_str(id) { continue }
+        if r.source == "official" && official.is_empty() { official = r.id.clone() }
+        exact.push(r.id.clone())
+    }
+    if !official.is_empty() { return .Ok(official) }
+    if exact.len() == 1 { return .Ok(exact[0].clone()) }
+    if exact.len() > 1 { return .Err("Multiple skills named '$id' found:\n  ${std.text.join(exact, "\n  ")}\nUse the full identifier to install a specific one.") }
+    let near: Vec<str> = []
+    for r in rows { if near.len() < 5 { near.push(r.id.clone()) } }
+    if !near.is_empty() { return .Err("No exact match for '$id'. Did you mean one of these?\n  ${std.text.join(near, "\n  ")}") }
+    .Err("No skill named '$id' found in any source.${if bad.is_empty() { "" } else { "\n  ${std.text.join(bad, "\n  ")}" }}")
+}
+
+test "paths and identifiers of the hub" {
+    assert safe_rel("a/./b.md") == "a/b.md" && safe_rel("a\\b") == "a/b"
+    for bad in ["/etc/x", "../x", "a/../../b", "C:\\x", "a\nb", ""] { assert safe_rel(bad).is_empty() }
+    assert mentioned_files("see [x](references/a.md), `scripts/run.sh` and ./assets/p.png. Not https://e.x/scripts/no.sh or references/") == ["references/a.md", "scripts/run.sh", "assets/p.png"]
+    assert is_repo("a/b.c") && !is_repo("a/b/c") && !is_repo("../b") && !is_repo("a b/c")
+    assert hub_origin("https://Ex.com:1/a?b") == "https://ex.com:1" && known_base("https://x.y/") == "https://x.y/.well-known/skills"
+    assert closed_source("skills-sh/a/b").contains("skills.sh") && closed_source("https://clawhub.ai/x").contains("ClawHub") && closed_source("a/b/c").is_empty()
+}

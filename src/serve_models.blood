@@ -1,0 +1,477 @@
+/// Models and providers for the desktop app and the web page: what can be picked, what is picked for
+/// the chat and for side jobs, endpoints of one's own, stored keys. Routes, keys and model lists come
+/// from the router (`providers.blood`, `models.blood`) and changes go through `bhermes model` and
+/// `bhermes auth`. The shapes are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// The route of the model that is picked.
+pub fn route_now(c: Config) -> Route { resolve_route(c, conf_value(c), c.model) }
+
+/// The provider and the model as a person knows them: a session's model may be `PROVIDER:MODEL`.
+pub fn model_parts(c: Config) -> (str, str) {
+    let r = route_now(c)
+    (if r.id == "custom" && r.base.contains("openrouter.ai") { "openrouter" } else if r.id.is_empty() { "custom" } else { r.id.clone() }, r.model.clone())
+}
+
+pub fn provider_name(c: Config) -> str { model_parts(c).0 }
+
+/// True when a request with these settings has a chance: a model, and a key if its provider wants one.
+pub fn has_route(c: Config) -> bool needs { std.sys.Fs } {
+    let r = route_now(c)
+    r.problem.is_empty() && !r.model.is_empty() && key_source(c, r) != "missing"
+}
+
+/// Whether any provider can be used, also one that has no model chosen yet.
+pub fn has_provider(c: Config) -> bool needs { std.sys.Fs } {
+    if has_route(c) { return true }
+    let conf = conf_value(c)
+    let own = custom_names(conf)
+    for n in own {
+        let r = provider_route(c, conf, n, "", std.json.Value.Null)
+        if !r.base.is_empty() && r.problem.is_empty() && key_source(c, r) != "missing" { return true }
+    }
+    // One of ours on this computer needs no key, and says nothing about whether it runs.
+    // AWS keys are there for many other reasons.
+    for p in all_providers() {
+        if p.id == "bedrock" { continue }
+        let from = key_source(c, provider_route(c, conf, p.id, "", std.json.Value.Null))
+        if from != "missing" && from != "none" { return true }
+    }
+    false
+}
+
+/// Picks a model for one session. "" keeps the model or the provider.
+pub fn use_model(mut c: Config, model: str, provider: str) {
+    let (p, m) = model_parts(c)
+    let main = c.clone()
+    main.model = ""
+    let name = if model.is_empty() { m } else { model.clone() }
+    let to = if provider.is_empty() { p } else { provider.clone() }
+    c.model = if to == provider_name(main) { name } else { "$to:$name" }
+}
+
+/// Makes a model the one new sessions start with. "" or why it did not work.
+pub fn save_model(c: Config, model: str, provider: str) -> str needs { Sys, sql.Db, Web, Api, http.Client } {
+    let words: Vec<str> = ["set", model.clone()]
+    if !provider.is_empty() && provider != provider_name(c) { for w in ["--provider", provider.clone()] { words.push(w.clone()) } }
+    let (out, code) = cli_run(c, "model", words)
+    if code == 0 { "" } else if out.is_empty() { "The model could not be set" } else { clip(out, 1000) }
+}
+
+priv fn model_ids(rows: Vec<ModelRow>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows { if out.len() < 2000 { out.push(r.id.clone()) } }
+    out
+}
+
+priv fn with_first(x: str, list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [x.clone()]
+    for y in list { out.push(y.clone()) }
+    out
+}
+
+/// The models of the picked provider.
+pub fn endpoint_models(c: Config) -> Vec<str> needs { Api, Sys } {
+    let r = route_now(c)
+    model_ids(models_of(c, r, first_key(c, conf_value(c), r), 8000))
+}
+
+priv fn provider_row_server(c: Config, conf: std.json.Value, r: Route, now: bool, models: Vec<str>) -> str needs { std.sys.Fs } {
+    let o = Obj.new()
+    let name = first_of(r.conf, ["name"])
+    o.text("slug", r.id)
+    o.text("name", if name.is_empty() { r.id.clone() } else { name })
+    o.raw("models", std.json.encode<Vec<str>>(models))
+    o.num("total_models", models.len().to_i64())
+    o.flag("is_current", now)
+    o.flag("is_user_defined", custom_names(conf).contains(r.id))
+    o.flag("authenticated", r.problem.is_empty() && key_source(c, r) != "missing")
+    o.text("api_url", r.base)
+    o.text("auth_type", if only_account(r.id) { "oauth" } else { "api_key" })
+    if !r.vars.is_empty() { o.text("key_env", r.vars[0]) }
+    o.text("source", "config")
+    o.done()
+}
+
+/// Every provider that can be used, with its models, the current one first. With `bare` also those
+/// that still need a key.
+pub fn model_options(c: Config, bare: bool) -> str needs { Api, Sys } {
+    let conf = conf_value(c)
+    let (here, model) = model_parts(c)
+    let all: Vec<Route> = [route_now(c)]
+    let without: Vec<Route> = []
+    let names = custom_names(conf)
+    for p in all_providers() { names.push(p.id.clone()) }
+    for n in names {
+        let r = provider_route(c, conf, n, "", std.json.Value.Null)
+        if r.id == here || r.base.is_empty() { continue }
+        if key_source(c, r) == "missing" || find_provider(n) is .Some(p) && p.vars.is_empty() && !c.names("providers").contains(n) { without.push(r) } else { all.push(r) }
+    }
+    let lists = std.tasks.for_n_bounded<Vec<str>>(all.len(), 6, { i =>
+        let own = json_keys_providers(at_path(all[i].conf, "models"))
+        if i > 0 && !own.is_empty() { own } else { model_ids(models_of(c, all[i], first_key(c, conf, all[i]), 8000)) }
+    })
+    let rows: Vec<str> = []
+    for i in 0..all.len() {
+        let r = all[i].clone()
+        let list = lists[i].clone()
+        if i == 0 {
+            r.id = here.clone()
+            if !model.is_empty() && !list.contains(model) { list = with_first(model, list) }
+        }
+        rows.push(provider_row_server(c, conf, r, i == 0, list))
+    }
+    if bare { for r in without { rows.push(provider_row_server(c, conf, r, false, [])) } }
+    "{\"providers\":${json_array(rows)},\"model\":${js(model)},\"provider\":${js(here)}}"
+}
+
+/// Stores the key of a provider, in `.env` under the name that the provider reads.
+pub fn save_provider_key(c: Config, slug: str, key: str) -> str needs { Sys } fails { RpcError } {
+    let x = c.reload()
+    let conf = conf_value(x)
+    if find_provider(slug) is .None && !custom_names(conf).contains(slug) { fail rpc_err(4002, "unknown provider: ${clip(slug, 80)}") }
+    let r = provider_route(x, conf, slug, "", std.json.Value.Null)
+    if r.vars.is_empty() { fail rpc_err(4002, "$slug takes no API key") }
+    let bad = save_env(c, r.vars[0], if key.is_empty() { .None } else { .Some(key.clone()) })
+    if !bad.is_empty() { fail rpc_err(5001, bad) }
+    provider_row_server(c.reload(), conf, r, r.id == provider_name(x), [])
+}
+
+// ── Side jobs ───────────────────────────────────────────────────────────────
+
+const AUX_JOBS: str = "vision compression approval mcp title_generation review voice_chat triage_specifier kanban_decomposer profile_describer curator"
+
+priv fn aux_json(c: Config) -> str {
+    let rows: Vec<str> = []
+    for t in words_list(AUX_JOBS) {
+        let base = c.at("auxiliary.$t.base_url", "")
+        let o = Obj.new()
+        o.text("task", t)
+        let p = c.at("auxiliary.$t.provider", "")
+        o.text("provider", if p.is_empty() { "auto" } else { p })
+        o.text("model", c.at("auxiliary.$t.model", ""))
+        o.text("base_url", base)
+        let e = c.at("auxiliary.$t.reasoning_effort", "")
+        o.raw("reasoning_effort", if e.is_empty() { "null" } else { js(e) })
+        o.flag("local_endpoint", base.contains("://localhost") || base.contains("://127.") || base.contains("://[::1]"))
+        rows.push(o.done())
+    }
+    let (p, m) = model_parts(c)
+    "{\"tasks\":${json_array(rows)},\"main\":{\"provider\":${js(p)},\"model\":${js(m)}}}"
+}
+
+/// Sets the model of one side job. An empty job means all of them, `__reset__` puts them back to "auto".
+priv fn aux_set(c: Config, v: std.json.Value) -> Res needs { std.sys.Fs } {
+    let job = std.text.ascii_lower_str(arg_str(v, "task", "").trim())
+    let (provider, model) = (arg_str(v, "provider", "").trim(), arg_str(v, "model", "").trim())
+    let reset = job == "__reset__"
+    if !job.is_empty() && !reset && !words_list(AUX_JOBS).contains(job) { return Res.fail(400, "unknown task: ${clip(job, 60)}") }
+    if provider.is_empty() && !reset { return Res.fail(400, "provider required") }
+    let jobs: Vec<str> = if job.is_empty() || reset { words_list(AUX_JOBS) } else { [job] }
+    for t in jobs {
+        let sets: Vec<(str, Option<str>)> = if reset || provider == "auto" { [("provider", .Some("\"auto\"")), ("model", .None), ("base_url", .None), ("api_key", .None)] } else { [("provider", .Some(js(provider))), ("model", .Some(js(model))), ("base_url", if arg_str(v, "base_url", "").is_empty() { Option<str>.None } else { .Some(js(arg_str(v, "base_url", ""))) })] }
+        for s in sets {
+            let x = c.reload()
+            if s.1 is .None && c.at("auxiliary.$t.${s.0}", "").is_empty() { continue }
+            if (try set_config(mut x, ["auxiliary", t.clone(), s.0.clone()], s.1)) is .Err(e) { return Res.fail(400, e.why) }
+        }
+        if has_arg(v, "reasoning_effort") {
+            let x = c.reload()
+            let e = arg_str(v, "reasoning_effort", "")
+            if (try set_config(mut x, ["auxiliary", t.clone(), "reasoning_effort"], if e.is_empty() { .None } else { .Some(js(e)) })) is .Err(e) { return Res.fail(400, e.why) }
+        }
+    }
+    Res.ok("{\"ok\":true,\"scope\":\"auxiliary\",\"provider\":${js(provider)},\"model\":${js(model)},\"tasks\":${std.json.encode<Vec<str>>(jobs)}}")
+}
+
+// ── Several models together ─────────────────────────────────────────────────
+
+priv fn moa_json(c: Config) -> str {
+    let all = Rec.new()
+    let set = c.section(["moa", "presets"])
+    for k in json_keys(set) {
+        let p = Rec.from_value(json_member(set, k)) ?? Rec.new()
+        if !p.has("reference_models") { p.put_raw("reference_models", "[]") }
+        if !p.has("aggregator") { p.put_raw("aggregator", "{\"provider\":\"\",\"model\":\"\"}") }
+        if !p.has("enabled") { p.put_bool("enabled", true) }
+        all.put_raw(k, p.done())
+    }
+    let keys = all.keys()
+    if keys.is_empty() { all.put_raw("default", "{\"reference_models\":[],\"aggregator\":{\"provider\":\"\",\"model\":\"\"},\"enabled\":true}") }
+    let first = c.at("moa.default_preset", "")
+    if !all.has(first) { first = all.keys()[0].clone() }
+    let active = c.at("moa.active_preset", "")
+    let o = Rec.parse(all.raw(first)) ?? Rec.new()
+    o.put("default_preset", first)
+    o.put("active_preset", if all.has(active) { active } else { "" })
+    o.put_raw("presets", all.done())
+    o.done()
+}
+
+priv fn moa_save(c: Config, v: std.json.Value) -> Res needs { std.sys.Fs } {
+    let sets = v.get("presets") ?? std.json.Value.Null
+    if !sets.is_object() || sets.len() == 0 { return Res.fail(422, "presets must name at least one preset") }
+    // Half a preset is refused, because saving it would drop what was there.
+    for k in json_keys(sets) {
+        let p = json_member(sets, k)
+        let refs = jlist(p, "reference_models")
+        for m in refs { if arg_str(m, "model", "").trim().is_empty() { return Res.fail(422, "Invalid MoA config: a reference model of '${clip(k, 60)}' has no name") } }
+        if refs.is_empty() { return Res.fail(422, "Invalid MoA config: '${clip(k, 60)}' has no reference models") }
+    }
+    let x = c.reload()
+    if (try set_config(mut x, ["moa", "presets"], .Some(sets.encode()))) is .Err(e) { return Res.fail(400, e.why) }
+    for k in ["default_preset", "active_preset"] { if has_arg(v, k) { if (try set_config(mut x, ["moa", k.clone()], .Some(js(arg_str(v, k, ""))))) is .Err(e) { return Res.fail(400, e.why) } } }
+    Res.ok("{\"ok\":true,${moa_json(c.reload())[1..]}")
+}
+
+// ── Endpoints of one's own ──────────────────────────────────────────────────
+
+priv fn endpoint_id(name: str) -> str {
+    let out = ""
+    for ch in std.bytes.of_str(std.text.ascii_lower_str(name.trim())) { out.push(if ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_' { std.text.from_utf8_lossy([ch]) } else { "-" }) }
+    while out.starts_with("-") { out = out[1..].clone() }
+    while out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+priv fn own_endpoints(c: Config) -> str needs { std.sys.Fs } {
+    let conf = conf_value(c)
+    let (here, model) = model_parts(c)
+    let rows: Vec<str> = []
+    for n in custom_names(conf) {
+        let r = provider_route(c, conf, n, "", std.json.Value.Null)
+        let models = json_keys_providers(at_path(r.conf, "models"))
+        if !r.model.is_empty() && !models.contains(r.model) { models = with_first(r.model, models) }
+        let key = if r.key.is_empty() && !r.vars.is_empty() { c.secret(r.vars[0]) } else { r.key.clone() }
+        let o = Obj.new()
+        let shown = first_of(r.conf, ["name"])
+        o.text("id", n)
+        o.text("name", if shown.is_empty() { n.clone() } else { shown })
+        o.text("base_url", r.base)
+        o.text("model", r.model)
+        o.raw("models", std.json.encode<Vec<str>>(models))
+        o.flag("has_api_key", !key.is_empty())
+        o.raw("api_key_preview", if key.is_empty() { "null" } else { js(mask_key(key)) })
+        o.text("api_mode", first_of(r.conf, ["api_mode"]))
+        let window = at_path(r.conf, "context_length").as_i64() ?? 0
+        o.raw("context_length", if window > 0 { "$window" } else { "null" })
+        o.flag("discover_models", arg_bool(r.conf, "discover_models", true))
+        o.flag("is_current", here == r.id || here == "custom:$n")
+        rows.push(o.done())
+    }
+    "\"current\":{\"provider\":${js(here)},\"model\":${js(model)},\"base_url\":${js(route_now(c).base)}},\"endpoints\":${json_array(rows)}"
+}
+
+priv fn endpoint_save(c: Config, v: std.json.Value) -> Res needs { Sys, sql.Db, Web, Api, http.Client } {
+    let name = arg_str(v, "name", "").trim()
+    let id = arg_str(v, "id", "")
+    if id.is_empty() { id = endpoint_id(name) }
+    let base = no_slash(arg_str(v, "base_url", "").trim())
+    let model = arg_str(v, "model", "").trim()
+    if name.is_empty() || id.is_empty() || model.is_empty() { return Res.fail(400, "name, base_url and model are required") }
+    if origin_of(base) is .None { return Res.fail(400, "base_url must be an http:// or https:// address") }
+    if find_provider(id) is .Some(_) { return Res.fail(400, "'$id' is the name of a built-in provider; choose another one") }
+    let conf = conf_value(c)
+    let old = custom_block(conf, id) ?? std.json.Value.Null
+    let e = Rec.from_value(old) ?? Rec.new()
+    e.put("name", name)
+    e.put("base_url", base)
+    e.put("model", model)
+    if opt_text(v, "api_mode") is .Some(m) { if m.is_empty() { e.drop("api_mode") } else { e.put("api_mode", m) } }
+    if v.get_view("context_length") is .Some(n) { if n.as_i64() is .Some(k) && k > 0 { e.put_int("context_length", k) } }
+    e.put_bool("discover_models", arg_bool(v, "discover_models", true))
+    if v.get_view("models") is .Some(l) && l.is_array() {
+        let m = Rec.new()
+        for n in json_strings(l) { m.put_raw(n, (json_member(json_member(old, "models"), n)).encode().replace("null", "{}")) }
+        e.put_raw("models", m.done())
+    }
+    let var = "${std.text.ascii_upper_str(id).replace("-", "_")}_API_KEY"
+    let key = opt_text(v, "api_key")
+    let was = first_of(old, KEYS_BLOCK_URL)
+    // A stored key never goes to another server than the one it was given for.
+    let moved = !was.is_empty() && origin_of(was) != origin_of(base)
+    if key is .Some(_) || moved {
+        for k in ["api_key", "key_env", "key_cmd"] { if e.has(k) { e.drop(k) } }
+        let k = (key ?? "").trim()
+        let bad = if k.is_empty() && c.secret(var).is_empty() { "" } else { save_env(c, var, if k.is_empty() { .None } else { .Some(k) }) }
+        if !bad.is_empty() { return Res.fail(400, bad) }
+    }
+    let x = c.reload()
+    if (try set_config(mut x, ["providers", id.clone()], .Some(e.done()))) is .Err(why) { return Res.fail(400, why.why) }
+    if arg_bool(v, "make_default", false) {
+        let bad = save_model(c.reload(), model, id)
+        if !bad.is_empty() { return Res.fail(400, bad) }
+    }
+    Res.ok("{\"ok\":true,\"id\":${js(id)},${own_endpoints(c.reload())}}")
+}
+
+/// Asks a server for its models, with a key that came with the call or the one stored for that server.
+priv fn endpoint_try(c: Config, base: str, key: str, mode: str) -> str needs { Api } {
+    let url = no_slash(base.trim())
+    if origin_of(url) is .None { return "{\"ok\":false,\"reachable\":true,\"message\":\"Enter an http:// or https:// address first.\",\"models\":[]}" }
+    let status: u64 = 0
+    let places: Vec<str> = [url.clone()]
+    if !url.ends_with("/v1") { places.push("$url/v1") }
+    for at in places {
+        let r = provider_route(c, std.json.Value.Null, "custom", "", json_of("{\"base_url\":${js(at)},\"api_mode\":${js(mode)}}"))
+        let call = json_call("GET", "$at/models", "", "")
+        call.timeout_ms = 10_000
+        for h in route_headers(Ask { route: r }, key) { call.headers.push(h.clone()) }
+        let .Ok(x) = try Api.call(call) else { continue }
+        status = x.status.to_u64()
+        if x.status != 200 { continue }
+        let ids = model_ids(model_rows(x.json()))
+        if ids.is_empty() { continue }
+        let rows: Vec<str> = []
+        for m in ids { rows.push("{\"id\":${js(m)}}") }
+        return "{\"ok\":true,\"reachable\":true,\"message\":\"\",\"models\":${std.json.encode<Vec<str>>(ids)},\"model_details\":${json_array(rows)},\"resolved_base_url\":${js(at)}}"
+    }
+    let why = match status { 0 => "Could not reach $url/models.", 401 | 403 => if key.is_empty() { "The server wants an API key." } else { "The server rejected this API key." }, 200 => "The server answered, but not with a list of models.", n => "The server answered HTTP $n." }
+    "{\"ok\":false,\"reachable\":${status != 0},\"message\":${js(why)},\"models\":[]}"
+}
+
+/// Tries a key at its provider before it is saved.
+priv fn key_try(c: Config, v: std.json.Value) -> str needs { Api, std.sys.Fs } {
+    let (name, value) = (arg_str(v, "key", "").trim(), arg_str(v, "value", "").trim())
+    if value.is_empty() { return "{\"ok\":false,\"reachable\":true,\"message\":\"Enter a value first.\"}" }
+    if name == "OPENAI_BASE_URL" { return endpoint_try(c, value, arg_str(v, "api_key", "").trim(), "") }
+    for p in all_providers() {
+        if !p.vars.contains(name) || p.base.is_empty() { continue }
+        let r = provider_route(c, std.json.Value.Null, p.id, "", std.json.Value.Null)
+        // The list goes to a place of its own, because this key may be wrong.
+        let call = json_call("GET", "${if r.api == "anthropic" && !r.base.ends_with("/v1") { "${r.base}/v1" } else { r.base }}/models", "", "")
+        call.timeout_ms = 10_000
+        for h in route_headers(Ask { route: r }, value) { call.headers.push(h.clone()) }
+        let .Ok(x) = try Api.call(call) else { return "{\"ok\":false,\"reachable\":false,\"message\":\"Could not reach the provider to verify the key.\"}" }
+        return if x.status == 401 || x.status == 403 { "{\"ok\":false,\"reachable\":true,\"message\":\"That API key was rejected. Double-check it and try again.\"}" } else if x.status == 200 || x.status == 429 { "{\"ok\":true,\"reachable\":true,\"message\":\"\"}" } else { "{\"ok\":false,\"reachable\":true,\"message\":\"Provider returned HTTP ${x.status} for this key.\"}" }
+    }
+    "{\"ok\":true,\"reachable\":false,\"message\":\"\"}"
+}
+
+// ── Stored keys ─────────────────────────────────────────────────────────────
+
+priv fn pool_json(c: Config) -> Res needs { std.sys.Fs } {
+    let .Ok(auth) = try read_auth(c) else { return Res.fail(500, "auth.json cannot be read") }
+    let rows: Vec<str> = []
+    for p in json_keys_providers(at_path(auth, "credential_pool")) {
+        let keys: Vec<str> = []
+        for e in ordered_pool(pool_of(auth, p)) {
+            let o = some_fields(Rec.from_value(e) ?? Rec.new(), "id label auth_type source priority last_status request_count base_url")
+            o.put_int("index", keys.len().to_i64() + 1)
+            o.put("token_preview", mask_key(arg_str(e, "access_token", "")))
+            keys.push(o.done())
+        }
+        if !keys.is_empty() { rows.push("{\"provider\":${js(p)},\"entries\":${json_array(keys)}}") }
+    }
+    Res.ok("{\"providers\":${json_array(rows)}}")
+}
+
+/// The routes of this file. `.None` for any other path.
+pub fn models_rest(c: Config, r: Req) -> Option<Res> needs { Sys, sql.Db, Web, Api, http.Client } {
+    let get = r.method == "GET" || r.method == "HEAD"
+    let post = r.method == "POST"
+    let x = c.reload()
+    let own = "/api/providers/custom-endpoints"
+    let pool = "/api/credentials/pool"
+    .Some(match r.path {
+        "/api/model/info" if get => {
+            let (p, m) = model_parts(x)
+            settle_window(mut x)
+            let n = x.context_length
+            Res.ok("{\"model\":${js(m)},\"provider\":${js(p)},\"auto_context_length\":$n,\"config_context_length\":${parsed_i64(x.at("model.context_length", "")) ?? 0},\"effective_context_length\":$n,\"capabilities\":{}}")
+        }
+        "/api/model/options" if get => Res.ok(model_options(x, is_yes(r.param("include_unconfigured"))))
+        "/api/model/auxiliary" if get => Res.ok(aux_json(x))
+        "/api/model/moa" if get => Res.ok(moa_json(x))
+        "/api/model/moa" if r.method == "PUT" => moa_save(x, r.json())
+        "/api/model/set" if post => {
+            let v = r.json()
+            if arg_str(v, "scope", "main") == "auxiliary" { return .Some(aux_set(x, v)) }
+            let (m, p) = (arg_str(v, "model", "").trim(), arg_str(v, "provider", "").trim())
+            if m.is_empty() { return .Some(Res.fail(400, "model required")) }
+            let bad = save_model(x, m, p)
+            if bad.is_empty() { Res.ok("{\"ok\":true,\"scope\":\"main\",\"model\":${js(m)},\"provider\":${js(provider_name(c.reload()))}}") } else { Res.fail(400, bad) }
+        }
+        "/api/providers/custom-endpoints" if get => Res.ok("{${own_endpoints(x)}}")
+        "/api/providers/custom-endpoints" if post => endpoint_save(x, r.json())
+        "/api/providers/custom-endpoints/validate" if post => {
+            let v = r.json()
+            let base = arg_str(v, "base_url", "")
+            let key = arg_str(v, "api_key", "").trim()
+            if opt_text(v, "api_key") is .None && !arg_str(v, "id", "").is_empty() {
+                let s = provider_route(x, conf_value(x), arg_str(v, "id", ""), "", std.json.Value.Null)
+                if origin_of(s.base) is .Some(a) && origin_of(base) == .Some(a) { key = first_key(x, conf_value(x), s) }
+            }
+            Res.ok(endpoint_try(x, base, key, arg_str(v, "api_mode", "")))
+        }
+        "/api/providers/validate" if post => Res.ok(key_try(x, r.json()))
+        "/api/credentials/pool" if get => pool_json(x)
+        "/api/credentials/pool" if post => {
+            let v = r.json()
+            let words: Vec<str> = ["add", arg_str(v, "provider", "").trim(), "--api-key", arg_str(v, "api_key", "").trim()]
+            if words[1].is_empty() || words[3].is_empty() || words[1].starts_with("-") { return .Some(Res.fail(400, "provider and api_key are required")) }
+            if !arg_str(v, "label", "").trim().is_empty() { for w in ["--label", arg_str(v, "label", "").trim()] { words.push(w.clone()) } }
+            pool_done(c, words[1], words)
+        }
+        _ => {
+            if path_after(r.path, "$own/") is .Some(rest) {
+                let parts = rest.split("/")
+                let id = percent_decoded(parts[0])
+                let block = custom_block(conf_value(x), id)
+                let .Some(b) = block else { return .Some(Res.fail(404, "custom endpoint not found")) }
+                if post && parts.len() == 2 && parts[1] == "activate" {
+                    let m = provider_route(x, conf_value(x), id, "", std.json.Value.Null).model
+                    if m.is_empty() { return .Some(Res.fail(400, "custom endpoint is incomplete")) }
+                    let bad = save_model(x, m, id)
+                    return .Some(if bad.is_empty() { Res.ok("{\"ok\":true,\"provider\":${js(id)},\"model\":${js(m)}}") } else { Res.fail(400, bad) })
+                }
+                if r.method != "DELETE" || parts.len() != 1 || b.is_null() { return .None }
+                let list = at_path(conf_value(x), "providers")
+                let name = ""
+                for k in json_keys(list) { if endpoint_id(k) == endpoint_id(id) { name = k.clone() } }
+                if name.is_empty() { return .Some(Res.fail(400, "'$id' is in the old custom_providers list; remove it in config.yaml")) }
+                let here = provider_name(x) == id
+                if (try set_config(mut x, ["providers", name], .None)) is .Err(e) { return .Some(Res.fail(400, e.why)) }
+                if here { if (try set_config(mut x, ["model"], .None)) is .Err(e) { return .Some(Res.fail(400, e.why)) } }
+                let var = "${std.text.ascii_upper_str(id).replace("-", "_")}_API_KEY"
+                if dotenv_get(std.sys.Fs.read_text("${c.home}/.env") ?? "", var) is .Some(_) { let _ = save_env(c, var, .None) }
+                return .Some(Res.ok("{\"ok\":true,${own_endpoints(c.reload())}}"))
+            }
+            if path_after(r.path, "$pool/") is .Some(rest) && r.method == "DELETE" {
+                let parts = rest.split("/")
+                if parts.len() != 2 || parsed_u64(parts[1]) is .None { return .Some(Res.fail(404, "No pool entry at that index")) }
+                let p = percent_decoded(parts[0])
+                return .Some(pool_done(c, p, ["remove", p.clone(), parts[1].clone()]))
+            }
+            return .None
+        }
+    })
+}
+
+priv fn pool_done(c: Config, provider: str, words: Vec<str>) -> Res needs { Sys, sql.Db, Web, Api, http.Client } {
+    let (out, code) = cli_run(c, "auth", words)
+    if code != 0 { return Res.fail(400, if out.is_empty() { "It did not work" } else { clip(out, 1000) }) }
+    let n = match try read_auth(c) { .Ok(a) => pool_of(a, provider).len(), .Err(_) => 0 }
+    Res.ok("{\"ok\":true,\"provider\":${js(provider)},\"count\":$n,\"cleaned\":[],\"hints\":[]}")
+}
+
+test "a session's model names its provider, and a key's server stays its own" {
+    provide { std.sys.Host, Mcp.Off } {
+        let c = test_config("srvmodels")
+        c.yaml_text = "model: {default: big, base_url: 'http://127.0.0.1:1/v1'}\nproviders:\n  box: {base_url: 'http://127.0.0.1:2/v1', model: small}\n"
+        c.model = "big"
+        assert model_parts(c) == ("custom", "big")
+        use_model(mut c, "small", "box")
+        assert model_parts(c) == ("box", "small") && route_now(c).base == "http://127.0.0.1:2/v1"
+        use_model(mut c, "other", "")
+        assert model_parts(c) == ("box", "other")
+        use_model(mut c, "claude-x", "anthropic")
+        assert model_parts(c) == ("anthropic", "claude-x") && route_now(c).base.contains("anthropic.com") && !has_route(c) && has_provider(c)
+        use_model(mut c, "big", "custom")
+        assert c.model == "big" && has_route(c)
+        c.yaml_text = ""
+        c.model = ""
+        assert !has_provider(c)
+        assert endpoint_id(" My Box! ") == "my-box"
+    }
+}

@@ -1,0 +1,80 @@
+/// The inbox of the desktop app: what the scheduled jobs of every profile have brought, newest first.
+/// The methods, their shapes and the rules for "unread" are Hermes Agent's `gateway/session_inbox.py`
+/// (MIT, Nous Research). An item is the session of a run; it is unread until its session was read.
+namespace bhermes
+
+@derive(sql.Row) struct InboxHit { id: str, active: i64, read_at: i64, said: str }
+
+@derive(sql.Row) struct InboxId { id: str }
+
+/// The newest `most` results of one profile. A run without a session has nothing to open, so it is only
+/// in the history of its job.
+priv fn inbox_of(c: Config, most: i64) -> Vec<(i64, str)> needs { std.sys.Process, sql.Db, std.sys.Fs } fails { CronError } {
+    cron_ok(try sql.exec_script(CRON_TABLES))?
+    let names: Map<str, str> = Map.new()
+    for j in cron_load(c)? { names.insert(j.str("id"), j.str("name")) }
+    let runs: Map<str, ExecRow> = Map.new()
+    for x in cron_ok(try sql"SELECT id, job_id, source, pid, status, scheduled_instant, claimed_at, started_at, finished_at, error, delivery_outcome FROM cron_executions ORDER BY rowid DESC LIMIT 2000".query_as<ExecRow>())? { runs.insert("cron_${x.job_id}_${x.id}", x.clone()) }
+    let rows = cron_ok(try sql"SELECT s.id AS id, COALESCE((SELECT at FROM messages WHERE session = s.id ORDER BY id DESC LIMIT 1), s.started) AS active, COALESCE(m.read_at, 0) AS read_at, COALESCE((SELECT substr(content, 1, 600) FROM messages WHERE session = s.id AND role = 'assistant' AND trim(content) <> '' ORDER BY id DESC LIMIT 1), '') AS said FROM sessions s LEFT JOIN srv_meta m ON m.id = s.id WHERE s.parent = '' AND s.id LIKE 'cron!_%' ESCAPE '!' AND COALESCE(m.archived, 0) = 0 ORDER BY s.started DESC LIMIT ${most}".query_as<InboxHit>())?
+    let out: Vec<(i64, str)> = []
+    for r in rows {
+        let x = runs.lookup(r.id)
+        let (live, failed, why) = match x { .Some(e) => ((e.status == "claimed" || e.status == "running") && cron_alive(e.pid), e.status == "failed", e.error.clone()), .None => (false, false, "") }
+        let job = match x { .Some(e) => e.job_id.clone(), .None => r.id.split("_")[1].clone() }
+        let o = Obj.new()
+        o.text("session_id", r.id)
+        o.text("profile", profile_name(c))
+        o.text("job_id", job)
+        o.text("job_name", names.get(job) ?? job)
+        o.num("delivered_at", r.active)
+        o.text("preview", clip(std.text.join(std.text.split_whitespace(if failed && !why.is_empty() { why } else { r.said }), " "), 300))
+        o.flag("unread", !live && r.active > r.read_at)
+        o.flag("running", live)
+        if failed { o.flag("failed", true) }
+        out.push((r.active, o.done()))
+    }
+    out
+}
+
+/// `inbox.list` and `inbox.read`. `.None` for any other method. Without `profile` the list has all of them.
+pub fn inbox_rpc(c: Config, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys } fails { RpcError } {
+    if method == "inbox.list" {
+        let most = arg_i64(p, "limit", 50)
+        if most < 1 || most > 200 { fail rpc_err(4002, "limit must be an integer 1..200") }
+        let (all, bad) = (Vec<(i64, str)>.new(), 0u64)
+        let who = arg_str(p, "profile", "")
+        for x in asked_profiles(c, if who.is_empty() { "all" } else { who }) {
+            let got: Option<Vec<(i64, str)>> = try { provide { sql.sqlite.Open(db_path(x), .{ trusted: true }) } { inbox_of(x, 200)? } }
+            match got { .Some(l) => for r in l { all.push(r.clone()) }, .None => bad += 1 }
+        }
+        all.sort_by { a, b => b.0.cmp(a.0) }
+        let (rows, unread) = (Vec<str>.new(), 0u64)
+        for r in all {
+            if r.1.contains("\"unread\":true") { unread += 1 }
+            if rows.len().to_i64() < most { rows.push(r.1.clone()) }
+        }
+        return .Some("{\"items\":${json_array(rows)},\"unread_count\":$unread,\"unreadable\":$bad,\"archive\":true}")
+    }
+    if method != "inbox.read" { return .None }
+    let id = arg_str(p, "session_id", "")
+    let on = arg_bool(p, "read", true)
+    if !id.starts_with("cron_") && !id.is_empty() { fail rpc_err(4007, "not found") }
+    let hit = false
+    let who = arg_str(p, "profile", "")
+    for x in asked_profiles(c, if who.is_empty() { "all" } else { who }) {
+        let done: Option<bool> = try {
+            provide { sql.sqlite.Open(db_path(x), .{ trusted: true }) } {
+                let now = now_s()
+                // Without a session it is the whole inbox.
+                let ids: Vec<str> = []
+                for r in sql"SELECT id FROM sessions WHERE parent = '' AND id LIKE 'cron!_%' ESCAPE '!' AND (${id} = '' OR id = ${id})".query_as<InboxId>()? { ids.push(r.id.clone()) }
+                for s in ids { let _ = sql"INSERT INTO srv_meta(id, read_at) VALUES(${s}, ${if on { now } else { 0 }}) ON CONFLICT(id) DO UPDATE SET read_at = excluded.read_at".exec()? }
+                !ids.is_empty()
+            }
+        }
+        if done ?? false { hit = true }
+    }
+    if !hit && !id.is_empty() { fail rpc_err(4007, "not found") }
+    Hub.cast("inbox.changed", "{}")
+    .Some("{\"session_id\":${js(id)},\"unread\":${!on}}")
+}

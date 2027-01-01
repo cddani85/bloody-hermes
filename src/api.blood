@@ -1,0 +1,137 @@
+/// One plain HTTP call, for tools and services that talk to a web API.
+namespace bhermes
+
+pub struct ApiCall {
+    /// "GET", "POST", "PUT", "PATCH" or "DELETE".
+    pub method: str = "GET"
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub timeout_ms: u64 = 60_000
+    pub max_bytes: u64 = 20_000_000
+    /// For an address a model or a provider chose: refuses private addresses like `Web`, and follows redirects.
+    pub public: bool = false
+    /// For the method "WS": sends the texts of the JSON array in `body` over a websocket, and reads
+    /// until a text message contains this. See `ws_exchange`.
+    pub until: str = ""
+}
+
+pub struct ApiReply { pub status: u16, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+pub struct ApiError { pub why: str }
+
+impl std.Show for ApiError {
+    fn show(x: Self, mut s: str) { s.push(x.why) }
+}
+
+pub fn ApiReply.text(r: ApiReply) -> str { std.text.from_utf8_lossy(r.body) }
+pub fn ApiReply.json(r: ApiReply) -> std.json.Value { std.json.Value.parse(r.text()) ?? std.json.Value.Null }
+pub fn ApiReply.header(r: ApiReply, name: str) -> str {
+    for h in r.headers { if std.text.ascii_lower_str(h.0) == name { return h.1.clone() } }
+    ""
+}
+
+/// For addresses the user configured, so private ones are allowed. An address a model or a web page
+/// chose goes through `Web`, or here with `public`, which refuses them. Redirects are only followed then.
+pub shareable service Api { fn call(c: ApiCall) -> ApiReply fails { ApiError }; }
+
+pub layer Api.Live(allow_private: bool): Api
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    fn call(c: ApiCall) -> ApiReply fails { ApiError } {
+        if c.method == "WS" { return ws_exchange(c)? }
+        if !c.public { return api_send(c)? }
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }) } { api_send(c)? }
+    }
+}
+
+/// Sends every text, then reads until one contains `until`, the server closes, or the time is over.
+/// The reply body holds each binary message after its length as four bytes, highest first; the text
+/// messages are headers named "text".
+priv fn ws_exchange(c: ApiCall) -> ApiReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { ApiError } {
+    let ws = match try http.WsConn.connect(c.url, c.headers.view_of(), .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true }) {
+        .Ok(ws) => ws
+        .Err(e) => fail ApiError { why: ws_why(e) }
+    }
+    let got = try ws_talk(mut ws, c)
+    http.WsConn.close(move ws, http.WsClose.normal(), 500)
+    match got { .Ok(r) => r, .Err(e) => fail ApiError { why: ws_why(e) } }
+}
+
+priv fn ws_why(e: http.WsConnError) -> str {
+    match e { .Protocol(x) => "$x", .Transport(x) => "$x" }
+}
+
+priv fn ws_talk(mut ws: http.WsConn, c: ApiCall) -> ApiReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls } fails { http.WsConnError } {
+    let out = ApiReply { status: 200, headers: [], body: [] }
+    let end = std.sys.Clock.now() + c.timeout_ms * 1_000_000
+    let texts = std.json.Value.parse(std.text.from_utf8_lossy(c.body)) ?? std.json.Value.Null
+    for i in 0..texts.len() {
+        if texts.at_view(i) is .Some(t) { ws.send_text(t.as_str() ?? "", end)? }
+    }
+    loop {
+        match ws.next_event(end)? {
+            .Some(.Message(.Text(t))) => {
+                let last = !c.until.is_empty() && t.contains(c.until)
+                out.headers.push(("text", t))
+                if last { break }
+            }
+            .Some(.Message(.Binary(b))) => {
+                let n = b.len()
+                if out.body.len() + n > c.max_bytes { break }
+                for shift in [24u64, 16, 8, 0] { out.body.push(((n >> shift) & 0xff).to_u8()) }
+                for x in b { out.body.push(x) }
+            }
+            .Some(.Closed(_)) | .None => break
+            .Some(_) => {}
+        }
+    }
+    out
+}
+
+priv fn api_send(c: ApiCall) -> ApiReply needs { http.Client } fails { ApiError } {
+    let req = match c.method {
+        "GET" => http.ClientRequest.get(c.url)
+        "POST" => http.ClientRequest.post(c.url)
+        "PUT" => http.ClientRequest.put(c.url)
+        "PATCH" => http.ClientRequest.patch(c.url)
+        "DELETE" => http.ClientRequest.delete(c.url)
+        _ => fail ApiError { why: "Unknown method ${c.method}" }
+    }
+    let wait = std.num.min(c.timeout_ms, 3_600_000)
+    if !c.body.is_empty() { req = http.ClientRequest.with_bytes_body(move req, c.body.clone()) }
+    for h in c.headers {
+        req = match try http.ClientRequest.with_header(move req, h.0, h.1) {
+            .Ok(r) => r
+            .Err(_) => fail ApiError { why: "The header ${h.0} has characters that cannot be sent" }
+        }
+    }
+    req = req.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: wait, total_ms: wait, idle_ms: wait }).with_max_response_bytes(c.max_bytes)
+    let got = if c.public { try http.execute_with_redirects(req, http.RedirectConfig {}) } else { try http.Client.execute(req) }
+    match got {
+        .Ok(r) => {
+            let hs: Vec<(str, str)> = []
+            for h in r.headers.entries() { hs.push((h.name.clone(), std.text.from_utf8_lossy(h.value))) }
+            ApiReply { status: r.status, headers: hs, body: r.body.clone() }
+        }
+        .Err(e) => fail ApiError { why: "$e" }
+    }
+}
+
+/// No network and no MCP servers. A test that needs answers writes its own layer.
+pub layer Api.Off = { Api.Refuse, Mcp.Off }
+
+pub layer Api.Refuse: Api {
+    fn call(c: ApiCall) -> ApiReply fails { ApiError } { fail ApiError { why: "No network for ${c.url}" } }
+}
+
+/// A JSON call. `key` becomes a bearer token when it is not empty.
+pub fn json_call(method: str, url: str, key: str, body: str) -> ApiCall {
+    let c = ApiCall { method: method.clone(), url: url.clone() }
+    if !body.is_empty() {
+        c.headers.push(("Content-Type", "application/json"))
+        c.body = std.bytes.of_str(body)
+    }
+    if !key.is_empty() { c.headers.push(("Authorization", "Bearer $key")) }
+    c
+}

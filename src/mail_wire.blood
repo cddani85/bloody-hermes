@@ -1,0 +1,197 @@
+/// A line-based connection to a mail server, plain or over TLS.
+namespace bhermes
+
+priv enum MailIo { Raw { fd: std.os.Fd }, Tls { s: tls.io.Stream }, Gone }
+
+pub linear struct MailWire { priv io: MailIo, priv got: std.bytes.Bytes, priv host: str, priv end: u64 }
+
+const MAIL_WAIT_MS: u64 = 60_000
+/// No message, and no answer of a mail server, may be larger.
+const MAIL_MOST: u64 = 40_000_000
+
+fn mail_lost(why: str) -> ChatError { ChatError { why: why.clone(), retry: true } }
+
+priv fn mail_dial(host: str, port: u64) -> std.os.Fd needs { Chat } fails { ChatError } {
+    let addrs = match try http.HostLookup.resolve(host) { .Ok(a) => a, .Err(_) => fail mail_lost("the address of $host was not found") }
+    for a in addrs {
+        let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(a)
+        let .Some(ip) = ip else { continue }
+        match try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, (port % 65_536).to_u16()), .Some(std.os.Timespec { sec: 15, nsec: 0 })) { .Ok(f) => return move f, .Err(_) => {} }
+    }
+    fail mail_lost("no connection to $host:$port")
+}
+
+/// Connects to `host`. `security` is "tls", "starttls" or "plain"; with "starttls" the caller upgrades
+/// the connection with `mail_tls` once the server agreed.
+pub fn mail_open(host: str, port: u64, security: str, roots: str) -> MailWire needs { Chat } fails { ChatError } {
+    let f = mail_dial(host, port)?
+    if (try std.sys.Net.set_nonblocking(f, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move f)
+        fail mail_lost("no connection to $host:$port")
+    }
+    let w = MailWire { io: .Raw { fd: move f }, got: std.bytes.Bytes.new(), host: host.clone(), end: 0 }
+    if security == "tls" { mail_tls(move w, roots)? } else { move w }
+}
+
+/// Goes on with TLS. What came before it unencrypted must not be taken for an answer.
+pub fn mail_tls(move w: MailWire, roots: str) -> MailWire needs { Chat } fails { ChatError } {
+    let MailWire { io, got, host, .. } = move w
+    let fd = match move io {
+        .Raw { fd } => move fd
+        .Tls { s } => {
+            s.close()
+            fail mail_lost("the connection is encrypted already")
+        }
+        .Gone => fail mail_lost("the connection was lost")
+    }
+    let cfg: std.Result<tls.ClientConfig, ChatError> = try { mail_trust(host, roots, got.len() > 0)? }
+    let cfg = match move cfg {
+        .Ok(x) => move x
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let seed: [u8; 32] = [0; 32]
+    let fresh: Option<Vec<u8>> = try std.sys.Random.bytes(32)
+    let .Some(fresh) = fresh else {
+        std.sys.Net.close_quiet(move fd)
+        fail mail_lost("no random numbers")
+    }
+    for i in 0..32 { seed[i] = fresh[i] }
+    let hs = match try tls.io.Handshake.client(move cfg, move fd, seed, std.sys.Clock.wall(), std.sys.Clock.now() / 1_000_000, 30_000) {
+        .Ok(h) => move h
+        .Err(e) => fail mail_lost("TLS with $host failed: $e")
+    }
+    loop {
+        match try tls.io.Handshake.drive(move hs, std.sys.Clock.now() / 1_000_000) {
+            .Ok(.Waiting { hs: next }) => hs = move next
+            .Ok(.Open { stream }) => return MailWire { io: .Tls { s: move stream }, got: std.bytes.Bytes.new(), host, end: 0 }
+            .Err(e) => fail mail_lost("TLS with $host failed (${match e { .Timeout => "it took too long", .Io => "the connection was lost", .Protocol => "its certificate or its answer was not accepted" }})")
+        }
+        gw_nap(10)
+    }
+}
+
+priv fn mail_trust(host: str, roots: str, early: bool) -> tls.ClientConfig needs { Chat } fails { ChatError } {
+    if early { fail ChatError { why: "$host sent something before the encryption began" } }
+    let name = match try tls.ServerName.parse(host) { .Ok(n) => n, .Err(_) => fail ChatError { why: "$host is not a host's name" } }
+    let store = if roots.is_empty() {
+        match try tls.TrustStore.system() { .Ok(s) => s, .Err(_) => fail mail_lost("the system's certificates could not be read") }
+    } else {
+        let pem = std.sys.Fs.read_text(roots) ?? fail ChatError { why: "$roots could not be read" }
+        match try tls.TrustStore.from_pem(std.bytes.of_str(pem)) { .Ok(s) => s, .Err(_) => fail ChatError { why: "$roots holds no certificates" } }
+    }
+    tls.ClientConfig { server_name: name, roots: store }
+}
+
+priv fn mail_put(mut w: MailWire, move io: MailIo) needs { Chat } { mail_end(std.mem.replace(mut w.io, move io)) }
+priv fn mail_end(move io: MailIo) needs { Chat } { match move io { .Raw { fd } => std.sys.Net.close_quiet(move fd), .Tls { s } => s.close(), .Gone => {} } }
+
+/// Starts the time that the next exchange may take.
+pub fn mail_begin(mut w: MailWire) needs { Chat } { w.end = std.sys.Clock.now() + MAIL_WAIT_MS * 1_000_000 }
+
+priv fn mail_wait(w: MailWire) needs { Chat } fails { ChatError } {
+    if std.sys.Clock.now() > w.end { fail mail_lost("${w.host} took too long to answer") }
+    if std.tasks.scope_cancelled() { fail mail_lost("stopped") }
+    gw_nap(10)
+}
+
+pub fn mail_send(mut w: MailWire, data: [u8]) needs { Chat } fails { ChatError } {
+    let at: u64 = 0
+    while at < data.len() {
+        let part = data[at..std.num.min(at + 16_000, data.len())]
+        let n: u64 = match std.mem.replace(mut w.io, MailIo.Gone) {
+            .Raw { fd } => {
+                let r: std.Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(fd, part, "")
+                mail_put(mut w, .Raw { fd: move fd })
+                match r { .Ok(n) => n, .Err(e) => if e.kind is .WouldBlock { 0 } else { fail mail_lost("the connection to ${w.host} was lost") } }
+            }
+            .Tls { s } => {
+                let (next, flow) = s.write(part)
+                mail_put(mut w, .Tls { s: move next })
+                match flow { .Moved { n } => n, .Blocked => 0, _ => fail mail_lost("the connection to ${w.host} was lost") }
+            }
+            .Gone => fail mail_lost("the connection to ${w.host} was lost")
+        }
+        at += n
+        if n == 0 { mail_wait(w)? }
+    }
+}
+
+priv fn mail_more(mut w: MailWire) needs { Chat } fails { ChatError } {
+    if w.got.len() > MAIL_MOST { fail ChatError { why: "${w.host} sent more than can be read" } }
+    loop {
+        let before = w.got.len()
+        match std.mem.replace(mut w.io, MailIo.Gone) {
+            .Raw { fd } => {
+                let r: std.Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut w.got, 65_536)
+                mail_put(mut w, .Raw { fd: move fd })
+                match r {
+                    .Ok(n) => if n == 0 { fail mail_lost("${w.host} closed the connection") }
+                    .Err(e) => if !(e.kind is .WouldBlock) { fail mail_lost("the connection to ${w.host} was lost") }
+                }
+            }
+            .Tls { s } => {
+                let (next, flow) = s.read(mut w.got)
+                mail_put(mut w, .Tls { s: move next })
+                match flow { .Moved { .. } | .Blocked => {}, .Ended => fail mail_lost("${w.host} closed the connection"), .Failed { .. } => fail mail_lost("the connection to ${w.host} was lost") }
+            }
+            .Gone => fail mail_lost("the connection to ${w.host} was lost")
+        }
+        if w.got.len() > before { return }
+        mail_wait(w)?
+    }
+}
+
+/// The next line, without its end, one character for each byte.
+pub fn mail_line(mut w: MailWire) -> str needs { Chat } fails { ChatError } {
+    let from: u64 = 0
+    loop {
+        let all = w.got.view_of()
+        let i = std.bytes.find_byte(all, std.num.min(from, all.len()), all.len(), '\n')
+        if i < all.len() {
+            let line = bytes_text(if i > 0 && all[i - 1] == '\r' { all[..i - 1] } else { all[..i] })
+            w.got.consume(i + 1)
+            return line
+        }
+        from = all.len()
+        if from > 1_000_000 { fail ChatError { why: "${w.host} sent a line without end" } }
+        mail_more(mut w)?
+    }
+}
+
+/// The next `n` bytes, one character for each.
+pub fn mail_take(mut w: MailWire, n: u64) -> str needs { Chat } fails { ChatError } {
+    if n > MAIL_MOST { fail ChatError { why: "a message of $n bytes is too large" } }
+    while w.got.len() < n { mail_more(mut w)? }
+    let s = bytes_text(w.got.view_of()[..n])
+    w.got.consume(n)
+    s
+}
+
+pub fn mail_close(move w: MailWire) needs { Chat } {
+    let MailWire { io, .. } = move w
+    mail_end(move io)
+}
+
+/// Each byte as the character with its number, so that text functions can work on any bytes.
+pub fn bytes_text(b: [u8]) -> str {
+    let s = ""
+    for x in b { if x < 128 { s.push_byte(x) } else { s.push_scalar(x.to_u32()) } }
+    s
+}
+
+/// The bytes that `bytes_text` made `s` from. Other characters become "?".
+pub fn text_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s.chars() { out.push(if c < 256 { std.u32.to_u8(c) } else { '?' }) }
+    out
+}
+
+/// `mail_tls` for a connection that stays where it is. After a failure nothing more goes through it.
+pub fn mail_upgrade(mut w: MailWire, roots: str) needs { Chat } fails { ChatError } {
+    let old = std.mem.replace(mut w, MailWire { io: .Gone, got: std.bytes.Bytes.new(), host: w.host.clone(), end: 0 })
+    let next = mail_tls(move old, roots)?
+    mail_close(std.mem.replace(mut w, move next))
+}

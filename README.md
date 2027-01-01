@@ -10,10 +10,13 @@
 > important, and read what it asks before you approve a command. It is not affiliated with or endorsed by
 > Nous Research or the Blood project.
 
-The core of [Hermes Agent](https://github.com/nousresearch/hermes-agent), written in
-[Blood](https://github.com/anomalyco/blood). One 10 MB program called `bhermes`, about 4,000 lines of source.
+[Hermes Agent](https://github.com/nousresearch/hermes-agent), written again in
+[Blood](https://github.com/anomalyco/blood). One 46 MB program called `bhermes` and a native desktop app,
+about 115,000 lines of source.
 
-It covers the agent core, not all of Hermes. See [What is not ported](#what-is-not-ported).
+It covers most of what Hermes does in a terminal, in chat apps, as a server and on the desktop. Much of it has only been tried
+against stand-ins for the real services. See [What is not ported](#what-is-not-ported) and
+[Known limits](#known-limits).
 
 ## Credit: Nous Research
 
@@ -28,12 +31,17 @@ it a star.
 
 ## Build and run
 
-You need Blood 0.0.30, `bash`, and `python3` if you want syntax checks on `.py` files.
+You need Blood 0.0.30, `bash` and `git`. Some features use other programs when they are there: `python3` for
+`execute_code` and browser control, Chrome or Chromium for the browser, `ffmpeg` for speech and video, `cua-driver` for desktop control,
+`docker` or `ssh` for commands that run elsewhere,
+Node.js for WhatsApp on a linked phone, encrypted Matrix rooms, Discord voice and Photon (Node 24), `python3` for Hermes's Python plugins, `curl` for
+MCP servers with client certificates.
 
 ```
 blood build --release
 ./bhermes -z "what is in this folder?"     # one prompt
-./bhermes                                  # interactive session
+./bhermes                                  # full-screen session; --cli for the plain one
+./bhermes setup                            # choose a provider and a model
 ./bhermes --help
 ```
 
@@ -42,57 +50,100 @@ Settings live in `~/.bhermes/config.yaml` (or the folder in `BHERMES_HOME`) and 
 ```yaml
 model:
   default: MODEL_NAME
-  base_url: https://openrouter.ai/api/v1   # any OpenAI-style chat completions server
+  base_url: https://openrouter.ai/api/v1   # or provider: anthropic, gemini, bedrock, openrouter, ...
 ```
 
 Put the key in `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or `~/.bhermes/.env`. `SOUL.md`, `memories/` and
 `skills/` are read from the same folder in Hermes's own format.
 
+### Accounts and plans
+
+Besides API keys, bhermes can use an account:
+
+- `bhermes auth import` uses a sign-in that Hermes Agent, Codex CLI, Qwen CLI or the GitHub CLI already has on this machine. It stays there and is not copied.
+- `bhermes auth login openrouter` signs in through the browser.
+- Nous Portal, ChatGPT, xAI, MiniMax and GitHub Copilot can be signed in to directly with the client ID of an app registered with that provider. Put it in
+  `auth.client_ids.PROVIDER` in `config.yaml` or in `BHERMES_PROVIDER_CLIENT_ID`, for example `BHERMES_NOUS_CLIENT_ID`. None is included, because those of the vendors are not ours to use.
+- Coding plans of Z.AI, Kimi, MiniMax, Alibaba and StepFun work with their key: `bhermes auth add PROVIDER`.
+- `bhermes auth status PROVIDER` shows how a sign-in stands and, for Nous, ChatGPT and OpenRouter, plan, credit or limits. With several accounts the next takes over when one is used up.
+
+Claude works with API keys only. bhermes tells every provider its real name, so a provider may refuse a plan that is meant for its own programs.
+
+### The desktop app
+
+<img src="assets/desktop.png" width="720" alt="The desktop app on its page for accounts: a list of providers with a button to sign in to each">
+
+```
+cd desktop
+blood build -o bhermes-desktop --release
+./bhermes-desktop
+```
+
+It starts `bhermes` itself or connects to a running `bhermes serve`. See [desktop/README.md](desktop/README.md) for what it needs and
+[desktop/SCREENS.md](desktop/SCREENS.md) for its screens.
+
 ## What works
 
 | Area | What is there |
 | --- | --- |
-| Agent loop | Streaming, tool calls, read-only calls in parallel, retries, cut-off and empty answers continued, long histories summarized |
-| Tools | `read_file`, `write_file`, `patch`, `search_files`, `terminal`, `process_manage`, `web_extract`, `memory`, `skills_list`, `skill_view`, `skill_manage`, `session_search`, `todo_list`, `delegate_task` |
-| Code projects | Notices a code project and tells the model its root, git state, recent commits and how to run its checks |
-| Sessions | SQLite with full-text search, `--resume`, `--continue` |
-| Subagents | Up to 10 in parallel, each with its own shell and history |
-| Safety | Risky commands ask first, a few never run, credential files are off limits, private network addresses are blocked for `web_extract` |
-| Secrets | Keys, tokens, private key blocks and passwords in tool output are replaced by a mark before the model or the session store sees them. `security.redact_secrets: false` turns it off |
-| Planted instructions | `AGENTS.md`, `CLAUDE.md`, memory, skill descriptions and commit messages are checked before they enter the prompt, and web pages are marked as data. It knows common wordings, not every attack |
+| Agent loop | Streaming, tool calls, read-only calls in parallel, retries, fallback models, long histories summarized, prompt caching, pictures, session titles |
+| Models | Chat completions, OpenAI Responses, Anthropic, Gemini and Bedrock protocols; 44 providers by name; API keys, accounts and coding plans, several of each; `bhermes model`, `auth`, `fallback` |
+| Tools | Files, search, patches, terminal and background processes, `execute_code` with a lasting Python session, web search and reading, browser, vision, image and video generation, speech, subagents, memory, skills, sessions, to-do list, kanban, jobs, questions to the user |
+| Where commands run | This machine, Docker, SSH, Singularity, Modal, Daytona or Vercel Sandbox (`terminal.backend`) |
+| Interfaces | Full-screen terminal with skins, pickers and a plain mode (`--cli`) with voice; 83 slash commands |
+| Chat apps | `bhermes gateway`: Telegram, Discord with voice channels, Slack, Signal, Matrix with encrypted rooms, Mattermost, WhatsApp (linked phone or Cloud API), email, Google Chat, Teams, LINE, ntfy, iMessage through BlueBubbles or Photon, Buzz, Microsoft Graph notifications, and other agents (A2A). One bot can serve several profiles. Feature by feature: [docs/parity-chat.md](docs/parity-chat.md) |
+| On its own | Scheduled jobs (`cron`), a task board with workers (`kanban`), goals, loops and webhooks. `bhermes pause` holds all of it back |
+| Extending it | MCP servers, both as client and as server (`mcp`), Hermes's Python plugins and our own kind, the plugin catalogue with a security scan and updates, hooks, skills from GitHub, LobeHub, browse.sh and URLs, skill bundles. Compared in [docs/parity-mcp-memory.md](docs/parity-mcp-memory.md) |
+| Desktop app | Chat with tabs, agents, skills and plugins, routines, messaging, inbox, board, library, files, review of changes, terminal, learning map, settings, first start, updates |
+| Servers | `serve` for desktop apps, `dashboard` for the browser, `api-server` (OpenAI-compatible, with `/api/jobs`), `acp` for editors, `proxy` |
+| Memory | `MEMORY.md` and `USER.md`, a local fact store with holographic vectors, external memory services, memory kept apart for each person in a chat app, a curator for skills the agent wrote |
+| Keeping order | Profiles, worktrees, backups, snapshots of changed files with `/rollback`, session export, pin, archive, repair and import from Claude Code and Codex |
+| Safety | Risky commands and edits of `AGENTS.md` and shell startup files ask first, a few commands never run, credential files and private addresses are off limits |
+| Secrets | Child programs, jobs and webhook scripts do not get API keys unless `terminal.env_passthrough` names them. Keys in tool output are replaced by a mark before the model or the session store sees them. Passwords for `sudo` and the browser vault never echo |
+| Planted instructions | Context files, memory, skills, MCP tools and commit messages are checked before they enter the prompt, and web pages are marked as data. It knows common wordings, not every attack |
+
+Settings keep the names Hermes uses. Files on LINE need `LINE_PUBLIC_URL` (https). For files on Google Chat, save the OAuth client as
+`~/.bhermes/google_chat_user_client_secret.json` and send `/setup-files start`. The home folder is made private at every start;
+`HERMES_HOME_MODE` sets another mode.
 
 ## What is not ported
 
-Messaging gateway (Telegram, Discord and so on), browser control, desktop and full-screen terminal
-apps, scheduled jobs, MCP servers, `execute_code`, `web_search`, images and speech, plugins, kanban,
-sandboxed terminals (Docker, SSH), Anthropic's native API and prompt caching. Hermes has about 1.36 million lines of Python outside its
-tests, plugins and skills, so a full port is a large project of its own.
+- **Nous Research's hosted services**: billing, connectors, Hermes Mail, cloud machines, relay, hosted search and media.
+- **Accounts**: Claude subscriptions, which Anthropic keeps for its own programs, new Qwen sign-ins, which have ended, and Nous's guest access.
+- **Chat apps**: several bots of one platform in one gateway, Discord's live speech-to-speech mode, meeting summaries in Teams and its sign-in by certificate, sign-in with a code for Telegram and Photon.
+- **Python plugins** that add chat platforms, model providers, web search, picture or video services, themes or dashboard pages. Plugins with tools, hooks, commands, skills, memory or middleware work.
+- **MCP**: the protocol draft of 2026-07-28 and turns started by events of a server.
+- **Desktop app**: group chats of agents, downloading and running local models, the remote display, wake word and live voice, moving a whole setup to another machine, pets, the app's own plugins, web pages inside the window (they open in the browser).
+- **Voice**: real-time speech models and live transcription.
+- **Browser**: copying a real Chrome profile, Camofox, Lightpanda.
+- **Small things**: achievements, reading pictures of text, Windows and launchd specifics.
+- Hermes's original web app and its session hand-off between machines.
 
 ## Benchmark
 
 Both agents got the same scripted model server, the same skills and the same tool calls. The server
 answers at once, so the times show what the agent itself adds. They say nothing about answer quality.
-Hermes commit 55fd0237, bhermes commit 0ae14f2, 4 cores, Ubuntu 24.04. Medians; the raw numbers are in `bench/results.jsonl`.
+Hermes 2026.9.24, bhermes at commit a6f10cb, before the accounts, the newer chat apps and Python plugins, 4 cores, Ubuntu 24.04. Medians; the raw numbers are in `bench/results.jsonl`.
 
 | Scenario | Runs | Hermes | bhermes | Ratio |
 | --- | --- | --- | --- | --- |
-| One prompt, Hermes's background process already running | 20 | 677 ms | 4.8 ms | 141x |
-| One prompt, first start | 5 | 4,983 ms | 4.8 ms | 1,036x |
-| 20 shell commands | 5 | 1,789 ms | 127 ms | 14x |
-| 32 file writes, reads and edits | 5 | 1,628 ms | 56 ms | 29x |
-| 150 file reads in one session | 3 | 5,960 ms | 238 ms | 25x |
-| 5 searches over the Hermes repository | 5 | 1,595 ms | 479 ms | 3.3x |
-| 8 parallel subagents, model takes 300 ms a call | 3 | 2,381 ms | 1,230 ms | 1.9x |
-| Memory, one prompt | 20 | 467 MB | 24 MB | 20x |
+| One prompt, Hermes's background process already running | 20 | 954 ms | 12 ms | 79x |
+| One prompt, first start | 5 | 7,120 ms | 12 ms | 589x |
+| 20 shell commands | 5 | 2,792 ms | 337 ms | 8.3x |
+| 32 file writes, reads and edits | 5 | 2,616 ms | 92 ms | 29x |
+| 150 file reads in one session | 3 | 9,972 ms | 436 ms | 23x |
+| 5 searches over the Hermes repository | 5 | 2,213 ms | 656 ms | 3.4x |
+| 8 parallel subagents, model takes 300 ms a call | 3 | 3,410 ms | 1,267 ms | 2.7x |
+| Memory, one prompt | 20 | 483 MB | 24 MB | 20x |
 
 How to read it:
 
 - **With a real model the gap is small**, as the real-world tests below show. If each model call takes 2
-  seconds, the 20-command task takes about 43.8 s with Hermes and 42.1 s with bhermes. That is a
+  seconds, the 20-command task takes about 44.8 s with Hermes and 42.3 s with bhermes. That is a
   calculation from the table, not a run.
-- In the subagent row 1,200 ms is the model's own time. The agents add 1,181 ms and 30 ms.
-- Hermes does more per step than bhermes does, such as plugin hooks and broader safety checks. Part of
-  the gap is missing features, not Blood.
+- In the subagent row 1,200 ms is the model's own time. The agents add 2,210 ms and 67 ms.
+- Features cost time. The first version of bhermes, with the agent core alone, needed 4.8 ms for one prompt on a somewhat
+  faster machine. Hermes still does more than bhermes does, so part of the gap is missing features, not Blood.
 - Search is the closest race because Hermes uses ripgrep, which is native code too. Where neither
   agent cut its list short, both found the same matches.
 - Hermes limits one-shot runs to 2 subagents by default. The benchmark raised that to 10.
@@ -129,7 +180,7 @@ had little to do with its answers:
   model server would have let them finish, though not necessarily with the right fix. bhermes hit the limit once, with
   its fix already in place.
 - **One stopped by design.** In the rename Hermes had changed the code and wanted to edit `AGENTS.md`, which it protects:
-  a person has to agree, and nobody was there. bhermes does not have that protection and edited the file.
+  a person has to agree, and nobody was there. bhermes did not have that protection then and edited the file. It does now.
 
 What else the runs show:
 
@@ -152,7 +203,7 @@ To repeat it, see `bench/real/` (needs root on Linux). The raw numbers are in `b
 
 ## Self-critique
 
-The benchmark ran after these were fixed.
+The benchmark ran after these were fixed. First the core:
 
 1. Reading `/dev/zero` used up all memory, and reading a pipe hung for ever.
 2. Ctrl-C left the running command behind. It now stops the command, the model call and every subagent.
@@ -176,14 +227,40 @@ The benchmark ran after these were fixed.
 20. The credential check more than doubled search time. The first benchmark run showed it, so every
     scenario was run again after the fix.
 
+Then everything around it, where four reviewers were told to assume that the code was wrong. The worst they found:
+
+1. Eighteen shell variables that triple each other made the command check use up all memory.
+2. About 30 API keys were visible to child programs, and job scripts printed them.
+3. The file tools could read key stores through other profiles, backup copies and linked home folders.
+4. A first prompt over 4 MB ended the server, and a web page cut inside a letter ended any run.
+5. The server ignored the chosen profile, so changes landed in the default one.
+6. After a switch of provider a session kept using the old address and key.
+7. An unreadable `.env` was wiped when a key was saved.
+8. On Signal the bot answered its own notes for ever. On Telegram it downloaded files from strangers.
+9. Messages that arrived during a shutdown were lost.
+10. Several AppleScript, `launchctl` and disguised `curl` commands ran without asking.
+11. Google Chat, Teams, LINE and ntfy had no file or terminal tools at all.
+12. Some steps did work that nothing needed. Without it, 20 shell commands took 45% less time.
+
+The newer parts (accounts, desktop app, more of chats, MCP and memory) had their own review. The worst it found:
+
+1. In a shared chat, a Python memory plugin answered one person with the memory of another.
+2. Anyone in a Buzz channel could stop the gateway with one short message, before the check of who may write.
+3. Any member of a Matrix room could silence the bot with a made-up message about encryption.
+4. An update of a Python plugin could read another API key without asking.
+5. A large paste into a program that does not read froze the desktop app's terminal and kept the server from ending.
+6. In the desktop app, a question that appeared while you typed took the rest of the text, and Enter could overwrite a file that had changed on the disk.
+
 ## Known limits
 
-- The only real model used so far is the small local one described above. Hosted models and HTTPS to the public
-  internet are untested: the build machine had neither a key nor direct access. A bad certificate was correctly
-  refused in a local test.
-- Blood's HTTP client ignores `HTTPS_PROXY`, so bhermes does not work behind a required proxy.
-- Only Linux was tested.
-- bhermes changes `AGENTS.md` and `CLAUDE.md` like any other file. Hermes asks first, because those files steer the agent.
+- **Most services have only been tried against stand-ins.** No account or key was available, so the chat apps, hosted models,
+  media services, cloud sandboxes, memory services and the browser vault were tested with small fake servers written from Hermes's
+  code. Expect surprises with the real ones. The only real model so far is the small local one described above.
+- Public HTTPS works, also through `HTTPS_PROXY`. SOCKS proxies do not.
+- The check of risky commands was compared with 7,357 commands from Hermes's own tests. PowerShell commands and scripts piped
+  into a remote shell still run without asking.
+- **No account sign-in was tried with a real provider.** They ran against stand-ins that follow Hermes's code.
+- Only Linux was tested. The desktop app was drawn with software Vulkan; on macOS and Windows it has never run.
 - Blood is at version 0.0.30 and calls itself pre-alpha, so expect breaking changes. Two gaps needed
   workarounds: its SQLite has no `snippet()`, and a database connection cannot be shared between tasks.
 - Blood downloads its TLS library from `anoma.ly`. That host was blocked on the build machine, so the

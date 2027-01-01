@@ -1,0 +1,86 @@
+/// The connection to `bhermes serve`, on its own thread: lines go in, parsed messages come out.
+/// Nothing here runs on the drawing thread, and nothing there waits for what happens here.
+namespace desk
+
+/// Where the server is: a program to start, or an address to connect to.
+pub enum Target {
+    Child { argv: Vec<str> }
+    Socket { url: str }
+}
+
+/// From the window to the link thread.
+pub enum LinkDown { Dial(Target), Line(str), Stop }
+
+/// From the link thread to the window.
+pub enum LinkUp {
+    /// A new attempt has begun.
+    Trying
+    Got(std.json.Value)
+    /// The connection ended or did not come about. After `retry_ms` it is tried again; 0 means never.
+    Lost { why: str, retry_ms: u64 }
+}
+
+/// Wakes the window: the one call of the host that other threads may make.
+shareable extern service Poke {
+    fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+pub const WAKE: u64 = 0x4002
+
+pub fn wake(host: std.sync.Atomic<u64>) needs { Poke } { let h = host.load(.SeqCst); if h != 0 { let _ = Poke.post(h, WAKE, 0, 0, 0) } }
+
+/// What one conversation with a server ended with.
+pub enum Ended { Dial(Target), Stop, Lost { why: str, final: bool, worked: bool } }
+
+/// Keeps a connection to the target it was last given, and tries again when it breaks.
+pub fn link_run(down: std.sync.Channel<LinkDown>, up: std.sync.Channel<LinkUp>, host: std.sync.Atomic<u64>)
+    needs { Poke, std.sys.Process, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+    let target: Option<Target> = .None
+    let tries: u64 = 0
+    loop {
+        let .Some(now) = target else {
+            match try down.recv() { .Ok(.Dial(t)) => target = .Some(move t), .Ok(.Line(_)) => {}, _ => return }
+            continue
+        }
+        link_up(up, host, .Trying)
+        let end = match now {
+            .Child { argv } => child_talk(argv, down, up, host)
+            .Socket { url } => socket_talk(url, down, up, host)
+        }
+        match move end {
+            .Dial(t) => { target = .Some(move t); tries = 0 }
+            .Stop => return
+            .Lost { why, final, worked } => {
+                tries = if worked { 0 } else { tries + 1 }
+                let pause: u64 = if final || (tries >= 4 && now is .Child { .. }) { 0 } else { std.num.min<u64>(500 << std.num.min<u64>(tries, 5), 12_000) }
+                link_up(up, host, .Lost { why, retry_ms: pause })
+                match wait_dial(down, pause) { .Dial(t) => { target = .Some(move t); tries = 0 }, .Stop => return, .Lost { .. } => {} }
+            }
+        }
+    }
+}
+
+/// Waits `ms`, or for ever when it is 0, unless the window says something first.
+priv fn wait_dial(down: std.sync.Channel<LinkDown>, ms: u64) -> Ended {
+    loop {
+        let got = if ms == 0 { down.recv_timeout(3_600_000_000_000) } else { down.recv_timeout(ms * 1_000_000) }
+        match move got {
+            .Ok(.Dial(t)) => return .Dial(move t)
+            .Ok(.Stop) => return .Stop
+            // What was sent while nobody listened is lost; the window knows that it is offline.
+            .Ok(.Line(_)) => {}
+            .Err(.Timeout) => if ms > 0 { return .Lost { why: "", final: false, worked: false } }
+            .Err(_) => return .Stop
+        }
+    }
+}
+
+pub fn link_up(up: std.sync.Channel<LinkUp>, host: std.sync.Atomic<u64>, move x: LinkUp) needs { Poke } {
+    let _ = up.try_send(move x)
+    wake(host)
+}
+
+/// A line of the server as a message. A line that is not JSON is no message.
+pub fn link_line(up: std.sync.Channel<LinkUp>, host: std.sync.Atomic<u64>, line: str) needs { Poke } {
+    let v: Option<std.json.Value> = try std.json.Value.parse(line)
+    if move v is .Some(x) { if x.is_object() { link_up(up, host, .Got(move x)) } }
+}

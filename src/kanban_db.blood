@@ -1,0 +1,1018 @@
+/// The task board: a database that several agents and people share. Tables, statuses, events and the
+/// rules between them are Hermes Agent's `hermes_cli/kanban_db*.py` (MIT, Nous Research), so both
+/// programs can read one board. Every function here works on the board that `sql.Db` stands for; the
+/// callers in kanban_tool.blood and kanban_run.blood open it and put each change in one transaction.
+namespace bhermes
+
+/// One board: where its files are. The default board lives in the home itself.
+pub struct Board { pub slug: str, pub dir: str, pub db: str, pub root: str }
+
+const KB_TABLES: str = "
+CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT, assignee TEXT, status TEXT NOT NULL, priority INTEGER DEFAULT 0, created_by TEXT, created_at INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER, workspace_kind TEXT NOT NULL DEFAULT 'scratch', workspace_path TEXT, branch_name TEXT, project_id TEXT, claim_lock TEXT, claim_expires INTEGER, tenant TEXT, result TEXT, idempotency_key TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0, worker_pid INTEGER, worker_started_at INTEGER, last_failure_error TEXT, max_runtime_seconds INTEGER, last_heartbeat_at INTEGER, current_run_id INTEGER, workflow_template_id TEXT, current_step_key TEXT, skills TEXT, model_override TEXT, provider_override TEXT, reasoning_effort TEXT, max_retries INTEGER, goal_mode INTEGER NOT NULL DEFAULT 0, goal_max_turns INTEGER, session_id TEXT, block_kind TEXT, block_recurrences INTEGER NOT NULL DEFAULT 0, scheduled_until INTEGER, completion_contract TEXT);
+CREATE TABLE IF NOT EXISTS task_links(parent_id TEXT NOT NULL, child_id TEXT NOT NULL, PRIMARY KEY (parent_id, child_id));
+CREATE TABLE IF NOT EXISTS task_comments(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS task_events(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, run_id INTEGER, kind TEXT NOT NULL, payload TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS task_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, profile TEXT, step_key TEXT, status TEXT NOT NULL, claim_lock TEXT, claim_expires INTEGER, worker_pid INTEGER, worker_started_at INTEGER, max_runtime_seconds INTEGER, last_heartbeat_at INTEGER, started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT, summary TEXT, metadata TEXT, error TEXT);
+CREATE TABLE IF NOT EXISTS task_attachments(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, filename TEXT NOT NULL, stored_path TEXT NOT NULL, content_type TEXT, size INTEGER NOT NULL DEFAULT 0, uploaded_by TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS kanban_notify_subs(task_id TEXT NOT NULL, platform TEXT NOT NULL, chat_id TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '', user_id TEXT, user_id_alt TEXT, chat_type TEXT, notifier_profile TEXT, delivery_mode TEXT NOT NULL DEFAULT 'notify', delivery_metadata TEXT, created_at INTEGER NOT NULL, last_event_id INTEGER NOT NULL DEFAULT 0, last_ping_event_id INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (task_id, platform, chat_id, thread_id));
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+CREATE INDEX IF NOT EXISTS idx_links_child ON task_links(child_id);
+CREATE INDEX IF NOT EXISTS idx_links_parent ON task_links(parent_id);
+CREATE INDEX IF NOT EXISTS idx_comments_task ON task_comments(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_runs_task ON task_runs(task_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON task_runs(status);
+CREATE INDEX IF NOT EXISTS idx_attachments_task ON task_attachments(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_notify_task ON kanban_notify_subs(task_id);"
+
+const KB_TASK: str = "json_object('id',id,'title',title,'body',body,'assignee',assignee,'status',status,'tenant',tenant,'priority',priority,'workspace_kind',workspace_kind,'workspace_path',workspace_path,'branch_name',branch_name,'project_id',project_id,'created_by',created_by,'created_at',created_at,'started_at',started_at,'completed_at',completed_at,'result',result,'current_run_id',current_run_id,'model_override',model_override,'provider_override',provider_override,'reasoning_effort',reasoning_effort,'completion_contract',completion_contract,'last_failure_error',last_failure_error,'consecutive_failures',consecutive_failures,'claim_lock',claim_lock,'claim_expires',claim_expires,'worker_pid',worker_pid,'worker_started_at',worker_started_at,'max_runtime_seconds',max_runtime_seconds,'last_heartbeat_at',last_heartbeat_at,'skills',json(skills),'max_retries',max_retries,'goal_mode',goal_mode,'goal_max_turns',goal_max_turns,'session_id',session_id,'block_kind',block_kind,'block_recurrences',block_recurrences,'scheduled_until',scheduled_until,'idempotency_key',idempotency_key)"
+const KB_RUN: str = "json_object('id',id,'task_id',task_id,'profile',profile,'status',status,'outcome',outcome,'summary',summary,'error',error,'metadata',json(metadata),'started_at',started_at,'ended_at',ended_at,'worker_pid',worker_pid,'max_runtime_seconds',max_runtime_seconds)"
+const KB_EVENT: str = "json_object('id',id,'task_id',task_id,'kind',kind,'payload',json(payload),'created_at',created_at,'run_id',run_id)"
+const KB_FILE: str = "json_object('id',id,'task_id',task_id,'filename',filename,'content_type',content_type,'size',size,'uploaded_by',uploaded_by,'stored_path',stored_path,'created_at',created_at)"
+
+pub const KB_STATUSES: str = "triage todo scheduled ready running blocked review done archived"
+pub const KB_BLOCK_KINDS: str = "capability dependency needs_input transient"
+pub const KB_CLAIM_TTL: i64 = 900
+/// Failures in a row after which a task waits for a person.
+pub const KB_FAILURE_LIMIT: i64 = 2
+/// Blocks for one cause in a row after which a task goes to triage.
+const KB_BLOCK_LIMIT: i64 = 2
+const KB_FILE_MAX: u64 = 26_214_400
+
+pub fn kb_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / SEC }
+
+/// The home that all profiles share: a profile has its own home in `profiles/NAME`.
+pub fn kb_root(c: Config) -> str {
+    let parts = c.home.split("/")
+    let n = parts.len()
+    if n > 2 && parts[n - 2] == "profiles" { std.text.join(parts[0..n - 2].to_vec(), "/") } else { c.home.clone() }
+}
+
+/// The profile this process runs as.
+pub fn kb_profile(c: Config) -> str {
+    let named = c.secret("HERMES_PROFILE")
+    if !named.is_empty() { return named }
+    let parts = c.home.split("/")
+    let n = parts.len()
+    if n > 2 && parts[n - 2] == "profiles" { parts[n - 1].clone() } else { "default" }
+}
+
+/// The home of the profile `name`, or `.None` when there is no such profile.
+pub fn profile_home(c: Config, name: str) -> Option<str> needs { std.sys.Fs } {
+    let root = kb_root(c)
+    if name == "default" { return .Some(root) }
+    if !kb_slug_ok(name) { return .None }
+    let dir = "$root/profiles/$name"
+    if (try std.sys.Fs.exists(dir)).ok() is .Some(true) { .Some(dir) } else { .None }
+}
+
+pub fn profile_names(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["default"]
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${kb_root(c)}/profiles")
+    if found is .Some(all) { for e in all { if kb_slug_ok(e.name) && e.name != "default" { out.push(e.name.clone()) } } }
+    out
+}
+
+/// A name that is safe as one part of a path.
+pub fn kb_slug_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 || s.starts_with("-") || s.starts_with("_") { return false }
+    for b in std.bytes.of_str(s) { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') || (b >= 'A' && b <= 'Z') { return false } }
+    true
+}
+
+pub fn board_of(c: Config, slug: str) -> Board {
+    let root = kb_root(c)
+    if slug == "default" { return Board { slug: "default", dir: "$root/kanban", db: "$root/kanban.db", root } }
+    Board { slug: slug.clone(), dir: "$root/kanban/boards/$slug", db: "$root/kanban/boards/$slug/kanban.db", root }
+}
+
+pub fn board_exists(c: Config, slug: str) -> bool needs { std.sys.Fs } {
+    if slug == "default" { return true }
+    let b = board_of(c, slug)
+    (try std.sys.Fs.exists(b.db)).ok() is .Some(true) || (try std.sys.Fs.exists("${b.dir}/board.json")).ok() is .Some(true)
+}
+
+/// The board a command works on: the one it names, else the environment, else the chosen one.
+pub fn board_for(c: Config, wanted: str) -> Board needs { std.sys.Fs } fails { CronError } {
+    let asked = wanted.trim().lower()
+    if !asked.is_empty() {
+        if !kb_slug_ok(asked) { fail cron_bad("invalid board slug '$wanted': use 1-64 lowercase letters, digits, '-' or '_'") }
+        if !board_exists(c, asked) { fail cron_bad("board '$asked' does not exist") }
+        return board_of(c, asked)
+    }
+    let pinned = c.secret("HERMES_KANBAN_BOARD").trim().lower()
+    let b = if kb_slug_ok(pinned) { board_of(c, pinned) } else {
+        let kept: Option<str> = try std.sys.Fs.read_text("${kb_root(c)}/kanban/current")
+        let name = (kept ?? "default").trim()
+        if kb_slug_ok(name) && board_exists(c, name) { board_of(c, name) } else { board_of(c, "default") }
+    }
+    let db = c.secret("HERMES_KANBAN_DB")
+    if !db.is_empty() { b.db = db }
+    b
+}
+
+/// Makes the board's folder. Call it before the database opens.
+pub fn board_ready(b: Board) needs { std.sys.Fs } fails { CronError } {
+    let made: std.Result<(), std.sys.IoError> = try { make_private_dir(b.root)?; make_private_dir(b.dir)? }
+    if made is .Err(e) { fail cron_bad("Could not make the board's folder: $e") }
+}
+
+pub fn kb_tables() needs { sql.Db } fails { CronError } { cron_ok(try sql.exec_script(KB_TABLES))? }
+
+// ---- Reading ----
+
+priv fn kb_rows(q: sql.Query) -> Vec<Rec> needs { sql.Db } fails { CronError } {
+    let out: Vec<Rec> = []
+    for s in cron_ok(try sql.column<str>(q))? { if Rec.parse(s) is .Some(r) { out.push(r) } }
+    out
+}
+priv fn kb_strs(q: sql.Query) -> Vec<str> needs { sql.Db } fails { CronError } { cron_ok(try sql.column<str>(q))? }
+priv fn kb_do(q: sql.Query) -> i64 needs { sql.Db } fails { CronError } { cron_ok(try q.exec())? }
+priv fn kb_num(q: sql.Query) -> i64 needs { sql.Db } fails { CronError } {
+    let v = cron_ok(try sql.column<i64>(q))?
+    if v.is_empty() { 0 } else { v[0] }
+}
+
+pub fn kb_task(id: str) -> Option<Rec> needs { sql.Db } fails { CronError } {
+    let v = kb_rows(sql"SELECT ${sql.unsafe_raw(KB_TASK)} FROM tasks WHERE id = ${id}")?
+    if v.is_empty() { .None } else { .Some(v[0].clone()) }
+}
+pub fn kb_need(id: str) -> Rec needs { sql.Db } fails { CronError } {
+    match kb_task(id)? { .Some(t) => t, .None => fail cron_bad("task $id not found") }
+}
+pub fn kb_parents(id: str) -> Vec<str> needs { sql.Db } fails { CronError } { kb_strs(sql"SELECT parent_id FROM task_links WHERE child_id = ${id} ORDER BY parent_id")? }
+pub fn kb_children(id: str) -> Vec<str> needs { sql.Db } fails { CronError } { kb_strs(sql"SELECT child_id FROM task_links WHERE parent_id = ${id} ORDER BY child_id")? }
+/// Parents that are not finished, each with its status.
+pub fn kb_open_parents(id: str) -> Vec<Rec> needs { sql.Db } fails { CronError } {
+    kb_rows(sql"SELECT json_object('id', t.id, 'status', t.status) FROM tasks t JOIN task_links l ON l.parent_id = t.id WHERE l.child_id = ${id} AND t.status NOT IN ('done','archived') ORDER BY t.id")?
+}
+pub fn kb_comments(id: str) -> Vec<Rec> needs { sql.Db } fails { CronError } {
+    kb_rows(sql"SELECT json_object('id', id, 'author', author, 'body', body, 'created_at', created_at) FROM task_comments WHERE task_id = ${id} ORDER BY id")?
+}
+pub fn kb_events(id: str) -> Vec<Rec> needs { sql.Db } fails { CronError } { kb_rows(sql"SELECT ${sql.unsafe_raw(KB_EVENT)} FROM task_events WHERE task_id = ${id} ORDER BY id")? }
+pub fn kb_events_after(after: i64) -> Vec<Rec> needs { sql.Db } fails { CronError } { kb_rows(sql"SELECT ${sql.unsafe_raw(KB_EVENT)} FROM task_events WHERE id > ${after} ORDER BY id LIMIT 500")? }
+pub fn kb_runs(id: str) -> Vec<Rec> needs { sql.Db } fails { CronError } { kb_rows(sql"SELECT ${sql.unsafe_raw(KB_RUN)} FROM task_runs WHERE task_id = ${id} ORDER BY id")? }
+pub fn kb_files(id: str) -> Vec<Rec> needs { sql.Db } fails { CronError } { kb_rows(sql"SELECT ${sql.unsafe_raw(KB_FILE)} FROM task_attachments WHERE task_id = ${id} ORDER BY id")? }
+
+pub fn kb_order(name: str) -> str {
+    match name {
+        "created" => "created_at ASC, id ASC"
+        "created-desc" => "created_at DESC, id DESC"
+        "priority-desc" => "priority ASC, created_at ASC"
+        "status" => "status ASC, created_at ASC"
+        "assignee" => "assignee ASC, created_at ASC"
+        "title" => "title ASC, id ASC"
+        "updated" => "started_at DESC NULLS LAST, created_at DESC"
+        "completed-desc" => "completed_at DESC NULLS LAST, id DESC"
+        _ => "priority DESC, created_at ASC"
+    }
+}
+
+/// Tasks that match every filter that is not "".
+pub fn kb_list(assignee: str, status: str, tenant: str, session: str, archived: bool, order: str, limit: i64) -> Vec<Rec> needs { sql.Db } fails { CronError } {
+    if !status.is_empty() && !KB_STATUSES.split(" ").contains(status) { fail cron_bad("status must be one of: ${KB_STATUSES.replace(" ", ", ")}") }
+    let all: i64 = if archived || status == "archived" { 1 } else { 0 }
+    kb_rows(sql"SELECT ${sql.unsafe_raw(KB_TASK)} FROM tasks WHERE (${assignee} = '' OR assignee = ${assignee}) AND (${status} = '' OR status = ${status}) AND (${tenant} = '' OR tenant = ${tenant}) AND (${session} = '' OR session_id = ${session}) AND (${all} = 1 OR status <> 'archived') ORDER BY ${sql.unsafe_raw(kb_order(order))} LIMIT ${limit}")?
+}
+
+/// The fields `names` of `r`, in that order; a missing one is null.
+pub fn kb_pick(r: Rec, names: str) -> Rec {
+    let out = Rec.new()
+    for n in names.split(" ") { out.put_raw(n, if r.raw(n).is_empty() { "null" } else { r.raw(n) }) }
+    out
+}
+
+// ---- Events and runs ----
+
+priv fn kb_event(id: str, run: i64, kind: str, payload: Rec, now: i64) needs { sql.Db } fails { CronError } {
+    let text = payload.done()
+    let text = if text == "{}" { "" } else { text }
+    let _ = kb_do(sql"INSERT INTO task_events(task_id, run_id, kind, payload, created_at) VALUES(${id}, nullif(${run}, 0), ${kind}, nullif(${text}, ''), ${now})")?
+}
+
+/// The payload of the newest event of this kind, of one run when `run` is not 0.
+priv fn kb_last(id: str, kind: str, run: i64) -> Option<Rec> needs { sql.Db } fails { CronError } {
+    let v = kb_strs(sql"SELECT coalesce(payload, '{}') FROM task_events WHERE task_id = ${id} AND kind = ${kind} AND (${run} = 0 OR run_id = ${run}) ORDER BY id DESC LIMIT 1")?
+    if v.is_empty() { .None } else { .Some(Rec.parse(v[0]) ?? Rec.new()) }
+}
+
+/// Closes the open run of `id` and answers its number, or 0 when none was open.
+priv fn kb_end_run(id: str, outcome: str, status: str, summary: str, error: str, meta: str, now: i64) -> i64 needs { sql.Db } fails { CronError } {
+    let run = kb_num(sql"SELECT coalesce(current_run_id, 0) FROM tasks WHERE id = ${id}")?
+    if run == 0 { return 0 }
+    let n = kb_do(sql"UPDATE task_runs SET status = ${status}, outcome = ${outcome}, summary = nullif(${summary}, ''), error = nullif(${error}, ''), metadata = nullif(${meta}, ''), ended_at = ${now}, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL WHERE id = ${run} AND ended_at IS NULL")?
+    let _ = kb_do(sql"UPDATE tasks SET current_run_id = NULL, worker_started_at = NULL WHERE id = ${id}")?
+    if n == 1 { run } else { 0 }
+}
+
+/// A run that began and ended at once, so that a handoff by hand is not lost.
+priv fn kb_made_run(id: str, profile: str, outcome: str, status: str, summary: str, meta: str, now: i64) -> i64 needs { sql.Db } fails { CronError } {
+    let _ = kb_do(sql"INSERT INTO task_runs(task_id, profile, status, outcome, summary, metadata, started_at, ended_at) VALUES(${id}, nullif(${profile}, ''), ${status}, ${outcome}, nullif(${summary}, ''), nullif(${meta}, ''), ${now}, ${now})")?
+    kb_num(sql"SELECT max(id) FROM task_runs WHERE task_id = ${id}")?
+}
+
+/// A run that stayed open although its task left `running` is closed before the task moves on.
+priv fn kb_close_leaked(id: str, note: str, now: i64) needs { sql.Db } fails { CronError } {
+    let _ = kb_end_run(id, "reclaimed", "reclaimed", note, "", "", now)?
+}
+
+// ---- Rules between tasks ----
+
+priv fn kb_free(id: str) -> bool needs { sql.Db } fails { CronError } { kb_open_parents(id)?.is_empty() }
+
+/// True when the repeated-block rule parked the task: only a person lets it go on.
+pub fn kb_parked(id: str) -> bool needs { sql.Db } fails { CronError } {
+    let v = kb_strs(sql"SELECT kind FROM task_events WHERE task_id = ${id} AND kind IN ('block_loop_detected', 'unblocked', 'promoted_manual', 'completed', 'specified', 'decomposed') ORDER BY id DESC LIMIT 1")?
+    !v.is_empty() && v[0] == "block_loop_detected"
+}
+
+/// `review` when the work stopped there, else `ready`.
+priv fn kb_resume(id: str) -> str needs { sql.Db } fails { CronError } {
+    let v = kb_strs(sql"SELECT coalesce(payload, '{}') FROM task_events WHERE task_id = ${id} AND kind IN ('blocked','block_loop_detected','dependency_wait','gave_up','unblocked','changes_requested','review_reopened','status','reclaimed','stale','timed_out','crashed','spawn_failed') ORDER BY id DESC LIMIT 1")?
+    if v.is_empty() { return "ready" }
+    let p = Rec.parse(v[0]) ?? Rec.new()
+    for k in ["resume_status", "retry_status", "source_status"] { if p.str(k) == "review" { return "review" } }
+    "ready"
+}
+
+/// The lane a run came from, so that a reviewer's crash stays a review.
+priv fn kb_source(id: str, run: i64) -> str needs { sql.Db } fails { CronError } {
+    if run == 0 { return "ready" }
+    match kb_last(id, "claimed", run)? { .Some(p) => if p.str("source_status") == "review" { "review" } else { "ready" }, .None => "ready" }
+}
+
+/// True when an explicit block, or a failure that only a person can judge, holds the task.
+priv fn kb_sticky(id: str) -> bool needs { sql.Db } fails { CronError } {
+    let v = kb_strs(sql"SELECT kind FROM task_events WHERE task_id = ${id} AND kind IN ('blocked', 'unblocked') ORDER BY id DESC LIMIT 1")?
+    if !v.is_empty() && v[0] == "blocked" { return true }
+    let trip = kb_strs(sql"SELECT coalesce(payload, '{}') FROM task_events WHERE task_id = ${id} AND kind = 'gave_up' AND id > coalesce((SELECT max(id) FROM task_events WHERE task_id = ${id} AND kind = 'unblocked'), 0) ORDER BY id DESC LIMIT 1")?
+    !trip.is_empty() && (Rec.parse(trip[0]) ?? Rec.new()).bool("sticky", false)
+}
+
+/// Wakes parked tasks whose time has come, and lets tasks start whose parents are finished.
+pub fn kb_recompute(limit: i64, now: i64) -> i64 needs { sql.Db } fails { CronError } {
+    let moved = 0
+    for t in kb_rows(sql"SELECT json_object('id', id, 'at', scheduled_until) FROM tasks WHERE status = 'scheduled' AND scheduled_until <= ${now}")? {
+        let id = t.str("id")
+        kb_close_leaked(id, "invariant recovery on scheduled wake", now)?
+        let landing = if kb_parked(id)? { "triage" } else if kb_free(id)? { "ready" } else { "todo" }
+        let _ = kb_do(sql"UPDATE tasks SET status = ${landing}, scheduled_until = NULL, current_run_id = NULL, consecutive_failures = 0, last_failure_error = NULL WHERE id = ${id}")?
+        let p = Rec.new()
+        p.put("reason", "scheduled deadline elapsed")
+        p.put("status", landing)
+        p.put_raw("deadline", t.raw("at"))
+        p.put_bool("automatic", true)
+        kb_event(id, 0, "unblocked", p, now)?
+        moved += 1
+    }
+    for t in kb_rows(sql"SELECT json_object('id', id, 'status', status, 'failures', consecutive_failures, 'most', max_retries) FROM tasks WHERE status IN ('todo', 'blocked')")? {
+        let id = t.str("id")
+        let was = t.str("status")
+        if kb_parked(id)? || (was == "blocked" && (kb_sticky(id)? || t.int("failures", 0) >= t.int("most", limit))) || !kb_free(id)? { continue }
+        let to = kb_resume(id)?
+        let _ = kb_do(sql"UPDATE tasks SET status = ${to} WHERE id = ${id} AND status = ${was}")?
+        let p = Rec.new()
+        if to != "ready" { p.put("status", to) }
+        kb_event(id, 0, "promoted", p, now)?
+        moved += 1
+    }
+    moved
+}
+
+/// A child reports to the chats its parents report to, from now on.
+priv fn kb_inherit_subs(id: str, parents: Vec<str>, now: i64) needs { sql.Db } fails { CronError } {
+    let at = kb_num(sql"SELECT coalesce(max(id), 0) FROM task_events WHERE task_id = ${id}")?
+    for p in parents {
+        let _ = kb_do(sql"INSERT OR IGNORE INTO kanban_notify_subs(task_id, platform, chat_id, thread_id, user_id, user_id_alt, chat_type, notifier_profile, delivery_mode, delivery_metadata, created_at, last_event_id, last_ping_event_id) SELECT ${id}, platform, chat_id, thread_id, user_id, user_id_alt, chat_type, notifier_profile, delivery_mode, delivery_metadata, ${now}, ${at}, ${at} FROM kanban_notify_subs WHERE task_id = ${p}")?
+    }
+}
+
+// ---- Creating and changing ----
+
+/// Makes a task from the fields of `w` and answers its id. `creator` is the worker's own task, or "".
+pub fn kb_create(b: Board, w: Rec, by: str, creator: str, now: i64) -> str needs { sql.Db, std.sys.Random, std.sys.Fs } fails { CronError } {
+    let title = w.str("title").trim()
+    if title.is_empty() { fail cron_bad("title is required") }
+    let key = w.str("idempotency_key")
+    if !key.is_empty() {
+        let v = kb_strs(sql"SELECT id FROM tasks WHERE idempotency_key = ${key} AND status <> 'archived' ORDER BY created_at DESC LIMIT 1")?
+        if !v.is_empty() { return v[0].clone() }
+    }
+    let kind = if w.str("workspace_kind").is_empty() { if w.str("branch_name").is_empty() { "scratch" } else { "worktree" } } else { w.str("workspace_kind") }
+    if !["scratch", "dir", "worktree"].to_vec().contains(kind) { fail cron_bad("workspace_kind must be one of: dir, scratch, worktree") }
+    let path = w.str("workspace_path")
+    if path.is_empty() && kind != "scratch" { path = board_meta(b).str("default_workdir") }
+    if !path.is_empty() && !path.starts_with("/") { fail cron_bad("workspace_path must be an absolute path") }
+    if kind == "dir" && path.is_empty() { fail cron_bad("workspace_kind 'dir' needs a workspace_path") }
+    let branch = w.str("branch_name")
+    if !branch.is_empty() && kind != "worktree" { fail cron_bad("branch_name is only valid for worktree workspaces") }
+    if branch.starts_with("-") { fail cron_bad("invalid branch name") }
+    let first = w.str("initial_status")
+    if !["", "running", "blocked"].to_vec().contains(first) { fail cron_bad("initial_status must be one of: blocked, running") }
+    let parents: Vec<str> = []
+    for p in w.strs("parents") { if !parents.contains(p) { parents.push(p.clone()) } }
+    let open: Vec<str> = []
+    let tenant = w.str("tenant")
+    for p in parents {
+        let .Some(t) = kb_task(p)? else { fail cron_bad("unknown parent task(s): $p") }
+        if !["done", "archived"].to_vec().contains(t.str("status")) { open.push(p.clone()) }
+        if tenant.is_empty() { tenant = t.str("tenant") }
+    }
+    let status = if first == "blocked" { "blocked" } else if w.bool("triage", false) { "triage" } else if open.is_empty() { "ready" } else { "todo" }
+    let id = "t_${clip(new_id(), 8)}"
+    let who = w.str("assignee").trim()
+    let skills = if w.has("skills") { w.raw("skills") } else { "" }
+    let goal: i64 = if w.bool("goal_mode", false) { 1 } else { 0 }
+    let model = w.str("model_override")
+    let provider = w.str("provider_override")
+    if model.is_empty() && !provider.is_empty() { fail cron_bad("'provider' requires 'model' to be set as well") }
+    let body = w.str("body")
+    let level = w.int("priority", 0)
+    let session = w.str("session_id")
+    let contract = w.str("completion_contract")
+    // -1 stands for "not given" below.
+    let runtime = w.int("max_runtime_seconds", -1)
+    let retries = w.int("max_retries", -1)
+    let turns = w.int("goal_max_turns", -1)
+    let _ = kb_do(sql"INSERT INTO tasks(id, title, body, assignee, status, priority, created_by, created_at, workspace_kind, workspace_path, branch_name, project_id, tenant, idempotency_key, max_runtime_seconds, skills, max_retries, model_override, provider_override, reasoning_effort, goal_mode, goal_max_turns, session_id, completion_contract) VALUES(${id}, ${title}, nullif(${body}, ''), nullif(${who}, ''), ${status}, ${level}, nullif(${by}, ''), ${now}, ${kind}, nullif(${path}, ''), nullif(${branch}, ''), nullif(${w.str("project_id")}, ''), nullif(${tenant}, ''), nullif(${key}, ''), nullif(${runtime}, -1), nullif(${skills}, ''), nullif(${retries}, -1), nullif(${model}, ''), nullif(${provider}, ''), nullif(${w.str("reasoning_effort")}, ''), ${goal}, nullif(${turns}, -1), nullif(${session}, ''), nullif(${contract}, ''))")?
+    for p in parents { let _ = kb_do(sql"INSERT OR IGNORE INTO task_links(parent_id, child_id) VALUES(${p}, ${id})")? }
+    let e = Rec.new()
+    e.put_opt("assignee", who)
+    e.put("status", status)
+    e.put_strs("parents", parents)
+    e.put_opt("creator_task_id", creator)
+    e.put_opt("tenant", tenant)
+    e.put("workspace_kind", kind)
+    e.put_opt("workspace_path", path)
+    e.put_opt("model_override", model)
+    kb_event(id, 0, "created", e, now)?
+    if status == "blocked" {
+        let p = Rec.new()
+        p.put("reason", "initial_status")
+        p.put("status", "blocked")
+        p.put("actor", if by.is_empty() { "user" } else { by.clone() })
+        kb_event(id, 0, "blocked", p, now)?
+    }
+    if status == "todo" { kb_wait_on(id, open[0], false, now)? }
+    let from = parents.clone()
+    if !creator.is_empty() { from.push(creator.clone()) }
+    kb_inherit_subs(id, from, now)?
+    id
+}
+
+priv fn kb_wait_on(id: str, parent: str, demoted: bool, now: i64) needs { sql.Db } fails { CronError } {
+    let p = Rec.new()
+    p.put("reason", "parent_not_done")
+    if demoted { p.put_bool("demoted", true) }
+    p.put("parent", parent)
+    kb_event(id, 0, "dependency_wait", p, now)?
+}
+
+/// Makes `child` wait for `parent`. True when that took a ready child back. `run` proves that a
+/// running child asks for it itself.
+pub fn kb_link(parent: str, child: str, run: i64, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    if parent == child { fail cron_bad("a task cannot depend on itself") }
+    let missing: Vec<str> = []
+    for id in [parent.clone(), child.clone()] { if kb_task(id)? is .None { missing.push(id.clone()) } }
+    if !missing.is_empty() { fail cron_bad("unknown task(s): ${std.text.join(missing, ", ")}") }
+    let t = kb_need(child)?
+    if t.str("status") == "running" && (run == 0 || t.int("current_run_id", 0) != run) { fail cron_bad("cannot link $parent -> $child: child is already running") }
+    let above: Vec<str> = [parent.clone()]
+    let at: u64 = 0
+    while at < above.len() {
+        for p in kb_parents(above[at])? { if !above.contains(p) { above.push(p.clone()) } }
+        at += 1
+    }
+    if above.contains(child) { fail cron_bad("linking $parent -> $child would create a cycle") }
+    let _ = kb_do(sql"INSERT OR IGNORE INTO task_links(parent_id, child_id) VALUES(${parent}, ${child})")?
+    let gated = false
+    if !["done", "archived"].to_vec().contains(kb_need(parent)?.str("status")) {
+        gated = kb_do(sql"UPDATE tasks SET status = 'todo' WHERE id = ${child} AND status = 'ready'")? == 1
+        if gated { kb_wait_on(child, parent, true, now)? }
+    }
+    let p = Rec.new()
+    p.put("parent", parent)
+    p.put("child", child)
+    kb_event(child, 0, "linked", p, now)?
+    kb_inherit_subs(child, [parent.clone()], now)?
+    gated
+}
+
+pub fn kb_unlink(parent: str, child: str, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    if kb_do(sql"DELETE FROM task_links WHERE parent_id = ${parent} AND child_id = ${child}")? == 0 { return false }
+    let p = Rec.new()
+    p.put("parent", parent)
+    p.put("child", child)
+    kb_event(child, 0, "unlinked", p, now)?
+    let _ = kb_recompute(KB_FAILURE_LIMIT, now)?
+    true
+}
+
+/// `author` is who this process runs as, never what a model says: later workers read it.
+pub fn kb_comment(id: str, author: str, body: str, now: i64) -> i64 needs { sql.Db } fails { CronError } {
+    if body.trim().is_empty() { fail cron_bad("comment body is required") }
+    let _ = kb_need(id)?
+    let _ = kb_do(sql"INSERT INTO task_comments(task_id, author, body, created_at) VALUES(${id}, ${author}, ${body.trim()}, ${now})")?
+    let p = Rec.new()
+    p.put("author", author)
+    p.put_int("len", body.trim().len().to_i64())
+    kb_event(id, 0, "commented", p, now)?
+    kb_num(sql"SELECT max(id) FROM task_comments WHERE task_id = ${id}")?
+}
+
+pub fn kb_assign(id: str, who: str, now: i64) needs { sql.Db } fails { CronError } {
+    let t = kb_need(id)?
+    if t.str("status") == "running" { fail cron_bad("cannot reassign $id: currently running (claimed). Wait for completion or reclaim the stale lock first.") }
+    // A new worker starts with a clean record.
+    let _ = kb_do(sql"UPDATE tasks SET assignee = nullif(${who}, ''), consecutive_failures = 0, last_failure_error = NULL WHERE id = ${id}")?
+    let p = Rec.new()
+    p.put_opt("assignee", who)
+    kb_event(id, 0, "assigned", p, now)?
+}
+
+pub fn kb_set_model(id: str, model: str, provider: str, now: i64) needs { sql.Db } fails { CronError } {
+    let _ = kb_need(id)?
+    if model.is_empty() && !provider.is_empty() { fail cron_bad("--provider requires a model") }
+    let _ = kb_do(sql"UPDATE tasks SET model_override = nullif(${model}, ''), provider_override = nullif(${provider}, '') WHERE id = ${id}")?
+    let p = Rec.new()
+    p.put_opt("model_override", model)
+    p.put_opt("provider_override", provider)
+    kb_event(id, 0, "model_override", p, now)?
+}
+
+/// Changes title, body or priority; `result` only on a finished task.
+pub fn kb_edit(id: str, w: Rec, now: i64) needs { sql.Db } fails { CronError } {
+    let t = kb_need(id)?
+    let p = Rec.new()
+    if w.has("title") {
+        if w.str("title").trim().is_empty() { fail cron_bad("title cannot be empty") }
+        let _ = kb_do(sql"UPDATE tasks SET title = ${w.str("title").trim()} WHERE id = ${id}")?
+        p.put("title", w.str("title").trim())
+    }
+    if w.has("body") {
+        let _ = kb_do(sql"UPDATE tasks SET body = ${w.str("body")} WHERE id = ${id}")?
+        p.put_bool("body", true)
+    }
+    if w.has("priority") {
+        let _ = kb_do(sql"UPDATE tasks SET priority = ${w.int("priority", 0)} WHERE id = ${id}")?
+        p.put_int("priority", w.int("priority", 0))
+    }
+    if w.has("result") {
+        if t.str("status") != "done" { fail cron_bad("$id is not done: --result only corrects a finished task") }
+        let _ = kb_do(sql"UPDATE tasks SET result = ${w.str("result")} WHERE id = ${id}")?
+        let text = w.str("summary")
+        let meta = if w.has("metadata") { w.raw("metadata") } else { "" }
+        let _ = kb_do(sql"UPDATE task_runs SET summary = coalesce(nullif(${text}, ''), ${w.str("result")}), metadata = coalesce(nullif(${meta}, ''), metadata) WHERE id = (SELECT max(id) FROM task_runs WHERE task_id = ${id} AND outcome = 'completed')")?
+        p.put_bool("result", true)
+    }
+    if p.done() == "{}" { fail cron_bad("nothing to edit: give --title, --body, --priority or --result") }
+    kb_event(id, 0, "edited", p, now)?
+}
+
+// ---- Claims ----
+
+/// Takes a waiting task for one worker, and answers the number of its run. 0 when another was first.
+pub fn kb_claim(id: str, lane: str, lock: str, ttl: i64, now: i64) -> i64 needs { sql.Db } fails { CronError } {
+    if kb_parked(id)? { return 0 }
+    if !kb_free(id)? {
+        if kb_do(sql"UPDATE tasks SET status = 'todo' WHERE id = ${id} AND status = ${lane} AND claim_lock IS NULL")? == 1 {
+            let p = Rec.new()
+            p.put("reason", if lane == "review" { "parent_reopened" } else { "parents_not_done" })
+            if lane == "review" { p.put("source_status", "review") }
+            kb_event(id, 0, if lane == "review" { "dependency_wait" } else { "claim_rejected" }, p, now)?
+        }
+        return 0
+    }
+    if kb_task(id)? is .Some(t) { if t.str("status") == lane { kb_close_leaked(id, "invariant recovery on re-claim", now)? } }
+    let until = now + ttl
+    if kb_do(sql"UPDATE tasks SET status = 'running', claim_lock = ${lock}, claim_expires = ${until}, started_at = coalesce(started_at, ${now}), last_heartbeat_at = ${now}, worker_pid = NULL WHERE id = ${id} AND status = ${lane} AND claim_lock IS NULL")? != 1 { return 0 }
+    let _ = kb_do(sql"INSERT INTO task_runs(task_id, profile, status, claim_lock, claim_expires, max_runtime_seconds, started_at) SELECT id, assignee, 'running', ${lock}, ${until}, max_runtime_seconds, ${now} FROM tasks WHERE id = ${id}")?
+    let run = kb_num(sql"SELECT max(id) FROM task_runs WHERE task_id = ${id}")?
+    let _ = kb_do(sql"UPDATE tasks SET current_run_id = ${run} WHERE id = ${id}")?
+    let t = kb_need(id)?
+    let p = Rec.new()
+    p.put("lock", lock)
+    p.put_int("expires", until)
+    p.put_int("run_id", run)
+    p.put_raw("assignee", t.raw("assignee"))
+    if lane == "review" { p.put("source_status", "review") }
+    kb_event(id, run, "claimed", p, now)?
+    run
+}
+
+/// The worker of run `run` (0 for anyone) is alive. `note` goes on the board when it says something.
+pub fn kb_heartbeat(id: str, run: i64, note: str, loud: bool, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    let until = now + KB_CLAIM_TTL
+    if kb_do(sql"UPDATE tasks SET last_heartbeat_at = ${now}, claim_expires = ${until} WHERE id = ${id} AND status = 'running' AND (${run} = 0 OR current_run_id = ${run})")? != 1 { return false }
+    let cur = kb_num(sql"SELECT coalesce(current_run_id, 0) FROM tasks WHERE id = ${id}")?
+    let _ = kb_do(sql"UPDATE task_runs SET last_heartbeat_at = ${now}, claim_expires = ${until} WHERE id = ${cur}")?
+    if loud {
+        let p = Rec.new()
+        if !note.trim().is_empty() { p.put("note", note.trim()) }
+        kb_event(id, cur, "heartbeat", p, now)?
+    }
+    true
+}
+
+/// Gives a running task back to its lane. `why` goes on the run.
+pub fn kb_release(id: str, outcome: str, why: str, extra: Rec, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    let t = kb_need(id)?
+    if t.str("status") != "running" && !t.has("claim_lock") { return false }
+    let run = t.int("current_run_id", 0)
+    let back = if t.str("status") == "running" { kb_source(id, run)? } else { t.str("status") }
+    let _ = kb_do(sql"UPDATE tasks SET status = ${back}, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL WHERE id = ${id}")?
+    let ended = kb_end_run(id, outcome, outcome, "", why, "", now)?
+    let p = extra.clone()
+    p.put("error", why)
+    p.put("retry_status", back)
+    kb_event(id, ended, outcome, p, now)?
+    true
+}
+
+/// Counts one failed attempt. After too many the task is blocked, and a person must look: true then.
+pub fn kb_failed(id: str, error: str, outcome: str, limit: i64, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    let t = kb_need(id)?
+    let n = t.int("consecutive_failures", 0) + 1
+    let most = t.int("max_retries", limit)
+    let why = clip(error, 500)
+    if n < most {
+        let _ = kb_do(sql"UPDATE tasks SET consecutive_failures = ${n}, last_failure_error = ${why} WHERE id = ${id}")?
+        return false
+    }
+    let back = if t.str("status") == "review" { "review" } else { "ready" }
+    let _ = kb_do(sql"UPDATE tasks SET status = 'blocked', consecutive_failures = ${n}, last_failure_error = ${why} WHERE id = ${id} AND status IN ('running','ready','review')")?
+    let p = Rec.new()
+    p.put_int("failures", n)
+    p.put_int("effective_limit", most)
+    p.put("limit_source", if t.has("max_retries") { "task" } else { "dispatcher" })
+    p.put("error", why)
+    p.put("trigger_outcome", outcome)
+    p.put("retry_status", back)
+    kb_event(id, 0, "gave_up", p, now)?
+    true
+}
+
+// ---- The ends of a run ----
+
+/// True when a live worker holds the task, so that nobody else ends its run by accident.
+priv fn kb_held(t: Rec, now: i64) -> bool { t.str("status") == "running" && t.has("claim_lock") && t.int("claim_expires", 0) > now }
+
+priv fn kb_first(s: str, most: u64) -> str {
+    let t = s.trim()
+    clip(t.split("\n")[0], most)
+}
+
+priv fn kb_scratch(b: Board, t: Rec) -> str needs { std.sys.Fs } {
+    let p = t.str("workspace_path")
+    if t.str("workspace_kind") != "scratch" || p.is_empty() { return "" }
+    let real: Option<str> = try std.sys.Fs.resolve(p)
+    let base: Option<str> = try std.sys.Fs.resolve("${b.dir}/workspaces")
+    if real is .Some(r) && base is .Some(d) { if r.starts_with("$d/") { return r } }
+    ""
+}
+
+/// Copies the declared files out of the scratch folder, which is removed when the task is done.
+/// Answers the metadata with the new paths.
+priv fn kb_keep_files(b: Board, t: Rec, meta: Rec, text: str, by: str, now: i64) -> Rec needs { sql.Db, std.sys.Fs } fails { CronError } {
+    let out = meta.clone()
+    let base = kb_scratch(b, t)
+    let all = meta.strs("artifacts")
+    // Files that only the text names, with their whole path.
+    if !base.is_empty() && !t.str("workspace_path").is_empty() {
+        for w in slash_words(text.replace("`", " ").replace("\"", " ").replace("'", " ").replace("(", " ")) {
+            let p = kb_trim_tail(w, ".,;:!?)]}")
+            if p.starts_with("${t.str("workspace_path")}/") && !all.contains(p) && (try std.sys.Fs.stat(p)).ok() is .Some(s) { if s.kind == .File { all.push(p) } }
+        }
+    }
+    if all.is_empty() { return out }
+    let kept: Vec<str> = []
+    for a in all {
+        let p = if a.starts_with("/") { a.clone() } else if t.str("workspace_path").is_empty() { a.clone() } else { "${t.str("workspace_path")}/$a" }
+        let real: Option<str> = try std.sys.Fs.resolve(p)
+        if base.is_empty() || !(real ?? "").starts_with("$base/") {
+            kept.push(p)
+            continue
+        }
+        let data: std.Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded_nofollow(real ?? p, KB_FILE_MAX)
+        match data {
+            .Ok(d) => {
+                let id = kb_attach(b, t.str("id"), p.split("/")[p.split("/").len() - 1], d.view_of(), "", by, now)?
+                let at = kb_strs(sql"SELECT stored_path FROM task_attachments WHERE id = ${id}")?
+                kept.push(at[0].clone())
+            }
+            .Err(e) => fail cron_bad("declared scratch artifact is unavailable, not a regular file or over 25 MB: $p ($e)")
+        }
+    }
+    out.put_strs("artifacts", kept)
+    out
+}
+
+priv fn kb_file_fields(mut p: Rec, meta: Rec) needs { std.sys.Fs } {
+    let there: Vec<str> = []
+    let gone: Vec<str> = []
+    for a in meta.strs("artifacts") { if (try std.sys.Fs.exists(a)).ok() is .Some(true) { there.push(a.clone()) } else { gone.push(a.clone()) } }
+    if !there.is_empty() { p.put_strs("artifacts", there) }
+    if !gone.is_empty() { p.put_strs("missing_artifacts", gone) }
+}
+
+/// Ends a task as done. `run` proves that the worker of that run asks (0: a person or an orchestrator).
+/// `.None` is success, else why not.
+pub fn kb_complete(b: Board, id: str, result: str, summary: str, meta: Rec, cards: Vec<str>, by: str, run: i64, force: bool, now: i64) -> Option<str> needs { sql.Db, std.sys.Fs } fails { CronError } {
+    let .Some(t) = kb_task(id)? else { return .Some("unknown id, stale run, or already terminal") }
+    let open = kb_open_parents(id)?
+    if !open.is_empty() {
+        let names: Vec<str> = []
+        for o in open { names.push("${o.str("id")} (${o.str("status")})") }
+        return .Some("unsatisfied parent dependencies: ${std.text.join(names, ", ")}; complete the parents first (done or archived)")
+    }
+    let was = t.str("status")
+    if !["running", "ready", "blocked", "review"].to_vec().contains(was) || (run != 0 && t.int("current_run_id", 0) != run) { return .Some("unknown id, stale run, or already terminal") }
+    let phantom: Vec<str> = []
+    for k in cards {
+        let found = kb_num(sql"SELECT count(*) FROM tasks WHERE id = ${k} AND (created_by = ${by} OR EXISTS (SELECT 1 FROM task_links WHERE parent_id = ${id} AND child_id = ${k}) OR EXISTS (SELECT 1 FROM task_events WHERE task_id = ${k} AND kind = 'created' AND json_extract(payload, '$.creator_task_id') = ${id}))")?
+        if found == 0 { phantom.push(k.clone()) }
+    }
+    if !phantom.is_empty() { fail cron_bad("kanban_complete blocked: the following created_cards do not exist or were not created by this worker: ${std.text.join(phantom, ", ")}. Your task is still in-flight (no state change). Retry kanban_complete with the same summary/metadata and either drop these ids from created_cards, or pass created_cards=[] to skip the card-claim check entirely.") }
+    if was != "review" && result.trim().is_empty() && summary.trim().is_empty() && t.str("result").trim().is_empty() { fail cron_bad("kanban_complete blocked: $id has no evidence. Your task is still in-flight (no state change). Retry kanban_complete with a non-empty summary or result describing what was done.") }
+    if run == 0 && !force && kb_held(t, now) { fail cron_bad("kanban_complete refused: $id is running under a live claim. Nothing changed. Wait for the worker to finish, or an operator can run `bhermes kanban complete --force $id`.") }
+    let meta = kb_keep_files(b, t, meta, "$summary\n$result", "kanban_complete", now)?
+    let _ = kb_do(sql"UPDATE tasks SET status = 'done', result = nullif(${result}, ''), completed_at = ${now}, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, block_kind = NULL, block_recurrences = 0, consecutive_failures = 0, last_failure_error = NULL WHERE id = ${id}")?
+    let text = if !summary.is_empty() { summary.clone() } else if !result.is_empty() { result.clone() } else if was == "review" { "Review approved without additional evidence." } else { "" }
+    let m = meta.done()
+    let m = if m == "{}" { "" } else { m }
+    let ended = kb_end_run(id, "completed", "done", text, "", m, now)?
+    if ended == 0 { ended = kb_made_run(id, t.str("assignee"), "completed", "done", text, m, now)? }
+    let p = Rec.new()
+    p.put_int("result_len", result.len().to_i64())
+    p.put_opt("summary", kb_first(text, 400))
+    if !cards.is_empty() { p.put_strs("verified_cards", cards) }
+    kb_file_fields(mut p, meta)
+    kb_event(id, ended, "completed", p, now)?
+    let _ = kb_recompute(KB_FAILURE_LIMIT, now)?
+    kb_clean_up(b, id)?
+    .None
+}
+
+/// Removes the scratch folder of a finished task, and those of its parents that waited for it.
+priv fn kb_clean_up(b: Board, id: str) needs { sql.Db, std.sys.Fs } fails { CronError } {
+    let ids = kb_parents(id)?
+    ids.push(id.clone())
+    for k in ids {
+        let .Some(t) = kb_task(k)? else { continue }
+        if !["done", "archived"].to_vec().contains(t.str("status")) { continue }
+        let open = kb_num(sql"SELECT count(*) FROM tasks JOIN task_links ON child_id = id WHERE parent_id = ${k} AND status NOT IN ('done', 'archived')")?
+        let dir = kb_scratch(b, t)
+        let others = kb_num(sql"SELECT count(*) FROM tasks WHERE workspace_path = ${t.str("workspace_path")} AND id <> ${k} AND status NOT IN ('done', 'archived')")?
+        if open == 0 && others == 0 && !dir.is_empty() { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+    }
+}
+
+/// Stops the task until something changes, and answers whether it did. A `dependency` waits for its
+/// parents by itself; the other kinds wait for a person.
+pub fn kb_block(id: str, reason: str, kind: str, run: i64, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    if !kind.is_empty() && !KB_BLOCK_KINDS.split(" ").contains(kind) { fail cron_bad("block kind must be one of: ${KB_BLOCK_KINDS.replace(" ", ", ")}") }
+    let .Some(t) = kb_task(id)? else { return false }
+    let was = t.str("status")
+    if run != 0 && t.int("current_run_id", 0) != run { return false }
+    if was == "blocked" && !kind.is_empty() && run == 0 && !t.has("block_kind") && !t.has("current_run_id") {
+        // The failure limit blocked it without saying why: keep that, and add the kind.
+        let _ = kb_do(sql"UPDATE tasks SET block_kind = ${kind}, block_recurrences = 1 WHERE id = ${id}")?
+        let p = Rec.new()
+        p.put("kind", kind)
+        p.put("reason", reason)
+        p.put_bool("classified_in_place", true)
+        kb_event(id, 0, "blocked", p, now)?
+        return true
+    }
+    if was != "running" && was != "ready" { return false }
+    let source = if was == "running" { kb_source(id, t.int("current_run_id", 0))? } else { "ready" }
+    let alone = kind == "dependency" && kb_free(id)?
+    let use_kind = if alone { "needs_input" } else { kind.clone() }
+    let wait = use_kind == "dependency"
+    let times = if t.str("block_kind") == use_kind && t.int("block_recurrences", 0) > 0 { t.int("block_recurrences", 0) + 1 } else { 1 }
+    let loops = !wait && times >= KB_BLOCK_LIMIT
+    let to = if wait { "todo" } else if loops { "triage" } else { "blocked" }
+    let count = if wait { t.int("block_recurrences", 0) } else { times }
+    let _ = kb_do(sql"UPDATE tasks SET status = ${to}, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, block_kind = nullif(${use_kind}, ''), block_recurrences = ${count} WHERE id = ${id}")?
+    let ended = kb_end_run(id, "blocked", "blocked", reason, "", "", now)?
+    if ended == 0 && !reason.is_empty() { ended = kb_made_run(id, t.str("assignee"), "blocked", "blocked", reason, "", now)? }
+    let p = Rec.new()
+    p.put_opt("reason", reason)
+    p.put_opt("kind", use_kind)
+    if !wait { p.put_int("recurrences", times) }
+    p.put("source_status", source)
+    if loops { p.put_int("limit", KB_BLOCK_LIMIT) }
+    if alone {
+        p.put("requested_kind", kind)
+        p.put("rekind_reason", "no_open_parent")
+    }
+    kb_event(id, ended, if wait { "dependency_wait" } else if loops { "block_loop_detected" } else { "blocked" }, p, now)?
+    true
+}
+
+/// Lets a blocked or parked task go on. `person`: also one that the repeated-block rule holds.
+pub fn kb_unblock(id: str, person: bool, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    let .Some(t) = kb_task(id)? else { return false }
+    let was = t.str("status")
+    let held = ["triage", "blocked", "scheduled"].to_vec().contains(was) && kb_parked(id)?
+    if (held && !person) || (was != "blocked" && was != "scheduled" && !held) { return false }
+    let back = if was == "scheduled" { "ready" } else { kb_resume(id)? }
+    kb_close_leaked(id, "invariant recovery on unblock", now)?
+    let to = if !kb_free(id)? { "todo" } else { back.clone() }
+    let _ = kb_do(sql"UPDATE tasks SET status = ${to}, current_run_id = NULL, scheduled_until = NULL, consecutive_failures = 0, last_failure_error = NULL WHERE id = ${id}")?
+    let p = Rec.new()
+    if to != "ready" || back != "ready" {
+        p.put("status", to)
+        p.put("resume_status", back)
+    }
+    kb_event(id, 0, "unblocked", p, now)?
+    true
+}
+
+/// `s` without any of `chars` at its end.
+priv fn kb_trim_tail(s: str, chars: str) -> str {
+    let n = s.len()
+    while n > 0 && chars.contains(s[n - 1..n]) { n -= 1 }
+    s[..n].clone()
+}
+
+/// The time in a `SCHEDULED_UNTIL=<ISO8601>` marker: "" without one.
+priv fn kb_marker(text: str) -> str {
+    let .Ok(at) = try std.text.find(text, "SCHEDULED_UNTIL") else { return "" }
+    let rest = text[at + 15..].trim()
+    if !rest.starts_with("=") && !rest.starts_with(":") { return "?" }
+    let w = slash_words(rest[1..].clone())
+    if w.is_empty() { return "?" }
+    kb_trim_tail(w[0], ",;)]}>.\"'`")
+}
+
+/// Parks a task until a time, or until someone unblocks it.
+pub fn kb_schedule(z: time.TimeZone, id: str, reason: str, until: str, run: i64, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    let text = if until.trim().is_empty() { kb_marker(reason) } else { until.trim() }
+    let at: i64 = 0
+    if !text.is_empty() {
+        match iso_ns(z, text) {
+            .Some(n) => at = n / SEC
+            .None => fail cron_bad(if until.trim().is_empty() { "unreadable SCHEDULED_UNTIL marker '$text': expected SCHEDULED_UNTIL=<ISO8601>, e.g. SCHEDULED_UNTIL=2026-10-14T09:30:00+03:00" } else { "unparseable until '$text': expected ISO8601, e.g. 2026-10-14T09:30:00+03:00" })
+        }
+    }
+    let .Some(t) = kb_task(id)? else { return false }
+    if !["todo", "ready", "running", "blocked"].to_vec().contains(t.str("status")) || (run != 0 && t.int("current_run_id", 0) != run) { return false }
+    let _ = kb_do(sql"UPDATE tasks SET status = 'scheduled', claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, scheduled_until = nullif(${at}, 0) WHERE id = ${id}")?
+    let ended = kb_end_run(id, "scheduled", "scheduled", reason, "", "", now)?
+    let p = Rec.new()
+    p.put_opt("reason", reason)
+    if at > 0 { p.put_int("until", at) }
+    kb_event(id, ended, "scheduled", p, now)?
+    true
+}
+
+/// Hands the work to a reviewer. `.None` is success, else why not.
+pub fn kb_request_review(b: Board, id: str, summary: str, meta: Rec, reviewer: str, run: i64, force: bool, now: i64) -> Option<str> needs { sql.Db, std.sys.Fs } fails { CronError } {
+    if !kb_free(id)? { return .Some("parent dependencies are not satisfied") }
+    let .Some(t) = kb_task(id)? else { return .Some("task not found") }
+    if run == 0 && !force && kb_held(t, now) { return .Some("task is running under a live claim; only its worker, or an operator with --force, may end that run") }
+    if !["running", "ready"].to_vec().contains(t.str("status")) || (run != 0 && t.int("current_run_id", 0) != run) { return .Some("task is not in running/ready (or the run is no longer the current one)") }
+    let who = reviewer.clone()
+    if who.is_empty() {
+        // A second review goes back to the first reviewer.
+        if kb_last(id, "changes_requested", 0)? is .Some(p) { who = p.str("reviewer") }
+    }
+    let maker = kb_strs(sql"SELECT coalesce(profile, '') FROM task_runs WHERE id = ${t.int("current_run_id", 0)}")?
+    let implementer = if !maker.is_empty() && !maker[0].is_empty() { maker[0].clone() } else if t.str("assignee") != who { t.str("assignee") } else { "" }
+    let meta = kb_keep_files(b, t, meta, summary, "kanban_request_review", now)?
+    let _ = kb_do(sql"UPDATE tasks SET status = 'review', claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, assignee = coalesce(nullif(${who}, ''), assignee) WHERE id = ${id}")?
+    let m = meta.done()
+    let m = if m == "{}" { "" } else { m }
+    let ended = kb_end_run(id, "review_requested", "review", summary, "", m, now)?
+    if ended == 0 && !(summary.is_empty() && m.is_empty()) { ended = kb_made_run(id, implementer, "review_requested", "review", summary, m, now)? }
+    let p = Rec.new()
+    p.put_opt("summary", kb_first(summary, 400))
+    p.put_opt("implementer", implementer)
+    p.put_opt("reviewer", who)
+    kb_file_fields(mut p, meta)
+    kb_event(id, ended, "review_requested", p, now)?
+    .None
+}
+
+/// A reviewer sends the work back. Answers the implementer.
+pub fn kb_request_changes(id: str, reason: str, run: i64, now: i64) -> str needs { sql.Db } fails { CronError } {
+    let bad = "could not request changes for $id"
+    if reason.trim().is_empty() { fail cron_bad("$bad: reason is required") }
+    let .Some(t) = kb_task(id)? else { fail cron_bad("$bad: task not found") }
+    let cur = t.int("current_run_id", 0)
+    if t.str("status") != "running" || cur == 0 { fail cron_bad("$bad: task is not in an active review run") }
+    if run != 0 && run != cur { fail cron_bad("$bad: run_id mismatch") }
+    if kb_source(id, cur)? != "review" { fail cron_bad("$bad: active run was not claimed from review") }
+    let asked = kb_last(id, "review_requested", 0)? ?? Rec.new()
+    let maker = asked.str("implementer")
+    if maker.is_empty() { fail cron_bad("$bad: review handoff has no valid implementer provenance") }
+    let to = if kb_free(id)? { "ready" } else { "todo" }
+    let _ = kb_do(sql"UPDATE tasks SET status = ${to}, assignee = ${maker}, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL WHERE id = ${id}")?
+    let ended = kb_end_run(id, "changes_requested", to, reason, "", "", now)?
+    let p = Rec.new()
+    p.put("reason", reason)
+    p.put("implementer", maker)
+    p.put_raw("reviewer", t.raw("assignee"))
+    p.put("status", to)
+    kb_event(id, ended, "changes_requested", p, now)?
+    maker
+}
+
+/// Takes a task out of review so that its maker works on it again.
+pub fn kb_reopen_review(id: str, now: i64) -> bool needs { sql.Db } fails { CronError } {
+    let .Some(t) = kb_task(id)? else { return false }
+    if t.str("status") != "review" { return false }
+    let maker = (kb_last(id, "review_requested", 0)? ?? Rec.new()).str("implementer")
+    kb_close_leaked(id, "invariant recovery on review reopen", now)?
+    let to = if kb_free(id)? { "ready" } else { "todo" }
+    let _ = kb_do(sql"UPDATE tasks SET status = ${to}, assignee = coalesce(nullif(${maker}, ''), assignee), claim_lock = NULL, claim_expires = NULL, worker_pid = NULL WHERE id = ${id}")?
+    let p = Rec.new()
+    p.put("status", to)
+    if !maker.is_empty() { p.put("implementer", maker) }
+    kb_event(id, 0, "review_reopened", p, now)?
+    true
+}
+
+/// A person says that a waiting task may start. "" is success, else why not.
+pub fn kb_promote(id: str, by: str, reason: str, dry: bool, now: i64) -> str needs { sql.Db } fails { CronError } {
+    let .Some(t) = kb_task(id)? else { return "task $id not found" }
+    let was = t.str("status")
+    if was != "todo" && was != "blocked" { return "task $id is '$was'; promote only applies to 'todo' or 'blocked'" }
+    let open: Vec<str> = []
+    for o in kb_open_parents(id)? { open.push(o.str("id")) }
+    if !open.is_empty() { return "unsatisfied parent dependencies: ${std.text.join(open, ", ")} (complete the parents or drop the link with `bhermes kanban unlink <parent_id> $id`)" }
+    if dry { return "" }
+    let _ = kb_do(sql"UPDATE tasks SET status = 'ready' WHERE id = ${id}")?
+    let p = Rec.new()
+    p.put("actor", by)
+    p.put_opt("reason", reason)
+    kb_event(id, 0, "promoted_manual", p, now)?
+    ""
+}
+
+/// Puts a task away. The caller ends its worker.
+pub fn kb_archive(b: Board, id: str, now: i64) -> bool needs { sql.Db, std.sys.Fs } fails { CronError } {
+    let .Some(t) = kb_task(id)? else { return false }
+    if t.str("status") == "archived" { return false }
+    let _ = kb_do(sql"UPDATE tasks SET status = 'archived', claim_lock = NULL, claim_expires = NULL, worker_pid = NULL WHERE id = ${id}")?
+    let ended = kb_end_run(id, "reclaimed", "reclaimed", "task archived with run still active", "", "", now)?
+    kb_event(id, ended, "archived", Rec.new(), now)?
+    let _ = kb_recompute(KB_FAILURE_LIMIT, now)?
+    kb_clean_up(b, id)?
+    true
+}
+
+/// Removes an archived task for good.
+pub fn kb_delete(b: Board, id: str) -> bool needs { sql.Db, std.sys.Fs } fails { CronError } {
+    let .Some(t) = kb_task(id)? else { return false }
+    if t.str("status") != "archived" { return false }
+    let _ = kb_do(sql"DELETE FROM task_links WHERE parent_id = ${id} OR child_id = ${id}")?
+    for table in ["task_comments", "task_events", "task_runs", "task_attachments", "kanban_notify_subs"] { let _ = kb_do(sql"DELETE FROM ${sql.unsafe_raw(table)} WHERE task_id = ${id}")? }
+    let _ = kb_do(sql"DELETE FROM tasks WHERE id = ${id}")?
+    if kb_task_name_ok(id) { let _: Option<()> = try std.sys.Fs.remove_tree("${b.dir}/attachments/$id") }
+    true
+}
+
+/// A task id that is safe as one part of a path, also on a board that another program wrote.
+pub fn kb_task_name_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 || id.starts_with(".") || id.starts_with("-") { return false }
+    for b in std.bytes.of_str(id) { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') { return false } }
+    true
+}
+
+// ---- Files ----
+
+/// Keeps `data` with the task and answers the number of the attachment.
+pub fn kb_attach(b: Board, id: str, name: str, data: [u8], kind: str, by: str, now: i64) -> i64 needs { sql.Db, std.sys.Fs } fails { CronError } {
+    let _ = kb_need(id)?
+    if !kb_task_name_ok(id) { fail cron_bad("invalid task id '$id'") }
+    if data.len() > KB_FILE_MAX { fail cron_bad("attachment exceeds 25 MB limit") }
+    let parts = name.replace("\\", "/").split("/")
+    let leaf = ""
+    for ch in parts[parts.len() - 1].trim().chars() { let u: u32 = ch; if u >= 32 && u != 127 { leaf.push_char(ch) } }
+    leaf = clip(leaf, 150)
+    if leaf.is_empty() || leaf == "." || leaf == ".." { leaf = "attachment" }
+    let dir = "${b.dir}/attachments/$id"
+    let at = "$dir/$leaf"
+    let (stem, ext) = match try std.text.rfind(leaf, ".") { .Ok(i) => if i > 0 { (leaf[..i].clone(), leaf[i..].clone()) } else { (leaf.clone(), "") }, .Err(_) => (leaf.clone(), "") }
+    let n: u64 = 1
+    while (try std.sys.Fs.exists(at)).ok() is .Some(true) {
+        at = "$dir/$stem-$n$ext"
+        n += 1
+    }
+    let size = data.len().to_i64()
+    let done: std.Result<(), std.sys.IoError> = try { make_private_dir("${b.dir}/attachments")?; make_private_dir(dir)?; std.sys.Fs.write_atomic(at, data)? }
+    if done is .Err(e) { fail cron_bad("could not store the attachment: $e") }
+    let leaf = at.split("/")[at.split("/").len() - 1].clone()
+    let _ = kb_do(sql"INSERT INTO task_attachments(task_id, filename, stored_path, content_type, size, uploaded_by, created_at) VALUES(${id}, ${leaf}, ${at}, nullif(${kind}, ''), ${size}, ${by}, ${now})")?
+    let num = kb_num(sql"SELECT max(id) FROM task_attachments WHERE task_id = ${id}")?
+    let p = Rec.new()
+    p.put("filename", leaf)
+    p.put_int("size", size)
+    kb_event(id, 0, "attached", p, now)?
+    num
+}
+
+/// Removes one attachment and its file, and answers what it was.
+pub fn kb_detach(b: Board, num: i64, now: i64) -> Option<Rec> needs { sql.Db, std.sys.Fs } fails { CronError } {
+    let v = kb_rows(sql"SELECT ${sql.unsafe_raw(KB_FILE)} FROM task_attachments WHERE id = ${num}")?
+    if v.is_empty() { return .None }
+    let f = v[0].clone()
+    let _ = kb_do(sql"DELETE FROM task_attachments WHERE id = ${num}")?
+    // Only a file that is really in this board's own folder: the path comes from the database.
+    let real: Option<str> = try std.sys.Fs.resolve(f.str("stored_path"))
+    let base: Option<str> = try std.sys.Fs.resolve("${b.dir}/attachments")
+    if real is .Some(r) && base is .Some(d) { if r.starts_with("$d/") { let _: Option<()> = try std.sys.Fs.remove(r) } }
+    let p = Rec.new()
+    p.put("filename", f.str("filename"))
+    kb_event(f.str("task_id"), 0, "attachment_removed", p, now)?
+    .Some(f)
+}
+
+// ---- Boards ----
+
+/// The board's `board.json`: name, description, icon, color, default_workdir.
+pub fn board_meta(b: Board) -> Rec needs { std.sys.Fs } {
+    let at = if b.slug == "default" { "${b.dir}/boards/default/board.json" } else { "${b.dir}/board.json" }
+    let text: Option<str> = try std.sys.Fs.read_text(at)
+    Rec.parse(text ?? "") ?? Rec.new()
+}
+
+pub fn board_name(b: Board) -> str needs { std.sys.Fs } {
+    let n = board_meta(b).str("name")
+    if !n.is_empty() { return n }
+    let out: Vec<str> = []
+    for w in b.slug.replace("_", "-").split("-") { if !w.is_empty() { out.push("${w[..1].upper()}${w[1..]}") } }
+    std.text.join(out, " ")
+}
+
+pub fn board_save(b: Board, meta: Rec) needs { std.sys.Fs } fails { CronError } {
+    let dir = if b.slug == "default" { "${b.dir}/boards/default" } else { b.dir.clone() }
+    let m = meta.clone()
+    m.put("slug", b.slug)
+    let done: std.Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic("$dir/board.json", "${m.done()}\n")? }
+    if done is .Err(e) { fail cron_bad("could not save the board: $e") }
+}
+
+/// The boards that exist, the default one first.
+pub fn board_slugs(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["default"]
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${kb_root(c)}/kanban/boards")
+    if found is .Some(all) { for e in all { if kb_slug_ok(e.name) && e.name != "default" && board_exists(c, e.name) { out.push(e.name.clone()) } } }
+    out
+}
+
+test "tasks move along their rules" {
+    provide { std.sys.Host, Mcp.Off, sql.sqlite.Memory } {
+        let c = test_config("kanban")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        let b = board_for(c, "")?
+        board_ready(b)?
+        kb_tables()?
+        let a = kb_create(b, cron_want(r#"{"title":"A","assignee":"default","skills":["x"]}"#), "me", "", 100)?
+        let d = kb_create(b, cron_want("{\"title\":\"B\",\"assignee\":\"rev\",\"parents\":[\"$a\"]}"), "me", a, 100)?
+        assert kb_need(d)?.str("status") == "todo" && kb_need(a)?.str("status") == "ready"
+        let cyc: std.Result<bool, CronError> = try kb_link(d, a, 0, 101)
+        assert cyc is .Err(e) && e.why.contains("cycle")
+        // Only one worker gets a task.
+        let run = kb_claim(a, "ready", "w1", 900, 102)?
+        assert run > 0 && kb_claim(a, "ready", "w2", 900, 102)? == 0 && kb_claim(d, "ready", "w2", 900, 102)? == 0
+        // A stranger cannot end a live run, and an empty answer is no answer.
+        let no: std.Result<Option<str>, CronError> = try kb_complete(b, a, "", "done", Rec.new(), [], "me", 0, false, 103)
+        assert no is .Err(e) && e.why.contains("live claim")
+        let no: std.Result<Option<str>, CronError> = try kb_complete(b, a, "", " ", Rec.new(), [], "me", run, false, 103)
+        assert no is .Err(_)
+        let no: std.Result<Option<str>, CronError> = try kb_complete(b, a, "", "x", Rec.new(), ["t_nope"], "me", run, false, 103)
+        assert no is .Err(e) && e.why.contains("t_nope")
+        // A review goes back to its maker, and the next one to the same reviewer.
+        assert kb_request_review(b, a, "please look", Rec.new(), "rev", run, false, 104)? is .None
+        assert kb_need(a)?.str("status") == "review" && kb_need(a)?.str("assignee") == "rev"
+        let r2 = kb_claim(a, "review", "w3", 900, 105)?
+        assert kb_request_changes(a, "fix it", r2, 106)? == "default"
+        let r3 = kb_claim(a, "ready", "w4", 900, 107)?
+        assert kb_request_review(b, a, "again", Rec.new(), "", r3, false, 108)? is .None && kb_need(a)?.str("assignee") == "rev"
+        let r4 = kb_claim(a, "review", "w5", 900, 109)?
+        // A crash of the reviewer stays a review.
+        assert kb_release(a, "crashed", "gone", Rec.new(), 110)? && kb_need(a)?.str("status") == "review"
+        assert kb_complete(b, a, "", "late", Rec.new(), [], "me", r4, false, 111)? is .Some(_)
+        assert kb_complete(b, a, "", "", Rec.new(), [], "me", 0, false, 112)? is .None
+        assert kb_need(d)?.str("status") == "ready"
+        // The same block twice needs a person.
+        assert kb_block(d, "which key?", "needs_input", 0, 113)? && kb_recompute(2, 113)? == 0
+        assert kb_unblock(d, false, 114)? && kb_block(d, "which key?", "needs_input", 0, 115)?
+        assert kb_need(d)?.str("status") == "triage" && !kb_unblock(d, false, 116)? && kb_unblock(d, true, 116)?
+        // Parked until a time.
+        assert kb_schedule(time.TimeZone.utc(), d, "later SCHEDULED_UNTIL=1970-01-01T00:05:00Z.", "", 0, 117)?
+        assert kb_recompute(2, 200)? == 0 && kb_recompute(2, 300)? == 1 && kb_need(d)?.str("status") == "ready"
+        // Two failures in a row block it.
+        assert !kb_failed(d, "boom", "crashed", 2, 301)? && kb_failed(d, "boom", "crashed", 2, 302)? && kb_need(d)?.str("status") == "blocked"
+        assert kb_recompute(2, 303)? == 0 && kb_unblock(d, false, 304)?
+        let n = kb_attach(b, d, "../../evil.txt", std.bytes.of_str("hi").view_of(), "", "me", 305)?
+        let m = kb_attach(b, d, "evil.txt", std.bytes.of_str("hi").view_of(), "", "me", 305)?
+        let f = kb_files(d)?
+        assert f.len() == 2 && f[0].str("stored_path") == "${b.dir}/attachments/$d/evil.txt" && f[1].str("filename") == "evil-1.txt" && kb_detach(b, m, 306)? is .Some(_) && n != m
+        assert kb_archive(b, d, 307)? && kb_delete(b, d)? && kb_task(d)? is .None
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+    }
+}

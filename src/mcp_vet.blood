@@ -1,0 +1,105 @@
+/// Checks a package before a local server starts from it, and remembers what servers offered.
+///
+/// `npx`, `uvx` and `pipx` fetch a package and run it. Before that, its name is looked up in the
+/// public list of malicious packages at osv.dev; an entry there stops the server. When the list cannot
+/// be reached the server starts, like in Hermes Agent (MIT, Nous Research), whose rules these are.
+namespace bhermes
+
+priv fn vet_ecosystem(command: str) -> str {
+    match program_name(command) { "npx" | "npx.cmd" => "npm", "uvx" | "uvx.cmd" | "pipx" => "PyPI", _ => "" }
+}
+
+/// The package and its version, "" when it is not pinned.
+priv fn vet_package(eco: str, args: Vec<str>) -> (str, str) {
+    let word = ""
+    let next = false
+    for a in args {
+        if next || !a.starts_with("-") { word = a.clone(); break }
+        if a == "--package" || a == "-p" { next = true } else if a.starts_with("--package=") { word = a[10..].clone(); break }
+    }
+    if eco == "npm" {
+        // A scope starts with the same sign that separates the version.
+        let from: u64 = if word.starts_with("@") { 1 } else { 0 }
+        let .Some(n) = find_at(word[from..], "@") else { return (word, "") }
+        let v = word[from + n + 1..].clone()
+        return (word[..from + n].clone(), if v == "latest" { "" } else { v })
+    }
+    let name = word.clone()
+    let version = ""
+    if find_at(word, "==") is .Some(n) { name = word[..n].clone(); version = word[n + 2..].clone() }
+    if find_at(name, "[") is .Some(n) { name = name[..n].clone() }
+    (name, version)
+}
+
+/// Why this server must not start, or "".
+pub fn mcp_vet(c: Config, s: McpServer) -> str needs { Api, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let eco = vet_ecosystem(s.command)
+    if eco.is_empty() { return "" }
+    let (name, version) = vet_package(eco, s.args)
+    if name.is_empty() { return "" }
+    let file = "${c.home}/cache/osv_check.json"
+    let key = "$eco|$name|$version"
+    let old = json_value(std.sys.Fs.read_text(file) ?? "")
+    let now = now_s()
+    let had = json_member(json_member(old, "entries"), key)
+    let known = arg_str(had, "result", "")
+    if had.is_object() && (json_member(had, "hard_expiry").as_f64() ?? 0.0) > now.to_f64() { return known }
+    let pkg = "{\"package\":{\"name\":${js(name)},\"ecosystem\":\"$eco\"}${if version.is_empty() { "" } else { ",\"version\":${js(version)}" }}}"
+    let url = c.secret("OSV_ENDPOINT")
+    let r: Option<ApiReply> = try Api.call(ApiCall { method: "POST", url: if url.is_empty() { "https://api.osv.dev/v1/query" } else { url }, headers: [("Content-Type", "application/json"), ("User-Agent", "hermes-agent-osv-check/1.0")], body: std.bytes.of_str(pkg), timeout_ms: 3000 })
+    let .Some(r) = r else { return "" }
+    if r.status != 200 { return "" }
+    let ids: Vec<str> = []
+    let notes: Vec<str> = []
+    for v in json_items(json_member(r.json(), "vulns")) {
+        let id = arg_str(v, "id", "")
+        if !id.starts_with("MAL-") || ids.len() >= 3 { continue }
+        ids.push(clip(visible_text(id), 60))
+        notes.push(clip(visible_text(arg_str(v, "summary", id)), 100))
+    }
+    let verdict = if ids.is_empty() { "" } else { "BLOCKED: Package '$name' ($eco) has known malware advisories: ${std.text.join(ids, ", ")}. Details: ${std.text.join(notes, "; ")}" }
+    let keep = now + if !verdict.is_empty() { 86_400 } else if version.is_empty() { 21_600 } else { 172_800 }
+    let row = Obj.new()
+    row.num("soft_expiry", keep)
+    row.num("hard_expiry", keep)
+    if verdict.is_empty() { row.raw("result", "null") } else { row.text("result", verdict) }
+    let all = Obj.new()
+    let count: u64 = 0
+    let had = json_member(old, "entries")
+    for k in json_keys(had) {
+        if k == key || count >= 250 || (json_member(json_member(had, k), "hard_expiry").as_f64() ?? 0.0) <= now.to_f64() { continue }
+        all.raw(json_key(k), json_member(had, k).encode())
+        count += 1
+    }
+    all.raw(json_key(key), row.done())
+    let _: Option<()> = try make_private_dir("${c.home}/cache")
+    let _: Option<()> = try save_private(file, "{\"version\":2,\"entries\":${all.done()}}")
+    verdict
+}
+
+priv fn saved_path(c: Config, s: McpServer) -> str { "${c.home}/cache/mcp/tools-${short_hash_mcp("${s.name}\u{0}${s.raw.encode()}")}.json" }
+
+/// Writes down what the server offers, so that a later start can show its tools before it answers.
+priv fn mcp_save_list(c: Config, s: McpServer, caps: str, listed: Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Random } {
+    let rows: Vec<str> = []
+    for x in listed { rows.push(x.encode()) }
+    let _: Option<()> = try make_private_dir("${c.home}/cache/mcp")
+    let _: Option<()> = try save_private(saved_path(c, s), "{\"caps\":$caps,\"tools\":${json_array(rows)}}")
+}
+
+/// The tools from the last time, or none when the entry changed since.
+priv fn mcp_saved_tools(c: Config, s: McpServer) -> Vec<McpTool> needs { std.sys.Fs } {
+    let v = json_value(std.sys.Fs.read_text(saved_path(c, s)) ?? "")
+    if !v.is_object() { return [] }
+    let skipped: Vec<str> = []
+    mcp_build_tools(s, json_member(v, "caps"), json_items(json_member(v, "tools")), mut skipped)
+}
+
+test "packages are found in the arguments" {
+    assert vet_package("npm", ["-y", "@a/b@1.2", "x"]) == ("@a/b", "1.2")
+    assert vet_package("npm", ["-y", "@a/b"]) == ("@a/b", "")
+    assert vet_package("npm", ["-p", "tool@latest", "bin"]) == ("tool", "")
+    assert vet_package("PyPI", ["--from", "x"]) == ("x", "")
+    assert vet_package("PyPI", ["mcp-server[cli]==1.0"]) == ("mcp-server", "1.0")
+    assert vet_ecosystem("/usr/bin/npx") == "npm" && vet_ecosystem("node") == ""
+}

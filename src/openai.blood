@@ -1,0 +1,1138 @@
+/// The OpenAI-compatible API server: chat completions, responses, runs and sessions, each answered
+/// by a full agent turn in this process. Routes, events, error shapes and limits are Hermes Agent's
+/// `gateway/platforms/api_server` (MIT, Nous Research).
+namespace bhermes
+
+/// One turn that was asked for over the API.
+pub struct Run {
+    pub id: str
+    pub rid: str
+    pub key: str
+    pub model: str
+    /// Events up to this number belong to earlier turns of the session.
+    pub from: i64 = 0
+    pub status: str = "queued"
+    pub last_event: str = "run.queued"
+    pub output: str = ""
+    pub error: str = ""
+    pub created: i64 = 0
+    pub updated: i64 = 0
+    pub tokens_in: i64 = 0
+    pub tokens_out: i64 = 0
+    pub calls: i64 = 0
+    /// The caller's `Idempotency-Key` and a digest of what came with it.
+    pub again: str = ""
+    pub print: str = ""
+}
+
+const API_MODEL: str = "hermes-agent"
+
+/// OpenAI's error shape.
+priv fn api_fail(status: u16, why: str, code: str) -> Res {
+    let e = Obj.new()
+    e.text("message", why)
+    e.text("type", if status == 429 { "rate_limit_error" } else if status >= 500 { "server_error" } else { "invalid_request_error" })
+    e.raw("param", "null")
+    if code.is_empty() { e.raw("code", "null") } else { e.text("code", code) }
+    Res.json(status, "{\"error\":${e.done()}}")
+}
+
+priv fn api_model(c: Config) -> str {
+    let m = c.at("platforms.api_server.extra.model_name", c.at("platforms.api_server.model_name", c.secret("API_SERVER_MODEL_NAME"))).trim()
+    if m.is_empty() { API_MODEL.clone() } else { m }
+}
+
+priv fn api_origin_ok(c: Config, origin: str) -> bool {
+    if origin.is_empty() { return true }
+    for o in c.secret("API_SERVER_CORS_ORIGINS").split(",") { if !o.trim().is_empty() && (o.trim() == "*" || o.trim() == origin) { return true } }
+    false
+}
+
+/// A word from a client that goes into an answer's header or names a session.
+priv fn plain_word(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 || s.contains("..") || s.starts_with(".") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b > 126 || b == '/' || b == '\\' || b == '"' || b == '\'' || b == '$' || b == '`' { return false }
+    }
+    true
+}
+
+priv fn digest_hex(text: str) -> str {
+    let d: [u8; 32] = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let out = ""
+    let hex = "0123456789abcdef"
+    for b in d {
+        let n = b.to_u64()
+        out.push(hex[n / 16..n / 16 + 1])
+        out.push(hex[n % 16..n % 16 + 1])
+    }
+    out
+}
+
+// ── Requests ────────────────────────────────────────────────────────────────────────────────────
+
+/// The text and pictures of a message's `content`. `.Err` names what cannot be used.
+priv fn content_of(v: std.json.Value) -> std.Result<(str, Vec<str>), str> {
+    let images: Vec<str> = []
+    if v.as_str() is .Some(s) { return .Ok((s, images)) }
+    if v.is_null() { return .Ok(("", images)) }
+    if !v.is_array() { return .Err("content must be a string or an array of parts") }
+    let texts: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(p) = v.at_view(i) else { continue }
+        if p.as_str() is .Some(s) {
+            texts.push(s)
+            continue
+        }
+        match arg_str(p, "type", "") {
+            "text" | "input_text" | "output_text" => texts.push(arg_str(p, "text", ""))
+            "image_url" | "input_image" => {
+                let url = match p.get_view("image_url") { .Some(u) => u.as_str() ?? arg_str(u, "url", ""), .None => arg_str(p, "url", "") }
+                if url.starts_with("data:image/") || url.starts_with("https://") || url.starts_with("http://") { images.push(url) } else { return .Err("only http(s) and data:image/ URLs are accepted as images") }
+            }
+            "" => return .Err("a content part has no type")
+            t => return .Err("content parts of type '${clip(t, 40)}' are not supported")
+        }
+    }
+    .Ok((std.text.join(texts, "\n"), images))
+}
+
+priv struct TalkServer { system: str = "", rows: Vec<(str, str, str)> = [], text: str = "", images: Vec<str> = [], error: str = "" }
+
+/// Splits a message list into the system text, the history and the last message, which is the prompt.
+priv fn talk_of(list: std.json.Value, name: str) -> TalkServer {
+    let t = TalkServer {}
+    let all: Vec<(str, str, Vec<str>)> = []
+    if list.as_str() is .Some(s) { all.push(("user", s, [])) } else if !list.is_array() {
+        t.error = "'$name' must be a string or an array"
+        return t
+    }
+    if list.is_array() {
+        for i in 0..list.len() {
+            let .Some(m) = list.at_view(i) else { continue }
+            if m.as_str() is .Some(s) {
+                all.push(("user", s, []))
+                continue
+            }
+            if !m.is_object() {
+                t.error = "$name[$i] must be an object"
+                return t
+            }
+            if arg_str(m, "type", "") == "reasoning" { continue }
+            let role = arg_str(m, "role", "user")
+            let (text, images) = match content_of(m.get("content") ?? std.json.Value.Null) {
+                .Ok(x) => x
+                .Err(e) => {
+                    t.error = "$name[$i].content: $e"
+                    return t
+                }
+            }
+            match role {
+                "system" | "developer" => t.system.push(if t.system.is_empty() { text } else { "\n$text" })
+                "user" | "assistant" => all.push((role, text, images))
+                // The tools of a client's own loop do not exist here.
+                _ => {}
+            }
+        }
+    }
+    for i in 0..all.len() {
+        if i + 1 == all.len() {
+            t.text = all[i].1.clone()
+            t.images = all[i].2.clone()
+        } else {
+            let json = if all[i].2.is_empty() { text_message(all[i].0, all[i].1) } else { picture_message(all[i].1, all[i].2) }
+            t.rows.push((all[i].0.clone(), all[i].1.clone(), json))
+        }
+    }
+    if t.text.trim().is_empty() && t.images.is_empty() { t.error = "No user message found in $name" }
+    t
+}
+
+/// What a turn needs, whichever route asked for it.
+priv struct Plan { id: str, key: str, prompt: Prompt, model: str = "", provider: str = "", label: str = "", ask: bool = false, me: Option<(u64, u64)> = .None, again: str = "", print: str = "" }
+
+/// Starts a turn for the API. Waits while another turn of the same session runs.
+priv fn start_plan(s: Site, p: Plan) -> std.Result<Run, Res> needs { Hub, Sys, sql.Db } {
+    let limit = parsed_u64(s.cfg.at("gateway.api_server.max_concurrent_runs", "10")) ?? 10
+    sweep_api(s.cfg)
+    let c = s.cfg.reload()
+    use_model(mut c, p.model, p.provider)
+    if c.model.is_empty() { return .Err(api_fail(503, "No model is configured", "no_model")) }
+    let mode = open_mode(c)
+    // Nobody could answer, so a risky command is refused.
+    if mode == .Ask && !p.ask { mode = .Deny }
+    let rows: Option<Vec<StoredRow>> = try stored_sessions(Find { id: p.key.clone(), archived: 2, hidden: true, limit: 1 })
+    let old = rows ?? []
+    let cwd = if old.is_empty() || !is_folder(old[0].cwd) { s.cwd.clone() } else { old[0].cwd.clone() }
+    let now = now_s()
+    let run = Run { id: p.id.clone(), rid: clip(new_id(), 12), key: p.key.clone(), model: p.label.clone(), created: now, updated: now, again: p.again.clone(), print: p.print.clone() }
+    let fresh = run.rid.clone()
+    let prompt = p.prompt.clone()
+    prompt.run = p.id.clone()
+    let end = std.sys.Clock.now() + 600 * 1_000_000_000
+    loop {
+        let (num, full) = (0u64, false)
+        let twin: Option<str> = .None
+        // Counted together with the start, so that requests at the same moment cannot pass the limit.
+        Hub.edit({ mut h =>
+            // A caller that lost patience while the session was busy asks again with the same key.
+            for r in h.runs { if !p.again.is_empty() && r.again == p.again { twin = .Some(r.id.clone()) } }
+            if twin is .Some(_) { return }
+            let busy: u64 = 0
+            for r in h.runs { if r.status == "queued" || r.status == "running" { busy += 1 } }
+            full = limit > 0 && busy >= limit
+            if full { return }
+            let i = h.by_key(p.key)
+            if i == h.live.len() {
+                h.opened += 1
+                h.live.push(Live { rid: fresh.clone(), key: p.key.clone(), num: h.opened, cfg: c.clone(), cwd: cwd.clone(), mode, source: "api_server", stored: !old.is_empty(), title: if old.is_empty() { "" } else { old[0].title.clone() }, started: now, active: now })
+            }
+            if !h.live[i].running {
+                num = h.live[i].num
+                run.rid = h.live[i].rid.clone()
+                run.from = h.live[i].seq
+                h.live[i].cfg = c.clone()
+                h.live[i].mode = mode
+                h.live[i].stop = false
+                h.live[i].running = true
+                h.live[i].nudges = []
+                h.live[i].queue = [prompt.clone()]
+                h.live[i].active = now
+                if p.me is .Some(m) {
+                    h.live[i].clients.push(m.0)
+                    h.clients[m.0].answers = true
+                }
+                run.status = "running"
+                run.last_event = "run.started"
+                h.runs.push(run.clone())
+            }
+        })
+        if twin is .Some(id) { return .Err(Res.json(202, "{\"run_id\":\"$id\",\"status\":\"running\",\"replayed\":true}")) }
+        if full { return .Err(api_fail(429, "Too many concurrent runs (max $limit)", "rate_limit_exceeded")) }
+        if num > 0 {
+            Hub.job(num)
+            return .Ok(run)
+        }
+        if std.sys.Clock.now() > end { return .Err(api_fail(409, "The session is busy", "session_busy")) }
+        let on: Option<()> = try std.tasks.sleep(std.time.millis(50))
+        if on is .None { return .Err(api_fail(503, "The server is stopping", "stopping")) }
+    }
+}
+
+/// Forgets runs after an hour and sessions nobody used for half an hour.
+priv fn sweep_api(c: Config) needs { Hub, Sys } {
+    let now = now_s()
+    let gone: Vec<str> = []
+    Hub.edit({ mut h =>
+        let keep: Vec<Run> = []
+        for r in h.runs { if r.status == "running" || r.status == "queued" || now - r.updated < 3600 { keep.push(r.clone()) } }
+        h.runs = move keep
+        for l in h.live { if !l.running && l.clients.is_empty() && now - l.active > 1800 { gone.push(l.rid.clone()) } }
+    })
+    for rid in gone { close_live(c, rid) }
+}
+
+priv fn run_by(id: str) -> Option<Run> needs { Hub } {
+    let out: Option<Run> = .None
+    Hub.edit({ mut h => for r in h.runs { if r.id == id { out = .Some(r.clone()) } } })
+    out
+}
+
+// ── Turns as streams ────────────────────────────────────────────────────────────────────────────
+
+/// How one turn is told to one client, and what has been told so far.
+priv struct Tale {
+    /// "chat", "responses", "session", "run", or "" to only collect.
+    shape: str
+    id: str
+    model: str
+    created: i64
+    session: str
+    seq: i64 = 0
+    text: str = ""
+    thought: str = ""
+    sent: bool = false
+    status: str = ""
+    error: str = ""
+    final_text: str = ""
+    /// Finished items of a response, as JSON.
+    items: Vec<str> = []
+    at: u64 = 0
+    /// Where the open message or reasoning item stands.
+    open_msg: Option<u64> = .None
+    open_think: Option<(u64, str)> = .None
+    calls: Vec<(str, str, str, u64)> = []
+    thinks: u64 = 0
+}
+
+priv fn sse(fd: std.os.Fd, event: str, data: str) -> bool needs { std.sys.Net } {
+    send_all(fd, if event.is_empty() { "data: $data\n\n" } else { "event: $event\ndata: $data\n\n" })
+}
+
+/// `{...}` with the members of `more` behind it. Both are JSON objects.
+priv fn merged(a: str, more: str) -> str {
+    if more == "{}" || more.is_empty() { return a.clone() }
+    if a == "{}" { return more.clone() }
+    "${a[0..a.len() - 1]},${more[1..]}"
+}
+
+priv fn chat_chunk(t: Tale, delta: str, finish: str, more: str) -> str {
+    merged("{\"id\":\"${t.id}\",\"object\":\"chat.completion.chunk\",\"created\":${t.created},\"model\":${js(t.model)},\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":${if finish.is_empty() { "null" } else { js(finish) }}}]}", more)
+}
+
+/// Sends an event of a response with the next number.
+priv fn say_event(fd: std.os.Fd, mut t: Tale, kind: str, body: str) -> bool needs { std.sys.Net } {
+    t.seq += 1
+    sse(fd, kind, merged("{\"type\":\"$kind\"}", merged(body, "{\"sequence_number\":${t.seq - 1}}")))
+}
+
+priv fn message_item(id: str, text: str, done: bool) -> str {
+    "{\"id\":\"$id\",\"type\":\"message\",\"status\":\"${if done { "completed" } else { "in_progress" }}\",\"role\":\"assistant\",\"content\":${if done { "[{\"type\":\"output_text\",\"text\":${js(text)},\"annotations\":[]}]" } else { "[]" }}}"
+}
+
+priv fn thought_item(id: str, text: str, done: bool) -> str {
+    "{\"id\":\"$id\",\"type\":\"reasoning\",\"status\":\"${if done { "completed" } else { "in_progress" }}\",\"summary\":${if done { "[{\"type\":\"summary_text\",\"text\":${js(text)}}]" } else { "[]" }}}"
+}
+
+priv fn close_thought(fd: std.os.Fd, mut t: Tale) -> bool needs { std.sys.Net } {
+    let was = t.open_think.clone()
+    let .Some(o) = was else { return true }
+    t.open_think = .None
+    let id = "rs_${t.id}_${o.0}"
+    let item = thought_item(id, o.1, true)
+    t.items.push(item.clone())
+    let at = "{\"item_id\":\"$id\",\"output_index\":${o.0},\"summary_index\":0}"
+    say_event(fd, mut t, "response.reasoning_summary_text.done", merged(at, "{\"text\":${js(o.1)}}"))
+        && say_event(fd, mut t, "response.reasoning_summary_part.done", merged(at, "{\"part\":{\"type\":\"summary_text\",\"text\":${js(o.1)}}}"))
+        && say_event(fd, mut t, "response.output_item.done", "{\"output_index\":${o.0},\"item\":$item}")
+}
+
+priv fn response_env(t: Tale, status: str, output: str, more: str) -> str {
+    merged("{\"id\":\"${t.id}\",\"object\":\"response\",\"status\":\"$status\",\"created_at\":${t.created},\"model\":${js(t.model)},\"output\":$output}", more)
+}
+
+/// Whether a tool's result reports a failure.
+priv fn failed_result(p: std.json.Value) -> bool {
+    let .Some(r) = p.get_view("result") else { return false }
+    !arg_str(r, "error", "").is_empty() || arg_i64(r, "exit_code", 0) != 0
+}
+
+priv fn result_text(p: std.json.Value) -> str { match p.get_view("result") { .Some(r) => r.as_str() ?? r.encode(), .None => "" } }
+
+priv fn run_event(t: Tale, name: str, more: str) -> str needs { std.sys.Clock } {
+    merged("{\"event\":\"$name\",\"run_id\":\"${t.id}\",\"timestamp\":${now_s()}}", more)
+}
+
+/// Tells one event of the turn. False when the client is gone.
+priv fn tell_tale(fd: std.os.Fd, mut t: Tale, kind: str, p: std.json.Value, seq: i64) -> bool needs { Hub, std.sys.Net, std.sys.Clock } {
+    let text = arg_str(p, "text", "")
+    let id = arg_str(p, "tool_id", "")
+    let name = arg_str(p, "name", "")
+    match kind {
+        "message.delta" => t.text.push(text)
+        "reasoning.delta" => t.thought.push(text)
+        "message.complete" => {
+            t.final_text = text.clone()
+            t.status = arg_str(p, "status", "complete")
+            t.error = arg_str(p, "error", "")
+        }
+        _ => {}
+    }
+    match t.shape {
+        "chat" => match kind {
+            "message.delta" => {
+                t.sent = true
+                sse(fd, "", chat_chunk(t, "{\"content\":${js(text)}}", "", ""))
+            }
+            "reasoning.delta" => sse(fd, "", chat_chunk(t, "{\"reasoning_content\":${js(text)}}", "", ""))
+            "tool.start" => sse(fd, "hermes.tool.progress", "{\"tool\":${js(name)},\"emoji\":\"\",\"label\":${js(if arg_str(p, "context", "").is_empty() { name } else { arg_str(p, "context", "") })},\"toolCallId\":${js(id)},\"status\":\"running\"}")
+            "tool.complete" => sse(fd, "hermes.tool.progress", "{\"tool\":${js(name)},\"toolCallId\":${js(id)},\"status\":\"completed\"}")
+            "status.update" => sse(fd, "hermes.status", p.encode())
+            "approval" => sse(fd, "approval.request", run_event(t, "approval.request", p.encode()))
+            _ => true
+        }
+        "responses" => tell_response(fd, mut t, kind, p)
+        "session" => {
+            let base = "{\"session_id\":${js(t.session)},\"run_id\":\"${t.id}\",\"seq\":$seq,\"ts\":${now_s()},\"message_id\":\"msg_${t.id}\"}"
+            match kind {
+                "message.delta" => sse(fd, "assistant.delta", merged(base, "{\"delta\":${js(text)}}"))
+                "reasoning.delta" => sse(fd, "tool.progress", merged(base, "{\"tool_name\":\"_thinking\",\"delta\":${js(text)}}"))
+                "tool.start" => sse(fd, "tool.started", merged(base, "{\"tool_name\":${js(name)},\"preview\":${js(arg_str(p, "context", ""))},\"args\":${args_json(p)},\"tool_call_id\":${js(id)}}"))
+                "tool.complete" => sse(fd, if failed_result(p) { "tool.failed" } else { "tool.completed" }, merged(base, "{\"tool_name\":${js(name)},\"preview\":null,\"args\":${args_json(p)},\"tool_call_id\":${js(id)}}"))
+                "approval" => sse(fd, "approval.request", merged(base, run_event(t, "approval.request", p.encode())))
+                _ => true
+            }
+        }
+        "run" => {
+            let (event, more) = match kind {
+                "message.delta" => ("message.delta", "{\"delta\":${js(text)}}")
+                "reasoning.delta" => ("reasoning.available", "{\"text\":${js(text)}}")
+                "tool.start" => ("tool.started", "{\"tool\":${js(name)},\"preview\":${js(arg_str(p, "context", ""))},\"tool_call_id\":${js(id)}}")
+                "tool.complete" => ("tool.completed", "{\"tool\":${js(name)},\"duration\":${match p.get_view("duration_s") { .Some(d) => d.encode(), .None => "0" }},\"error\":${failed_result(p)},\"tool_call_id\":${js(id)},\"preview\":${js(clip(result_text(p), 500))}}")
+                "approval" => ("approval.request", p.encode())
+                "clarify" => ("clarify.request", p.encode())
+                "message.complete" => {
+                    let .Some(r) = run_by(t.id) else { return true }
+                    ("run.${r.status}", run_tail(r))
+                }
+                _ => return true
+            }
+            let data = merged(run_event(t, event, more), if seq > 0 { "{\"seq\":$seq}" } else { "" })
+            send_all(fd, if seq > 0 { "id: $seq\ndata: $data\n\n" } else { "data: $data\n\n" })
+        }
+        _ => true
+    }
+}
+
+priv fn args_json(p: std.json.Value) -> str { match p.get_view("args") { .Some(a) => a.encode(), .None => "{}" } }
+
+/// The events of the Responses API. Items are collected in every case, for the stored response.
+priv fn tell_response(fd: std.os.Fd, mut t: Tale, kind: str, p: std.json.Value) -> bool needs { std.sys.Net } {
+    let text = arg_str(p, "text", "")
+    match kind {
+        "message.delta" => {
+            if !close_thought(fd, mut t) { return false }
+            let first = t.open_msg is .None
+            let at = t.open_msg ?? t.at
+            let id = "msg_${t.id}"
+            if first {
+                t.open_msg = .Some(at)
+                t.at += 1
+                if !say_event(fd, mut t, "response.output_item.added", "{\"output_index\":$at,\"item\":${message_item(id, "", false)}}") { return false }
+            }
+            say_event(fd, mut t, "response.output_text.delta", "{\"item_id\":\"$id\",\"output_index\":$at,\"content_index\":0,\"delta\":${js(text)},\"logprobs\":[]}")
+        }
+        "reasoning.delta" => {
+            let (at, had) = match t.open_think { .Some(o) => (o.0, o.1.clone()), .None => (t.at, "") }
+            let id = "rs_${t.id}_$at"
+            if t.open_think is .None {
+                t.at += 1
+                if !say_event(fd, mut t, "response.output_item.added", "{\"output_index\":$at,\"item\":${thought_item(id, "", false)}}") { return false }
+                if !say_event(fd, mut t, "response.reasoning_summary_part.added", "{\"item_id\":\"$id\",\"output_index\":$at,\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}") { return false }
+            }
+            t.open_think = .Some((at, "$had$text"))
+            say_event(fd, mut t, "response.reasoning_summary_text.delta", "{\"item_id\":\"$id\",\"output_index\":$at,\"summary_index\":0,\"delta\":${js(text)}}")
+        }
+        "tool.start" => {
+            if !close_thought(fd, mut t) { return false }
+            let call = arg_str(p, "tool_id", "")
+            let at = t.at
+            t.at += 1
+            let args = args_json(p)
+            t.calls.push((call.clone(), arg_str(p, "name", ""), args.clone(), at))
+            say_event(fd, mut t, "response.output_item.added", "{\"output_index\":$at,\"item\":${call_item(t.id, call, arg_str(p, "name", ""), args, false)}}")
+        }
+        "tool.complete" => {
+            let call = arg_str(p, "tool_id", "")
+            let left: Vec<(str, str, str, u64)> = []
+            let mine: Option<(str, str, str, u64)> = .None
+            for k in t.calls { if k.0 == call && mine is .None { mine = .Some(k.clone()) } else { left.push(k.clone()) } }
+            t.calls = move left
+            let .Some(k) = mine else { return true }
+            let item = call_item(t.id, k.0, k.1, k.2, true)
+            let out = "{\"id\":\"fco_${digest_hex("${t.id}$call")[0..24]}\",\"type\":\"function_call_output\",\"call_id\":${js(call)},\"output\":[{\"type\":\"input_text\",\"text\":${js(result_text(p))}}],\"status\":\"completed\"}"
+            t.items.push(item.clone())
+            t.items.push(out.clone())
+            let at = t.at
+            t.at += 1
+            say_event(fd, mut t, "response.output_item.done", "{\"output_index\":${k.3},\"item\":$item}")
+                && say_event(fd, mut t, "response.output_item.added", "{\"output_index\":$at,\"item\":$out}")
+                && say_event(fd, mut t, "response.output_item.done", "{\"output_index\":$at,\"item\":$out}")
+        }
+        "status.update" => sse(fd, "hermes.status", p.encode())
+        _ => true
+    }
+}
+
+priv fn call_item(id: str, call: str, name: str, args: str, done: bool) -> str {
+    "{\"id\":\"fc_${digest_hex("$id$call")[0..24]}\",\"type\":\"function_call\",\"status\":\"${if done { "completed" } else { "in_progress" }}\",\"name\":${js(name)},\"call_id\":${js(call)},\"arguments\":${js(args)}}"
+}
+
+priv fn usage_of(r: Run, chat: bool) -> str {
+    let (a, b) = if chat { ("prompt_tokens", "completion_tokens") } else { ("input_tokens", "output_tokens") }
+    "{\"$a\":${r.tokens_in},\"$b\":${r.tokens_out},\"total_tokens\":${r.tokens_in + r.tokens_out}}"
+}
+
+/// The fields every finished run carries.
+priv fn run_tail(r: Run) -> str {
+    let o = Obj.new()
+    o.flag("completed", r.status == "completed")
+    o.flag("partial", false)
+    o.flag("interrupted", r.status == "cancelled")
+    if r.status == "completed" { o.text("output", r.output) }
+    if !r.error.is_empty() { o.text("error", r.error) }
+    o.raw("usage", usage_of(r, false))
+    o.done()
+}
+
+priv fn keep_alive(slot: u64) needs { Hub, std.tasks.Tasks } {
+    loop {
+        let on: Option<()> = try std.tasks.sleep(std.time.millis(15_000))
+        if on is .None { return }
+        Hub.tell(slot, "")
+    }
+}
+
+/// Follows a turn to its end. Ends the turn when a streaming client is gone and `owns` says the
+/// turn is only for it.
+priv fn follow(fd: std.os.Fd, me: (u64, u64), r: Run, mut t: Tale, owns: bool) -> bool needs { Hub, Sys } {
+    let ok = true
+    scope {
+        let tick = fork { keep_alive(me.0) }
+        loop {
+            let .Some(line) = Hub.next(me.0, me.1) else {
+                ok = false
+                break
+            }
+            if line.is_empty() {
+                // A client that only waits cannot take a comment.
+                if !t.shape.is_empty() && !send_all(fd, ": keepalive\n\n") {
+                    ok = false
+                    break
+                }
+                continue
+            }
+            let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+            let .Some(v) = parsed else { continue }
+            let .Some(p) = v.get_view("params") else { continue }
+            let method = arg_str(v, "method", "")
+            let on = if method == "event" {
+                let seq = arg_i64(p, "seq", 0)
+                let kind = arg_str(p, "type", "")
+                if seq <= r.from { continue }
+                let body = p.get("payload") ?? std.json.Value.Null
+                let on = tell_tale(fd, mut t, kind, body, seq)
+                if kind == "message.complete" { break }
+                on
+            } else { tell_tale(fd, mut t, method, p.clone(), 0) }
+            if !on {
+                ok = false
+                break
+            }
+        }
+        tick.cancel()
+    }
+    if !ok && owns { let _ = stop_turn(r.rid, true) }
+    ok
+}
+
+// ── Chat completions ────────────────────────────────────────────────────────────────────────────
+
+/// The model and provider a request asks for. A bare model name is taken only when the owner allows
+/// it, because many clients always send one of OpenAI's.
+priv fn wanted_model(s: Site, v: std.json.Value, bare: bool) -> (str, str) {
+    let provider = arg_str(v, "provider", "").trim()
+    let model = arg_str(v, "model", "").trim()
+    if model == api_model(s.cfg) || provider.is_empty() && !bare && s.cfg.at("gateway.api_server.direct_model_requests", "false") != "true" { model = "" }
+    (model, provider)
+}
+
+priv fn leave_all(slot: u64) needs { Hub } { Hub.leave(slot) }
+
+priv fn chat_route(s: Site, fd: std.os.Fd, r: Req) -> Option<Res> needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    let v = r.json()
+    if !v.is_object() { return .Some(api_fail(400, "Invalid JSON in request body", "")) }
+    let .Some(list) = v.get_view("messages") else { return .Some(api_fail(400, "Missing or invalid 'messages' field", "")) }
+    if !list.is_array() || list.len() == 0 { return .Some(api_fail(400, "Missing or invalid 'messages' field", "")) }
+    let talk = talk_of(list, "messages")
+    if !talk.error.is_empty() { return .Some(api_fail(400, talk.error, "")) }
+    let given = r.header("x-hermes-session-id")
+    let scope_key = r.header("x-hermes-session-key")
+    if !given.is_empty() && !plain_word(given) { return .Some(api_fail(400, "Invalid session ID", "")) }
+    if !scope_key.is_empty() && !plain_word(scope_key) { return .Some(api_fail(400, "Invalid session key", "")) }
+    let first = ""
+    for m in talk.rows { if first.is_empty() && m.0 == "user" { first = m.1.clone() } }
+    if first.is_empty() { first = talk.text.clone() }
+    let key = if given.is_empty() { "api-${digest_hex("${if scope_key.is_empty() { "" } else { "key\u{0}$scope_key\u{0}" }}${talk.system}\n$first")[0..16]}" } else { given.clone() }
+    let stream = arg_bool(v, "stream", false)
+    let .Some(me) = Hub.join() else { return .Some(api_fail(503, "Too many clients", "")) }
+    defer leave_all(me.0)
+    let id = "chatcmpl-${clip("${new_id()}${new_id()}".replace("-", ""), 29)}"
+    let (model, provider) = wanted_model(s, v, false)
+    let label = arg_str(v, "model", api_model(s.cfg))
+    let prompt = Prompt { text: talk.text.clone(), images: talk.images.clone(), extra: talk.system.clone(), history: if given.is_empty() { .Some(talk.rows.clone()) } else { .None } }
+    let run = match start_plan(s, Plan { id: id.clone(), key: key.clone(), prompt, model, provider, label: label.clone(), ask: stream, me: .Some(me) }) { .Ok(x) => x, .Err(e) => return .Some(e) }
+    let extra = "X-Hermes-Session-Id: $key\r\n${if scope_key.is_empty() { "" } else { "X-Hermes-Session-Key: $scope_key\r\n" }}"
+    let t = Tale { shape: if stream { "chat" } else { "" }, id, model: label, created: run.created, session: key }
+    if stream {
+        if !start_sse(fd, "$extra${api_cors(s, r)}") || !sse(fd, "", chat_chunk(t, "{\"role\":\"assistant\"}", "", "")) {
+            let _ = stop_turn(run.rid, true)
+            return .None
+        }
+        if !follow(fd, me, run, mut t, true) { return .None }
+        let done = run_by(run.id) ?? run
+        if !t.sent && !t.final_text.is_empty() && !sse(fd, "", chat_chunk(t, "{\"content\":${js(t.final_text)}}", "", "")) { return .None }
+        let bad = t.status != "complete"
+        let more = "{\"usage\":${usage_of(done, true)}}"
+        if bad { more = merged(more, "{\"error\":{\"message\":${js(if t.error.is_empty() { "The turn was interrupted" } else { t.error })},\"type\":\"server_error\",\"code\":\"agent_incomplete\"},\"hermes\":{\"completed\":false,\"partial\":${!t.text.is_empty()},\"failed\":${t.status == "error"},\"error\":${js(t.error)},\"error_code\":\"agent_error\",\"content_streamed\":${t.sent}}}") }
+        let _ = sse(fd, "", chat_chunk(t, "{}", if bad { "error" } else { "stop" }, more)) && sse(fd, "", "[DONE]")
+        return .None
+    }
+    if !follow(fd, me, run, mut t, true) { return .Some(api_fail(500, "The turn was lost", "")) }
+    let done = run_by(run.id) ?? run
+    if t.status == "error" || t.status == "interrupted" && t.final_text.is_empty() {
+        let e = api_fail(502, if t.error.is_empty() { "Agent run did not produce a response." } else { t.error }, "agent_incomplete")
+        e.extra = "${extra}X-Hermes-Completed: false\r\n"
+        return .Some(e)
+    }
+    let m = Obj.new()
+    m.text("role", "assistant")
+    m.text("content", t.final_text)
+    if !t.thought.is_empty() { m.text("reasoning_content", t.thought) }
+    let res = Res.ok("{\"id\":\"${t.id}\",\"object\":\"chat.completion\",\"created\":${t.created},\"model\":${js(t.model)},\"choices\":[{\"index\":0,\"message\":${m.done()},\"finish_reason\":\"stop\"}],\"usage\":${usage_of(done, true)}}")
+    res.extra = extra
+    .Some(res)
+}
+
+// ── Responses ───────────────────────────────────────────────────────────────────────────────────
+
+@derive(sql.Row) pub struct ResponseRow { pub id: str, pub session: str, pub upto: i64, pub instructions: str, pub json: str }
+
+/// The session that goes on from a stored response. When the session went further since then, a copy
+/// that ends at the response.
+priv fn session_after(r: ResponseRow) -> str needs { Hub, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let past = sql"SELECT count(*) FROM messages WHERE session = ${r.session} AND id > ${r.upto}".scalar<i64>()?
+    let have = stored_sessions(Find { id: r.session.clone(), archived: 2, hidden: true, limit: 1 })?
+    if past == 0 || have.is_empty() { return r.session.clone() }
+    let key = new_id()
+    let now = now_s()
+    add_session(key, have[0].cwd, have[0].model, have[0].title, "")?
+    touch_session(key, "api_server", r.session)?
+    let _ = sql"INSERT INTO messages(session, role, content, json, at) SELECT ${key}, role, content, json, ${now} FROM messages WHERE session = ${r.session} AND id <= ${r.upto} ORDER BY id".exec()?
+    key
+}
+
+priv fn responses_route(s: Site, fd: std.os.Fd, r: Req) -> Option<Res> needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    let v = r.json()
+    if !v.is_object() { return .Some(api_fail(400, "Invalid JSON in request body", "")) }
+    let .Some(input) = v.get_view("input") else { return .Some(api_fail(400, "Missing 'input' field", "")) }
+    let conversation = arg_str(v, "conversation", "")
+    let before = arg_str(v, "previous_response_id", "")
+    if !conversation.is_empty() && !before.is_empty() { return .Some(api_fail(400, "Cannot use both 'conversation' and 'previous_response_id'", "")) }
+    let talk = talk_of(input, "input")
+    if !talk.error.is_empty() { return .Some(api_fail(400, talk.error, "")) }
+    let scope_key = r.header("x-hermes-session-key")
+    if !scope_key.is_empty() && !plain_word(scope_key) { return .Some(api_fail(400, "Invalid session key", "")) }
+    let rules = arg_str(v, "instructions", "")
+    let key = new_id()
+    let history: Option<Vec<(str, str, str)>> = .Some(talk.rows.clone())
+    let old: Vec<ResponseRow> = []
+    if !before.is_empty() {
+        old = sql"SELECT id, session, upto, instructions, json FROM srv_responses WHERE id = ${before}".query_as<ResponseRow>()?
+        if old.is_empty() { return .Some(api_fail(404, "Previous response not found: ${clip(before, 100)}", "")) }
+    } else if !conversation.is_empty() {
+        old = sql"SELECT id, session, upto, instructions, json FROM srv_responses WHERE conversation = ${conversation} ORDER BY at DESC, rowid DESC LIMIT 1".query_as<ResponseRow>()?
+    }
+    if v.get_view("conversation_history") is .Some(h) {
+        // Ends in an empty prompt so that every entry counts as history.
+        let all = talk_of(h, "conversation_history")
+        if !h.is_array() || !all.error.is_empty() { return .Some(api_fail(400, "'conversation_history' must be an array of message objects", "")) }
+        let last = if all.images.is_empty() { text_message("assistant", all.text) } else { picture_message(all.text, all.images) }
+        let role = match h.at_view(h.len() - 1) { .Some(m) => arg_str(m, "role", "user"), .None => "user" }
+        if all.images.is_empty() { last = text_message(if role == "assistant" { "assistant" } else { "user" }, all.text) }
+        let rows = all.rows.clone()
+        rows.push((if role == "assistant" { "assistant" } else { "user" }, all.text.clone(), last))
+        for x in talk.rows { rows.push(x.clone()) }
+        history = .Some(rows)
+    } else if !old.is_empty() {
+        key = session_after(old[0])?
+        if rules.is_empty() { rules = old[0].instructions.clone() }
+        history = .None
+    } else if !scope_key.is_empty() {
+        key = "api-${digest_hex("key\u{0}$scope_key")[0..16]}"
+        if talk.rows.is_empty() { history = .None }
+    }
+    let extra_rules = if talk.system.is_empty() { rules.clone() } else if rules.is_empty() { talk.system.clone() } else { "$rules\n${talk.system}" }
+    let stream = arg_bool(v, "stream", false)
+    let .Some(me) = Hub.join() else { return .Some(api_fail(503, "Too many clients", "")) }
+    defer leave_all(me.0)
+    let id = "resp_${clip("${new_id()}${new_id()}".replace("-", ""), 28)}"
+    let (model, provider) = wanted_model(s, v, false)
+    let label = arg_str(v, "model", api_model(s.cfg))
+    let prompt = Prompt { text: talk.text.clone(), images: talk.images.clone(), extra: extra_rules, history }
+    let run = match start_plan(s, Plan { id: id.clone(), key: key.clone(), prompt, model, provider, label: label.clone(), ask: stream, me: .Some(me) }) { .Ok(x) => x, .Err(e) => return .Some(e) }
+    let extra = "X-Hermes-Session-Id: $key\r\n${if scope_key.is_empty() { "" } else { "X-Hermes-Session-Key: $scope_key\r\n" }}"
+    let t = Tale { shape: if stream { "responses" } else { "collect" }, id, model: label, created: run.created, session: key.clone() }
+    let store = arg_bool(v, "store", true)
+    if stream {
+        if !start_sse(fd, "$extra${api_cors(s, r)}") || !say_event(fd, mut t, "response.created", "{\"response\":${response_env(t, "in_progress", "[]", "")}}") {
+            let _ = stop_turn(run.rid, true)
+            return .None
+        }
+    }
+    let there = follow(fd, me, run, mut t, true)
+    let done = run_by(run.id) ?? run
+    if stream && there {
+        if t.open_msg is .None && !t.final_text.is_empty() { there = tell_response(fd, mut t, "message.delta", std.json.Value.parse("{\"text\":${js(t.final_text)}}") ?? std.json.Value.Null) }
+        there = there && close_thought(fd, mut t)
+    }
+    let all_text = if stream && !t.text.is_empty() { t.text.clone() } else { t.final_text.clone() }
+    if stream && there && t.open_msg is .Some(at) {
+        let mid = "msg_${t.id}"
+        there = say_event(fd, mut t, "response.output_text.done", "{\"item_id\":\"$mid\",\"output_index\":$at,\"content_index\":0,\"text\":${js(all_text)},\"logprobs\":[]}")
+            && say_event(fd, mut t, "response.output_item.done", "{\"output_index\":$at,\"item\":${message_item(mid, all_text, true)}}")
+    }
+    let status = if !there { "incomplete" } else { match t.status { "complete" => "completed", "interrupted" => "cancelled", _ => "failed" } }
+    let items = t.items.clone()
+    items.push(message_item("msg_${t.id}", if all_text.is_empty() { t.error } else { all_text }, true))
+    let more = "{\"usage\":${usage_of(done, false)}}"
+    if status == "failed" { more = merged("{\"error\":{\"code\":\"agent_error\",\"message\":${js(if t.error.is_empty() { "The turn failed." } else { t.error })}}}", more) }
+    let env = response_env(t, status, json_array(items), more)
+    if store {
+        let upto = sql"SELECT COALESCE(max(id), 0) FROM messages WHERE session = ${key}".scalar<i64>()?
+        let now = now_s()
+        let _ = sql"INSERT OR REPLACE INTO srv_responses(id, at, conversation, session, upto, instructions, json) VALUES(${t.id}, ${now}, ${conversation}, ${key}, ${upto}, ${rules}, ${env})".exec()?
+        // As many as the original keeps.
+        let _ = sql"DELETE FROM srv_responses WHERE rowid <= (SELECT max(rowid) FROM srv_responses) - 1000".exec()?
+    }
+    if stream {
+        if there { let _ = say_event(fd, mut t, "response.$status", "{\"response\":$env}") }
+        return .None
+    }
+    let res = Res.ok(env)
+    res.extra = extra
+    .Some(res)
+}
+
+// ── Runs ────────────────────────────────────────────────────────────────────────────────────────
+
+priv fn open_approvals(rid: str) -> Vec<(str, str, str)> needs { Hub } {
+    let out: Vec<(str, str, str)> = []
+    Hub.edit({ mut h => for o in h.open { if o.rid == rid && o.answer is .None { out.push((o.id.clone(), o.method.clone(), o.params.clone())) } } })
+    out
+}
+
+priv fn run_json(r: Run) -> str needs { Hub } {
+    let asks = if r.status == "running" { open_approvals(r.rid) } else { [] }
+    let stopping = false
+    Hub.edit({ mut h => let i = h.at(r.rid); stopping = i < h.live.len() && h.live[i].stop })
+    let o = Obj.new()
+    o.text("object", "hermes.run")
+    o.text("run_id", r.id)
+    o.text("status", if r.status != "running" { r.status } else if stopping { "stopping" } else if asks.is_empty() { "running" } else if asks[0].1 == "approval" { "waiting_for_approval" } else { "waiting_for_clarify" })
+    o.num("created_at", r.created)
+    o.num("updated_at", r.updated)
+    o.text("session_id", r.key)
+    o.text("model", r.model)
+    o.text("last_event", r.last_event)
+    if !asks.is_empty() { o.raw(asks[0].1, asks[0].2) }
+    if r.status == "running" { o.done() } else { merged(o.done(), run_tail(r)) }
+}
+
+priv fn start_run(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    let v = r.json()
+    if !v.is_object() { return api_fail(400, "Invalid JSON", "") }
+    let again = r.header("idempotency-key")
+    if !again.is_empty() && !plain_word(again) { return api_fail(400, "Idempotency-Key must be 1-255 visible ASCII characters", "invalid_idempotency_key") }
+    let print = digest_hex(v.encode())
+    if !again.is_empty() {
+        let old: Option<Run> = .None
+        Hub.edit({ mut h => for x in h.runs { if x.again == again { old = .Some(x.clone()) } } })
+        if old is .Some(x) {
+            if x.print != print { return api_fail(409, "This Idempotency-Key was used with another request", "idempotency_conflict") }
+            let res = Res.json(202, "{\"run_id\":\"${x.id}\",\"status\":\"${x.status}\",\"replayed\":true}")
+            res.extra = "Idempotency-Replayed: true\r\n"
+            return res
+        }
+    }
+    let .Some(input) = v.get_view("input") else { return api_fail(400, "Missing 'input' field", "") }
+    let talk = talk_of(input, "input")
+    if !talk.error.is_empty() { return api_fail(400, talk.error, "") }
+    let id = "run_${"${new_id()}${new_id()}".replace("-", "")}"
+    let key = arg_str(v, "session_id", "")
+    let scope_key = r.header("x-hermes-session-key")
+    if !scope_key.is_empty() && !plain_word(scope_key) { return api_fail(400, "Invalid session key", "") }
+    if !key.is_empty() && !plain_word(key) { return api_fail(400, "Invalid session ID", "invalid_session_id") }
+    let before = arg_str(v, "previous_response_id", "")
+    let history: Option<Vec<(str, str, str)>> = if talk.rows.is_empty() { .None } else { .Some(talk.rows.clone()) }
+    if !before.is_empty() && key.is_empty() {
+        let old = sql"SELECT id, session, upto, instructions, json FROM srv_responses WHERE id = ${before}".query_as<ResponseRow>()?
+        if old.is_empty() { return api_fail(404, "Previous response not found: ${clip(before, 100)}", "") }
+        key = session_after(old[0])?
+        history = .None
+    }
+    if key.is_empty() { key = if scope_key.is_empty() { id.clone() } else { "api-${digest_hex("key\u{0}$scope_key")[0..16]}" } }
+    let (model, provider) = wanted_model(s, v, true)
+    let rules = arg_str(v, "instructions", "")
+    if !talk.system.is_empty() { rules = if rules.is_empty() { talk.system.clone() } else { "$rules\n${talk.system}" } }
+    let prompt = Prompt { text: talk.text.clone(), images: talk.images.clone(), extra: rules, history }
+    match start_plan(s, Plan { id, key, prompt, model, provider, label: arg_str(v, "model", api_model(s.cfg)), ask: true, again, print }) {
+        .Ok(x) => Res.json(202, "{\"run_id\":\"${x.id}\",\"status\":\"started\",\"replayed\":false}")
+        .Err(e) => e
+    }
+}
+
+/// Streams the events of a run from the start or from where a client left off.
+priv fn run_events(s: Site, fd: std.os.Fd, r: Req, run: Run) needs { Hub, Sys } {
+    let last = parsed_i64(if r.header("last-event-id").is_empty() { r.param("last_seq") } else { r.header("last-event-id") }) ?? run.from
+    if last < run.from { last = run.from }
+    let .Some(me) = Hub.join() else {
+        let _ = send_res(fd, api_fail(503, "Too many clients", ""), false)
+        return
+    }
+    defer leave_all(me.0)
+    let old: Vec<str> = []
+    let seen = last
+    let lost = false
+    Hub.edit({ mut h =>
+        let i = h.at(run.rid)
+        if i < h.live.len() {
+            lost = h.live[i].lost > last
+            for e in h.live[i].ring { if e.0 > last { old.push(e.1.clone()); seen = e.0 } }
+            h.live[i].clients.push(me.0)
+            h.clients[me.0].answers = true
+        }
+    })
+    let t = Tale { shape: "run", id: run.id.clone(), model: run.model.clone(), created: run.created, session: run.key.clone() }
+    if !start_sse(fd, api_cors(s, r)) || !send_all(fd, ": open\n\n") { return }
+    if lost && !sse(fd, "", run_event(t, "replay.truncated", "{\"requested_seq\":$last}")) { return }
+    for line in old {
+        let p = std.json.Value.parse(line) ?? std.json.Value.Null
+        let kind = arg_str(p, "type", "")
+        if !tell_tale(fd, mut t, kind, p.get("payload") ?? std.json.Value.Null, arg_i64(p, "seq", 0)) || kind == "message.complete" { return }
+    }
+    let now = run_by(run.id) ?? run
+    if now.status != "running" {
+        // The session is gone or went on, so only the end can be told.
+        let _ = sse(fd, "", run_event(t, "run.${now.status}", run_tail(now)))
+        return
+    }
+    for a in open_approvals(run.rid) { if !tell_tale(fd, mut t, a.1, std.json.Value.parse(a.2) ?? std.json.Value.Null, 0) { return } }
+    now.from = seen
+    let _ = follow(fd, me, now, mut t, false)
+}
+
+/// Stores answers to the open questions of a run. Answers how many it settled.
+priv fn settle_for_run(rid: str, method: str, want: str, all: bool, answer: str) -> i64 needs { Hub } {
+    let n: i64 = 0
+    Hub.edit({ mut h =>
+        for i in 0..h.open.len() {
+            if h.open[i].rid == rid && h.open[i].method == method && h.open[i].answer is .None && (want.is_empty() || h.open[i].id == want) && (all || n == 0) {
+                h.open[i].answer = .Some(answer.clone())
+                n += 1
+            }
+        }
+    })
+    n
+}
+
+priv fn run_control(r: Req, run: Run, what: str) -> Res needs { Hub, std.sys.Clock } {
+    let v = r.json()
+    if what != "stop" && !v.is_object() { return api_fail(400, "Invalid JSON", "") }
+    let want = arg_str(v, "request_id", "")
+    match what {
+        "approval" => {
+            let choice = match std.text.ascii_lower_str(arg_str(v, "choice", "")) { "approve" | "yes" | "allow" | "once" => "once", "session" => "session", "always" => "session", "deny" | "no" | "reject" => "deny", _ => "" }
+            if choice.is_empty() { return api_fail(400, "Invalid approval choice; expected one of: deny, once, session", "invalid_approval_choice") }
+            let n = settle_for_run(run.rid, "approval", want, arg_bool(v, "all", arg_bool(v, "resolve_all", false)), "{\"choice\":\"$choice\"}")
+            if n == 0 { return api_fail(409, "Run has no pending approval: ${run.id}", "approval_not_pending") }
+            Res.ok("{\"object\":\"hermes.run.approval_response\",\"run_id\":\"${run.id}\",\"choice\":\"$choice\",\"resolved\":$n}")
+        }
+        "clarify" => {
+            let text = arg_str(v, "answer", arg_str(v, "response", arg_str(v, "text", "")))
+            if text.is_empty() { return api_fail(400, "Missing non-empty 'answer'", "") }
+            let n = settle_for_run(run.rid, "clarify", want, false, "{\"answers\":{\"q1\":${js(text)}}}")
+            if n == 0 { return api_fail(409, "Run has no pending question: ${run.id}", "clarify_not_pending") }
+            Res.ok("{\"object\":\"hermes.run.clarify_response\",\"run_id\":\"${run.id}\",\"resolved\":$n}")
+        }
+        "steer" => {
+            let text = match content_of(v.get("input") ?? (v.get("message") ?? (v.get("text") ?? std.json.Value.Null))) { .Ok(x) => x.0.trim(), .Err(_) => "" }
+            if text.is_empty() { return api_fail(400, "Missing non-empty steer text; expected 'input', 'message', or 'text'.", "invalid_steer_input") }
+            let took = false
+            Hub.edit({ mut h => let i = h.at(run.rid); if run.status == "running" && i < h.live.len() && h.live[i].running && !h.live[i].stop { h.live[i].nudges.push(text.clone()); took = true } })
+            if !took { return api_fail(409, "Run is not currently accepting steer input: ${run.id}", "run_not_accepting_steer") }
+            Res.ok("{\"object\":\"hermes.run.steer\",\"run_id\":\"${run.id}\",\"accepted\":true}")
+        }
+        _ => {
+            if run.status != "running" { return Res.ok(run_json(run)) }
+            let _ = stop_turn(run.rid, true)
+            Res.ok("{\"run_id\":\"${run.id}\",\"status\":\"stopping\"}")
+        }
+    }
+}
+
+// ── Sessions ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn api_session_json(r: StoredRow) -> str {
+    let o = Obj.new()
+    o.text("id", r.id)
+    o.text("source", r.source)
+    o.text("model", r.model)
+    o.text("title", r.title)
+    o.num("started_at", r.started)
+    o.num("last_active", r.active)
+    o.num("message_count", r.count)
+    o.num("input_tokens", r.tokens_in)
+    o.num("output_tokens", r.tokens_out)
+    o.text("preview", r.preview)
+    o.flag("pinned", r.pinned != 0)
+    o.flag("archived", r.archived != 0)
+    o.flag("hidden", r.hidden != 0)
+    o.flag("has_system_prompt", false)
+    o.flag("has_model_config", false)
+    o.done()
+}
+
+priv fn api_session_res(status: u16, id: str) -> Option<Res> needs { sql.Db } fails { sql.Error } {
+    let rows = stored_sessions(Find { id: id.clone(), archived: 2, hidden: true, limit: 1 })?
+    if rows.is_empty() { return .Some(api_fail(404, "Session not found: $id", "session_not_found")) }
+    .Some(Res.json(status, "{\"object\":\"hermes.session\",\"session\":${api_session_json(rows[0])}}"))
+}
+
+priv fn session_chat(s: Site, fd: std.os.Fd, r: Req, row: StoredRow, stream: bool) -> Option<Res> needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    let v = r.json()
+    if !v.is_object() { return .Some(api_fail(400, "Invalid JSON in request body", "")) }
+    let got = content_of(v.get("message") ?? (v.get("input") ?? std.json.Value.Null))
+    let (text, images) = match got { .Ok(x) => x, .Err(e) => return .Some(api_fail(400, e, "")) }
+    if text.trim().is_empty() && images.is_empty() { return .Some(api_fail(400, "Missing 'message' field", "missing_message")) }
+    let .Some(me) = Hub.join() else { return .Some(api_fail(503, "Too many clients", "")) }
+    defer leave_all(me.0)
+    let (model, provider) = wanted_model(s, v, true)
+    if model.is_empty() && provider.is_empty() { model = row.model.clone() }
+    let id = "run_${"${new_id()}${new_id()}".replace("-", "")}"
+    let rules = arg_str(v, "system_message", arg_str(v, "instructions", ""))
+    let run = match start_plan(s, Plan { id: id.clone(), key: row.id.clone(), prompt: Prompt { text: text.clone(), images, extra: rules }, model, provider, label: api_model(s.cfg), ask: stream, me: .Some(me) }) { .Ok(x) => x, .Err(e) => return .Some(e) }
+    let extra = "X-Hermes-Session-Id: ${row.id}\r\n"
+    let t = Tale { shape: if stream { "session" } else { "" }, id: id.clone(), model: run.model.clone(), created: run.created, session: row.id.clone() }
+    let first = sql"SELECT COALESCE(max(id), 0) FROM messages WHERE session = ${row.id}".scalar<i64>()?
+    let base = "{\"session_id\":${js(row.id)},\"run_id\":\"$id\",\"message_id\":\"msg_$id\"}"
+    if stream {
+        if !start_sse(fd, "$extra${api_cors(s, r)}") || !sse(fd, "run.started", merged(base, "{\"user_message\":{\"role\":\"user\",\"content\":${js(text)}}}")) || !sse(fd, "message.started", merged(base, "{\"message\":{\"id\":\"msg_$id\",\"role\":\"assistant\"}}")) {
+            let _ = stop_turn(run.rid, true)
+            return .None
+        }
+    }
+    let there = follow(fd, me, run, mut t, true)
+    let done = run_by(id) ?? run
+    if !stream {
+        if !there { return .Some(api_fail(500, "The turn was lost", "")) }
+        let res = Res.ok("{\"object\":\"hermes.session.chat.completion\",\"status\":\"${done.status}\",\"session_id\":${js(row.id)},\"message\":{\"role\":\"assistant\",\"content\":${js(t.final_text)}},\"usage\":${usage_of(done, false)}${if done.error.is_empty() { "" } else { ",\"error\":${js(done.error)}" }}}")
+        res.extra = extra
+        return .Some(res)
+    }
+    if !there { return .None }
+    let rows: Vec<TimedRow> = []
+    for m in timed_messages(row.id)? { if m.id > first && m.role != "user" { rows.push(m.clone()) } }
+    let _ = sse(fd, "assistant.completed", merged(base, "{\"content\":${js(t.final_text)},\"completed\":${done.status == "completed"}}"))
+        && sse(fd, "run.${done.status}", merged(base, merged(run_tail(done), "{\"messages\":${json_array(raw_messages(rows))}}")))
+        && sse(fd, "done", base)
+    .None
+}
+
+priv fn api_sessions(s: Site, fd: std.os.Fd, r: Req) -> Option<Res> needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    if r.path == "/api/sessions" {
+        if r.method == "GET" {
+            let limit = std.num.clamp(parsed_i64(r.param("limit")) ?? 50, 1, 200)
+            let offset = std.num.max(parsed_i64(r.param("offset")) ?? 0, 0)
+            let rows = stored_sessions(Find { source: r.param("source"), title: r.param("title"), limit: limit + 1, offset })?
+            let more = rows.len().to_i64() > limit
+            rows.truncate(limit.to_u64())
+            let out: Vec<str> = []
+            for x in rows { out.push(api_session_json(x)) }
+            return .Some(Res.ok("{\"object\":\"list\",\"data\":${json_array(out)},\"limit\":$limit,\"offset\":$offset,\"has_more\":$more}"))
+        }
+        if r.method != "POST" { return .Some(api_fail(405, "Method not allowed", "")) }
+        let v = if r.body.is_empty() { std.json.Value.parse("{}") ?? std.json.Value.Null } else { r.json() }
+        if !v.is_object() { return .Some(api_fail(400, "Invalid JSON in request body", "")) }
+        let id = arg_str(v, "id", arg_str(v, "session_id", "")).trim()
+        if id.is_empty() { id = "api_${now_s()}_${clip(new_id(), 8)}" }
+        if !plain_word(id) { return .Some(api_fail(400, "Invalid session ID", "invalid_session_id")) }
+        if !stored_sessions(Find { id: id.clone(), archived: 2, hidden: true, limit: 1 })?.is_empty() { return .Some(api_fail(409, "Session already exists: $id", "session_exists")) }
+        let (model, _) = wanted_model(s, v, true)
+        let title = clip(arg_str(v, "title", "").replace("\n", " ").trim(), 200)
+        if !title.is_empty() && !find_session(title)?.is_empty() { return .Some(api_fail(409, "Title already in use", "title_conflict")) }
+        add_session(id, s.cwd, if model.is_empty() { s.cfg.reload().model } else { model }, title, "")?
+        touch_session(id, "api_server", "")?
+        return api_session_res(201, id)?
+    }
+    let parts: Vec<str> = r.path["/api/sessions/".len()..].clone().split("/")
+    let row = stored_sessions(Find { id: parts[0].clone(), archived: 2, hidden: true, limit: 1 })?
+    if row.is_empty() || parts[0].is_empty() { return .Some(api_fail(404, "Session not found: ${clip(parts[0], 100)}", "session_not_found")) }
+    let key = row[0].id.clone()
+    let what = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let busy = false
+    Hub.edit({ mut h => let i = h.by_key(key); busy = i < h.live.len() && h.live[i].running })
+    match what {
+        "" if r.method == "GET" => .Some(Res.ok("{\"object\":\"hermes.session\",\"session\":${api_session_json(row[0])}}"))
+        "" if r.method == "PATCH" => {
+            let v = r.json()
+            if opt_text(v, "title") is .Some(t) { if !t.trim().is_empty() {
+                let bad = try { rename_session(key, clip(t.trim(), 200))?; "" } catch { RpcError { code: _, why } => why, _ => "Database error" }
+                if !bad.is_empty() { return .Some(api_fail(409, bad, "title_conflict")) }
+            } }
+            for f in ["archived", "hidden", "pinned"] { if has_arg(v, f) { flag_session(key, f, arg_bool(v, f, false))? } }
+            api_session_res(200, key)?
+        }
+        "" if r.method == "DELETE" => {
+            if busy { return .Some(api_fail(409, "The session is running", "session_busy")) }
+            let rid = ""
+            Hub.edit({ mut h => let i = h.by_key(key); if i < h.live.len() { rid = h.live[i].rid.clone() } })
+            if !rid.is_empty() { close_live(s.cfg, rid) }
+            delete_session(s.cfg, key)?
+            .Some(Res.ok("{\"object\":\"hermes.session.deleted\",\"id\":${js(key)},\"deleted\":true}"))
+        }
+        "messages" if r.method == "GET" => .Some(Res.ok("{\"object\":\"list\",\"session_id\":${js(key)},\"data\":${json_array(raw_messages(timed_messages(key)?))}}"))
+        "fork" if r.method == "POST" => {
+            let id = "api_${now_s()}_${clip(new_id(), 8)}"
+            let now = now_s()
+            add_session(id, row[0].cwd, row[0].model, "", "")?
+            touch_session(id, "api_server", key)?
+            let _ = sql"INSERT INTO messages(session, role, content, json, at) SELECT ${id}, role, content, json, ${now} FROM messages WHERE session = ${key} ORDER BY id".exec()?
+            api_session_res(201, id)?
+        }
+        "chat" if r.method == "POST" => session_chat(s, fd, r, row[0], parts.len() > 2 && parts[2] == "stream")?
+        _ => .Some(api_fail(404, "Not found", ""))
+    }
+}
+
+// ── Routes ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn api_cors(s: Site, r: Req) -> str {
+    let o = r.header("origin")
+    if o.is_empty() || !api_origin_ok(s.cfg, o) { return "" }
+    for i in 0..o.len() { if o.byte(i) <= 32 || o.byte(i) > 126 { return "" } }
+    "Access-Control-Allow-Origin: $o\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Idempotency-Key, X-Hermes-Session-Id, X-Hermes-Session-Key\r\nAccess-Control-Expose-Headers: X-Hermes-Session-Id\r\n"
+}
+
+/// One request to the API server. False when the connection is used up.
+pub fn openai_request(s: Site, fd: std.os.Fd, r: Req) -> bool needs { Hub, Sys, Web, Api, http.Client } {
+    if !api_origin_ok(s.cfg, r.header("origin")) { return send_res(fd, api_fail(403, "Origin not allowed", "origin_not_allowed"), false) && false }
+    let cors = api_cors(s, r)
+    if r.method == "OPTIONS" { return send_res(fd, Res { status: 204, extra: cors }, r.keep) && r.keep }
+    if r.method == "GET" && (r.path == "/health" || r.path == "/v1/health") { return send_res(fd, Res { status: 200, extra: cors, body: std.bytes.of_str("{\"status\":\"ok\",\"platform\":\"hermes-agent\",\"version\":\"$SERVE_VERSION\"}") }, r.keep) && r.keep }
+    if !same_secret(bearer_of(r), s.token) {
+        let bad = Res.json(401, "{\"error\":{\"message\":\"Invalid gateway API key (API_SERVER_KEY)\",\"type\":\"gateway_auth_error\",\"param\":null,\"code\":\"invalid_api_key\"}}")
+        bad.extra = "${cors}WWW-Authenticate: Bearer\r\n"
+        return send_res(fd, bad, false) && false
+    }
+    let res = try {
+        provide { sql.sqlite.Open(db_path(s.cfg), .{ trusted: true }) } {
+            open_serve_store()?
+            api_route(s, fd, r)?
+        }
+    } catch { _ => .Some(api_fail(500, "Database error", "")) }
+    // A route that streamed has answered already, and its connection ends with the stream.
+    let .Some(out) = res else { return false }
+    if !cors.is_empty() { out.extra.push(cors) }
+    send_res(fd, out, r.keep) && r.keep
+}
+
+priv fn api_route(s: Site, fd: std.os.Fd, r: Req) -> Option<Res> needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { sql.Error } {
+    let get = r.method == "GET"
+    let post = r.method == "POST"
+    let name = api_model(s.cfg)
+    if r.path.starts_with("/v1/runs/") {
+        let parts: Vec<str> = r.path["/v1/runs/".len()..].clone().split("/")
+        let .Some(run) = run_by(parts[0]) else { return .Some(api_fail(404, "Run not found: ${clip(parts[0], 100)}", "run_not_found")) }
+        let what = if parts.len() > 1 { parts[1].clone() } else { "" }
+        if get && what.is_empty() { return .Some(Res.ok(run_json(run))) }
+        if get && what == "events" {
+            run_events(s, fd, r, run)
+            return .None
+        }
+        if post && (what == "approval" || what == "clarify" || what == "steer" || what == "stop") { return .Some(run_control(r, run, what)) }
+        return .Some(api_fail(404, "Not found", ""))
+    }
+    if r.path.starts_with("/v1/responses/") {
+        let id: str = r.path["/v1/responses/".len()..].clone()
+        let old = sql"SELECT id, session, upto, instructions, json FROM srv_responses WHERE id = ${id}".query_as<ResponseRow>()?
+        if old.is_empty() { return .Some(api_fail(404, "Response not found: ${clip(id, 100)}", "")) }
+        if get { return .Some(Res.ok(old[0].json)) }
+        if r.method != "DELETE" { return .Some(api_fail(405, "Method not allowed", "")) }
+        let _ = sql"DELETE FROM srv_responses WHERE id = ${id}".exec()?
+        return .Some(Res.ok("{\"id\":${js(id)},\"object\":\"response\",\"deleted\":true}"))
+    }
+    if r.path == "/api/sessions" || r.path.starts_with("/api/sessions/") { return api_sessions(s, fd, r)? }
+    match r.path {
+        "/v1/chat/completions" if post => chat_route(s, fd, r)?
+        "/v1/responses" if post => responses_route(s, fd, r)?
+        "/v1/runs" if post => .Some(start_run(s, r)?)
+        "/v1/models" if get => .Some(Res.ok("{\"object\":\"list\",\"data\":[{\"id\":${js(name)},\"object\":\"model\",\"created\":${now_s()},\"owned_by\":\"hermes\",\"permission\":[],\"root\":${js(name)},\"parent\":null}]}"))
+        "/v1/skills" if get => .Some(Res.ok("{\"object\":\"list\",\"data\":${skills_json(s.cfg)}}"))
+        "/v1/toolsets" if get => {
+            let names: Vec<str> = []
+            for t in tool_rows(s.cfg) { names.push(js(t.0)) }
+            .Some(Res.ok("{\"object\":\"list\",\"platform\":\"api_server\",\"data\":[{\"name\":\"core\",\"label\":\"Built-in tools\",\"enabled\":true,\"configured\":true,\"tools\":${json_array(names)}}]}"))
+        }
+        "/v1/capabilities" if get => .Some(Res.ok("{\"object\":\"hermes.api_server.capabilities\",\"platform\":\"hermes-agent\",\"model\":${js(name)},\"auth\":{\"type\":\"bearer\",\"required\":true},\"runtime\":{\"mode\":\"server_agent\",\"tool_execution\":\"server\",\"split_runtime\":false},\"features\":{\"chat_completions\":true,\"chat_completions_streaming\":true,\"responses_api\":true,\"responses_streaming\":true,\"run_submission\":true,\"run_status\":true,\"run_events_sse\":true,\"run_stop\":true,\"run_steer\":true,\"run_approval_response\":true,\"tool_progress_events\":true,\"approval_events\":true,\"session_resources\":true,\"model_options\":true,\"session_chat\":true,\"session_chat_streaming\":true,\"session_fork\":true,\"session_model_lock\":false,\"reasoning_streaming\":true,\"admin_config_rw\":false,\"jobs_admin\":true,\"memory_write_api\":false,\"skills_api\":true,\"audio_api\":false,\"realtime_voice\":false,\"session_continuity_header\":\"X-Hermes-Session-Id\",\"session_key_header\":\"X-Hermes-Session-Key\",\"cors\":${!s.cfg.secret("API_SERVER_CORS_ORIGINS").is_empty()}}}"))
+        "/api/model/options" if get => .Some(Res.ok(model_options(s.cfg.reload(), false)))
+        "/health/detailed" if get => {
+            let n: u64 = 0
+            Hub.edit({ mut h => for x in h.runs { if x.status == "running" { n += 1 } } })
+            .Some(Res.ok("{\"status\":\"ok\",\"platform\":\"hermes-agent\",\"version\":\"$SERVE_VERSION\",\"active_agents\":$n,\"platforms\":{\"api_server\":{\"state\":\"connected\"}}}"))
+        }
+        _ => {
+            if r.path == "/api/jobs" || r.path.starts_with("/api/jobs/") { return .Some(api_jobs(s, r)) }
+            .Some(api_fail(404, "Not found", ""))
+        }
+    }
+}
+
+/// Scheduled jobs: the app's `/api/cron/jobs` under the names of this API.
+priv fn api_jobs(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db } {
+    let q = r.clone()
+    q.path = "/api/cron${r.path["/api".len()..]}"
+    if q.path.ends_with("/run") { q.path = "${q.path[..q.path.len() - 4]}/trigger" }
+    if r.method == "GET" { q.query = "profile=${profile_name(s.cfg)}" }
+    if r.method == "PATCH" { q.body = std.bytes.of_str("{\"updates\":${r.json().encode()}}") }
+    let .Some(a) = cron_rest(s.cfg.reload(), q) else { return api_fail(404, "Not found", "") }
+    let text = std.text.from_utf8_lossy(a.body)
+    if a.status >= 400 { return api_fail(a.status, arg_str(json_of(text), "detail", "The job could not be changed"), "") }
+    if r.method == "DELETE" { return a }
+    Res.ok(if r.path == "/api/jobs" && r.method == "GET" { "{\"jobs\":$text}" } else { "{\"job\":$text}" })
+}
+
+/// Whether a key is long enough and not an example value.
+priv fn strong_key(k: str) -> bool {
+    if k.len() < 16 { return false }
+    let low = std.text.ascii_lower_str(k)
+    for bad in ["changeme", "change-me", "change_me", "your_", "your-", "placeholder", "example", "xxxx"] { if low.contains(bad) { return false } }
+    let same = true
+    for i in 1..k.len() { if k.byte(i) != k.byte(0) { same = false } }
+    !same
+}
+
+pub fn api_command(c: Config, args: Vec<str>, sig: i32) -> u8 needs { Chat, Sys, Web, Api, http.Client, sql.Db } {
+    if args.contains("-h") || args.contains("--help") {
+        say("usage: bhermes api-server [--host ADDRESS] [--port N]\n\nAn OpenAI-compatible API at http://127.0.0.1:8642/v1, answered by this agent with all its tools.\nEvery request needs the key in API_SERVER_KEY (16 characters or more, for example from\n`openssl rand -hex 32`), set in the environment or in ${c.home}/.env.\n")
+        return 0
+    }
+    let stray = stray_arg(args, [], ["--host", "--port"])
+    if !stray.is_empty() {
+        std.sys.Stdio.eprintln("bhermes api-server: unknown argument ${std.text.escape_term_hazards(stray)}")
+        return 2
+    }
+    let key = c.secret("API_SERVER_KEY")
+    if !strong_key(key) {
+        std.sys.Stdio.eprintln("bhermes api-server: refusing to start: API_SERVER_KEY is ${if key.is_empty() { "not set" } else { "a placeholder or shorter than 16 characters" }}. Whoever has the key can run commands here, also through the loopback address. Make one with `openssl rand -hex 32`.")
+        return 1
+    }
+    let host = flag_value_server(args, "--host", c.at("platforms.api_server.extra.host", if c.secret("API_SERVER_HOST").is_empty() { "127.0.0.1" } else { c.secret("API_SERVER_HOST") }))
+    let port = parsed_u64(flag_value_server(args, "--port", c.at("platforms.api_server.extra.port", if c.secret("API_SERVER_PORT").is_empty() { "8642" } else { c.secret("API_SERVER_PORT") })))
+    if port is .None || (port ?? 0) > 65535 {
+        std.sys.Stdio.eprintln("bhermes api-server: the port must be a number from 0 to 65535")
+        return 2
+    }
+    let ready: Option<()> = try open_serve_store()
+    if ready is .None {
+        std.sys.Stdio.eprintln("bhermes: the session store in ${c.home} cannot be used")
+        return 1
+    }
+    let cwd = full_path(c, std.sys.Fs.resolve(".") ?? "/", c.at("terminal.cwd", "."))
+    run_site(Site { cfg: c.clone(), kind: "api", bound: if host == "localhost" { "127.0.0.1" } else { host }, port: (port ?? 0).to_u16(), token: key, public_host: "", dev: "", cwd, page: false }, sig)
+}
+
+test "messages split into history and prompt" {
+    let v = std.json.Value.parse(r#"[{"role":"system","content":"be kind"},{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"tool","content":"x"},{"role":"user","content":[{"type":"text","text":"c"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]}]"#)?
+    let t = talk_of(v, "messages")
+    assert t.error == "" && t.system == "be kind" && t.rows.len() == 2 && t.rows[1].1 == "b" && t.text == "c" && t.images.len() == 1
+    for bad in [r#"[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///etc/passwd"}}]}]"#, "[]", r#"[{"role":"user","content":" "}]"#, "3", "[3]"] {
+        assert !talk_of(std.json.Value.parse(bad)?, "messages").error.is_empty()
+    }
+}
+
+test "only strong keys and plain session names" {
+    assert strong_key("0123456789abcdef0123") && !strong_key("short") && !strong_key("aaaaaaaaaaaaaaaaaaaaaa") && !strong_key("your_api_key_goes_here")
+    assert plain_word("api-12.a_b:c") && !plain_word("../x") && !plain_word("a/b") && !plain_word("a b") && !plain_word("") && !plain_word("a\nb") && !plain_word("a'b")
+}

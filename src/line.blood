@@ -1,0 +1,250 @@
+/// LINE: the Messaging API and a signed webhook. Settings follow Hermes Agent's adapter (MIT, Nous
+/// Research).
+namespace bhermes
+
+pub fn ln_caps() -> Caps { Caps { label: "LINE", limit: 4500, utf16: true, typing_ms: 1000, tier: "low" } }
+
+priv fn ln_token(c: Config) -> str { chat_opt(c, "line", "channel_access_token", "LINE_CHANNEL_ACCESS_TOKEN", "") }
+priv fn ln_secret(c: Config) -> str { chat_opt(c, "line", "channel_secret", "LINE_CHANNEL_SECRET", "") }
+priv fn ln_base(c: Config) -> str { chat_base(c, "line", "LINE_BASE_URL", "https://api.line.me") }
+
+pub fn ln_problem(c: Config) -> str {
+    if ln_token(c).is_empty() { return "LINE_CHANNEL_ACCESS_TOKEN is not set" }
+    if ln_secret(c).is_empty() { "LINE_CHANNEL_SECRET is not set" } else { "" }
+}
+
+const LINE_MEDIA: str = "/line/media/"
+
+pub fn ln_spots(c: Config) -> Vec<HookSpot> {
+    let s = ln_spot(c)
+    if ln_public(c).is_empty() { [s] } else { [s.clone(), HookSpot { platform: "line", host: s.host.clone(), port: s.port, path: "$LINE_MEDIA{token}/{name}" }] }
+}
+
+/// The address under which LINE reaches this server, for the files it has to fetch.
+priv fn ln_public(c: Config) -> str { no_slash(chat_opt(c, "line", "public_url", "LINE_PUBLIC_URL", "")) }
+
+priv fn ln_spot(c: Config) -> HookSpot { HookSpot { platform: "line", host: chat_opt(c, "line", "host", "LINE_HOST", "0.0.0.0"), port: parsed_u64(chat_opt(c, "line", "port", "LINE_PORT", "8646")) ?? 8646, path: chat_opt(c, "line", "webhook_path", "LINE_WEBHOOK_PATH", "/line/webhook") } }
+
+pub fn ln_hook(c: Config, h: HookCall) -> HookReply needs { GwHub, std.sys.Fs, std.sys.Clock } {
+    if h.path.starts_with(LINE_MEDIA) { return ln_serve(c, h) }
+    let tag: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(h.header("x-line-signature")), .Standard)
+    let .Some(tag) = tag else { return HookReply { status: 401, body: "bad signature" } }
+    if tag.len() != 32 || ln_secret(c).is_empty() || !std.crypto.ct_eq(std.crypto.hmac_sha256(std.bytes.of_str(ln_secret(c)), h.body), tag) { return HookReply { status: 401, body: "bad signature" } }
+    hook_accept("line", h.text(), HookReply { body: "ok" })
+}
+
+priv fn ln_call(c: Config, method: str, path: str, body: str) -> std.json.Value needs { Api } fails { ChatError } {
+    match try chat_call(json_call(method, "${ln_base(c)}/v2/bot/$path", ln_token(c), body), [ln_token(c)]) {
+        .Ok(r) => r.json()
+        .Err(e) => fail ChatError { why: "LINE ${e.why}", retry: e.retry, wait_ms: e.wait_ms }
+    }
+}
+
+/// Answers with the free reply token while it is fresh, and pushes otherwise, which counts against
+/// the plan's monthly number.
+pub fn ln_send(c: Config, to: Source, md: str) -> str needs { Api, GwHub, std.sys.Clock } fails { ChatError } {
+    let id = GwHub.get("ln:pending:${to.chat_id}")
+    // What is no answer, such as a question or a word about the work, is shown at once.
+    if !id.is_empty() && !["⚡", "⏳", "⏩", "💾", "❓", "⚠️", "💻", "🎙️"].any({ p => md.starts_with(p) }) {
+        let b = json_value(GwHub.get("ln:button:$id"))
+        // A long answer comes in parts. What comes later, such as the result of a job, is no part of it.
+        if json_text(b, "state") == "pending" || json_text(b, "state") == "ready" && now_ms() - arg_i64(b, "at", 0) < 20_000 {
+            let texts = json_strings(json_member(b, "texts"))
+            texts.push(render_markup(.Plain, md))
+            ln_button(id, to.chat_id, "ready", texts)
+            return id
+        }
+    }
+    ln_say(c, to, "[{\"type\":\"text\",\"text\":${std.json.encode<str>(render_markup(.Plain, md))}}]")?
+}
+
+priv fn ln_say(c: Config, to: Source, all: str) -> str needs { Api, GwHub, std.sys.Clock } fails { ChatError } {
+    let kept = GwHub.take("ln:reply:${to.chat_id}").split(" ")
+    if kept.len() == 2 && now_ms() < (parsed_i64(kept[0]) ?? 0) {
+        let v: Option<std.json.Value> = try ln_call(c, "POST", "message/reply", "{\"replyToken\":${std.json.encode<str>(kept[1])},\"messages\":$all}")
+        if v is .Some(v) { return ln_sent(v) }
+    }
+    ln_sent(ln_call(c, "POST", "message/push", "{\"to\":${std.json.encode<str>(to.chat_id)},\"messages\":$all}")?)
+}
+
+priv fn ln_sent(v: std.json.Value) -> str {
+    let all = json_items(json_member(v, "sentMessages"))
+    if all.is_empty() { "" } else { json_text(all[0], "id") }
+}
+
+/// LINE takes no upload: it fetches files from our own server, by an address that only it knows and
+/// that holds for half an hour.
+pub fn ln_file(c: Config, to: Source, path: str, caption: str) -> str needs { Chat, Api, GwHub } fails { ChatError } {
+    let kind = file_kind(path)
+    if kind == "document" { fail ChatError { why: "LINE takes only pictures, sound and video from a bot" } }
+    let base = ln_public(c)
+    if base.is_empty() { fail ChatError { why: "LINE_PUBLIC_URL must be set to send ${if kind == "image" { "images" } else { kind }} (LINE only accepts publicly reachable HTTPS URLs)" } }
+    if !base.starts_with("https://") { fail ChatError { why: "LINE ${if kind == "image" { "image" } else { kind }} URL must be HTTPS" } }
+    if GwHub.get("up:line").is_empty() { fail ChatError { why: "only the running gateway can send files to LINE" } }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let size: u64 = if st is .Some(st) { st.len } else { 0 }
+    let most: u64 = if kind == "image" { 10 } else { 100 }
+    if size > most * 1_048_576 { fail ChatError { why: "$kind exceeds $most MB LINE limit" } }
+    let now = now_ms()
+    for k in GwHub.names("ln:media:") { if (parsed_i64(GwHub.get(k).split(" ")[0]) ?? 0) < now { let _ = GwHub.take(k) } }
+    let b: Option<Vec<u8>> = try std.sys.Random.bytes(16)
+    let .Some(b) = b else { fail ChatError { why: "no randomness" } }
+    let token = std.text.to_hex(b)
+    GwHub.set("ln:media:$token", "${now + 1_800_000} $path")
+    let url = "$base$LINE_MEDIA$token/${safe_leaf(file_leaf(path))}"
+    let o = Obj.new()
+    o.text("type", kind)
+    o.text("originalContentUrl", url)
+    if kind == "image" { o.text("previewImageUrl", url) }
+    if kind == "video" { o.text("previewImageUrl", "$base${LINE_MEDIA}preview/p.png") }
+    if kind == "audio" { o.num("duration", 1000) }
+    let all: Vec<str> = []
+    if !caption.is_empty() { all.push("{\"type\":\"text\",\"text\":${std.json.encode<str>(clip(caption, 4500))}}") }
+    all.push(o.done())
+    ln_say(c, to, json_array(all))?
+}
+
+/// One grey dot, which LINE wants as the still picture of a video.
+const LINE_DOT: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+priv fn ln_serve(c: Config, h: HookCall) -> HookReply needs { GwHub, std.sys.Fs, std.sys.Clock } {
+    let parts = h.path[LINE_MEDIA.len()..].clone().split("/")
+    let gone = HookReply { status: 404, body: "not found" }
+    if h.method != "GET" || parts.len() != 2 { return gone }
+    if parts[0] == "preview" { return HookReply { kind: "image/png", bytes: std.enc.base64_decode_vec(std.bytes.of_str(LINE_DOT), .Standard) ?? [] } }
+    let kept = GwHub.get("ln:media:${parts[0]}")
+    let .Some(i) = (try std.text.find(kept, " ")).ok() else { return gone }
+    let path = kept[i + 1..].clone()
+    if now_ms() > (parsed_i64(kept[..i]) ?? 0) || safe_leaf(file_leaf(path)) != parts[1] { return gone }
+    // The path may lead elsewhere by now.
+    if !(media_allowed(c, path) is .Ok(real) && real == path) { return gone }
+    match try std.sys.Fs.read_regular_bounded(path, 104_857_600) { .Ok(b) => HookReply { kind: chat_mime(path), bytes: b.view_of().to_vec() }, .Err(_) => gone }
+}
+
+// ---- answers that take longer than the free reply token lives ---------------------------------
+
+/// A button stands for an answer: "pending" while it is made, "ready" with its texts, then "delivered".
+priv fn ln_button(id: str, chat: str, state: str, texts: Vec<str>) needs { GwHub, std.sys.Clock } {
+    let o = Obj.new()
+    o.num("at", now_ms())
+    o.text("chat", chat)
+    o.text("state", state)
+    o.raw("texts", json_array(texts.map({ t => std.json.encode<str>(t) })))
+    GwHub.set("ln:button:$id", o.done())
+}
+
+priv fn ln_words(c: Config, key: str) -> str {
+    chat_opt(c, "line", key, "LINE_${std.text.ascii_upper_str(key)}", match key {
+        "pending_text" => "🤔 Still thinking. Tap below to fetch the answer when it's ready."
+        "button_label" => "Get answer"
+        "delivered_text" => "Already replied ✅"
+        "interrupted_text" => "Run was interrupted before completion."
+        _ => "That request has expired — send your message again."
+    })
+}
+
+/// Spends the reply token on a button before it runs out. Its tap brings a new token, so that the
+/// answer costs nothing of the monthly number.
+priv fn ln_slow(c: Config, chat: str) needs { Api, GwHub, std.sys.Clock, std.sys.Random } {
+    let now = now_ms()
+    let since = parsed_i64(GwHub.get("ln:since:$chat")) ?? 0
+    if since == 0 {
+        GwHub.set("ln:since:$chat", "$now")
+        // A button of an earlier turn that never got its answer.
+        let old = GwHub.take("ln:pending:$chat")
+        if !old.is_empty() && json_text(json_value(GwHub.get("ln:button:$old")), "state") == "pending" { ln_button(old, chat, "interrupted", []) }
+        return
+    }
+    let most = parsed_i64(chat_opt(c, "line", "slow_response_threshold", "LINE_SLOW_RESPONSE_THRESHOLD", "45").split(".")[0]) ?? 45
+    if most <= 0 || now - since < most * 1000 || !GwHub.get("ln:pending:$chat").is_empty() { return }
+    let kept = GwHub.take("ln:reply:$chat").split(" ")
+    if kept.len() != 2 || now >= (parsed_i64(kept[0]) ?? 0) { return }
+    let id = new_id()
+    ln_button(id, chat, "pending", [])
+    GwHub.set("ln:pending:$chat", id)
+    let (says, label) = (ln_words(c, "pending_text"), ln_words(c, "button_label"))
+    let all = "[{\"type\":\"template\",\"altText\":${std.json.encode<str>(clip(says, 400))},\"template\":{\"type\":\"buttons\",\"text\":${std.json.encode<str>(clip(says, 160))},\"actions\":[{\"type\":\"postback\",\"label\":${std.json.encode<str>(clip(label, 20))},\"data\":${std.json.encode<str>("{\"action\":\"show_response\",\"request_id\":\"$id\"}")},\"displayText\":${std.json.encode<str>(clip(label, 300))}}]}}]"
+    let sent: Option<std.json.Value> = try ln_call(c, "POST", "message/reply", "{\"replyToken\":${std.json.encode<str>(kept[1])},\"messages\":$all}")
+    if sent is .None { let _ = GwHub.take("ln:pending:$chat") }
+}
+
+/// Somebody tapped the button. `e` is who and where.
+priv fn ln_tap(c: Config, e: Event, x: std.json.Value) needs { Chat, Api, GwHub } {
+    let chat = e.src.chat_id.clone()
+    let token = json_text(x, "replyToken")
+    let asked = json_value(json_text(x, "postback.data"))
+    if !may_talk(c, e) || token.is_empty() || json_text(asked, "action") != "show_response" { return }
+    let id = json_text(asked, "request_id")
+    let b = json_value(GwHub.get("ln:button:$id"))
+    // The id only says which answer is meant. Another chat gets nothing for it.
+    let state = if json_text(b, "chat") == chat { json_text(b, "state") } else { "" }
+    if state == "pending" && GwHub.get("ln:since:$chat").is_empty() { state = "interrupted" }
+    let texts: Vec<str> = match state {
+        "ready" => json_strings(json_member(b, "texts"))
+        "pending" => [ln_words(c, "pending_text")]
+        "delivered" => [ln_words(c, "delivered_text")]
+        "interrupted" => [ln_words(c, "interrupted_text")]
+        _ => [ln_words(c, "expired_text")]
+    }
+    let more = texts.len() > 5
+    if more {
+        texts = texts.slice(0, 5)
+        texts[4] = "${clip(texts[4], 4400)}…"
+    }
+    let all = json_array(texts.map({ t => "{\"type\":\"text\",\"text\":${std.json.encode<str>(t)}}" }))
+    let sent: std.Result<std.json.Value, ChatError> = try ln_call(c, "POST", "message/reply", "{\"replyToken\":${std.json.encode<str>(token)},\"messages\":$all}")
+    if sent is .Err(_) && state == "ready" { sent = try ln_call(c, "POST", "message/push", "{\"to\":${std.json.encode<str>(chat)},\"messages\":$all}") }
+    if sent is .Err(e) { gw_log("line: the answer behind a button was not delivered: ${e.why}") } else if state == "ready" || state == "interrupted" {
+        ln_button(id, chat, "delivered", [])
+        if GwHub.get("ln:pending:$chat") == id { let _ = GwHub.take("ln:pending:$chat") }
+    }
+}
+
+pub fn ln_typing_end(to: Source) needs { GwHub } { let _ = GwHub.take("ln:since:${to.chat_id}") }
+
+pub fn ln_typing(c: Config, to: Source) needs { Api, GwHub, std.sys.Clock, std.sys.Random } {
+    ln_slow(c, to.chat_id)
+    if to.chat_type != "dm" || now_ms() - (parsed_i64(GwHub.get("ln:dots:${to.chat_id}")) ?? 0) < 20_000 { return }
+    GwHub.set("ln:dots:${to.chat_id}", "${now_ms()}")
+    let _: Option<std.json.Value> = try ln_call(c, "POST", "chat/loading/start", "{\"chatId\":${std.json.encode<str>(to.chat_id)},\"loadingSeconds\":60}")
+}
+
+pub fn ln_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    for x in json_items(json_member(v, "events")) {
+        let tap = json_text(x, "type") == "postback"
+        if json_text(x, "type") != "message" && !tap { continue }
+        let s = json_member(x, "source")
+        let (key, kind) = match json_text(s, "type") { "user" => ("userId", "dm"), "group" => ("groupId", "group"), "room" => ("roomId", "group"), _ => continue }
+        let chat = json_text(s, key)
+        let user = json_text(s, "userId")
+        let m = json_member(x, "message")
+        let id = json_text(m, "id")
+        let type_ = json_text(m, "type")
+        if chat.is_empty() { continue }
+        let e = Event { src: Source { platform: "line", chat_id: chat.clone(), chat_type: kind.clone(), user_id: if user.is_empty() { chat.clone() } else { user.clone() }, user_name: user }, id: id.clone(), to_me: kind == "dm", quoted: "" }
+        // A group on the list is open to everyone in it.
+        if kind == "group" && (chat_list(c, "line", "allowed_groups", "LINE_ALLOWED_GROUPS").contains(chat) || chat_list(c, "line", "allowed_rooms", "LINE_ALLOWED_ROOMS").contains(chat)) { e.trusted = true }
+        if tap {
+            ln_tap(c, e, x)
+            continue
+        }
+        for w in json_items(chat_json_at(m, "mention.mentionees")) { if arg_bool(w, "isSelf", false) { e.to_me = true } }
+        e.text = match type_ {
+            "text" => json_text(m, "text")
+            "sticker" => "[sticker: ${std.text.join(json_strings(json_member(m, "keywords")), ", ")}]"
+            "location" => "[location: ${clip(json_text(m, "title"), 100)} ${clip(json_text(m, "address"), 200)}]"
+            _ => ""
+        }
+        if may_talk(c, e) {
+            let token = json_text(x, "replyToken")
+            if !token.is_empty() && !token.contains(" ") { GwHub.set("ln:reply:$chat", "${now_ms() + 50_000} $token") }
+            if type_ == "image" || type_ == "video" || type_ == "audio" || type_ == "file" {
+                let t = ln_token(c)
+                let data = chat_base(c, "line", "LINE_BASE_URL", "https://api-data.line.me")
+                let name = json_text(m, "fileName")
+                if fetch_incoming(c, "$data/v2/bot/message/${chat_url_part(id)}/content", [("Authorization", "Bearer $t")], [t.clone()], name, "") is .Some(p) { e.files.push(p) } else { e.text = lost_file(if name.is_empty() { type_ } else { name }) }
+            }
+        }
+        if !e.text.is_empty() || !e.files.is_empty() { GwHub.push(e) }
+    }
+}

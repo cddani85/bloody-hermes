@@ -1,0 +1,437 @@
+/// Who may talk to the gateway: allowlists, pairing codes and command tiers. The rules, file formats
+/// and texts are Hermes Agent's (MIT, Nous Research): `gateway/authz_mixin.py`, `gateway/pairing.py`
+/// and `gateway/slash_access.py`. Everything that is not allowed is refused.
+namespace bhermes
+
+const PAIR_LETTERS: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+const PAIR_LIFE: i64 = 3600
+const PAIR_AGAIN: i64 = 600
+const PAIR_LOCK: i64 = 3600
+
+/// "TELEGRAM" for "telegram".
+pub fn env_name(platform: str) -> str { std.text.ascii_upper_str(platform).replace("-", "_") }
+
+/// An id as it is compared. Phone numbers lose their punctuation, since apps write them differently.
+pub fn plain_id(platform: str, id: str) -> str {
+    let t = id.trim()
+    match platform {
+        "whatsapp" | "whatsapp_cloud" => {
+            let head = t.split("@")[0].split(":")[0].clone()
+            let digits = ""
+            for b in std.bytes.of_str(head).view_of() { if std.text.is_ascii_digit(b) { digits.push_byte(b) } }
+            if digits.is_empty() { t } else { digits }
+        }
+        "buzz" => bz_hex(t)
+        "email" | "bluebubbles" => std.text.ascii_lower_str(t)
+        _ => t
+    }
+}
+
+fn id_listed(platform: str, ids: Vec<str>, user: str) -> bool {
+    if user.is_empty() { return false }
+    for x in ids { if x == "*" || plain_id(platform, x) == plain_id(platform, user) { return true } }
+    false
+}
+
+/// The people a platform lets in, without those who were paired.
+fn allow_lists(c: Config, s: Source) -> Vec<str> {
+    let p = env_name(s.platform)
+    let out = chat_list(c, s.platform, "allow_from", "${p}_ALLOWED_USERS")
+    for x in chat_commas(c.secret("GATEWAY_ALLOWED_USERS")) { out.push(x.clone()) }
+    // Signal keeps group ids under this name, which its adapter checks.
+    if s.chat_type != "dm" && s.platform != "signal" { for x in chat_list(c, s.platform, "group_allow_from", "${p}_GROUP_ALLOWED_USERS") { out.push(x.clone()) } }
+    out
+}
+
+fn group_chats(c: Config, platform: str) -> Vec<str> { chat_list(c, platform, "group_allowed_chats", "${env_name(platform)}_GROUP_ALLOWED_CHATS") }
+
+/// True when the sender of `e` may use the bot.
+pub fn may_talk(c: Config, e: Event) -> bool needs { std.sys.Fs } {
+    let s = e.src
+    let p = env_name(s.platform)
+    if e.trusted { return true }
+    if s.is_bot {
+        // Bots are out unless the owner lets them in, or two of them could talk forever.
+        let bots = std.text.ascii_lower_str(chat_opt(c, s.platform, "allow_bots", "${p}_ALLOW_BOTS", "none"))
+        if bots == "all" || bots == "true" || bots == "mentions" && e.to_me { return true }
+        return false
+    }
+    if s.user_id.is_empty() { return false }
+    if is_yes(c.secret("${p}_ALLOW_ALL_USERS")) { return true }
+    if is_paired(c, s.platform, s.user_id) { return true }
+    if s.chat_type != "dm" && !s.chat_id.is_empty() {
+        let chats = group_chats(c, s.platform)
+        if chats.contains("*") || chats.contains(s.chat_id) { return true }
+    }
+    let ids = allow_lists(c, s)
+    if id_listed(s.platform, ids, s.user_id) { return true }
+    ids.is_empty() && group_chats(c, s.platform).is_empty() && is_yes(c.secret("GATEWAY_ALLOW_ALL_USERS"))
+}
+
+/// What a stranger's private message gets: "pair", "ignore" or "decline".
+fn stranger_rule(c: Config, s: Source) -> str {
+    let own = chat_opt(c, s.platform, "unauthorized_dm_behavior", "", "")
+    if !own.is_empty() { return own }
+    if s.platform == "email" || s.platform == "a2a" || s.platform == "ntfy" { return "ignore" }
+    let all = gateway_opt(c, "unauthorized_dm_behavior", "")
+    if !all.is_empty() && all != "pair" { return all }
+    match chat_opt(c, s.platform, "dm_policy", "", "") { "pairing" => return "pair", "allowlist" | "disabled" => return "ignore", _ => {} }
+    let p = env_name(s.platform)
+    let listed = !allow_lists(c, s).is_empty() || !chat_list(c, s.platform, "group_allow_from", "${p}_GROUP_ALLOWED_USERS").is_empty() || !group_chats(c, s.platform).is_empty()
+    if listed { "ignore" } else { "pair" }
+}
+
+/// The answer to someone who may not talk to the bot, "" for silence. Groups never get one.
+pub fn stranger_reply(c: Config, e: Event) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if e.src.chat_type != "dm" || e.src.user_id.is_empty() || e.src.is_bot { return "" }
+    match stranger_rule(c, e.src) {
+        "pair" => {
+            match new_pairing(c, e.src.platform, e.src.user_id, e.src.user_name) {
+                .Ok(code) if code.is_empty() => ""
+                .Ok(code) => "Hi! I don't recognize you yet, so I can't reply until the person running this bot approves you.\n\nYour pairing code: `$code` (valid for 1 hour)\n\nIf you run this bot, open a terminal and run: `bhermes pairing approve ${e.src.platform} $code`. Otherwise send that command to the bot owner. After approval, send your message again."
+                .Err(why) => why.clone()
+            }
+        }
+        "decline" => if decline_due(c, e.src) { first_text([gateway_opt(c, "unauthorized_dm_decline_message", "").trim(), "Hi! I'm a personal assistant and can only chat with my owner, so I can't help you directly. Sorry!"]) } else { "" }
+        _ => ""
+    }
+}
+
+// ---- pairing files --------------------------------------------------------------------------
+
+fn pair_file(c: Config, name: str) -> str { "${c.home}/platforms/pairing/$name.json" }
+
+/// A file's JSON, `{}` when it is missing. One that cannot be read grants nobody anything.
+fn pair_read(c: Config, name: str) -> std.json.Value needs { std.sys.Fs } {
+    let v = json_value(std.sys.Fs.read_text(pair_file(c, name)) ?? "{}")
+    if v.is_object() { v } else { json_value("{}") }
+}
+
+fn pair_write(c: Config, name: str, text: str) -> bool needs { std.sys.Fs } {
+    let ok: Option<bool> = try {
+        make_private_dir("${c.home}/platforms")?
+        make_private_dir("${c.home}/platforms/pairing")?
+        gw_write_private(pair_file(c, name), std.bytes.of_str(text))?
+        true
+    }
+    ok ?? false
+}
+
+fn key_text(k: str) -> str { let s = std.json.encode<str>(k); s[1..s.len() - 1].clone() }
+
+/// Runs on the host and in the gateway at once, so changes to the files happen under a lock.
+fn pair_lock(c: Config) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    let _: Option<()> = try make_private_dir("${c.home}/platforms")
+    let _: Option<()> = try make_private_dir("${c.home}/platforms/pairing")
+    let l: Option<std.sys.Fs.Lock> = try std.sys.Fs.lock_path("${c.home}/platforms/pairing/.lock")
+    move l
+}
+
+fn pair_unlock(move l: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } { match move l { .Some(x) => std.sys.Fs.Lock.release(move x), .None => {} } }
+
+pub fn is_paired(c: Config, platform: str, user: str) -> bool needs { std.sys.Fs } {
+    !user.is_empty() && id_listed(platform, strict_ids(json_keys(pair_read(c, "$platform-approved"))), user)
+}
+
+fn strict_ids(ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in ids { if x != "*" { out.push(x.clone()) } }
+    out
+}
+
+fn gw_now_s() -> i64 needs { std.sys.Clock } { now_ms() / 1000 }
+
+fn code_hash(salt: str, code: str) -> str {
+    let b = std.text.from_hex(salt) ?? Vec<u8>.new()
+    for x in std.bytes.of_str(code).view_of() { b.push(x) }
+    std.text.to_hex(std.crypto.sha256(b).to_vec())
+}
+
+fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    let out: Vec<u8> = []
+    while out.len() < n { for b in std.text.from_hex(new_id().replace("-", "")) ?? Vec<u8>.new() { out.push(b) } }
+    out.slice(0, n)
+}
+
+/// Requests that are still open, as (id, entry).
+fn pairing_requests(c: Config, platform: str) -> Vec<(str, std.json.Value)> needs { std.sys.Fs, std.sys.Clock } {
+    let v = pair_read(c, "$platform-pending")
+    let out: Vec<(str, std.json.Value)> = []
+    for k in json_keys(v) {
+        let x = json_member(v, k)
+        let at = parsed_i64(json_text(x, "created_at").split(".")[0]) ?? 0
+        if gw_now_s() - at < PAIR_LIFE && gw_now_s() >= at { out.push((k.clone(), x.clone())) }
+    }
+    out
+}
+
+fn save_requests(c: Config, platform: str, all: Vec<(str, std.json.Value)>) -> bool needs { std.sys.Fs } {
+    let o = Obj.new()
+    for x in all { o.raw(key_text(x.0), x.1.encode()) }
+    pair_write(c, "$platform-pending", o.done())
+}
+
+fn set_limit(c: Config, file: str, key: str, value: Option<i64>) needs { std.sys.Fs } {
+    let v = pair_read(c, file)
+    let _ = pair_write(c, file, json_with(v, [key.clone()], match value { .Some(n) => .Some("$n"), .None => .None }))
+}
+
+/// A new code for a stranger. `.Ok("")` when they asked too recently, `.Err` with what to tell them
+/// when too many requests are open.
+pub fn new_pairing(c: Config, platform: str, user: str, name: str) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let lock = pair_lock(c)
+    defer pair_unlock(move lock)
+    let limits = pair_read(c, "_rate_limits")
+    let last = arg_i64(limits, "$platform:$user", 0)
+    if gw_now_s() - last < PAIR_AGAIN || gw_now_s() < arg_i64(limits, "_lockout:$platform", 0) { return .Ok("") }
+    let open = pairing_requests(c, platform)
+    set_limit(c, "_rate_limits", "$platform:$user", .Some(gw_now_s()))
+    if open.len() >= 3 { return .Err("Too many pairing requests right now. Wait a few minutes, then send your message again.") }
+    let code = ""
+    for b in random_bytes(8) {
+        let i = (b % 32).to_u64()
+        code.push(PAIR_LETTERS[i..i + 1])
+    }
+    let salt = std.text.to_hex(random_bytes(16))
+    let o = Obj.new()
+    o.text("hash", code_hash(salt, code))
+    o.text("salt", salt)
+    o.text("user_id", user)
+    o.text("user_name", clip(name, 100))
+    o.num("created_at", gw_now_s())
+    open.push((std.text.to_hex(random_bytes(8)), json_value(o.done())))
+    if save_requests(c, platform, open) { .Ok(code) } else { .Ok("") }
+}
+
+fn decline_due(c: Config, s: Source) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let key = "${s.platform}:${s.user_id}"
+    if gw_now_s() - arg_i64(pair_read(c, "_declined"), key, 0) < 86_400 { return false }
+    set_limit(c, "_declined", key, .Some(gw_now_s()))
+    true
+}
+
+/// Approves a code or a request id and answers what to print.
+fn approve_pairing(c: Config, platform: str, given: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let lock = pair_lock(c)
+    defer pair_unlock(move lock)
+    let limits = pair_read(c, "_rate_limits")
+    let until = arg_i64(limits, "_lockout:$platform", 0)
+    if gw_now_s() < until { return (false, "\n  Platform '$platform' is locked out after too many failed approval attempts.\n  Lockout clears in ~${(until - gw_now_s()) / 60} minute(s).\n") }
+    let left: Vec<(str, std.json.Value)> = []
+    let hit: Option<std.json.Value> = .None
+    for x in pairing_requests(c, platform) {
+        let by_id = given.len() == 16 && gw_same_secret(x.0, std.text.ascii_lower_str(given))
+        let by_code = gw_same_secret(json_text(x.1, "hash"), code_hash(json_text(x.1, "salt"), std.text.ascii_upper_str(given)))
+        if hit is .None && (by_id || by_code) { hit = .Some(x.1.clone()) } else { left.push(x.clone()) }
+    }
+    let .Some(e) = hit else {
+        let fails = arg_i64(limits, "_failures:$platform", 0) + 1
+        set_limit(c, "_rate_limits", "_failures:$platform", .Some(if fails >= 5 { 0 } else { fails }))
+        if fails >= 5 { set_limit(c, "_rate_limits", "_lockout:$platform", .Some(gw_now_s() + PAIR_LOCK)) }
+        return (false, "\n  Pairing request or code '${clip(given, 40)}' not found or expired for platform '$platform'.\n  Run 'bhermes pairing list' to see pending requests.\n")
+    }
+    let user = json_text(e, "user_id")
+    let name = json_text(e, "user_name")
+    let o = Obj.new()
+    o.text("user_name", name)
+    o.num("approved_at", gw_now_s())
+    if !pair_write(c, "$platform-approved", json_with(pair_read(c, "$platform-approved"), [user.clone()], .Some(o.done()))) { return (false, "\n  The approval could not be saved.\n") }
+    let _ = save_requests(c, platform, left)
+    set_limit(c, "_rate_limits", "_failures:$platform", .None)
+    // A list the owner keeps stays complete.
+    let key = "${env_name(platform)}_ALLOWED_USERS"
+    let listed = chat_commas(c.secret(key))
+    if !listed.is_empty() && !id_listed(platform, listed, user) && !user.contains(",") && !user.contains("\n") {
+        listed.push(user.clone())
+        let d = c.clone()
+        let _: Option<()> = try gw_save_secret(mut d, key, std.text.join(listed, ","))
+    }
+    (true, "\n  Approved! User ${if name.is_empty() { user.clone() } else { "$name ($user)" }} on $platform can now use the bot~\n  They'll be recognized automatically on their next message.\n")
+}
+
+fn revoke_pairing(c: Config, platform: str, user: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let lock = pair_lock(c)
+    defer pair_unlock(move lock)
+    let found = false
+    let v = pair_read(c, "$platform-approved")
+    let o = Obj.new()
+    for k in json_keys(v) { if plain_id(platform, k) == plain_id(platform, user) { found = true } else { o.raw(key_text(k), json_member(v, k).encode()) } }
+    if found { found = pair_write(c, "$platform-approved", o.done()) }
+    let left: Vec<(str, std.json.Value)> = []
+    for x in pairing_requests(c, platform) { if plain_id(platform, json_text(x.1, "user_id")) != plain_id(platform, user) { left.push(x.clone()) } }
+    let _ = save_requests(c, platform, left)
+    let key = "${env_name(platform)}_ALLOWED_USERS"
+    let keep: Vec<str> = []
+    let cut = false
+    for x in chat_commas(c.secret(key)) { if plain_id(platform, x) == plain_id(platform, user) { cut = true } else { keep.push(x.clone()) } }
+    // An empty list would mean "nobody is listed", and then other rules decide. A name that matches
+    // no one keeps the list in force.
+    if cut {
+        let d = c.clone()
+        let _: Option<()> = try gw_save_secret(mut d, key, if keep.is_empty() { "nobody" } else { std.text.join(keep, ",") })
+        found = true
+    }
+    found
+}
+
+fn pair_platforms(c: Config, kind: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in std.sys.Fs.list("${c.home}/platforms/pairing") ?? [] { if f.name.ends_with("-$kind.json") { out.push(f.name[..f.name.len() - kind.len() - 6].clone()) } }
+    out.sort()
+    out
+}
+
+fn column(s: str, wide: u64) -> str {
+    let t = std.text.escape_term_hazards(clip(s, 60))
+    let n = chat_len(t, false)
+    if n >= wide { t } else { "$t${std.text.repeat(" ", wide - n)}" }
+}
+
+/// `bhermes pairing ...`
+pub fn pairing_command(c: Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let what = if args.is_empty() { "" } else { args[0].clone() }
+    match what {
+        "list" => {
+            let open: Vec<str> = []
+            let users: Vec<str> = []
+            for p in pair_platforms(c, "pending") { for x in pairing_requests(c, p) {
+                open.push("  ${column(p, 12)} ${column(x.0, 18)} ${column(json_text(x.1, "user_id"), 20)} ${column(json_text(x.1, "user_name"), 20)} ${(gw_now_s() - arg_i64(x.1, "created_at", 0)) / 60}m ago")
+            } }
+            for p in pair_platforms(c, "approved") {
+                let v = pair_read(c, "$p-approved")
+                for k in json_keys(v) { users.push("  ${column(p, 12)} ${column(k, 20)} ${column(json_text(json_member(v, k), "user_name"), 20)}") }
+            }
+            if open.is_empty() && users.is_empty() {
+                say("No pairing data found. No one has tried to pair yet~\n")
+                return 0
+            }
+            if open.is_empty() { say("\n  No pending pairing requests.\n") } else {
+                say("\n  Pending Pairing Requests (${open.len()}):\n  ${column("Platform", 12)} ${column("Request ID", 18)} ${column("User ID", 20)} ${column("Name", 20)} Age\n${std.text.join(open, "\n")}\n\n  Approve with: bhermes pairing approve <platform> <request-id>\n  The code the bot DM'd the user also works if they relay it.\n")
+            }
+            if users.is_empty() { say("\n  No approved users.\n") } else { say("\n  Approved Users (${users.len()}):\n  ${column("Platform", 12)} ${column("User ID", 20)} Name\n${std.text.join(users, "\n")}\n") }
+            0
+        }
+        "approve" if args.len() == 3 => {
+            let (ok, text) = approve_pairing(c, std.text.ascii_lower_str(args[1].trim()), args[2].trim())
+            say("$text\n")
+            if ok { 0 } else { 1 }
+        }
+        "revoke" if args.len() == 3 => {
+            let p = std.text.ascii_lower_str(args[1].trim())
+            if revoke_pairing(c, p, args[2]) {
+                say("\n  Revoked access for user ${args[2]} on $p.\n\n")
+                0
+            } else {
+                say("\n  User ${args[2]} not found in approved list for $p.\n\n")
+                1
+            }
+        }
+        "clear-pending" => {
+            let n: u64 = 0
+            for p in pair_platforms(c, "pending") {
+                n += pairing_requests(c, p).len()
+                let _ = save_requests(c, p, [])
+            }
+            say(if n > 0 { "\n  Cleared $n pending pairing request(s).\n\n" } else { "\n  No pending requests to clear.\n\n" })
+            0
+        }
+        _ => {
+            say("Usage: bhermes pairing {list | approve PLATFORM CODE | revoke PLATFORM USER_ID | clear-pending}\n")
+            2
+        }
+    }
+}
+
+// ---- command tiers --------------------------------------------------------------------------
+
+fn tier_keys(s: Source) -> (str, str) { if s.chat_type == "dm" { ("allow_admin_from", "user_allowed_commands") } else { ("group_allow_admin_from", "group_user_allowed_commands") } }
+
+/// True when somebody set up who the admins are, or the sender is a bot.
+pub fn is_gated(c: Config, s: Source) -> bool { s.is_bot || chat_has(c, s.platform, tier_keys(s).0) }
+
+pub fn is_chat_admin(c: Config, s: Source) -> bool {
+    if !is_gated(c, s) { return true }
+    id_listed(s.platform, chat_list(c, s.platform, tier_keys(s).0, ""), s.user_id)
+}
+
+/// True for an admin who is named in the configuration, not for everyone in an open setup.
+pub fn is_named_admin(c: Config, s: Source) -> bool { chat_has(c, s.platform, tier_keys(s).0) && is_chat_admin(c, s) }
+
+/// "" when the sender may run `/command`, or the refusal.
+pub fn chat_refusal(c: Config, s: Source, command: str) -> str {
+    if is_chat_admin(c, s) || command == "help" || command == "whoami" { return "" }
+    let may: Vec<str> = []
+    for x in chat_list(c, s.platform, tier_keys(s).1, "") { may.push(if x.starts_with("/") { x[1..].clone() } else { x.clone() }) }
+    if may.contains(command) || command == "deny" && may.contains("approve") { return "" }
+    may.sort()
+    let names: Vec<str> = []
+    for x in may { names.push("/$x") }
+    "⛔ /$command is admin-only here. ${if names.is_empty() { "No slash commands are enabled for non-admins on this platform. Ask an admin to add you to allow_admin_from or to set user_allowed_commands." } else { "You can run: ${std.text.join(names, ", ")}. Use /whoami for the full list." }}"
+}
+
+pub fn whoami_text(c: Config, s: Source) -> str {
+    let head = "**You** — ${s.platform} (${if s.chat_type == "dm" { "DM" } else { "group/channel" }})\nUser ID: `${s.user_id}`\n"
+    if !is_gated(c, s) { return "${head}Tier: unrestricted (no admin list configured for this scope)\nSlash commands: all available" }
+    if is_chat_admin(c, s) { return "${head}Tier: **admin**\nSlash commands: all available" }
+    let may: Vec<str> = ["/help", "/whoami"]
+    for x in chat_list(c, s.platform, tier_keys(s).1, "") { may.push("/$x") }
+    "${head}Tier: user\nSlash commands you can run: ${std.text.join(may, ", ")}"
+}
+
+fn access_event(platform: str, kind: str, user: str) -> Event { Event { src: Source { platform: platform.clone(), chat_id: "1", chat_type: kind.clone(), user_id: user.clone() } } }
+
+test "nobody gets in until somebody says so" {
+    provide { std.sys.Host, Mcp.Off } {
+        let c = test_config("access")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        std.sys.Fs.make_dir_all(c.home)?
+        let dm = access_event("telegram", "dm", "7")
+        assert !may_talk(c, dm) && !may_talk(c, access_event("telegram", "dm", ""))
+        c.env_text = "TELEGRAM_ALLOWED_USERS=6,7\n"
+        assert may_talk(c, dm) && !may_talk(c, access_event("telegram", "dm", "8")) && !may_talk(c, access_event("discord", "dm", "7"))
+        assert stranger_reply(c, access_event("telegram", "dm", "8")) == ""
+        c.env_text = "TELEGRAM_GROUP_ALLOWED_USERS=9\nWHATSAPP_CLOUD_ALLOWED_USERS=+1 (555) 01\nGATEWAY_ALLOW_ALL_USERS=true\n"
+        assert may_talk(c, access_event("telegram", "group", "9")) && !may_talk(c, access_event("telegram", "dm", "7")) == false
+        assert may_talk(c, access_event("whatsapp_cloud", "dm", "155501@s.whatsapp.net")) && !may_talk(c, access_event("whatsapp_cloud", "dm", "1"))
+        c.env_text = "GATEWAY_ALLOW_ALL_USERS=true\n"
+        let bot = access_event("discord", "group", "5")
+        bot.src.is_bot = true
+        assert !may_talk(c, bot) && may_talk(c, access_event("discord", "group", "5"))
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}
+
+test "pairing codes let one person in, and can be taken back" {
+    provide { std.sys.Host, Mcp.Off } {
+        let c = test_config("pair")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        std.sys.Fs.make_dir_all(c.home)?
+        let e = access_event("telegram", "dm", "7")
+        let text = stranger_reply(c, e)
+        assert text.contains("Your pairing code: `") && stranger_reply(c, e) == ""
+        let code = text.split("`")[1].clone()
+        assert code.len() == 8 && !(std.sys.Fs.read_text(pair_file(c, "telegram-pending"))?).contains(code)
+        assert std.sys.Fs.stat(pair_file(c, "telegram-pending"))?.mode % 512 == 0o600
+        assert !approve_pairing(c, "telegram", "AAAAAAAA").0 && !approve_pairing(c, "discord", code).0 && !may_talk(c, e)
+        assert approve_pairing(c, "telegram", std.text.ascii_lower_str(code)).0 && may_talk(c, e) && !approve_pairing(c, "telegram", code).0
+        assert !may_talk(c, access_event("discord", "dm", "7"))
+        assert revoke_pairing(c, "telegram", "7") && !may_talk(c, e)
+        for u in ["a", "b", "c"] { assert stranger_reply(c, access_event("telegram", "dm", u)).contains("pairing code") }
+        assert stranger_reply(c, access_event("telegram", "dm", "d")).contains("Too many")
+        for _i in 0..5 { let _ = approve_pairing(c, "telegram", "ZZZZZZZZ") }
+        assert approve_pairing(c, "telegram", "ZZZZZZZZ").1.contains("locked out")
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}
+
+test "command tiers" {
+    let c = test_config("tiers")
+    let s = Source { platform: "slack", chat_id: "C", user_id: "U2" }
+    assert chat_refusal(c, s, "restart") == "" && !is_named_admin(c, s)
+    c.yaml_text = "slack:\n  allow_admin_from: [U1]\n  user_allowed_commands: [status, approve]\n  group_allow_admin_from: []\n"
+    assert chat_refusal(c, s, "restart").contains("You can run: /approve, /status") && chat_refusal(c, s, "status") == "" && chat_refusal(c, s, "deny") == "" && chat_refusal(c, s, "help") == ""
+    s.user_id = "U1"
+    assert chat_refusal(c, s, "restart") == "" && is_named_admin(c, s)
+    s.chat_type = "group"
+    assert chat_refusal(c, s, "new").contains("No slash commands")
+}

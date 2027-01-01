@@ -1,0 +1,434 @@
+/// The `kanban_*` tools: how agents use the task board. Rules, answers and wording are Hermes Agent's
+/// `tools/kanban_tools.py` (MIT, Nous Research).
+namespace bhermes
+
+const KB_RUN_TOOLS: str = "kanban_complete kanban_block kanban_schedule kanban_request_review kanban_request_changes"
+const KB_MORE_ARGS: str = "session_id project_id project completion_contract title"
+
+/// The schemas that this process gets: a worker all but the overview, and others only when
+/// their toolsets name `kanban`.
+pub fn kanban_schemas(c: Config, child: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if child { return out }
+    let worker = !c.secret("HERMES_KANBAN_TASK").is_empty()
+    if !worker && !kb_wanted(c) { return out }
+    for l in KANBAN_TOOLS.lines() {
+        if worker && (l.contains("\"name\":\"kanban_list\"") || l.contains("\"name\":\"kanban_unblock\"")) { continue }
+        out.push(l.clone())
+    }
+    out
+}
+
+priv fn kb_wanted(c: Config) -> bool {
+    for k in ["toolsets", "platform_toolsets.cli"] { if c.names(k).contains("kanban") { return true } }
+    false
+}
+
+priv fn kb_args(a: std.json.Value, name: str) -> Vec<str> fails { CronError } {
+    let out: Vec<str> = []
+    let .Some(v) = a.get_view(name) else { return out }
+    if v.as_str() is .Some(one) {
+        if !one.trim().is_empty() { out.push(one.trim()) }
+        return out
+    }
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { continue }
+        let .Some(s) = x.as_str() else { fail cron_bad("$name must be a list of strings") }
+        if !s.trim().is_empty() { out.push(s.trim()) }
+    }
+    out
+}
+
+priv fn kb_flag(a: std.json.Value, name: str) -> bool fails { CronError } {
+    let .Some(v) = a.get_view(name) else { return false }
+    match v.encode().replace("\"", "").trim().lower() { "true" | "1" | "yes" => true, "false" | "0" | "no" | "null" => false, _ => fail cron_bad("$name must be a boolean or 'true'/'false'") }
+}
+
+/// Names in `a` that the tool does not know. "" when all are fine.
+priv fn kb_unknown(name: str, a: std.json.Value) -> str {
+    let known: Vec<str> = []
+    for l in KANBAN_TOOLS.lines() {
+        if !l.contains("\"name\":\"$name\"") { continue }
+        let v: Option<std.json.Value> = try std.json.Value.parse(l)
+        if v is .Some(t) { if Rec.from_value(t) is .Some(r) { known = r.rec("function").rec("parameters").rec("properties").keys() } }
+    }
+    let bad: Vec<str> = []
+    if Rec.from_value(a) is .Some(r) { for k in r.keys() { if !known.contains(k) && !(name == "kanban_create" && KB_MORE_ARGS.split(" ").contains(k)) && !(name == "kanban_attach_url" && k == "title") { bad.push(k.clone()) } } }
+    if bad.is_empty() { "" } else { "$name: unknown parameter(s): ${std.text.join(bad, ", ")}. Valid parameters: ${std.text.join(known, ", ")}. Nothing changed." }
+}
+
+/// What a tool call needs to know about its caller.
+priv struct KbCall { c: Config, b: Board, name: str, own: str, run: i64, sid: str, cwd: str, origin: Option<Origin>, ask: bool }
+
+pub fn run_kanban(x: ToolCtx, name: str, a: std.json.Value) -> str needs { Sys, sql.Db, Llm, Web, Front } {
+    let odd = kb_unknown(name, a)
+    if !odd.is_empty() { return tool_error(odd) }
+    match try kb_tool(x, name, a) { .Ok(s) => s, .Err(e) => tool_error(if e.why.starts_with(name) { e.why } else { "$name: ${e.why}" }) }
+}
+
+/// The task that a call is about, if it may be about it.
+priv fn kb_target(k: KbCall, a: std.json.Value, changes: bool) -> str fails { CronError } {
+    let id = arg_str(a, "task_id", "").trim()
+    if id.is_empty() { id = k.own.clone() }
+    if id.is_empty() { fail cron_bad("task_id is required: this session has no dispatcher-assigned task to default to. Pass an explicit task_id; discover task ids with kanban_list.") }
+    if changes && !k.own.is_empty() && id != k.own { fail cron_bad("worker is scoped to task ${k.own}; refusing to mutate $id. Use kanban_comment to hand off information to other tasks, or kanban_create to spawn follow-up work.") }
+    if !k.own.is_empty() && k.run == 0 && KB_RUN_TOOLS.split(" ").contains(k.name) { fail cron_bad("${k.name} refused: this worker cannot resolve its HERMES_KANBAN_RUN_ID, so it cannot prove ownership of the card's current run. Re-run through the dispatcher so the run id is pinned.") }
+    id
+}
+
+priv fn kb_tool(x: ToolCtx, name: str, a: std.json.Value) -> str needs { Sys, sql.Db, Llm, Web, Front } fails { CronError } {
+    let c = x.cfg
+    let own = c.secret("HERMES_KANBAN_TASK")
+    let k = KbCall { c: c.clone(), b: board_for(c, arg_str(a, "board", ""))?, name: name.clone(), own, run: parsed_i64(c.secret("HERMES_KANBAN_RUN_ID")) ?? 0, sid: x.sid.clone(), cwd: x.cwd.clone(), origin: session_origin(x.sid), ask: x.mode == .Ask }
+    if (name == "kanban_list" || name == "kanban_unblock") && !k.own.is_empty() { fail cron_bad("this tool is for orchestrators: a worker only works on its own task") }
+    board_ready(k.b)?
+    // Slow things come first: nobody else can write while the change below runs.
+    let data: Vec<u8> = []
+    let kind = arg_str(a, "content_type", "")
+    let file = arg_str(a, "filename", arg_str(a, "title", "")).trim()
+    if name == "kanban_attach" {
+        let _ = kb_target(k, a, true)?
+        if file.is_empty() { fail cron_bad("filename is required") }
+        if arg_str(a, "content_base64", "").trim().is_empty() { fail cron_bad("content_base64 is required") }
+        match (try std.enc.base64_decode_vec(std.bytes.of_str(arg_str(a, "content_base64", "").trim()).view_of(), .Standard)).ok() { .Some(d) => data = d, .None => fail cron_bad("content_base64 is not valid base64") }
+    }
+    if name == "kanban_attach_url" {
+        let _ = kb_target(k, a, true)?
+        let url = arg_str(a, "url", "").trim()
+        if url.is_empty() { fail cron_bad("url is required") }
+        if !url.starts_with("http://") && !url.starts_with("https://") { fail cron_bad("unsupported URL scheme; only http/https are allowed") }
+        let p = match try Web.fetch(url) { .Ok(p) => p, .Err(e) => fail cron_bad("failed to fetch $url: ${e.why}") }
+        if p.status >= 400 { fail cron_bad("failed to fetch $url: HTTP ${p.status}") }
+        data = if p.raw.is_empty() { std.bytes.of_str(p.body).view_of().to_vec() } else { p.raw.clone() }
+        if kind.is_empty() { kind = (p.kind.split(";")[0]).trim() }
+        if file.is_empty() {
+            let path = (url.split("?")[0]).split("#")[0].split("/")
+            if path.len() > 3 { let _: Option<()> = try std.url.decode_segment(path[path.len() - 1], mut file) }
+            if file.is_empty() { file = "download" }
+        }
+    }
+    if name == "kanban_complete" || name == "kanban_request_review" {
+        let id = kb_target(k, a, true)?
+        let said = arg_str(a, "summary", "").trim()
+        if said.is_empty() && name == "kanban_complete" { said = arg_str(a, "result", "").trim() }
+        if kb_peek(k.b, id) is .Some(t) && t.int("goal_mode", 0) == 1 && !said.is_empty() {
+            let j = judge_goal(c, "${t.str("title")}\n\n${t.str("body")}".trim(), said, Rec.new(), kb_now())
+            if !j.down && j.verdict != "done" {
+                let no = j.verdict == "blocked"
+                fail cron_bad(if name == "kanban_complete" {
+                    if no { "Goal completion rejected: judge ruled the goal unachievable — ${j.reason}. The task will NOT complete silently. Record the block with kanban_block and hand the decision to a human / reviewer." } else { "Goal completion rejected by judge: ${j.reason}. To proceed, either: (1) provide explicit acceptance evidence in your summary matching the task's criteria, or (2) create continuation tasks with parents=[$id] and keep this task alive." }
+                } else if no { "Goal review handoff rejected: judge ruled the goal unachievable — ${j.reason}. Record the block with kanban_block instead of requesting review." } else { "Goal review handoff rejected by judge: ${j.reason}. Provide acceptance evidence matching the card before requesting review." })
+            }
+        }
+    }
+    let known = if name == "kanban_create" && kb_session_known(x.sid) { x.sid.clone() } else { "" }
+    let r: std.Result<str, CronError> = .Err(CronError { why: "the board did not open" })
+    let opened: Option<()> = try {
+        provide { sql.sqlite.Open(k.b.db, .{ trusted: true }) } { r = try kb_tool_step(k, a, file, data.view_of(), kind, known) }
+    }
+    if opened is .None { fail cron_bad("Could not open the board ${k.b.db}") }
+    match move r { .Ok(s) => s, .Err(e) => fail e }
+}
+
+priv fn kb_session_known(sid: str) -> bool needs { sql.Db } {
+    let n: Option<Vec<i64>> = try sql.column<i64>(sql"SELECT count(*) FROM sessions WHERE id = ${sid}")
+    match n { .Some(v) => !v.is_empty() && v[0] > 0, .None => false }
+}
+
+priv fn kb_tool_step(k: KbCall, a: std.json.Value, file: str, data: [u8], kind: str, known: str) -> str needs { Sys, sql.Db } fails { CronError } {
+    kb_tables()?
+    let tx = cron_ok(try sql.Db.begin(sql.TxMode.Immediate))?
+    let r = provide { sql.InTx(tx) } { try kb_tool_do(k, a, file, data, kind, known) }
+    kb_close(tx, move r)?
+}
+
+const KB_SHOWN: str = "id title body assignee status tenant priority workspace_kind workspace_path created_by created_at started_at completed_at result current_run_id model_override provider_override completion_contract last_failure_error"
+const KB_ROW: str = "id title assignee status priority tenant workspace_kind workspace_path project_id created_by created_at started_at completed_at current_run_id model_override provider_override"
+const KB_SHOWN_FILE: str = "id filename content_type size uploaded_by stored_path created_at"
+
+priv fn kb_picked(rows: Vec<Rec>, names: str) -> str {
+    let out: Vec<str> = []
+    for r in rows { out.push(kb_pick(r, names).done()) }
+    json_array(out)
+}
+
+/// A task with everything around it, as JSON.
+pub fn kb_shown(z: time.TimeZone, id: str, cap: u64, now: i64) -> str needs { sql.Db } fails { CronError } {
+    let t = kb_need(id)?
+    let o = Rec.new()
+    o.put_raw("task", kb_pick(t, KB_SHOWN).done())
+    o.put_strs("parents", kb_parents(id)?)
+    o.put_raw("unsatisfied_parents", kb_picked(kb_open_parents(id)?, "id status"))
+    o.put_strs("children", kb_children(id)?)
+    o.put_raw("comments", kb_picked(kb_comments(id)?, "author body created_at"))
+    let all = kb_events(id)?
+    let from = if all.len() > 50 { all.len() - 50 } else { 0 }
+    o.put_raw("events", kb_picked(all[from..].to_vec(), "kind payload created_at run_id"))
+    o.put_raw("runs", kb_picked(kb_runs(id)?, "id profile status outcome summary error metadata started_at ended_at"))
+    o.put("worker_context", kb_context(z, id, false, now)?)
+    if o.done().len() > cap { o.put("worker_context", kb_context(z, id, true, now)?) }
+    o.done()
+}
+
+priv fn kb_landed(id: str) -> Rec needs { sql.Db } fails { CronError } {
+    let o = Rec.new()
+    o.put_bool("ok", true)
+    o.put("task_id", id)
+    let runs = kb_runs(id)?
+    if runs.is_empty() { o.put_raw("run_id", "null") } else { o.put_raw("run_id", runs[runs.len() - 1].raw("id")) }
+    o.put("status", kb_need(id)?.str("status"))
+    o
+}
+
+/// The free-form facts of a handoff, with the declared files and the session of a worker.
+priv fn kb_meta(k: KbCall, a: std.json.Value) -> Rec fails { CronError } {
+    let m = Rec.new()
+    if a.get_view("metadata") is .Some(v) {
+        if v.encode() != "null" { match Rec.from_value(v) { .Some(r) => m = r, .None => fail cron_bad("metadata must be an object") } }
+    }
+    let files = m.strs("artifacts")
+    for f in kb_args(a, "artifacts")? {
+        let p = if f.starts_with("~/") || f.starts_with("/") || !k.own.is_empty() { if f.starts_with("~/") { full_path(k.c, k.cwd, f) } else { f.clone() } } else { full_path(k.c, k.cwd, f) }
+        if !files.contains(p) { files.push(p) }
+    }
+    if !files.is_empty() { m.put_strs("artifacts", files) }
+    if !k.own.is_empty() { m.put("worker_session_id", k.sid) }
+    m
+}
+
+priv fn kb_tool_do(k: KbCall, a: std.json.Value, file: str, data: [u8], kind: str, known: str) -> str needs { Sys, sql.Db } fails { CronError } {
+    let now = kb_now()
+    let b = k.b
+    let me = kb_profile(k.c)
+    let z = zone_for(k.c, "")
+    let o = Rec.new()
+    o.put_bool("ok", true)
+    match k.name {
+        "kanban_show" => {
+            if arg_str(a, "task_id", "").trim().is_empty() && k.own.is_empty() {
+                let r = Rec.new()
+                r.put_raw("current_task", "null")
+                r.put("hint", "No dispatcher-assigned task in this session, so there is no task to show by default. Call kanban_list to see task ids on the board, then kanban_show(task_id=<id>) for full state.")
+                return r.done()
+            }
+            kb_shown(z, kb_target(k, a, false)?, result_cap(k.c, 100_000), now)?
+        }
+        "kanban_list" => {
+            let limit = arg_i64(a, "limit", 50)
+            if limit < 1 { fail cron_bad("limit must be >= 1") }
+            if limit > 200 { fail cron_bad("limit must be <= 200") }
+            let promoted = kb_recompute(kb_says(k.c, "failure_limit", KB_FAILURE_LIMIT), now)?
+            let all = kb_list(arg_str(a, "assignee", ""), arg_str(a, "status", ""), arg_str(a, "tenant", ""), "", kb_flag(a, "include_archived")?, "", limit + 1)?
+            let more = all.len().to_i64() > limit
+            let rows: Vec<str> = []
+            for t in all {
+                if rows.len().to_i64() == limit { break }
+                let r = kb_pick(t, KB_ROW)
+                let up = kb_parents(t.str("id"))?
+                let down = kb_children(t.str("id"))?
+                r.put_strs("parents", up)
+                r.put_strs("children", down)
+                r.put_int("parent_count", up.len().to_i64())
+                r.put_int("child_count", down.len().to_i64())
+                rows.push(r.done())
+            }
+            let r = Rec.new()
+            r.put_raw("tasks", json_array(rows))
+            r.put_int("count", rows.len().to_i64())
+            r.put_int("limit", limit)
+            r.put_bool("truncated", more)
+            if more && limit < 200 { r.put_int("next_limit", std.num.min(limit * 2, 200)) } else { r.put_raw("next_limit", "null") }
+            r.put_int("promoted", promoted)
+            r.done()
+        }
+        "kanban_complete" => {
+            let id = kb_target(k, a, true)?
+            let summary = arg_str(a, "summary", "")
+            let result = arg_str(a, "result", "")
+            if summary.trim().is_empty() && result.trim().is_empty() { fail cron_bad("provide at least one of: summary (preferred), result") }
+            if kb_complete(b, id, result, summary, kb_meta(k, a)?, kb_args(a, "created_cards")?, me, k.run, false, now)? is .Some(why) { fail cron_bad("could not complete $id: $why") }
+            o = kb_landed(id)?
+            o.drop("status")
+            o.put_raw("attachments", kb_picked(kb_files(id)?, KB_SHOWN_FILE))
+            o.done()
+        }
+        "kanban_block" => {
+            let id = kb_target(k, a, true)?
+            let reason = arg_str(a, "reason", "").trim()
+            let want = arg_str(a, "kind", "")
+            if reason.is_empty() { fail cron_bad("reason is required — explain what input you need") }
+            let t = kb_need(id)?
+            if t.int("goal_mode", 0) == 1 && want != "dependency" && want != "needs_input" { fail cron_bad("goal_mode tasks can only block with kind in ['dependency', 'needs_input'] (got '$want'). If the task is actually finished or cannot proceed for another reason, call kanban_complete instead — the completion judge will evaluate it.") }
+            if !kb_block(id, reason, want, k.run, now)? { fail cron_bad("could not block $id (unknown id or not in running/ready)") }
+            o = kb_landed(id)?
+            let got = kb_need(id)?.raw("block_kind")
+            o.put_raw("block_kind", if got.is_empty() { "null" } else { got })
+            if want == "dependency" && o.str("block_kind") != want {
+                o.put("requested_kind", want)
+                o.put("note", "kind='dependency' only waits on an incomplete parent; no parent is open, so this was recorded as needs_input (sticky until a human unblocks) instead of parking in todo where the dispatcher would respawn it.")
+            }
+            o.done()
+        }
+        "kanban_schedule" => {
+            let id = kb_target(k, a, true)?
+            let reason = arg_str(a, "reason", "").trim()
+            let until = arg_str(a, "until", "").trim()
+            if reason.is_empty() && until.is_empty() { fail cron_bad("kanban_schedule needs `until` or a `reason`: pass an ISO8601 `until` for a timed wake, or a `reason` describing the external event that must unblock the card (use `SCHEDULED_UNTIL=<ISO8601>` in it if the wake is time-based).") }
+            if kb_need(id)?.int("goal_mode", 0) == 1 { fail cron_bad("goal_mode tasks cannot be scheduled: use kanban_block with kind in ['dependency', 'needs_input'] for a genuine external blocker, or kanban_complete so the completion judge can evaluate it.") }
+            if !kb_schedule(z, id, reason, until, k.run, now)? { fail cron_bad("could not schedule $id (unknown id or not in todo/ready/running/blocked)") }
+            o = kb_landed(id)?
+            o.put_opt("reason", reason)
+            o.done()
+        }
+        "kanban_request_review" => {
+            let id = kb_target(k, a, true)?
+            let summary = arg_str(a, "summary", "").trim()
+            let who = arg_str(a, "reviewer", "").trim()
+            if summary.is_empty() { fail cron_bad("summary is required — describe what was implemented and how it was verified so the reviewer has context") }
+            if !who.is_empty() && profile_home(k.c, who) is .None { fail cron_bad("reviewer profile '$who' is not installed. Installed profiles: ${std.text.join(profile_names(k.c), ", ")}") }
+            if kb_request_review(b, id, summary, kb_meta(k, a)?, who, k.run, false, now)? is .Some(why) { fail cron_bad("could not request review for $id: $why") }
+            kb_landed(id)?.done()
+        }
+        "kanban_request_changes" => {
+            let id = kb_target(k, a, true)?
+            let reason = arg_str(a, "reason", "").trim()
+            if reason.is_empty() { fail cron_bad("reason is required — describe the changes needed") }
+            let who = kb_request_changes(id, reason, k.run, now)?
+            o = kb_landed(id)?
+            o.put("implementer", who)
+            o.done()
+        }
+        "kanban_heartbeat" => {
+            let id = kb_target(k, a, true)?
+            if !kb_heartbeat(id, k.run, arg_str(a, "note", ""), true, now)? { fail cron_bad("could not heartbeat $id (unknown id or not running)") }
+            o.put("task_id", id)
+            o.done()
+        }
+        "kanban_comment" => {
+            let id = arg_str(a, "task_id", "").trim()
+            if id.is_empty() { fail cron_bad("task_id is required: comments are per-task and this session has no dispatcher-assigned task to default to. Discover task ids with kanban_list, or pass the task id you mean.") }
+            if arg_str(a, "body", "").trim().is_empty() { fail cron_bad("body is required") }
+            let n = kb_comment(id, me, arg_str(a, "body", ""), now)?
+            o.put("task_id", id)
+            o.put_int("comment_id", n)
+            o.done()
+        }
+        "kanban_attach" | "kanban_attach_url" => {
+            let id = kb_target(k, a, true)?
+            let n = kb_attach(b, id, file, data, kind, "agent", now)?
+            o.put("task_id", id)
+            o.put_int("attachment_id", n)
+            o.put_int("size", data.len().to_i64())
+            o.done()
+        }
+        "kanban_attachments" => {
+            let id = kb_target(k, a, false)?
+            let _ = kb_need(id)?
+            o.put("task_id", id)
+            o.put_raw("attachments", kb_picked(kb_files(id)?, KB_SHOWN_FILE))
+            o.done()
+        }
+        "kanban_create" => {
+            let w = Rec.from_value(a) ?? Rec.new()
+            if w.str("title").trim().is_empty() { fail cron_bad("title is required") }
+            if w.str("assignee").trim().is_empty() { fail cron_bad("assignee is required — name the profile that should execute this task (the dispatcher will only spawn tasks with an assignee)") }
+            w.put_strs("parents", kb_args(a, "parents")?)
+            if w.has("skills") { w.put_strs("skills", kb_args(a, "skills")?) }
+            for p in [("model", "model_override"), ("provider", "provider_override")] {
+                if w.has(p.0) { w.put(p.1, w.str(p.0)) }
+                w.drop(p.0)
+            }
+            for n in ["triage", "goal_mode"] { if w.has(n) { w.put_bool(n, kb_flag(a, n)?) } }
+            if w.str("tenant").is_empty() { w.put("tenant", k.c.secret("HERMES_TENANT")) }
+            let sid = known.clone()
+            if !k.own.is_empty() && kb_task(k.own)? is .Some(t) { if t.has("session_id") { sid = t.str("session_id") } }
+            w.put("session_id", sid)
+            let id = kb_create(b, w, me, k.own, now)?
+            let t = kb_need(id)?
+            o.put("task_id", id)
+            for n in ["status", "workspace_kind", "workspace_path", "project_id"] { o.put_raw(n, if t.raw(n).is_empty() { "null" } else { t.raw(n) }) }
+            let wait = kb_last(id, "dependency_wait", 0)?
+            o.put_bool("gated", wait is .Some(_))
+            if wait is .Some(e) { o.put("gated_by", e.str("parent")) }
+            let told = !kb_subs(id)?.is_empty()
+            if k.c.at("kanban.auto_subscribe_on_create", "true") != "false" && k.own.is_empty() {
+                if k.origin is .Some(f) {
+                    kb_subscribe(id, f.platform, f.chat_id, f.thread_id, f.user_id, "notify+wake", now)?
+                    told = true
+                } else if k.ask {
+                    kb_subscribe(id, "tui", k.sid, "", "", "wake", now)?
+                    told = true
+                }
+            }
+            o.put_bool("subscribed", told)
+            o.done()
+        }
+        "kanban_unblock" => {
+            let id = arg_str(a, "task_id", "").trim()
+            if id.is_empty() { fail cron_bad("task_id is required") }
+            if kb_task(id)? is .None || !kb_unblock(id, false, now)? { fail cron_bad("could not unblock $id (not blocked, held for a person, or unknown)") }
+            o.put("task_id", id)
+            o.put("status", kb_need(id)?.str("status"))
+            o.done()
+        }
+        "kanban_link" => {
+            let up = arg_str(a, "parent_id", "").trim()
+            let down = arg_str(a, "child_id", "").trim()
+            if up.is_empty() || down.is_empty() { fail cron_bad("both parent_id and child_id are required") }
+            let waits = kb_link(up, down, if down == k.own { k.run } else { 0 }, now)?
+            o.put("parent_id", up)
+            o.put("child_id", down)
+            o.put_bool("gated", waits)
+            if waits { o.put("gated_by", up) }
+            o.done()
+        }
+        _ => fail cron_bad("unknown tool")
+    }
+}
+
+priv fn kb_test_call(x: ToolCtx, name: str, a: str) -> Rec needs { Sys, sql.Db, Llm, Web, Front } { Rec.parse(run_kanban(x, name, cmd_arg(a))) ?? Rec.new() }
+
+test "an orchestrator and a worker share the board through tools" {
+    provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, sql.sqlite.Memory, Front.Nobody, Web.Fake, Llm.Queue([r#"{"verdict":"continue","reason":"no proof"}"#, r#"{"verdict":"done","reason":"shown"}"#], std.sync.Atomic.new(0)) } {
+        let c = test_config("kbtool")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        let x = ToolCtx { cfg: c.clone(), sid: "s1", cwd: "/tmp", mode: .Ask, child: false }
+        assert kanban_schemas(c, false).is_empty() && kanban_schemas(c, true).is_empty()
+        assert run_kanban(x, "kanban_show", cmd_arg("{}")).contains("Call kanban_list")
+        assert run_kanban(x, "kanban_create", cmd_arg(r#"{"title":"a","assignee":"default","x":1}"#)).contains("unknown parameter(s): x. Valid parameters: title, assignee")
+        assert run_kanban(x, "kanban_create", cmd_arg(r#"{"title":"a"}"#)).contains("kanban_create: assignee is required")
+        let a = kb_test_call(x, "kanban_create", r#"{"title":"Find sources","assignee":"default","goal_mode":"true"}"#)
+        let one = a.str("task_id")
+        assert a.bool("subscribed", false) && a.str("status") == "ready" && !a.bool("gated", true)
+        let b = kb_test_call(x, "kanban_create", "{\"title\":\"Write\",\"assignee\":\"default\",\"parents\":[\"$one\"]}")
+        let two = b.str("task_id")
+        assert b.str("status") == "todo" && b.str("gated_by") == one
+        let l = kb_test_call(x, "kanban_list", r#"{"limit":1}"#)
+        assert l.bool("truncated", false) && l.int("next_limit", 0) == 2 && l.int("count", 0) == 1
+        // As the worker of the first task.
+        let w = x.clone()
+        w.cfg.env_text = "HERMES_KANBAN_TASK=$one\n"
+        assert kanban_schemas(w.cfg, false).len() == 13
+        assert run_kanban(w, "kanban_list", cmd_arg("{}")).contains("orchestrators") && run_kanban(w, "kanban_complete", cmd_arg(r#"{"summary":"x"}"#)).contains("cannot resolve its HERMES_KANBAN_RUN_ID")
+        assert run_kanban(w, "kanban_attach", cmd_arg("{\"task_id\":\"$two\",\"filename\":\"a\",\"content_base64\":\"aGk=\"}")).contains("worker is scoped to task $one")
+        assert kb_test_call(w, "kanban_attach", r#"{"filename":"../a.txt","content_base64":"aGk="}"#).int("size", 0) == 2
+        assert kb_test_call(w, "kanban_attach_url", r#"{"url":"https://a.test/dir/b%20c.html?x=1"}"#).bool("ok", false)
+        assert kb_test_call(x, "kanban_comment", "{\"task_id\":\"$one\",\"body\":\"look at b\"}").int("comment_id", 0) == 1
+        let board = board_for(c, "")?
+        let run = provide { sql.sqlite.Open(board.db, .{ trusted: true }) } { kb_claim(one, "ready", "h:1", 900, kb_now())? }
+        w.cfg.env_text = "HERMES_KANBAN_TASK=$one\nHERMES_KANBAN_RUN_ID=$run\n"
+        assert kb_test_call(w, "kanban_heartbeat", r#"{"note":"half"}"#).bool("ok", false)
+        assert run_kanban(w, "kanban_block", cmd_arg(r#"{"reason":"hm"}"#)).contains("goal_mode tasks can only block")
+        assert run_kanban(w, "kanban_complete", cmd_arg(r#"{"summary":"did it"}"#)).contains("rejected by judge: no proof")
+        let d = kb_test_call(w, "kanban_complete", r#"{"summary":"did it: 3 sources","metadata":{"n":3}}"#)
+        assert d.bool("ok", false) && d.int("run_id", 0) == run && d.raw("attachments").contains("b c.html")
+        let s = kb_test_call(x, "kanban_show", "{\"task_id\":\"$two\"}")
+        assert s.rec("task").str("status") == "ready" && s.str("worker_context").contains("### $one (completed just now)\ndid it: 3 sources\n_metadata_: `{\"n\":3")
+        assert kb_test_call(x, "kanban_show", "{\"task_id\":\"$one\"}").str("worker_context").contains("comment from worker `default` at ")
+        // The session that made the tasks hears about it.
+        provide { Deliver.Local("/nowhere") } { let _ = kb_notify(c, board)? }
+        let wake = wake_due("s1") ?? Wake { kind: "", prompt: "" }
+        assert wake.kind == "kanban" && wake.prompt.contains("Task $one completed.") && wake.prompt.contains("Result: did it: 3 sources") && wake_due("s1") is .None
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+    }
+}

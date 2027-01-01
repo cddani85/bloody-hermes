@@ -23,6 +23,9 @@ pub fn Obj.num(mut o: Obj, k: str, v: i64) { o.raw(k, "$v") }
 pub fn Obj.flag(mut o: Obj, k: str, v: bool) { o.raw(k, if v { "true" } else { "false" }) }
 pub fn Obj.done(o: Obj) -> str { "${o.s}}" }
 
+/// `s` as a JSON string.
+pub fn quoted(s: str) -> str { std.json.encode<str>(s) }
+
 /// The error shape every tool answers with.
 pub fn tool_error(msg: str) -> str {
     let o = Obj.new()
@@ -98,8 +101,25 @@ pub struct Config {
     pub max_turns: u64 = 500
     pub yolo: bool = false
     pub allow_private_urls: bool = false
+    /// `config.yaml`, and the environment followed by `.env`, for `Config.at` and `Config.secret`.
+    pub yaml_text: str = ""
+    pub env_text: str = ""
     pub redact_secrets: bool = true
+    /// Where the conversation runs, for `platform_toolsets`, and a list for this run alone.
+    pub platform: str = "cli"
+    pub toolsets: str = ""
+    /// The MCP servers of the enabled plugins, as a JSON object.
+    pub plugin_mcp: str = ""
+    /// `auth.json`: stored API keys.
+    pub auth_text: str = ""
+    /// How much of `env_text` came from the environment.
+    pub env_own: u64 = 0
+    /// The settings changed for this process only, which outlive a new reading of the file.
+    pub session_puts: Vec<(str, str)> = []
 }
+
+/// Where a model is looked for when the settings name neither a provider nor an address.
+pub const DEFAULT_BASE: str = "https://openrouter.ai/api/v1"
 
 priv fn yaml_at(d: yaml.Doc, path: [str]) -> Option<str> {
     let .Some(at) = d.root_id() else { return .None }
@@ -110,46 +130,117 @@ priv fn yaml_at(d: yaml.Doc, path: [str]) -> Option<str> {
     d.as_str(at)
 }
 
+/// Stands between the environment and `.env` in `Config.env_text`.
+pub const ENV_MARK: str = "# .env\n"
+
 /// `KEY=value` lines; quotes around a value are dropped.
 pub fn dotenv_get(text: str, key: str) -> Option<str> {
-    for line in text.lines() {
-        let l = line.trim()
-        if l.starts_with("$key=") {
-            let v = l[key.len() + 1..].trim()
-            let n = v.len()
-            if n >= 2 && (v.starts_with("\"") && v.ends_with("\"") || v.starts_with("'") && v.ends_with("'")) {
-                return .Some(v[1..n - 1].clone())
-            }
-            return .Some(v)
+    // Asked hundreds of times at the start, and the environment can be long.
+    let want = "$key="
+    let from: u64 = 0
+    while (try text.find_from(want, from)).ok() is .Some(at) {
+        from = at + want.len()
+        let b = at
+        while b > 0 && (text.byte(b - 1) == ' ' || text.byte(b - 1) == '\t') { b -= 1 }
+        if b > 0 && text.byte(b - 1) != '\n' { continue }
+        let e = from
+        while e < text.len() && text.byte(e) != '\n' { e += 1 }
+        let v = text[from..e].trim()
+        let n = v.len()
+        if n >= 2 && (v.starts_with("\"") && v.ends_with("\"") || v.starts_with("'") && v.ends_with("'")) {
+            return .Some(v[1..n - 1].clone())
         }
+        return .Some(v)
     }
     .None
 }
 
-pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Env } {
+pub fn load_config(profile: str = "") -> Config needs { std.sys.Fs, std.sys.Env } {
     let user_home = std.sys.Env.var("HOME") ?? "/root"
-    let home = std.sys.Env.var("BHERMES_HOME") ?? std.path.join(user_home, ".bhermes")
-    let text = std.sys.Fs.read_text("$home/config.yaml") ?? ""
-    let env_text = std.sys.Fs.read_text("$home/.env") ?? ""
-    let c = Config { home, user_home, base_url: "https://openrouter.ai/api/v1", model: "", api_key: "" }
+    let home = home_of(std.sys.Env.var("BHERMES_HOME") ?? std.path.join(user_home, ".bhermes"), profile)
+    let c = Config { home, user_home, base_url: "", model: "", api_key: "" }
+    for v in std.sys.Env.vars_bytes() {
+        let k = std.text.from_utf8_lossy(v.key.view_of())
+        let x = std.text.from_utf8_lossy(v.value.view_of())
+        if !x.contains("\n") && !x.is_empty() { c.env_text.push("$k=$x\n") }
+    }
+    c.env_own = c.env_text.len()
+    c.reload()
+}
+
+/// The same home folder with its files read again. For a server, whose settings change while it runs.
+pub fn Config.reload(old: Config) -> Config needs { std.sys.Fs } {
+    let kept = Config { home: "", user_home: "", base_url: "", model: "", api_key: "", yaml_text: std.sys.Fs.read_text("${old.home}/config.yaml") ?? "" }
+    for p in old.session_puts { kept.put(p.0, p.1) }
+    let text = kept.yaml_text.clone()
+    let c = Config { home: old.home.clone(), user_home: old.user_home.clone(), base_url: DEFAULT_BASE, model: "", api_key: "" }
     let parsed: Option<yaml.Doc> = try yaml.Doc.parse(text)
     if parsed is .Some(d) {
         c.base_url = yaml_at(d, ["model", "base_url"]) ?? c.base_url.clone()
-        c.model = yaml_at(d, ["model", "default"]) ?? ""
+        c.model = yaml_at(d, ["model", "default"]) ?? (yaml_at(d, ["model", "model"]) ?? (yaml_at(d, ["model"]) ?? ""))
         c.api_key = yaml_at(d, ["model", "api_key"]) ?? ""
-        c.context_length = std.num.parse_u64(yaml_at(d, ["model", "context_length"]) ?? "") ?? 200_000
+        c.context_length = std.num.parse_u64(yaml_at(d, ["model", "context_length"]) ?? "") ?? 0
+        if c.context_length == 0 { c.context_length = 200_000 }
         c.max_turns = std.num.parse_u64(yaml_at(d, ["agent", "max_turns"]) ?? "") ?? 500
         c.allow_private_urls = (yaml_at(d, ["security", "allow_private_urls"]) ?? "") == "true"
         c.redact_secrets = (yaml_at(d, ["security", "redact_secrets"]) ?? "") != "false"
     }
-    if c.api_key.is_empty() {
-        for k in ["OPENAI_API_KEY", "OPENROUTER_API_KEY"] {
-            if c.api_key.is_empty() { c.api_key = std.sys.Env.var(k) ?? (dotenv_get(env_text, k) ?? "") }
-        }
-    }
+    c.env_own = old.env_own
+    c.platform = old.platform.clone()
+    c.toolsets = old.toolsets.clone()
+    c.session_puts = old.session_puts.clone()
+    // Everything before the mark stays: the environment, and what secret stores added to it.
+    let head = (try old.env_text.find(ENV_MARK)).ok() ?? old.env_text.len()
+    c.env_text = "${old.env_text[0..head]}$ENV_MARK${std.sys.Fs.read_text("${old.home}/.env") ?? ""}"
+    for k in ["OPENAI_API_KEY", "OPENROUTER_API_KEY"] { if c.api_key.is_empty() { c.api_key = c.secret(k) } }
     if c.base_url.ends_with("/") { c.base_url = c.base_url[0..c.base_url.len() - 1].clone() }
+    c.yaml_text = text
+    c.plugin_mcp = plugin_mcp(c)
+    c.auth_text = std.sys.Fs.read_text("${c.home}/auth.json") ?? ""
     c
 }
+
+pub fn Config.doc(c: Config) -> Option<yaml.Doc> {
+    let d: Option<yaml.Doc> = try yaml.Doc.parse(c.yaml_text)
+    d
+}
+
+/// Whether the file can have a setting at `path`. Most are not set, and this is much quicker than
+/// reading the whole file for each. An escape can spell a name in another way.
+pub fn Config.may_hold(c: Config, path: str) -> bool {
+    if c.yaml_text.is_empty() { return false }
+    c.yaml_text.contains("\\") || !path.split(".").any({ k => !c.yaml_text.contains(k) })
+}
+
+/// The setting at `path`, such as `"cron.timezone"`, or `fallback` when it is not set.
+pub fn Config.at(c: Config, path: str, fallback: str) -> str {
+    if !c.may_hold(path) { return fallback.clone() }
+    let .Some(d) = c.doc() else { return fallback.clone() }
+    yaml_at(d, path.split(".")) ?? fallback.clone()
+}
+
+/// The entries of the list at `path`, or the keys of the map there.
+pub fn Config.names(c: Config, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !c.may_hold(path) { return out }
+    let .Some(d) = c.doc() else { return out }
+    let .Some(at) = d.root_id() else { return out }
+    for k in path.split(".") {
+        let .Some(next) = d.get(at, k) else { return out }
+        at = next
+    }
+    let is_map = d.kind(at) == .Map
+    let n = d.child_count(at)
+    let i: u64 = 0
+    while i < n {
+        if d.at(at, i) is .Some(x) { out.push(d.as_str(x) ?? "") }
+        i += if is_map { 2 } else { 1 }
+    }
+    out
+}
+
+/// A key, token or other variable: the environment first, then `.env`. "" when it is not set.
+pub fn Config.secret(c: Config, name: str) -> str { dotenv_get(c.env_text, name) ?? "" }
 
 /// `p` as an absolute, normalized path: `~` is the user's home and a relative path starts at `cwd`.
 pub fn full_path(c: Config, cwd: str, p: str) -> str {
@@ -182,9 +273,18 @@ test "one result takes only part of a small window" {
     assert result_cap(c, 100_000) == 100_000
 }
 
+test "settings are read by path" {
+    let c = test_config("at")
+    c.yaml_text = "a:\n  b: 3\n  list: [x, y]\nm:\n  k1: {u: 1}\n  k2: {u: 2}\n"
+    c.env_text = "T_KEY=abc\n"
+    assert c.at("a.b", "") == "3" && c.at("a.zz", "no") == "no"
+    assert c.names("a.list") == ["x", "y"] && c.names("m") == ["k1", "k2"] && c.names("q").is_empty()
+    assert c.secret("T_KEY") == "abc" && c.secret("OTHER").is_empty()
+}
+
 test "dotenv values lose their quotes" {
     assert dotenv_get("# c\nA=1\nB=\"two words\"\n", "B") == .Some("two words")
-    assert dotenv_get("A=1", "Z") is .None
+    assert dotenv_get("A=1", "Z") is .None && dotenv_get("XA=1\n#A=2\n  A= 3 \nA=4", "A") == .Some("3") && dotenv_get("B=A=1\nA=", "A") == .Some("")
 }
 
 test "paths resolve against the working folder" {

@@ -1,0 +1,144 @@
+/// WhatsApp Business over Meta's Cloud API: the Graph API and a signed webhook. Settings follow
+/// Hermes Agent's adapter (MIT, Nous Research).
+namespace bhermes
+
+pub fn wa_caps() -> Caps { Caps { label: "WhatsApp Cloud", limit: 4096, buttons: true, typing_ms: 20_000, tier: "low" } }
+
+priv fn wa_opt(c: Config, key: str, fallback: str) -> str { chat_opt(c, "whatsapp_cloud", key, "WHATSAPP_CLOUD_${std.text.ascii_upper_str(key)}", fallback) }
+
+pub fn wa_problem(c: Config) -> str {
+    for k in ["phone_number_id", "access_token"] { if wa_opt(c, k, "").is_empty() { return "WHATSAPP_CLOUD_${std.text.ascii_upper_str(k)} is not set" } }
+    if wa_opt(c, "app_secret", "").is_empty() { "WHATSAPP_CLOUD_APP_SECRET is not set, so messages could not be checked" } else { "" }
+}
+
+pub fn wa_spots(c: Config) -> Vec<HookSpot> { [HookSpot { platform: "whatsapp_cloud", host: wa_opt(c, "webhook_host", "0.0.0.0"), port: parsed_u64(wa_opt(c, "webhook_port", "8090")) ?? 8090, path: wa_opt(c, "webhook_path", "/whatsapp/webhook") }, HookSpot { platform: "whatsapp_cloud", host: wa_opt(c, "webhook_host", "0.0.0.0"), port: parsed_u64(wa_opt(c, "webhook_port", "8090")) ?? 8090, path: wa_opt(c, "health_path", "/health") }] }
+
+/// Meta asks once with the verify token, and signs every message after that.
+pub fn wa_hook(c: Config, h: HookCall) -> HookReply needs { GwHub } {
+    if h.path == wa_opt(c, "health_path", "/health") { return hook_json(200, "{\"status\":\"ok\",\"platform\":\"whatsapp_cloud\",\"verify_token_configured\":${!wa_opt(c, "verify_token", "").is_empty()},\"app_secret_configured\":${!wa_opt(c, "app_secret", "").is_empty()}}") }
+    if h.method == "GET" {
+        if h.param("hub.mode") == "subscribe" && gw_same_secret(wa_opt(c, "verify_token", ""), h.param("hub.verify_token")) { return HookReply { body: h.param("hub.challenge") } }
+        return HookReply { status: 403, body: "forbidden" }
+    }
+    let sig = h.header("x-hub-signature-256")
+    if !sig.starts_with("sha256=") || !hmac_hex_ok(wa_opt(c, "app_secret", ""), h.body, sig[7..]) { return HookReply { status: 401, body: "bad signature" } }
+    hook_accept("whatsapp_cloud", h.text(), HookReply { body: "ok" })
+}
+
+priv fn wa_url(c: Config, path: str) -> str { "${chat_base(c, "whatsapp_cloud", "WHATSAPP_CLOUD_BASE_URL", "https://graph.facebook.com")}/${wa_opt(c, "api_version", "v20.0")}/$path" }
+
+priv fn wa_result(c: Config, call: ApiCall) -> std.json.Value needs { Api } fails { ChatError } {
+    match try chat_call(call, [wa_opt(c, "access_token", "")]) {
+        .Ok(r) => r.json()
+        // 131047: more than a day since the person last wrote, so only templates are allowed.
+        .Err(e) => fail ChatError { why: if e.why.contains("131047") { "WhatsApp takes free text only within 24 hours after the person's last message" } else { "WhatsApp ${e.why}" }, retry: e.retry, wait_ms: e.wait_ms, dead: e.why.contains("131026") }
+    }
+}
+
+priv fn wa_post(c: Config, body: Obj) -> std.json.Value needs { Api } fails { ChatError } {
+    let o = body.clone()
+    o.text("messaging_product", "whatsapp")
+    wa_result(c, json_call("POST", wa_url(c, "${wa_opt(c, "phone_number_id", "")}/messages"), wa_opt(c, "access_token", ""), o.done()))?
+}
+
+priv fn wa_message(c: Config, to: Source, kind: str, inner: str, reply_to: str) -> str needs { Api } fails { ChatError } {
+    let o = Obj.new()
+    o.text("recipient_type", "individual")
+    o.text("to", to.chat_id)
+    o.text("type", kind)
+    o.raw(kind, inner)
+    if !reply_to.is_empty() { o.raw("context", "{\"message_id\":${std.json.encode<str>(reply_to)}}") }
+    let all = json_items(json_member(wa_post(c, o)?, "messages"))
+    if all.is_empty() { "" } else { json_text(all[0], "id") }
+}
+
+pub fn wa_send(c: Config, to: Source, md: str, reply_to: str, buttons: Vec<Button>) -> str needs { Api } fails { ChatError } {
+    let text = "${chat_opt(c, "whatsapp_cloud", "reply_prefix", "", "").replace("\\n", "\n")}${render_markup(.WhatsApp, md)}"
+    if buttons.is_empty() { return wa_message(c, to, "text", "{\"body\":${std.json.encode<str>(text)},\"preview_url\":false}", reply_to)? }
+    // Up to three buttons are shown as such, more become a list.
+    let all: Vec<str> = []
+    for b in buttons {
+        let id = std.json.encode<str>(clip(b.value, 200))
+        all.push(if buttons.len() <= 3 { "{\"type\":\"reply\",\"reply\":{\"id\":$id,\"title\":${std.json.encode<str>(clip(b.label, 20))}}}" } else { "{\"id\":$id,\"title\":${std.json.encode<str>(clip(b.label, 24))}}" })
+    }
+    let body = "\"body\":{\"text\":${std.json.encode<str>(clip(text, 1000))}}"
+    let inner = if buttons.len() <= 3 { "{\"type\":\"button\",$body,\"action\":{\"buttons\":${json_array(all)}}}" } else { "{\"type\":\"list\",$body,\"action\":{\"button\":\"Choose\",\"sections\":[{\"title\":\"Options\",\"rows\":${json_array(all.slice(0, std.num.min(all.len(), 10)))}}]}}" }
+    wa_message(c, to, "interactive", inner, reply_to)?
+}
+
+/// Shows "typing" and marks the last message as read, which WhatsApp does in one call.
+pub fn wa_typing(c: Config, to: Source) needs { Api, GwHub } {
+    let last = GwHub.get("wa:last:${to.chat_id}")
+    if last.is_empty() { return }
+    let o = Obj.new()
+    o.text("status", "read")
+    o.text("message_id", last)
+    o.raw("typing_indicator", "{\"type\":\"text\"}")
+    let _: Option<std.json.Value> = try wa_post(c, o)
+}
+
+pub fn wa_react(c: Config, to: Source, id: str, emoji: str) needs { Api } fails { ChatError } { let _ = wa_message(c, to, "reaction", "{\"message_id\":${std.json.encode<str>(id)},\"emoji\":${std.json.encode<str>(emoji)}}", "")? }
+
+pub fn wa_file(c: Config, to: Source, path: str, caption: str, as_document: bool) -> str needs { Chat, Api } fails { ChatError } {
+    let p = file_part("file", path)?
+    let kind = if as_document { "document" } else {
+        match chat_file_ext(path) { "jpg" | "jpeg" | "png" => "image", "mp4" | "3gp" => "video", "ogg" | "opus" | "mp3" | "m4a" | "aac" | "amr" => "audio", _ => "document" }
+    }
+    let name = p.name.clone()
+    let call = form_call(ApiCall { method: "POST", url: wa_url(c, "${wa_opt(c, "phone_number_id", "")}/media"), headers: [("Authorization", "Bearer ${wa_opt(c, "access_token", "")}")], timeout_ms: 300_000 }, [text_part("messaging_product", "whatsapp"), text_part("type", p.mime), p])
+    let o = Obj.new()
+    o.text("id", json_text(wa_result(c, call)?, "id"))
+    if !caption.is_empty() && kind != "audio" { o.text("caption", clip(caption, 1000)) }
+    if kind == "document" { o.text("filename", name) }
+    wa_message(c, to, kind, o.done(), "")?
+}
+
+pub fn wa_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    if json_text(v, "object") != "whatsapp_business_account" { return }
+    for entry in json_items(json_member(v, "entry")) {
+        for change in json_items(json_member(entry, "changes")) {
+            let x = json_member(change, "value")
+            // One Meta app can serve several numbers.
+            if json_text(change, "field") != "messages" || json_text(x, "metadata.phone_number_id") != wa_opt(c, "phone_number_id", "") { continue }
+            let names = json_items(json_member(x, "contacts"))
+            for m in json_items(json_member(x, "messages")) {
+                let from = json_text(m, "from")
+                let name = ""
+                for n in names { if json_text(n, "wa_id") == from { name = json_text(n, "profile.name") } }
+                wa_one(c, m, from, name)
+            }
+        }
+    }
+}
+
+priv fn wa_one(c: Config, m: std.json.Value, from: str, name: str) needs { Chat, Api, GwHub } {
+    let id = json_text(m, "id")
+    let kind = json_text(m, "type")
+    let e = Event { src: Source { platform: "whatsapp_cloud", chat_id: from.clone(), user_id: from.clone(), user_name: if name.is_empty() { from.clone() } else { name.clone() } }, id: id.clone(), to_me: true }
+    if wa_opt(c, "dm_policy", "") == "disabled" { return }
+    if kind == "reaction" || kind == "unsupported" || kind == "system" { return }
+    if kind == "interactive" {
+        let x = chat_json_at(m, "interactive.button_reply")
+        if x.is_null() { x = chat_json_at(m, "interactive.list_reply") }
+        e.press = json_text(x, "id")
+        e.press_ref = "done"
+        GwHub.push(e)
+        return
+    }
+    GwHub.set("wa:last:$from", id)
+    e.text = match kind { "text" => json_text(m, "text.body"), "button" => json_text(m, "button.text"), "location" => "[The user shared a location: latitude ${json_text(m, "location.latitude")}, longitude ${json_text(m, "location.longitude")} ${clip(json_text(m, "location.name"), 100)}]", _ => json_text(m, "$kind.caption") }
+    let media = json_text(m, "$kind.id")
+    if !media.is_empty() && may_talk(c, e) {
+        let token = wa_opt(c, "access_token", "")
+        let fname = json_text(m, "$kind.filename")
+        let v: Option<std.json.Value> = try wa_result(c, json_call("GET", wa_url(c, chat_url_part(media)), token, ""))
+        let got: Option<str> = .None
+        if v is .Some(v) {
+            let url = json_text(v, "url")
+            // The token goes only where Meta keeps files.
+            if url_on(url, chat_base(c, "whatsapp_cloud", "WHATSAPP_CLOUD_BASE_URL", "https://graph.facebook.com"), ["fbcdn.net", "fbsbx.com", "facebook.com", "whatsapp.net"]) { got = fetch_incoming(c, url, [("Authorization", "Bearer $token")], [token.clone()], fname, json_text(v, "mime_type")) }
+        }
+        if got is .Some(p) { e.files.push(p.clone()) } else { e.text = "${lost_file(if fname.is_empty() { kind.clone() } else { fname })}\n${e.text}".trim() }
+    }
+    if !e.text.is_empty() || !e.files.is_empty() { GwHub.push(e) }
+}

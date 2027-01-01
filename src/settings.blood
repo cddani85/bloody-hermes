@@ -1,0 +1,133 @@
+/// Changing `config.yaml` and `.env` from a front end. Comments and order in `config.yaml` stay.
+namespace bhermes
+
+/// What a client sees in place of a secret, and may send back to leave it as it is.
+pub const MASK: str = "••••••••"
+
+/// True for a setting whose value is a credential.
+pub fn is_secret_key(k: str) -> bool {
+    let w = std.text.ascii_lower_str(k)
+    w.ends_with("api_key") || w.ends_with("token") || w.ends_with("secret") || w.ends_with("password") || w == "authorization" || w.ends_with("private_key")
+}
+
+priv fn is_json_number(s: str) -> bool {
+    let v: Option<std.json.Value> = try std.json.Value.parse(s)
+    v is .Some(x) && x.is_number()
+}
+
+priv fn yaml_scalar_server(d: yaml.Doc, at: yaml.NodeId) -> str {
+    let s = d.as_str(at) ?? ""
+    if d.scalar_style(at) == .Plain {
+        match s {
+            "" | "~" | "null" | "Null" | "NULL" => return "null"
+            "true" | "True" | "TRUE" => return "true"
+            "false" | "False" | "FALSE" => return "false"
+            _ => if is_json_number(s) { return s }
+        }
+    }
+    std.json.encode<str>(s)
+}
+
+/// A YAML node as JSON. Secrets become `MASK` unless `open`.
+priv fn yaml_json_server(d: yaml.Doc, at: yaml.NodeId, open: bool, depth: u64) -> str {
+    if depth > 40 { return "null" }
+    let n = d.child_count(at)
+    match d.kind(at) {
+        .Map => {
+            let o = Obj.new()
+            let i: u64 = 0
+            while i + 1 < n {
+                if d.at(at, i) is .Some(k) && d.at(at, i + 1) is .Some(v) {
+                    let key = d.as_str(k) ?? ""
+                    let val = yaml_json_server(d, v, open, depth + 1)
+                    if !open && is_secret_key(key) && val.starts_with("\"") && val != "\"\"" { val = std.json.encode<str>(MASK) }
+                    let name = std.json.encode<str>(key)
+                    o.raw(name[1..name.len() - 1].clone(), val)
+                }
+                i += 2
+            }
+            o.done()
+        }
+        .Seq => {
+            let rows: Vec<str> = []
+            for i in 0..n { if d.at(at, i) is .Some(x) { rows.push(yaml_json_server(d, x, open, depth + 1)) } }
+            json_array(rows)
+        }
+        _ => yaml_scalar_server(d, at)
+    }
+}
+
+/// `config.yaml` as a JSON object. `.None` when it is not valid YAML.
+pub fn yaml_to_json_server(text: str, open: bool) -> Option<str> {
+    let d: Option<yaml.Doc> = try yaml.Doc.parse(text)
+    let .Some(d) = d else { return .None }
+    let .Some(root) = d.root_id() else { return .Some("{}") }
+    if d.kind(root) != .Map { return if d.as_str(root) is .Some(s) && s.is_empty() { .Some("{}") } else { .None } }
+    .Some(yaml_json_server(d, root, open, 0))
+}
+
+/// Saves one setting, given as JSON. "" when it worked, or why it did not.
+pub fn save_setting_server(c: Config, path: str, value: str) -> str needs { std.sys.Fs } {
+    let x = c.clone()
+    match try set_config(mut x, path.split("."), .Some(value.clone())) { .Ok(_) => "", .Err(e) => e.why }
+}
+
+/// Writes a file that only its owner may read. "" when it worked.
+pub fn write_private_server(path: str, text: str) -> str needs { std.sys.Fs } {
+    // A link stays a link: what it leads to is replaced.
+    let at = real_path(path)
+    let tmp = "$at.new"
+    let _: Option<()> = try std.sys.Fs.remove(tmp)
+    let r = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        std.sys.Fs.rename(tmp, at)?
+        ""
+    } catch { e => "$path could not be written: $e" }
+    r
+}
+
+/// True for a name that may stand in `.env`.
+pub fn is_env_name_server(k: str) -> bool {
+    if k.is_empty() || k.len() > 128 || k.byte(0) >= '0' && k.byte(0) <= '9' { return false }
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        if !(b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_') { return false }
+    }
+    true
+}
+
+/// Sets a variable in `.env`, or removes it when `value` is `.None`.
+pub fn save_env(c: Config, name: str, value: Option<str>) -> str needs { std.sys.Fs } {
+    if !is_env_name_server(name) { return "'${clip(name, 60)}' is not a variable name" }
+    if value is .Some(v) { if v.contains("\n") || v.contains("\r") || v.len() > 20_000 { return "The value must be one line" } }
+    let file = "${c.home}/.env"
+    let r: Option<str> = try std.sys.Fs.with_lock("$file.lock", .Exclusive, { =>
+        let out: Vec<str> = []
+        let old: Option<str> = try std.sys.Fs.read_text(file)
+        if old is .None && (std.sys.Fs.exists(file) ?? true) { return ".env could not be read" }
+        for l in (old ?? "").lines() { if !l.trim().starts_with("$name=") { out.push(l.clone()) } }
+        if value is .Some(v) { out.push(if v.contains(" ") || v.contains("#") { "$name=\"$v\"" } else { "$name=$v" }) }
+        write_private_server(file, if out.is_empty() { "" } else { "${std.text.join(out, "\n")}\n" })
+    })
+    r ?? ".env could not be locked"
+}
+
+test "secrets are masked" {
+    assert yaml_to_json_server("model:\n  api_key: k\n  n: 1\nlist: [a, 2, true]\n", false) == .Some("{\"model\":{\"api_key\":\"$MASK\",\"n\":1},\"list\":[\"a\",2,true]}")
+    assert yaml_to_json_server("", false) == .Some("{}") && yaml_to_json_server("- a", false) is .None
+}
+
+test "variables are written one per line" {
+    provide { std.sys.Host, Mcp.Off } {
+        let c = test_config("env")
+        std.sys.Fs.make_dir_all(c.home)?
+        assert save_env(c, "A_KEY", .Some("x y")) == "" && save_env(c, "B", .Some("1")) == "" && save_env(c, "A_KEY", .Some("z")) == ""
+        assert std.sys.Fs.read_text("${c.home}/.env")? == "B=1\nA_KEY=z\n"
+        assert std.sys.Fs.stat("${c.home}/.env")?.mode.to_u64() % 512 == 0o600
+        assert save_env(c, "B", .None) == "" && std.sys.Fs.read_text("${c.home}/.env")? == "A_KEY=z\n"
+        assert save_env(c, "A", .Some("1\nEVIL=2")) != "" && save_env(c, "A B", .Some("1")) != ""
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}

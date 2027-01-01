@@ -1,52 +1,6 @@
 /// Command line: one-shot prompts and an interactive session.
 namespace bhermes
 
-const USAGE: str = """
-bhermes: the core of Hermes Agent, in Blood
-
-  bhermes                     interactive session
-  bhermes -z PROMPT           answer one prompt and exit
-  bhermes sessions            list recent sessions
-
-  -m, --model NAME            model to use
-  --resume ID                 go on with a session
-  -c, --continue              go on with the latest session
-  --yolo                      run risky commands without asking
-  -h, --help                  this text
-
-Settings: ~/.bhermes/config.yaml, or the folder in BHERMES_HOME.
-"""
-
-priv struct Args { prompt: Option<str> = .None, model: str = "", resume: str = "", latest: bool = false, yolo: bool = false, list: bool = false, help: bool = false, bad: str = "" }
-
-priv fn parse_args(v: Vec<str>) -> Args {
-    let a = Args {}
-    let i: u64 = 0
-    while i < v.len() {
-        let k = v[i].clone()
-        let takes = k == "-z" || k == "--oneshot" || k == "-m" || k == "--model" || k == "--resume"
-        if takes && i + 1 >= v.len() {
-            a.bad = "$k needs a value"
-            return a
-        }
-        match k {
-            "-z" | "--oneshot" => a.prompt = .Some(v[i + 1].clone())
-            "-m" | "--model" => a.model = v[i + 1].clone()
-            "--resume" => a.resume = v[i + 1].clone()
-            "-c" | "--continue" => a.latest = true
-            "--yolo" => a.yolo = true
-            "sessions" => a.list = true
-            "-h" | "--help" => a.help = true
-            _ => {
-                a.bad = "Unknown argument: $k"
-                return a
-            }
-        }
-        i += if takes { 2 } else { 1 }
-    }
-    a
-}
-
 priv fn new_session_id() -> str needs { std.sys.Clock, std.sys.Random } {
     let t = std.time.format_rfc3339(std.sys.Clock.wall())
     "${t[0..10].clone().replace("-", "")}_${t[11..19].clone().replace(":", "")}_${clip(new_id(), 6)}"
@@ -54,6 +8,19 @@ priv fn new_session_id() -> str needs { std.sys.Clock, std.sys.Random } {
 
 priv fn say(s: str) needs { std.sys.Stdio } {
     let _: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())
+}
+
+/// The first of `fds` that can be read, or `.None` after `secs` seconds.
+priv fn ready_within(fds: Vec<i32>, secs: u64) -> Option<u64> needs { std.sys.Poll } {
+    let p = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return .Some(0) }
+    defer { let _: Option<()> = try std.sys.Poll.close(mut p) }
+    for i in 0..fds.len() {
+        let on: Option<()> = try std.sys.Poll.register(mut p, fds[i], std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))
+        if on is .None { return .Some(0) }
+    }
+    let out: Vec<std.sys.PollEvent> = []
+    let n: Option<u64> = try std.sys.Poll.wait(mut p, mut out, .Some(secs * 1_000_000_000))
+    match n { .None => .Some(0), .Some(0) => .None, .Some(_) => .Some(out[0].token.raw) }
 }
 
 /// Waits until `fd` can be read. False when `stop` became readable first, the wait was cancelled,
@@ -82,7 +49,7 @@ priv fn watch(fd: i32, turn: std.tasks.CancelToken) needs { std.sys.Poll, std.ta
 /// Runs one turn that Ctrl-C can stop. A cancelled scope takes the model call, the running
 /// command and every subagent down with it.
 priv fn stoppable_turn(mut ag: Agent, text: str, sig: i32) -> std.Result<str, LlmError>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, sql.Db, Llm, Web } {
+    needs { Sys, sql.Db, Llm, Web, Api, Front } {
     let end: std.Result<str, LlmError> = .Err(LlmError { why: "Interrupted", retry: false })
     scope {
         let turn = std.tasks.scope_token()
@@ -130,67 +97,205 @@ priv fn read_line(mut left: std.bytes.Bytes, sig: i32) -> Option<str> needs { st
     }
 }
 
-priv fn show_sessions() needs { sql.Db, std.sys.Stdio } {
-    match try recent_sessions(20) {
-        .Ok(rows) => for s in rows { say("${s.id}  ${day_text(s.started)}  ${s.title}\n") }
-        .Err(e) => std.sys.Stdio.eprintln("bhermes: $e")
+/// One line of standard input, or what `due_now` has while nobody types. `.None` at the end.
+priv fn line_or_due(mut left: std.bytes.Bytes, sig: i32, ag: Agent) -> Option<(str, Due)> needs { Sys, sql.Db } {
+    while !ag.msgs.is_empty() && std.bytes.find_byte(left.view_of(), 0, left.len(), '\n') >= left.len() {
+        if due_now(ag) is .Some(d) { return .Some(("", d)) }
+        if !std.sys.Stdio.is_tty(0) || ready_within([0, sig], 1) is .Some(_) { break }
     }
+    let .Some(line) = read_line(mut left, sig) else { return .None }
+    .Some((line, Due {}))
+}
+
+/// What a slash command in the plain interface leads to: nothing more, or a message for the model and
+/// what kind of turn it is.
+priv fn plain_command(mut ag: Agent, line: str) -> Option<(str, str)> needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let .Some(x) = slash_split(line) else { return .Some((line.clone(), "user")) }
+    let act = match slash_find(x.0) { .Some(k) => slash_run(mut ag, k, x.1), .None => slash_other(mut ag, x.0, x.1) }
+    match act {
+        .Say { text } => say("$text\n")
+        .Send { show, text } => {
+            if !show.is_empty() { say("$show\n") }
+            return .Some((text.clone(), "user"))
+        }
+        .Drive { show, text, kind } => {
+            if !show.is_empty() { say("$show\n") }
+            return .Some((text.clone(), kind.clone()))
+        }
+        .Fill { show, text } => say("$show\n$text\n")
+        .Load { id, show, fill } => {
+            let next = Agent.new(ag.cfg, id, ag.cwd, ag.mode, ag.system)
+            next.live = true
+            let r: std.Result<(), sql.Error> = try next.load()
+            if r is .Err(e) { say("$e\n") } else {
+                next.allow_later()
+                next.alone = ag.alone.clone()
+                leave_session(ag)
+                ag = move next
+                tell_open(ag.cfg, ag.sid, false)
+                say("$show\n${if fill.is_empty() { "" } else { "$fill\n" }}")
+            }
+        }
+        .Fresh { title } => {
+            let fresh = next_session(ag)
+            ag = move fresh
+            if !title.is_empty() {
+                ag.begin(title)
+                let why = retitle(ag.sid, title)
+                if !why.is_empty() { say("$why\n") }
+            }
+            say("New session.\n")
+        }
+        .Mine => match (match slash_find(x.0) { .Some(k) => k.name.clone(), .None => x.0.clone() }) {
+            "image" => match load_picture(ag.cfg, ag.cwd, x.1) {
+                .Ok(p) => {
+                    // The plain path, when it is one, so that the model can name the file to its tools.
+                    let at = full_path(ag.cfg, ag.cwd, x.1.trim())
+                    ag.attach.push(if std.sys.Fs.exists(at) ?? false { at } else { p.1.clone() })
+                    say("${p.0} goes with your next message.\n")
+                }
+                .Err(why) => say("$why\n")
+            }
+            "yolo" => {
+                ag.mode = if ag.mode == .Yolo { .Ask } else { .Yolo }
+                say("${yolo_text(ag.mode == .Yolo)}\n")
+            }
+            "worktree" => say("${worktree_command(ag.cfg, ag.cwd, std.text.split_whitespace(x.1))}\n")
+            "backup" => say("${snapshot_command(ag.cfg, std.text.split_whitespace(x.1))}\n")
+            // Nothing runs while this interface reads a line, so these are plain messages.
+            "queue" | "steer" if !x.1.trim().is_empty() => return .Some((x.1.clone(), "user"))
+            _ => say("/${x.0} needs the full-screen interface.\n")
+        }
+    }
+    .None
+}
+
+/// Stops everything that belongs to a session which is left.
+priv fn leave_session(ag: Agent) needs { Sys, sql.Db } {
+    mem_close(ag.cfg, ag.sid)
+    wake_end(ag.cfg, ag.sid)
+    tell_session(ag.cfg, "on_session_finalize", ag.sid, "", "")
+    stop_delegations(ag.sid)
+    close_shell(ag.cfg, ag.sid)
+    close_browsers(ag.cfg, ag.sid)
+}
+
+/// The next session, in the same folder with the same settings.
+priv fn next_session(ag: Agent) -> Agent needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    leave_session(ag)
+    let fresh = Agent.new(ag.cfg, new_session_id(), ag.cwd, ag.mode, first_prompt(ag.cfg, ag.cwd))
+    fresh.live = true
+    fresh.alone = ag.alone.clone()
+    fresh.allow_later()
+    tell_open(ag.cfg, fresh.sid, true)
+    tell_session(ag.cfg, "on_session_reset", ag.sid, "new_session", fresh.sid)
+    fresh
 }
 
 priv fn repl(mut ag: Agent, w: std.sys.SignalWatcher, sig: i32)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, sql.Db, Llm, Web } {
+    needs { Sys, std.sys.Signals, sql.Db, Llm, Web, Api, Front } {
     ag.live = true
+    ag.allow_later()
+    maybe_curate(ag.cfg)
     let left = std.bytes.Bytes.new()
-    let started = !ag.msgs.is_empty()
     say("Hermes core on Blood. Model: ${ag.cfg.model}. Type /help for commands.\n")
+    let voice = Voice {}
     loop {
         say("\n> ")
-        let .Some(raw) = read_line(mut left, sig) else { break }
-        let line = raw.trim()
-        if line.is_empty() { continue }
-        match line {
-            "/quit" | "/exit" => break
-            "/help" => say("/new  start over    /compress  shorten the history    /sessions  list    /quit  leave\n")
-            "/sessions" => show_sessions()
-            "/compress" => say(if ag.compact_hard() { "Shortened.\n" } else { "Nothing to shorten.\n" })
-            "/new" => {
-                close_shell(ag.cfg, ag.sid)
-                let fresh = Agent.new(ag.cfg, new_session_id(), ag.cwd, ag.mode, first_prompt(ag.cfg, ag.cwd))
-                fresh.live = true
-                ag = move fresh
-                started = false
-                say("New session.\n")
+        let line = ""
+        let spoken = false
+        let due = Due {}
+        match voice.listen(ag.cfg, sig, left.len() == 0) {
+            .Type => {
+                let .Some((raw, d)) = line_or_due(mut left, sig, ag) else { break }
+                line = raw.trim()
+                due = d.clone()
+                if due.text.is_empty() && due.show.is_empty() && voice.takes(ag.cfg, line) { continue }
             }
-            _ => {
-                if line.starts_with("/") && !line.contains(" ") && !line[1..].contains("/") {
-                    say("Unknown command $line. /help lists them.\n")
-                    continue
-                }
-                if !started { ag.start(line) }
-                started = true
-                let end = stoppable_turn(mut ag, line, sig)
-                let signal = taken_signal(w)
-                match end {
-                    .Ok(_) => say("\n")
-                    .Err(e) => std.sys.Stdio.eprintln(if signal == 1 { "\n[stopped; /quit leaves]" } else { "\nbhermes: ${e.why}" })
-                }
-                if signal == 2 { break }
+            .Text { text, fresh } => {
+                say("${std.text.escape_term_hazards(text)}\n")
+                if fresh && !ag.msgs.is_empty() { ag = next_session(ag) }
+                line = text.clone()
+                spoken = true
             }
+            .Again => {}
         }
+        if taken_signal(w) == 2 { break }
+        if !spoken && !line.is_empty() && voice.command(ag.cfg, line) { continue }
+        if line == "/quit" || line == "/exit" { break }
+        if !due.show.is_empty() { say("${due.show}\n") }
+        let (text, kind) = (due.text.clone(), due.kind.clone())
+        if spoken {
+            text = "${voice_prefix(ag.cfg)}$line"
+            kind = "user"
+        } else if !line.is_empty() {
+            let .Some(x) = plain_command(mut ag, line) else { continue }
+            text = x.0.clone()
+            kind = x.1.clone()
+        }
+        // A goal goes on from turn to turn until it is reached or somebody types Ctrl-C.
+        let leave = false
+        while !text.is_empty() {
+            ag.begin(text)
+            let calls = ag.api_calls
+            let new = ag.msgs.is_empty()
+            let end = stoppable_turn(mut ag, if kind == "user" { with_refs(ag, text) } else { text }, sig)
+            let signal = taken_signal(w)
+            match end {
+                .Ok(_) => say("\n")
+                .Err(e) => std.sys.Stdio.eprintln(if signal == 1 { "\n[stopped; /quit leaves]" } else { "\nbhermes: ${e.why}" })
+            }
+            if signal == 2 {
+                leave = true
+                break
+            }
+            if new && end is .Ok(_) { title_later(ag.cfg, ag.sid) }
+            let next = turn_done(ag, kind, text, end, ag.api_calls - calls)
+            if !next.show.is_empty() { say("${next.show}\n") }
+            text = next.text.clone()
+            kind = next.kind.clone()
+        }
+        if leave { break }
     }
 }
 
-priv fn session(c: Config, a: Args, cwd: str, w: std.sys.SignalWatcher) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, sql.Db, Llm, Web } fails { sql.Error } {
+/// A message with what its references name attached. Warnings go to standard error.
+priv fn with_refs(ag: Agent, text: str) -> str needs { Sys, Web, Api } {
+    let x = attach_refs(ag.cfg, ag.cwd, ag.cwd, text)
+    for w in x.warnings { std.sys.Stdio.eprintln(w) }
+    if x.blocked { text.clone() } else { x.text }
+}
+
+/// The full text of skills the person asked for, for the system prompt.
+priv fn preloaded(c: Config, names: Vec<str>) -> std.Result<str, str> needs { std.sys.Fs } {
+    let out = ""
+    for n in names {
+        let o = Obj.new()
+        o.text("name", n)
+        let v = std.json.Value.parse(run_skill_view(c, std.json.Value.parse(o.done()) ?? std.json.Value.Null)) ?? std.json.Value.Null
+        let text = arg_str(v, "content", "")
+        if text.is_empty() { return .Err("There is no skill '$n'.") }
+        out.push("\n\n[IMPORTANT: The user launched this CLI session with the \"$n\" skill preloaded. Treat its instructions as active guidance for the duration of this session unless the user overrides them.]\n\n$text")
+    }
+    .Ok(out)
+}
+
+priv fn session(given: Config, a: Args, start: str, w: std.sys.SignalWatcher) -> u8
+    needs { Sys, std.sys.Env, std.sys.Signals, sql.Db, Llm, Web, Api, Front, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { sql.Error } {
+    let c = given.clone()
     let sig = match std.sys.Signals.poll_fd(w) { .Some(f) => f.raw_fd(), .None => -1 }
     open_store()?
-    if a.list {
-        show_sessions()
-        return 0
-    }
-    let sid = a.resume.clone()
-    if a.latest {
-        let rows = recent_sessions(1)?
+    let sid = ""
+    if !a.resume.is_empty() {
+        match session_named(a.resume) {
+            .Ok(s) => sid = s.id.clone()
+            .Err(why) => {
+                std.sys.Stdio.eprintln("bhermes: $why")
+                return 1
+            }
+        }
+    } else if a.latest {
+        let rows = list_sessions(1, "")?
         if rows.is_empty() {
             std.sys.Stdio.eprintln("bhermes: there is no session to go on with")
             return 1
@@ -199,8 +304,35 @@ priv fn session(c: Config, a: Args, cwd: str, w: std.sys.SignalWatcher) -> u8
     }
     let old = !sid.is_empty()
     if !old { sid = new_session_id() }
+    let cwd = start.clone()
+    if a.worktree {
+        match make_worktree(start, "") {
+            .Ok(d) => cwd = d
+            .Err(why) => {
+                std.sys.Stdio.eprintln("bhermes: $why")
+                return 1
+            }
+        }
+    }
     let tty = std.sys.Stdio.is_tty(0)
-    let ag = Agent.new(c, sid, cwd, if a.yolo || c.yolo { .Yolo } else if a.prompt is .None && tty { .Ask } else { .Deny }, first_prompt(c, cwd))
+    let extra = match preloaded(c, a.skills) {
+        .Ok(t) => t
+        .Err(why) => {
+            std.sys.Stdio.eprintln("bhermes: $why")
+            return 1
+        }
+    }
+    let ag = Agent.new(c, sid, cwd, if a.yolo || c.yolo { .Yolo } else if a.prompt is .None && tty { .Ask } else { .Deny }, "${first_prompt(c, cwd)}$extra")
+    if a.prompt is .Some(_) { ag.alone = "single_query" } else if !tty { ag.alone = "unattended" }
+    for p in a.images {
+        match load_picture(c, start, p) {
+            .Ok(x) => ag.attach.push(x.1)
+            .Err(why) => {
+                std.sys.Stdio.eprintln("bhermes: $why")
+                return 1
+            }
+        }
+    }
     if old {
         ag.load()?
         if ag.msgs.is_empty() {
@@ -208,39 +340,154 @@ priv fn session(c: Config, a: Args, cwd: str, w: std.sys.SignalWatcher) -> u8
             return 1
         }
     }
+    if a.prompt is .Some(_) { ag.mcp_wait_ms = 15_000 }
+    if !c.yaml_text.trim().is_empty() && yaml_to_json(c.yaml_text) is .None { Front.note("[${c.home}/config.yaml cannot be read as YAML: its settings, hooks and servers are not in use]") }
+    ask_about_hooks(c, a.prompt is .None && tty)
+    tell_open(c, sid, !old)
     let code: u8 = 0
     match a.prompt {
         .Some(p) => {
-            if !old { ag.start(p) }
-            match stoppable_turn(mut ag, p, sig) {
-                .Ok(text) => say("$text\n")
+            ag.begin(p)
+            ag.last_run = true
+            ag.live = a.show && !a.quiet
+            let end = stoppable_turn(mut ag, with_refs(ag, p), sig)
+            if a.keep {
+                let kept = try save_trajectory(ag, p, end is .Ok(_), cwd)
+                if kept is .Err(e) { std.sys.Stdio.eprintln("bhermes: ${e.why}") }
+            }
+            match end {
+                .Ok(text) => say(if ag.live { "\n" } else { "$text\n" })
                 .Err(e) => {
                     std.sys.Stdio.eprintln("bhermes: ${e.why}")
                     code = if taken_signal(w) > 0 { 130 } else { 1 }
                 }
             }
+            if a.show { std.sys.Stdio.eprintln("\nsession_id: ${ag.sid}") }
         }
-        .None => repl(mut ag, w, sig)
+        .None => {
+            let term = std.sys.Env.var("TERM") ?? ""
+            if tty && std.sys.Stdio.is_tty(1) && !a.plain && term != "dumb" && !term.is_empty() && c.at("display.interface", "tui") != "cli" {
+                code = full_screen(ag, w)
+            } else { repl(mut ag, w, sig) }
+        }
     }
-    close_shell(c, ag.sid)
+    leave_session(ag)
+    if a.worktree { std.sys.Stdio.eprintln(if drop_worktree(cwd) { "The worktree held no work and was removed." } else { "The worktree is kept: $cwd" }) }
     code
+}
+
+/// Shows what a new session starts with.
+priv fn hello(c: Config, skin: Skin, ag: Agent) -> str needs { std.sys.Fs } {
+    "${skin.get("branding.agent_name")} on Blood $VERSION\n${ag.cfg.model} · ${tools_in(ag.tools).len()} tools · ${all_skills(c).len()} skills · ${ag.cwd}\n${skin.get("branding.welcome")}"
+}
+
+/// Closes a home folder that was there before to other users. A container's folder often belongs to
+/// several, and HERMES_HOME_MODE says that somebody chose the mode: both stay as they are.
+priv fn tighten_home(home: str) needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("HERMES_HOME_MODE") is .Some(_) { return }
+    for mark in ["/.dockerenv", "/run/.containerenv"] { if std.sys.Fs.exists(mark) ?? false { return } }
+    let fd = match try std.sys.Fs.open(home, .Read) { .Ok(f) => f, .Err(_) => return }
+    let _: Option<()> = try std.sys.set_file_mode(fd, 0o700)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The full-screen interface around a session.
+priv fn full_screen(ag: Agent, w: std.sys.SignalWatcher) -> u8 needs { Sys, std.sys.Env, std.sys.Signals, sql.Db, Web, Api, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let c = ag.cfg.clone()
+    let first = ag.clone()
+    first.live = true
+    let skin = load_skin(c, c.at("display.skin", "default"))
+    let s = Screen { c: c.clone(), skin: skin.clone(), sid: ag.sid.clone(), title: title_of(ag.sid), stats: Stats { model: c.model.clone(), window: c.context_length.to_i64(), cwd: ag.cwd.clone(), sid: ag.sid.clone() }, yolo: ag.mode == .Yolo, hist: read_history(c), bar: c.at("display.status_bar", "true") != "false" }
+    s.hist_at = s.hist.len()
+    if ag.msgs.is_empty() { s.items.push(Item { kind: .Hello, text: hello(c, skin, ag) }) } else { s.items = items_of(msgs_json(ag)) }
+    for i in 0..ag.attach.len() { s.images.push(("picture ${i + 1}", ag.attach[i].clone())) }
+    first.attach = []
+    first.allow_later()
+    maybe_curate(c)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    if !wch.is_open() {
+        std.sys.Stdio.eprintln("bhermes: the terminal cannot be watched (${wch.status()}); --cli starts the plain interface")
+        return 1
+    }
+    let last = ""
+    provide { Desk.Live(wch.waker()) } {
+        provide { Front.Screen } {
+            provide { Llm.Router(c) } {
+                let on = s.yolo
+                Desk.edit({ mut d => d.yolo = on })
+                scope {
+                    let worker = fork { desk_worker(first) }
+                    let beside = fork { desk_asides() }
+                    last = run_screen(s, wch, w)
+                    beside.cancel()
+                    worker.join_ok()
+                }
+            }
+        }
+    }
+    say(if last.is_empty() { "The session is deleted.\n" } else { "${skin.get("branding.goodbye")}\nGo on with this session: bhermes --resume $last\n" })
+    0
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let a = parse_args(std.os.args())
+        let (profile, argv) = take_profile(std.os.args())
+        if !profile.is_empty() && !good_profile(profile) {
+            std.sys.Stdio.eprintln("bhermes: '$profile' cannot be a profile's name")
+            return 2
+        }
+        let extra = if !argv.is_empty() && (is_extra_command(argv[0]) || is_cli_command(argv[0])) { argv[0].clone() } else { "" }
+        // The gateway asks about its own platforms.
+        if extra == "setup" && argv.len() > 1 && is_one(argv[1], ["gateway", "messaging"]) {
+            extra = "gateway"
+            argv[0] = "gateway"
+            argv[1] = "setup"
+        }
+        if extra.is_empty() && !argv.is_empty() && !argv[0].starts_with("-") && !argv[0].contains(" ") {
+            let c = load_config(profile)
+            let ran: Option<u8> = .None
+            if std.sys.Fs.exists("${c.home}/cache/plugins/python.json") ?? false { provide { std.tasks.PoolTasks, Mcp.Off } { ran = py_subcommand(c, argv[0], argv[1..].to_vec()) } }
+            if ran is .Some(code) { return code }
+        }
+        let a = if extra.is_empty() { parse_args(argv) } else { Args {} }
         if a.help {
-            say(USAGE)
+            say("$USAGE\n\nMore commands\n$EXTRA_USAGE")
+            return 0
+        }
+        if a.version {
+            say("${version_text()}\n")
             return 0
         }
         if !a.bad.is_empty() {
             std.sys.Stdio.eprintln("bhermes: ${a.bad}\n\n$USAGE")
             return 2
         }
-        let c = load_config()
-        if !a.model.is_empty() { c.model = a.model.clone() }
-        if c.model.is_empty() && !a.list {
-            std.sys.Stdio.eprintln("bhermes: no model is set. Add one to ${c.home}/config.yaml:\n\nmodel:\n  default: NAME\n  base_url: https://...\n")
+        let c = load_config(profile)
+        for n in apply_secrets(mut c, false) { std.sys.Stdio.eprintln("bhermes: $n") }
+        if !profile.is_empty() && !(std.sys.Fs.exists(c.home) ?? false) {
+            std.sys.Stdio.eprintln("bhermes: there is no profile '$profile'. bhermes profile create $profile makes it.")
+            return 1
+        }
+        if !a.model.is_empty() {
+            c.model = a.model.clone()
+            c.put("model.default", a.model)
+        }
+        if !a.provider.is_empty() { c.put("model.provider", a.provider) }
+        if !a.base_url.is_empty() {
+            c.base_url = a.base_url.clone()
+            c.put("model.base_url", a.base_url)
+        }
+        if !a.reasoning.is_empty() { c.put("agent.reasoning_effort", a.reasoning) }
+        c.toolsets = a.toolsets.clone()
+        if a.accept_hooks {
+            c.env_text = "HERMES_ACCEPT_HOOKS=1\n${c.env_text}"
+            c.env_own += "HERMES_ACCEPT_HOOKS=1\n".len()
+        }
+        if a.max_turns > 0 { c.max_turns = a.max_turns }
+        if c.model.is_empty() { c.model = resolve_route(c, conf_value(c), "").model }
+        if c.model.is_empty() && extra.is_empty() {
+            std.sys.Stdio.eprintln("bhermes: no model is set. Run bhermes setup, or add one to ${c.home}/config.yaml:\n\nmodel:\n  default: NAME\n  base_url: https://...\n")
             return 2
         }
         let cwd = std.sys.Fs.resolve(".") ?? "/"
@@ -249,6 +496,13 @@ pub fn main() -> u8 {
             .Err(e) => {
                 std.sys.Stdio.eprintln("bhermes: $e")
                 return 1
+            }
+        }
+        tighten_home(c.home)
+        if !extra.is_empty() {
+            provide { std.tasks.PoolTasks, Mcp.Off } {
+                // These replace or remove files that an open database would hold on to.
+                if early_command(c, extra, argv[1..].to_vec()) is .Some(code) { return code }
             }
         }
         // Before any worker thread starts, so that no thread takes a signal the old way.
@@ -260,17 +514,66 @@ pub fn main() -> u8 {
             }
         }
         defer { let _: Option<()> = try std.sys.Signals.close(move w) }
+        let proxy: Option<Proxy> = match proxy_of_env() {
+            .Ok(p) => p
+            .Err(why) => {
+                std.sys.Stdio.eprintln("bhermes: $why")
+                .None
+            }
+        }
+        let tunnels = Tunnels.new(proxy, no_proxy_of_env())
+        defer Tunnels.release(move tunnels)
+        if !(std.sys.Fs.exists(db_path(c)) ?? true) {
+            // Made here, because SQLite would let every user of the machine read the conversations.
+            match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(db_path(c)), std.sys.OpenHow.CreateNew, 0o600) { .Ok(f) => std.sys.Fs.close_quiet(move f), .Err(_) => {} }
+        }
         try {
             provide {
-                std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup
+                std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live, http.DnsLookup
+                ProxyLookup(tunnels), ProxyNet(tunnels)
                 http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
-                Llm.Http("${c.base_url}/chat/completions", c.api_key)
+                Front.Terminal, Api.Live(c.allow_private_urls), Mcp.Live
+                terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup
+                Llm.Router(c)
                 Web.Live(c.allow_private_urls)
                 sql.sqlite.Open(db_path(c), .{ trusted: true })
-            } { session(c, a, cwd, w)? }
+            } {
+                let c = c.clone()
+                if !is_cli_command(extra) && !is_one(extra, ["model", "auth", "fallback"]) { settle_window(mut c) }
+                // MCP servers stay connected beside whatever runs, and end with it.
+                let end: std.Result<u8, sql.Error> = .Ok(1)
+                scope {
+                    let mcp = fork { mcp_worker() }
+                    let py = fork { py_worker(c) }
+                    let posts = fork { post_worker(c) }
+                    end = try {
+                        if extra.is_empty() {
+                            session(c, a, cwd, w)?
+                        } else {
+                            open_store()?
+                            let sig = match std.sys.Signals.poll_fd(w) { .Some(f) => f.raw_fd(), .None => -1 }
+                            if is_cli_command(extra) {
+                                let (code, go) = cli_command(c, extra, argv[1..].to_vec())?
+                                // `sessions browse` ends with a session to go on with.
+                                if go.is_empty() { code } else { session(c, Args { resume: go }, cwd, w)? }
+                            } else { provide { pty.PtySys } { extra_command(c, extra, argv[1..].to_vec(), sig) } }
+                        }
+                    }
+                    post_flush(c)
+                    py_stop(c)
+                    // `cancel` ends every wait in this scope, those of this task too: nothing may follow.
+                    posts.cancel()
+                    py.cancel()
+                    mcp.cancel()
+                }
+                match end {
+                    .Ok(code) => code
+                    .Err(e) => fail e
+                }
+            }
         } catch {
             e => {
-                std.sys.Stdio.eprintln("bhermes: $e")
+                std.sys.Stdio.eprintln(if "$e".contains("Error.Internal") { "bhermes: the sessions database cannot be read. Look with: bhermes sessions repair --check-only" } else { "bhermes: $e" })
                 1
             }
         }
@@ -282,10 +585,4 @@ priv fn first_prompt(c: Config, cwd: str) -> str needs { std.sys.Fs, std.sys.Clo
     let s = system_prompt(c, cwd)
     for l in s.lines() { if (try l.find("[BLOCKED: ")).ok() is .Some(i) { std.sys.Stdio.eprintln("  ⚠ ${std.text.escape_term_hazards(l[i..].clone())}") } }
     s
-}
-
-test "arguments" {
-    let a = parse_args(["-z", "hi there", "--yolo", "-m", "x"])
-    assert a.prompt == .Some("hi there") && a.yolo && a.model == "x" && a.bad.is_empty()
-    assert !parse_args(["-z"]).bad.is_empty() && !parse_args(["--nope"]).bad.is_empty()
 }

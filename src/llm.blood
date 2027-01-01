@@ -1,4 +1,4 @@
-/// The model client: OpenAI-style chat completions, streamed.
+/// What a model answer is, how a streamed one is read, and trying again. `Llm.Router` sends.
 namespace bhermes
 
 /// A reasoning model can be silent for minutes before its first token and between tokens.
@@ -8,14 +8,29 @@ pub struct Call { pub id: str, pub name: str, pub args: str }
 
 pub struct Reply {
     pub content: str = ""
+    /// What the model wrote while thinking, when the server shows it.
+    pub thought: str = ""
     pub calls: Vec<Call> = []
     pub finish: str = ""
     pub tokens_in: i64 = 0
     pub tokens_out: i64 = 0
+    /// Prompt tokens read from and written to the provider's cache. `tokens_in` includes them.
+    pub cached: i64 = 0
+    pub cache_write: i64 = 0
+    /// What the model thought, as far as the provider shows it.
+    pub reasoning: str = ""
+    /// The thinking blocks to send back with the next request, each as JSON, in order.
+    pub blocks: Vec<str> = []
+    /// The route that answered: its thinking only goes back there.
+    pub route: str = ""
+    /// In US dollars, or below zero when the price is not known.
+    pub cost: f64 = -1.0
 }
 
 /// `retry` is false once text has reached the user or when another try cannot help.
-pub struct LlmError { pub why: str, pub retry: bool, pub wait_ms: u64 = 0 }
+/// `status` is the HTTP status, or 0 when there was no answer. `resets` is when a used-up plan starts
+/// over: seconds from now, or a Unix time.
+pub struct LlmError { pub why: str, pub retry: bool, pub wait_ms: u64 = 0, pub status: i64 = 0, pub resets: i64 = 0 }
 
 impl std.Show for LlmError {
     fn show(x: Self, mut s: str) { s.push(x.why) }
@@ -30,6 +45,12 @@ priv fn take_usage(mut r: Reply, v: std.json.Value) {
     if v.get_view("usage") is .Some(u) {
         r.tokens_in = arg_i64(u, "prompt_tokens", r.tokens_in)
         r.tokens_out = arg_i64(u, "completion_tokens", r.tokens_out)
+        r.cached = arg_i64(u, "prompt_cache_hit_tokens", r.cached)
+        if u.get_view("prompt_tokens_details") is .Some(d) {
+            r.cached = arg_i64(d, "cached_tokens", r.cached)
+            r.cache_write = arg_i64(d, "cache_write_tokens", r.cache_write)
+        }
+        if u.get_view("cost") is .Some(x) { r.cost = x.as_f64() ?? r.cost }
     }
 }
 
@@ -51,6 +72,11 @@ priv fn take_calls(mut r: Reply, m: std.json.Value) {
     }
 }
 
+priv fn take_thought(mut r: Reply, m: std.json.Value) {
+    let t = arg_str(m, "reasoning_content", "")
+    r.thought.push(if t.is_empty() { arg_str(m, "reasoning", "") } else { t })
+}
+
 /// Folds one streamed chunk into the reply and answers the text it added.
 pub fn take_chunk(mut r: Reply, v: std.json.Value) -> str {
     take_usage(mut r, v)
@@ -60,9 +86,18 @@ pub fn take_chunk(mut r: Reply, v: std.json.Value) -> str {
     if !done.is_empty() { r.finish = done }
     let .Some(d) = c.get_view("delta") else { return "" }
     take_calls(mut r, d)
+    take_thought(mut r, d)
     let text = arg_str(d, "content", "")
     r.content.push(text)
     text
+}
+
+/// The reasoning text in a chunk, under either of the two names servers use.
+priv fn reasoning_of(v: std.json.Value) -> str {
+    let .Some(choices) = v.get_view("choices") else { return "" }
+    let .Some(c) = choices.at_view(0) else { return "" }
+    let .Some(d) = c.get_view("delta") else { return "" }
+    arg_str(d, "reasoning_content", arg_str(d, "reasoning", ""))
 }
 
 priv fn take_whole(mut r: Reply, v: std.json.Value) {
@@ -73,6 +108,7 @@ priv fn take_whole(mut r: Reply, v: std.json.Value) {
     let .Some(m) = c.get_view("message") else { return }
     r.content = arg_str(m, "content", "")
     take_calls(mut r, m)
+    take_thought(mut r, m)
 }
 
 priv fn net_error(e: http.ClientError, started: bool) -> LlmError {
@@ -83,82 +119,8 @@ priv fn net_error(e: http.ClientError, started: bool) -> LlmError {
     LlmError { why: "$e", retry: !started && !fixed }
 }
 
-/// Sends requests to `url` with a bearer key.
-pub layer Llm.Http(url: str, key: str): Llm needs { http.Client, std.sys.Stdio } {
-    fn send(body: str, live: bool) -> Reply fails { LlmError } { http_send(url, key, body, live)? }
-}
-
-priv fn http_send(url: str, key: str, body: str, live: bool) -> Reply needs { http.Client, std.sys.Stdio } fails { LlmError } {
-    let req = http.ClientRequest.post(url).with_json_body(body).with_timeout(THINKING)
-    if !key.is_empty() {
-        req = match try req.with_bearer(key) {
-            .Ok(r) => r
-            .Err(_) => fail LlmError { why: "The API key has characters that cannot go in a header", retry: false }
-        }
-    }
-    let opened = match try http.Client.open(req) {
-        .Ok(o) => o
-        .Err(e) => fail net_error(e, false)
-    }
-    let wait = opened.retry_after_secs() ?? 0
-    let (status, headers, stream) = http.OpenedResponse.into_parts(move opened)
-    defer http.Client.close_body_quiet(move stream)
-    let sse = status == 200 && (headers.get("content-type") ?? "").contains("event-stream")
-    let p = http.SseParser.new()
-    let r = Reply {}
-    let raw = std.bytes.Bytes.new()
-    let finished = false
-    while !finished {
-        let chunk = match try http.Client.read_body(mut stream, 65536) {
-            .Ok(c) => c
-            .Err(e) => fail net_error(e, live && !r.content.is_empty())
-        }
-        let bytes = chunk.data.view_of()
-        if !sse {
-            if raw.len() < 16_000_000 { raw.push_bytes(bytes) }
-            if chunk.done { break }
-            continue
-        }
-        let at: u64 = 0
-        while at < bytes.len() {
-            let got = match try p.step(bytes, mut at) {
-                .Ok(x) => x
-                .Err(_) => fail LlmError { why: "The model server sent a broken event stream", retry: !live || r.content.is_empty() }
-            }
-            let .Some(ev) = got else { break }
-            if ev.data == "[DONE]" {
-                finished = true
-                break
-            }
-            let v: Option<std.json.Value> = try std.json.Value.parse(ev.data)
-            let .Some(v) = v else { continue }
-            if v.get_view("error") is .Some(e) { fail LlmError { why: "Model error: ${clip(std.json.encode<std.json.Value>(e), 500)}", retry: !live || r.content.is_empty() } }
-            let text = take_chunk(mut r, v)
-            if live && !text.is_empty() { let _: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) }
-        }
-        if chunk.done { break }
-    }
-    if sse {
-        if r.finish.is_empty() && !finished { fail LlmError { why: "The model's answer was cut off", retry: !live || r.content.is_empty() } }
-        return r
-    }
-    let text = std.text.from_utf8_lossy(raw.view_of())
-    if status != 200 {
-        fail LlmError {
-            why: "HTTP $status from the model server: ${clip(text, 600)}"
-            retry: status == 408 || status == 409 || status == 429 || status >= 500
-            wait_ms: std.num.min(wait, 120) * 1000
-        }
-    }
-    let v: Option<std.json.Value> = try std.json.Value.parse(text)
-    let .Some(v) = v else { fail LlmError { why: "The model server answered with something that is not JSON", retry: true } }
-    take_whole(mut r, v)
-    if live { let _: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str(r.content).view_of()) }
-    r
-}
-
 /// Tries up to four times, waiting 1, 2 and 4 seconds or as long as the server asked.
-pub fn send_with_retry(body: str, live: bool) -> Reply needs { Llm, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { LlmError } {
+pub fn send_with_retry(body: str, live: bool) -> Reply needs { Llm, std.sys.Clock, Front, std.tasks.Tasks } fails { LlmError } {
     let tries: u64 = 0
     loop {
         let e = match try Llm.send(body, live) {
@@ -168,8 +130,8 @@ pub fn send_with_retry(body: str, live: bool) -> Reply needs { Llm, std.sys.Cloc
         if std.tasks.scope_cancelled() { fail LlmError { why: "Interrupted", retry: false } }
         tries += 1
         if !e.retry || tries >= 4 { fail e }
-        let pause = if e.wait_ms > 0 { e.wait_ms } else { 500 << tries }
-        std.sys.Stdio.eprintln("[retry $tries of 3 in ${pause / 1000}s] ${clip(e.why, 200)}")
+        let pause = if e.wait_ms > 0 { std.num.min(e.wait_ms, 120_000) } else { 500 << tries }
+        Front.note("[retry $tries of 3 in ${pause / 1000}s] ${clip(e.why, 200)}")
         std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
     }
 }

@@ -1,0 +1,441 @@
+/// Runs the turns of live sessions: each in its own task, with its own database connection, model
+/// client and front end. The server's tables live here too.
+namespace bhermes
+
+const SERVE_SCHEMA: str = """
+CREATE INDEX IF NOT EXISTS usage_by_time ON usage_log(at);
+CREATE TABLE IF NOT EXISTS srv_prefs(name TEXT PRIMARY KEY, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS srv_responses(id TEXT PRIMARY KEY, at INTEGER NOT NULL, conversation TEXT NOT NULL, session TEXT NOT NULL, upto INTEGER NOT NULL, instructions TEXT NOT NULL, json TEXT NOT NULL);
+"""
+
+pub fn open_serve_store() needs { sql.Db } fails { sql.Error } {
+    gw_open()?
+    open_usage()?
+    sql.exec_script(SERVE_SCHEMA)?
+}
+
+pub fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Notes that a session was used, and where it comes from if it is new here.
+pub fn touch_session(key: str, source: str, origin: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let _ = sql"INSERT INTO srv_meta(id, source, active, read_at, origin) VALUES(${key}, ${source}, ${now}, ${now}, ${origin}) ON CONFLICT(id) DO UPDATE SET active = ${now}".exec()?
+}
+
+pub struct TurnEnd { pub text: str = "", pub status: str = "complete", pub error: str = "", pub calls: i64 = 0, pub tokens_in: i64 = 0, pub tokens_out: i64 = 0 }
+
+priv fn watch_stop(num: u64, turn: std.tasks.CancelToken) needs { Hub, std.tasks.Tasks } {
+    loop {
+        let stop = false
+        Hub.edit({ mut h => for i in 0..h.live.len() { if h.live[i].num == num { stop = h.live[i].stop } } })
+        if stop {
+            turn.cancel()
+            return
+        }
+        let on: Option<()> = try std.tasks.sleep(std.time.millis(30))
+        if on is .None { return }
+    }
+}
+
+/// One turn that the `stop` flag of its live session can end.
+priv fn served_turn(mut ag: Agent, num: u64, text: str) -> std.Result<str, LlmError>
+    needs { Hub, Sys, sql.Db, Llm, Web, Api, Front } {
+    let end: std.Result<str, LlmError> = .Err(LlmError { why: "Interrupted", retry: false })
+    scope {
+        let turn = std.tasks.scope_token()
+        scope {
+            let t = fork { watch_stop(num, turn) }
+            end = try ag.turn(text)
+            t.cancel()
+        }
+    }
+    ag.mend()
+    end
+}
+
+priv struct Job { rid: str = "", key: str = "", source: str = "", stored: bool = false, title: str = "", cwd: str = "", mode: Approval = .Ask, prompt: Option<Prompt> = .None, cfg: Option<Config> = .None }
+
+priv fn next_prompt(num: u64, again: bool) -> Job needs { Hub } {
+    let j = Job {}
+    Hub.edit({ mut h =>
+        for i in 0..h.live.len() {
+            if h.live[i].num != num { continue }
+            j.rid = h.live[i].rid.clone()
+            j.key = h.live[i].key.clone()
+            j.source = h.live[i].source.clone()
+            j.stored = h.live[i].stored
+            j.title = h.live[i].title.clone()
+            j.cwd = h.live[i].cwd.clone()
+            j.mode = h.live[i].mode
+            j.cfg = .Some(h.live[i].cfg.clone())
+            if h.live[i].queue.is_empty() && !h.live[i].nudges.is_empty() {
+                // Words that came too late for the running turn start the next one.
+                h.live[i].queue.push(Prompt { text: h.live[i].nudges[0].clone() })
+                h.live[i].nudges = h.live[i].nudges[1..].to_vec()
+            }
+            if h.live[i].queue.is_empty() {
+                h.live[i].running = false
+                h.live[i].asked = ""
+                h.live[i].said = ""
+            } else {
+                h.live[i].asked = h.live[i].queue[0].text.clone()
+                j.prompt = .Some(h.live[i].queue[0].clone())
+                h.live[i].queue = h.live[i].queue[1..].to_vec()
+                h.live[i].said = ""
+                // Before the first prompt a stop is for that prompt; later it was for the one that ended.
+                if again { h.live[i].stop = false }
+            }
+        }
+    })
+    j
+}
+
+/// Runs the queued prompts of one live session until none is left.
+priv fn run_live(num: u64) needs { Hub, Sys, Web, Api, http.Client } {
+    let again = false
+    loop {
+        let j = next_prompt(num, again)
+        again = true
+        let .Some(p) = j.prompt else { return }
+        let .Some(c) = j.cfg else { return }
+        let now = now_s()
+        Hub.edit({ mut h => let i = h.at(j.rid); if i < h.live.len() { h.live[i].turn_at = now; h.live[i].active = now } })
+        let start = Obj.new()
+        if !p.hidden { start.text("user_text", p.text) }
+        Hub.emit(j.rid, "message.start", start.done())
+        Hub.emit(j.rid, "session.info", live_info(j.rid))
+        let end = try {
+            provide {
+                sql.sqlite.Open(db_path(c), .{ trusted: true })
+                Front.Wire(j.rid)
+                Llm.Router(c)
+            } {
+                let set = c.clone()
+                settle_window(mut set)
+                run_prompt(j, set, num, p)?
+            }
+        } catch { e => TurnEnd { status: "error", error: "The session store could not be opened: $e" } }
+        serve_log(c, "turn of ${j.key} (${j.source}): ${end.status}, ${end.calls} model calls, ${end.tokens_in} tokens in, ${end.tokens_out} out")
+        finish_turn(j.rid, p.run, end)
+        if !p.report.is_empty() {
+            Hub.emit(p.report, "background.complete", "{\"task_id\":${js(p.run)},\"text\":${js(if end.text.is_empty() { end.error } else { end.text })}}")
+            Hub.edit({ mut h => let i = h.at(j.rid); if i < h.live.len() { h.live[i].running = false } })
+            close_live(c, j.rid)
+            return
+        }
+    }
+}
+
+priv fn run_prompt(j: Job, c: Config, num: u64, p: Prompt) -> TurnEnd
+    needs { Hub, Sys, sql.Db, Llm, Web, Api, Front } fails { sql.Error } {
+    open_serve_store()?
+    if p.history is .Some(rows) { set_history(j, c, rows)? }
+    let held = Hub.take_agent(j.rid)
+    if p.history is .Some(_) { held = .None }
+    let ag = match held {
+        .Some(a) => a
+        .None => {
+            let a = Agent.new(c, j.key, j.cwd, j.mode, system_prompt(c, j.cwd))
+            a.live = true
+            if j.stored || p.history is .Some(_) { a.load()? }
+            a.allow_later()
+            a
+        }
+    }
+    ag.cfg = c.clone()
+    ag.mode = j.mode
+    ag.attach = p.images.clone()
+    let system = ag.system.clone()
+    let unnamed = !j.stored && p.history is .None && j.title.is_empty() && !p.hidden
+    if !p.extra.is_empty() { ag.system.push("\n\n${p.extra}") }
+    if !j.stored && p.history is .None {
+        let title = if j.title.is_empty() { clip(p.text.replace("\n", " ").trim(), 80) } else { j.title.clone() }
+        ag.start(title)
+        let o = Obj.new()
+        o.text("session_id", j.key)
+        o.text("title", title)
+        Hub.edit({ mut h => let i = h.at(j.rid); if i < h.live.len() { h.live[i].stored = true; h.live[i].title = title.clone() } })
+        Hub.emit(j.rid, "session.title", o.done())
+    }
+    touch_session(j.key, j.source, "")?
+    let (calls, tin, tout) = (ag.api_calls, ag.tokens_in, ag.tokens_out)
+    let end = TurnEnd {}
+    let got = served_turn(mut ag, num, p.text)
+    match got {
+        .Ok(text) => end.text = text.clone()
+        .Err(e) => {
+            let stopped = false
+            Hub.edit({ mut h => let i = h.at(j.rid); if i < h.live.len() { stopped = h.live[i].stop; end.text = h.live[i].said.clone() } })
+            if stopped { end.status = "interrupted" } else {
+                end.status = "error"
+                end.error = e.why.clone()
+            }
+        }
+    }
+    ag.system = system
+    if unnamed && got is .Ok(_) { title_later(c, j.key) }
+    let next = turn_done(ag, p.kind, p.text, got, ag.api_calls - calls)
+    send_due(j.rid, next)
+    tell_control(j.rid, j.key, true)
+    end.calls = ag.api_calls - calls
+    end.tokens_in = ag.tokens_in - tin
+    end.tokens_out = ag.tokens_out - tout
+    let last = ag.last_prompt
+    Hub.edit({ mut h => let i = h.at(j.rid); if i < h.live.len() { h.live[i].last_prompt = last; h.live[i].cwd = ag.cwd.clone() } })
+    touch_session(j.key, j.source, "")?
+    Hub.give_agent(j.rid, ag)
+    end
+}
+
+/// Shows a note in a session, and queues what the program goes on with by itself.
+priv fn send_due(rid: str, d: Due) needs { Hub } {
+    if !d.show.is_empty() {
+        let o = Obj.new()
+        o.text("kind", "process")
+        o.text("text", d.show)
+        Hub.emit(rid, "status.update", o.done())
+    }
+    if !d.text.is_empty() { let _ = submit_prompt(rid, Prompt { text: d.text.clone(), hidden: true, kind: d.kind.clone() }, false) }
+}
+
+/// Looks every second whether background work, a loop or a goal wants to go on in an idle session.
+priv fn watch_due(c: Config) needs { Hub, Sys } {
+    let end = try {
+        provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+            open_serve_store()?
+            let seen: Map<str, str> = Map.new()
+            while !std.tasks.scope_cancelled() {
+                let idle: Vec<(str, str, Config)> = []
+                let shown: Vec<(str, str, Config)> = []
+                let old = now_s() - 1800
+                Hub.edit({ mut h =>
+                    // A session that nobody looks at for half an hour is read from the store again when needed.
+                    for i in 0..h.live.len() {
+                        if h.live[i].stored && !h.live[i].running && h.live[i].clients.is_empty() && h.live[i].active < old && h.live[i].agent is .Some(_) {
+                            h.live[i].agent = .None
+                            h.live[i].ring = []
+                            h.live[i].ring_bytes = 0
+                            h.live[i].lost = h.live[i].seq
+                        }
+                    }
+                    for l in h.live { if l.stored && !l.clients.is_empty() { shown.push((l.rid.clone(), l.key.clone(), l.cfg.clone())) } }
+                    for l in h.live { if l.stored && !l.running && l.queue.is_empty() { idle.push((l.rid.clone(), l.key.clone(), l.cfg.clone())) } }
+                })
+                for x in shown {
+                    if x.2.home == c.home { tell_subagents(x.0, x.1, mut seen) } else {
+                        let _ = try { provide { sql.sqlite.Open(db_path(x.2), .{ trusted: true }) } { tell_subagents(x.0, x.1, mut seen) } } catch { _ => {} }
+                    }
+                }
+                for x in idle {
+                    if x.2.home == c.home { if due_for(x.2, x.1) is .Some(d) { send_due(x.0, d) } } else {
+                        // A session of another profile lives in that profile's store.
+                        let d: Option<Due> = try { provide { sql.sqlite.Open(db_path(x.2), .{ trusted: true }) } { due_for(x.2, x.1) } } catch { _ => .None }
+                        if d is .Some(d) { send_due(x.0, d) }
+                    }
+                    if x.2.home == c.home { follow_title(x.0, title_of(x.1)) }
+                }
+                let on: Option<()> = try std.tasks.sleep(std.time.millis(1000))
+                if on is .None { break }
+            }
+        }
+    } catch { e => serve_log(c, "background work is not watched: $e") }
+    end
+}
+
+/// Tells the clients about a title that another process gave.
+priv fn follow_title(rid: str, t: str) needs { Hub } {
+    let o = Obj.new()
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() && !t.is_empty() && h.live[i].title != t {
+            h.live[i].title = t.clone()
+            o.text("session_id", h.live[i].key)
+            o.text("title", t)
+        }
+    })
+    if o.first { return }
+    Hub.emit(rid, "session.title", o.done())
+    Hub.cast("sessions.changed", "{\"full_refresh\":true}")
+}
+
+/// Replaces what is stored of a session by the history a client sent.
+priv fn set_history(j: Job, c: Config, rows: Vec<(str, str, str)>) needs { Hub, sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !j.stored {
+        let title = clip((if rows.is_empty() { match j.prompt { .Some(p) => p.text, .None => "" } } else { rows[0].1 }).replace("\n", " ").trim(), 80)
+        add_session(j.key, j.cwd, c.model, title, "")?
+        Hub.edit({ mut h => let i = h.at(j.rid); if i < h.live.len() { h.live[i].stored = true; h.live[i].title = title.clone() } })
+    }
+    let _ = sql"DELETE FROM messages WHERE session = ${j.key}".exec()?
+    let _ = sql"DELETE FROM compactions WHERE session = ${j.key}".exec()?
+    for r in rows { let _ = add_message(j.key, r.0, r.1, r.2)? }
+}
+
+/// Notes how an API run ended. The wire's words for it are the run API's.
+priv fn end_run(id: str, end: TurnEnd) needs { Hub, std.sys.Clock } {
+    if id.is_empty() { return }
+    let now = now_s()
+    Hub.edit({ mut h =>
+        for i in 0..h.runs.len() {
+            if h.runs[i].id == id {
+                h.runs[i].status = if end.status == "interrupted" { "cancelled" } else if end.status == "error" { "failed" } else { "completed" }
+                h.runs[i].last_event = "run.${h.runs[i].status}"
+                h.runs[i].output = end.text.clone()
+                h.runs[i].error = end.error.clone()
+                h.runs[i].tokens_in = end.tokens_in
+                h.runs[i].tokens_out = end.tokens_out
+                h.runs[i].calls = end.calls
+                h.runs[i].updated = now
+            }
+        }
+    })
+}
+
+priv fn finish_turn(rid: str, run: str, end: TurnEnd) needs { Hub, std.sys.Clock } {
+    let now = now_s()
+    end_run(run, end)
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() {
+            h.live[i].calls += end.calls
+            h.live[i].tokens_in += end.tokens_in
+            h.live[i].tokens_out += end.tokens_out
+            h.live[i].active = now
+        }
+    })
+    let o = Obj.new()
+    o.text("text", end.text)
+    o.raw("usage", live_usage(rid))
+    o.text("status", end.status)
+    if !end.error.is_empty() {
+        o.text("error", end.error)
+        o.flag("recoverable", true)
+    }
+    Hub.emit(rid, "message.complete", o.done())
+    let more = false
+    Hub.edit({ mut h => let i = h.at(rid); more = i < h.live.len() && (!h.live[i].queue.is_empty() || !h.live[i].nudges.is_empty()) })
+    Hub.emit(rid, "session.info", live_info_as(rid, more))
+    Hub.cast("sessions.changed", "{\"full_refresh\":true}")
+}
+
+/// Token counts of a live session in the shape of the status bar.
+pub fn live_usage(rid: str) -> str needs { Hub } {
+    let o = Obj.new()
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() {
+            o.text("model", h.live[i].cfg.model)
+            o.num("input", h.live[i].tokens_in)
+            o.num("output", h.live[i].tokens_out)
+            o.num("prompt", h.live[i].tokens_in)
+            o.num("completion", h.live[i].tokens_out)
+            o.num("total", h.live[i].tokens_in + h.live[i].tokens_out)
+            o.num("calls", h.live[i].calls)
+            let full = std.num.max(h.live[i].cfg.context_length.to_i64(), 1)
+            o.num("context_used", h.live[i].last_prompt)
+            o.num("context_max", full)
+            o.num("context_percent", std.num.min(h.live[i].last_prompt * 100 / full, 100))
+        }
+    })
+    o.done()
+}
+
+pub fn live_info(rid: str) -> str needs { Hub } {
+    let on = false
+    Hub.edit({ mut h => let i = h.at(rid); on = i < h.live.len() && h.live[i].running })
+    live_info_as(rid, on)
+}
+
+/// The `session.info` record of a live session.
+priv fn live_info_as(rid: str, running: bool) -> str needs { Hub } {
+    let usage = live_usage(rid)
+    let cfg: Option<Config> = .None
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { cfg = .Some(h.live[i].cfg.clone()) } })
+    let (provider, model) = match cfg { .Some(c) => model_parts(c), .None => ("", "") }
+    let o = Obj.new()
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() {
+            o.text("model", model)
+            o.text("provider", provider)
+            o.text("reasoning_effort", h.live[i].cfg.at("agent.reasoning_effort", ""))
+            o.text("service_tier", "")
+            o.flag("fast", false)
+            o.flag("yolo", h.live[i].mode == .Yolo)
+            o.text("approval_mode", if h.live[i].mode == .Yolo { "off" } else { "manual" })
+            o.raw("tools", "{}")
+            o.raw("skills", "{}")
+            o.text("cwd", h.live[i].cwd)
+            o.raw("branch", "null")
+            o.raw("project", "null")
+            o.text("terminal_backend", "local")
+            o.text("personality", "")
+            o.flag("running", running)
+            if running { o.num("turn_started_at", h.live[i].turn_at) } else { o.raw("turn_started_at", "null") }
+            o.text("title", h.live[i].title)
+            o.text("stored_session_id", h.live[i].key)
+            o.num("desktop_contract", 8)
+            o.text("version", SERVE_VERSION)
+            o.text("release_date", "")
+            o.raw("usage", usage)
+            o.text("profile_name", profile_name(h.live[i].cfg))
+            o.raw("mcp_servers", "[]")
+        }
+    })
+    o.done()
+}
+
+pub const SERVE_VERSION: str = "0.1.0"
+
+/// Starts a task for every session that gets a prompt, until the hub stops.
+pub fn run_jobs(c: Config, cron: bool) needs { Chat, Hub, Sys, Web, Api, http.Client } {
+    scope {
+        let due = fork { watch_due(c) }
+        let jobs = fork { if cron { cron_watch(c) } }
+        let busy = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !std.tasks.scope_cancelled() {
+            let .Some(num) = Hub.take_job() else { break }
+            busy = reap(move busy)
+            busy.push_linear(fork { if !run_shell(num) { run_live(num) } })
+        }
+        Vec.drain_with(move busy) { move t => t.cancel() }
+        due.cancel()
+        jobs.cancel()
+    }
+}
+
+/// Forgets the tasks that have ended.
+priv fn reap(move v: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let keep = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    let from = move v
+    while true {
+        match try from.pop_linear() {
+            .Ok(t) => if t.is_finished() { t.join_ok() } else { keep.push_linear(move t) }
+            .Err(_) => break
+        }
+    }
+    Vec.drain_with(move from) { move t => t.cancel() }
+    keep
+}
+
+/// Gives a prompt to a live session. Answers "streaming", or "queued" when a turn is running, or
+/// "" when the session is gone.
+pub fn submit_prompt(rid: str, p: Prompt, first: bool) -> str needs { Hub } {
+    let how = ""
+    let num: u64 = 0
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() {
+            num = h.live[i].num
+            let next: Vec<Prompt> = []
+            if first { next.push(p.clone()) }
+            for q in h.live[i].queue { next.push(q.clone()) }
+            if !first { next.push(p.clone()) }
+            h.live[i].queue = move next
+            how = if h.live[i].running { "queued" } else { "streaming" }
+            if !h.live[i].running { h.live[i].stop = false }
+            h.live[i].running = true
+        }
+    })
+    if how == "streaming" { Hub.job(num) }
+    how
+}

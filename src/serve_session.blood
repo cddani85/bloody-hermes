@@ -1,0 +1,454 @@
+/// What the desktop app can ask about one open session besides its turns: goal, loop and heartbeat,
+/// snapshots, side questions, subagents, the split of the context; and the vault, pictures and the
+/// command line. Methods and their shapes are Hermes Agent's `tui_gateway` (MIT, Nous Research).
+namespace bhermes
+
+// ── Goal, loop, heartbeat ───────────────────────────────────────────────────
+
+/// Copies the named fields of `r` that it has.
+priv fn some_fields(r: Rec, names: str) -> Rec {
+    let o = Rec.new()
+    for n in words_list(names) { if r.has(n) && r.raw(n) != "null" && r.raw(n) != "\"\"" { o.put_raw(n, r.raw(n)) } }
+    o
+}
+
+priv fn goal_shown(g: Rec, now: i64) -> str {
+    let o = some_fields(g, "created_at paused_reason last_reason")
+    o.put("title", g.str("goal"))
+    o.put("status", g.str("status"))
+    o.put_int("turns_used", g.int("turns_used", 0))
+    o.put_int("max_turns", g.int("max_turns", 0))
+    o.put_raw("contract", if g.has("contract") { g.raw("contract") } else { "{}" })
+    o.put_strs("subgoals", g.strs("subgoals"))
+    let gates: Vec<str> = []
+    for x in recs_of(g.raw("gates")) { gates.push(some_fields(x, "command timeout_seconds max_retries attempts last_exit_code").done()) }
+    o.put_raw("gates", json_array(gates))
+    if g.int("last_turn_at", 0) > 0 { o.put_int("updated_at", g.int("last_turn_at", 0)) }
+    // The app knows no verdict that waits for somebody; it is a kind of block to it.
+    let v = g.str("last_verdict")
+    if !v.is_empty() { o.put("last_verdict", if v.starts_with("needs_") { "blocked" } else { v }) }
+    let why = g.str("waiting_reason")
+    if g.int("waiting_until", 0) > now { o.put_raw("wait_barrier", "{\"type\":\"until\",\"until_at\":${g.int("waiting_until", 0)},\"reason\":${js(why)}}") } else if g.int("waiting_on_pid", 0) > 0 { o.put_raw("wait_barrier", "{\"type\":\"pid\",\"target\":${g.int("waiting_on_pid", 0)},\"reason\":${js(why)}}") }
+    o.done()
+}
+
+/// The goal, loop and heartbeat of a session.
+pub fn control_json(key: str) -> str needs { sql.Db, std.sys.Clock } {
+    let (g, l, h) = (goal_load(key), loop_load(key), heartbeat_load(key))
+    let at: i64 = 0
+    let goal: str = match g {
+        .Some(x) => {
+            at = std.num.max(x.int("created_at", 0), x.int("last_turn_at", 0))
+            goal_shown(x, now_s())
+        }
+        .None => "null"
+    }
+    let busy = g is .Some(x) && x.str("status") == "active"
+    let lap: str = match l {
+        .Some(x) => {
+            at = std.num.max(at, std.num.max(x.int("created_at", 0), x.int("last_fired_at", 0)))
+            let o = some_fields(x, "prompt status mode paused_reason last_stop_reason")
+            for n in ["interval_seconds", "current_delay", "times", "max_ticks", "ticks_fired", "created_at", "last_fired_at", "next_due_at"] { o.put_int(n, x.int(n, 0)) }
+            o.put("until", x.str("until"))
+            o.put_bool("awaiting_response", x.bool("awaiting_response", false))
+            o.put_bool("deferred_by_goal", busy)
+            o.done()
+        }
+        .None => "null"
+    }
+    let beat: str = match h {
+        .Some(x) => {
+            at = std.num.max(at, std.num.max(x.int("created_at", 0), x.int("last_fired_at", 0)))
+            let o = some_fields(x, "prompt status")
+            for n in ["interval_seconds", "created_at", "last_fired_at", "fire_count"] { o.put_int(n, x.int(n, 0)) }
+            o.done()
+        }
+        .None => "null"
+    }
+    let body = "\"goal\":$goal,\"loop\":$lap,\"heartbeat\":$beat"
+    let none = g is .None && l is .None && h is .None
+    "{$body,\"revision\":\"${if none { "" } else { sha256_hex(std.bytes.of_str(body)) }}\",\"updated_at\":$at}"
+}
+
+/// Tells the windows of a session how its goal, loop and heartbeat stand. With `some` only when it
+/// has one of them.
+pub fn tell_control(rid: str, key: str, some: bool) needs { Hub, sql.Db, std.sys.Clock } {
+    let now = control_json(key)
+    if some && now.contains("\"revision\":\"\"") { return }
+    Hub.emit(rid, "session.control.update", "{\"control\":$now}")
+}
+
+priv fn session_control(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { RpcError } {
+    let rid = live_id(p)?
+    let key = live_key(rid)
+    let action = arg_str(p, "action", "").trim()
+    let a = p.get("args") ?? std.json.Value.Null
+    let (kind, verb) = match try action.find(".") { .Ok(i) => (action[..i].clone(), action[i + 1..].clone()), .Err(_) => ("", "") }
+    let text = arg_str(a, "text", "").trim()
+    let arg = match action {
+        "goal.pause" | "goal.resume" | "goal.clear" | "goal.unwait" | "loop.pause" | "loop.resume" | "loop.stop" | "heartbeat.pause" | "heartbeat.resume" | "heartbeat.clear" => verb
+        "goal.edit" => "-- $text"
+        "subgoal.add" => "add $text"
+        "subgoal.remove" => "remove ${arg_i64(a, "index", 0)}"
+        "subgoal.clear" => "remove all"
+        _ => fail rpc_err(4004, if action.is_empty() { "action is required" } else { "unknown action: ${clip(action, 80)}" })
+    }
+    if text.is_empty() && (action == "goal.edit" || action == "subgoal.add") { fail rpc_err(4004, "text is required") }
+    let old = goal_load(key)
+    if (kind == "subgoal" || action == "goal.edit") && old is .None { fail rpc_err(4004, "No active goal.") }
+    // The window may show a goal that another one has replaced.
+    let seen = arg_str(a, "expected_title", "")
+    if !seen.is_empty() && old is .Some(g) && g.str("goal") != seen { fail rpc_err(4004, "The goal has changed. Look at it again.") }
+    let r = if kind == "loop" { loop_command(w.cfg, key, arg) } else if kind == "heartbeat" { heartbeat_command(key, arg) } else {
+        provide { Front.Nobody, Llm.Router(w.cfg) } { goal_command(w.cfg, key, arg, false, "") }
+    }
+    if r.bad { fail rpc_err(4004, r.text) }
+    if !r.prompt.is_empty() { let _ = submit_prompt(rid, Prompt { text: r.prompt.clone(), hidden: true, kind: if kind == "loop" { "loop" } else { "goal" } }, false) }
+    tell_control(rid, key, false)
+    "{\"control\":${control_json(key)},\"dispatch\":{\"type\":\"exec\",\"output\":${js(r.text)},\"notice\":null,\"message\":null,\"display\":null}}"
+}
+
+// ── Snapshots ───────────────────────────────────────────────────────────────
+
+priv fn live_place(rid: str) -> (Config, str) needs { Hub } fails { RpcError } {
+    let found: Option<(Config, str)> = .None
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { found = .Some((h.live[i].cfg.clone(), h.live[i].cwd.clone())) } })
+    let .Some(f) = found else { fail rpc_err(4001, "session not found") }
+    f
+}
+
+priv fn rollback_rpc(w: Caller, method: str, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let rid = live_id(p)?
+    let (c, cwd) = live_place(rid)?
+    if !checkpoints_on(c) { if method == "rollback.list" { return "{\"enabled\":false,\"checkpoints\":[]}" } else if method == "rollback.session_diff" { return "{\"enabled\":false,\"success\":false,\"stat\":\"\",\"diff\":\"\",\"diff_lines\":0,\"empty\":false,\"error\":null}" } else { fail rpc_err(4015, "Checkpoints are not enabled") } }
+    let all = list_checkpoints(c, cwd)
+    if method == "rollback.list" {
+        let rows: Vec<str> = []
+        for k in all { rows.push("{\"hash\":${js(k.hash)},\"timestamp\":${js(k.time)},\"message\":${js(k.reason)}}") }
+        return "{\"enabled\":true,\"checkpoints\":${json_array(rows)}}"
+    }
+    if method == "rollback.session_diff" {
+        let diff = session_diff(c, cwd)
+        return "{\"enabled\":true,\"success\":true,\"stat\":${js(if all.is_empty() { "" } else { checkpoint_diff(c, all[all.len() - 1], "--stat").trim_end() })},\"diff\":${js(clip(diff, 1_000_000))},\"diff_lines\":${std.text.lines(diff).len()},\"empty\":${diff.trim().is_empty()},\"error\":null}"
+    }
+    let want = arg_str(p, "hash", "")
+    let hit: Option<Checkpoint> = .None
+    let n = parsed_u64(want) ?? 0
+    for i in 0..all.len() { if all[i].hash == want || want.len() >= 7 && all[i].hash.starts_with(want) || want.len() < 4 && n == i + 1 { hit = .Some(all[i].clone()) } }
+    let .Some(k) = hit else { fail rpc_err(4015, "no such checkpoint: ${clip(want, 60)}") }
+    if method == "rollback.diff" {
+        return "{\"stat\":${js(checkpoint_diff(c, k, "--stat").trim_end())},\"diff\":${js(clip(checkpoint_diff(c, k, ""), 1_000_000))},\"rendered\":null}"
+    }
+    let busy = false
+    Hub.edit({ mut h => let i = h.at(rid); busy = i < h.live.len() && h.live[i].running })
+    if busy { fail rpc_err(4009, "session busy: stop the turn before you put files back") }
+    let file = arg_str(p, "file_path", "")
+    let r = restore_checkpoint(c, k, cwd, file, arg_bool(p, "all", false))
+    if !r.error.is_empty() { return "{\"success\":false,\"error\":${js(r.error)}}" }
+    if !r.files.is_empty() {
+        // The agent must not take its old view of these files for the truth.
+        let (ag, held) = live_agent(w, rid)?
+        if held {
+            provide { Front.Wire(rid) } { ag.files_back("/rollback ${clip(k.hash, 8)}", "Files: ${std.text.join(r.files, ", ")}") }
+            Hub.give_agent(rid, ag)
+        }
+    }
+    let o = Obj.new()
+    o.flag("success", true)
+    o.text("restored_to", clip(k.hash, 8))
+    o.text("reason", k.reason)
+    o.text("directory", k.dir)
+    if !file.is_empty() { o.text("file", file) }
+    for x in [("restored_files", r.files), ("skipped_user_edits", r.kept), ("skipped_oversize", r.too_large), ("failed_deletes", r.failed)] { o.raw(x.0, std.json.encode<Vec<str>>(x.1)) }
+    o.done()
+}
+
+// ── Side questions and subagents ────────────────────────────────────────────
+
+/// Answers a side question once the app knows its task id: `prompt.btw` is done then.
+pub fn answer_beside(w: Caller, p: std.json.Value, task: str) needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+    let rid = arg_str(p, "session_id", "")
+    let q = arg_str(p, "text", "").trim()
+    let text = try {
+        let (ag, held) = live_agent(w, rid)?
+        if held { Hub.give_agent(rid, ag.clone()) }
+        provide { Front.Nobody, Llm.Router(ag.cfg) } { btw_answer(ag.cfg, ag.sid, ag.cwd, ag.msgs, q) }
+    } catch { RpcError { code: _, why } => "It did not work: $why", e => "It did not work: $e" }
+    Hub.emit(rid, "btw.complete", "{\"task_id\":${js(task)},\"question\":${js(q)},\"text\":${js(text)}}")
+}
+
+/// The background subagents of the sessions `keys`, one row per task.
+priv fn subagent_rows(keys: Vec<str>, running: bool) -> Vec<str> needs { sql.Db, std.sys.Process } {
+    open_delegations()
+    let out: Vec<str> = []
+    for key in keys {
+        for r in delegations_of(key) {
+            let on = r.state == "running" && child_alive(r.pid)
+            if running && !on { continue }
+            let spec = json_of(r.spec)
+            let done = json_of(r.result)
+            let list = spec.get("tasks") ?? std.json.Value.Null
+            for i in 0..list.len() {
+                let .Some(t) = list.at_view(i) else { continue }
+                let o = Obj.new()
+                o.text("subagent_id", arg_str(t, "sid", ""))
+                o.text("child_session_id", arg_str(t, "sid", ""))
+                o.text("delegation_id", r.id)
+                o.num("task_index", i.to_i64())
+                o.num("depth", arg_i64(spec, "depth", 0) + 1)
+                o.text("goal", clip(arg_str(t, "goal", ""), 400))
+                o.text("model", arg_str(t, "model", arg_str(spec, "model", "")))
+                let end = match done.at_view(i) { .Some(x) => arg_str(x, "status", "failed"), .None => "interrupted" }
+                o.text("status", if on { "running" } else { end })
+                o.flag("accepting_steer", on)
+                out.push(o.done())
+            }
+        }
+    }
+    out
+}
+
+/// Tells the clients of a session which background subagents began and ended since the last look.
+/// `seen` holds the state of each one; what was there at the first look is not news.
+pub fn tell_subagents(rid: str, key: str, mut seen: Map<str, str>) needs { Hub, sql.Db, std.sys.Process } {
+    let first = !seen.contains(key)
+    if first { seen.insert(key.clone(), "") }
+    for r in subagent_rows([key.clone()], false) {
+        let v = json_of(r)
+        let id = arg_str(v, "subagent_id", "")
+        let (now, was) = (arg_str(v, "status", ""), seen.get(id) ?? "")
+        if now == was { continue }
+        seen.insert(id, now.clone())
+        if first && now != "running" { continue }
+        let o = some_fields(Rec.from_value(v) ?? Rec.new(), "subagent_id child_session_id delegation_id task_index depth goal model status")
+        o.put_raw("task_count", "1")
+        if was.is_empty() { Hub.emit(rid, "subagent.start", o.done()) }
+        if now != "running" { Hub.emit(rid, "subagent.complete", o.done()) }
+    }
+}
+
+/// The running subagent `who` of the live session `rid`.
+priv fn own_subagent(rid: str, who: str) -> bool needs { Hub, sql.Db, std.sys.Process } {
+    for r in subagent_tree(live_key(rid), true) { if arg_str(json_of(r), "subagent_id", "") == who { return true } }
+    false
+}
+
+priv fn all_keys() -> Vec<str> needs { Hub } {
+    let keys: Vec<str> = []
+    Hub.edit({ mut h => for l in h.live { keys.push(l.key.clone()) } })
+    keys
+}
+
+priv fn subagent_rpc(c: Config, method: str, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    if method == "subagent.roster" {
+        let rows: Vec<str> = []
+        for k in all_keys() {
+            let tasks: Vec<str> = []
+            for r in subagent_rows([k.clone()], true) { tasks.push(some_fields(Rec.from_value(json_of(r)) ?? Rec.new(), "subagent_id goal status").done()) }
+            let n = running_processes(c, k)
+            if !tasks.is_empty() || n > 0 { rows.push("{\"session_id\":${js(k)},\"subagents\":${tasks.len()},\"background\":$n,\"tasks\":${json_array(tasks)}}") }
+        }
+        return "{\"sessions\":${json_array(rows)}}"
+    }
+    let rid = live_id(p)?
+    let who = arg_str(p, "subagent_id", "")
+    match method {
+        "subagent.interrupt" => {
+            let found = own_subagent(rid, who)
+            if found { send_inbox(who, "stop", "") }
+            "{\"found\":$found,\"subagent_id\":${js(who)}}"
+        }
+        "subagent.steer" => {
+            let text = arg_str(p, "text", "").trim()
+            if text.is_empty() { fail rpc_err(4004, "text is required") }
+            let found = own_subagent(rid, who)
+            if found { send_inbox(who, "steer", text) }
+            "{\"status\":\"${if found { "queued" } else { "rejected" }}\",\"subagent_id\":${js(who)},\"text\":${js(text)}}"
+        }
+        "subagent.tail" => {
+            let mine = false
+            for r in subagent_tree(live_key(rid), false) { if arg_str(json_of(r), "subagent_id", "") == who { mine = true } }
+            if !mine { return "{\"subagent_id\":${js(who)},\"available\":false,\"text\":\"\",\"truncated\":false}" }
+            let text = ""
+            for m in sql"SELECT id, content FROM messages WHERE session = ${who} AND content <> '' ORDER BY id DESC LIMIT 60".query_as<TextRow>()? { if text.len() < 16_384 { text = "${m.content}\n\n$text" } }
+            "{\"subagent_id\":${js(who)},\"available\":true,\"text\":${js(clip_tail(text, 16_384))},\"truncated\":${text.len() > 16_384}}"
+        }
+        _ => {
+            let (live, all) = (subagent_rows([live_key(rid)], true), subagent_rows([live_key(rid)], false))
+            let (jobs, ends): (Vec<str>, Vec<str>) = ([], [])
+            for r in all {
+                let x = Rec.from_value(json_of(r)) ?? Rec.new()
+                jobs.push(some_fields(x, "delegation_id task_index status goal").done())
+                if x.str("status") != "running" { ends.push(some_fields(x, "delegation_id task_index status").done()) }
+            }
+            "{\"subagents\":${json_array(live)},\"delegations\":${json_array(jobs)},\"outcomes\":${json_array(ends)}}"
+        }
+    }
+}
+
+priv fn running_processes(c: Config, key: str) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let n: i64 = 0
+    for r in jlist(json_of(run_process(c, key, "", json_of("{\"action\":\"list\"}"))), "processes") { if arg_str(r, "status", "") == "running" { n += 1 } }
+    n
+}
+
+/// How the context of a session is filled. Sizes are estimates of four characters to a token.
+priv fn context_split(w: Caller, rid: str) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let (ag, held) = live_agent(w, rid)?
+    if held { Hub.give_agent(rid, ag.clone()) }
+    let (mcp, tools, chat) = (0u64, 0u64, 0u64)
+    for t in tools_in(ag.tools) { if t.name.starts_with("mcp_") { mcp += t.about.len() } }
+    tools = if ag.tools.len() > mcp { ag.tools.len() - mcp } else { 0 }
+    for m in ag.msgs { chat += m.json.len() }
+    let rows: Vec<str> = []
+    let sum: i64 = 0
+    for (id, label, n) in [("system_prompt", "System prompt", ag.system.len()), ("tool_definitions", "Tools", tools), ("mcp", "MCP", mcp), ("conversation", "Conversation", chat)] {
+        let t = n.to_i64() / 4
+        sum += t
+        let short = if id == "system_prompt" { "system" } else if id == "tool_definitions" { "tools" } else { id }
+        if t > 0 || id == "conversation" { rows.push("{\"id\":\"$id\",\"label\":\"$label\",\"color\":\"var(--context-usage-$short)\",\"tokens\":$t}") }
+    }
+    let max = std.num.max(ag.cfg.context_length.to_i64(), 1)
+    let used = if ag.last_prompt > 0 { ag.last_prompt } else { sum }
+    "{\"categories\":${json_array(rows)},\"context_max\":$max,\"context_used\":$used,\"context_percent\":${std.num.min(used * 100 / max, 100)},\"estimated_total\":$sum,\"context_estimated\":${ag.last_prompt == 0},\"context_source\":\"${if ag.last_prompt > 0 { "provider_usage" } else { "local_estimate" }}\",\"model\":${js(ag.cfg.model)}}"
+}
+
+// ── Vault, pictures, command line ───────────────────────────────────────────
+
+priv fn vault_rpc(c: Config, method: str, p: std.json.Value) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { RpcError } {
+    try {
+        match method {
+            "vault.add" | "vault.update" => {
+                let fields: Vec<(str, str)> = []
+                if p.get_view("secret") is .Some(s) { for k in json_keys(s) { fields.push((k.clone(), arg_str(s, k, ""))) } }
+                if method == "vault.update" { return "{\"updated\":${vault_update(c, arg_str(p, "id", ""), arg_str(p, "label", ""), arg_str(p, "origin", ""), fields)?}}" }
+                "{\"id\":${js(vault_add(c, arg_str(p, "kind", "login"), arg_str(p, "label", ""), arg_str(p, "origin", ""), fields)?)}}"
+            }
+            "vault.remove" => "{\"removed\":${vault_remove(c, arg_str(p, "id", ""))?}}"
+            "vault.sources" => "{\"sources\":[{\"name\":\"local\",\"display_name\":\"Local vault\",\"enabled\":true,\"needs_unlock\":false,\"unlocked\":true,\"installed\":true}]}"
+            "vault.lock" => "{\"locked\":true}"
+            _ => {
+                let rows: Vec<str> = []
+                for v in vault_items(c)? {
+                    // Everything but the secret part, of which only the presence of a one-time code shows.
+                    let o = some_fields(Rec.from_value(v) ?? Rec.new(), "id kind label origin created_at identifier identifier_type")
+                    o.put_bool("has_otp", v.get_view("secret") is .Some(s) && has_arg(s, "otp_secret"))
+                    o.put("backend", "local")
+                    rows.push(o.done())
+                }
+                "{\"items\":${json_array(rows)}}"
+            }
+        }
+    } catch { VaultError { why } => fail rpc_err(5040, why) }
+}
+
+/// A picture file as a data URL, or "" when it is none or over `most` bytes.
+pub fn picture_url(path: str, most: u64) -> str needs { std.sys.Fs } {
+    if !path.starts_with("/") { return "" }
+    let size: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if !(size is .Some(s) && s.len <= most) { return "" }
+    let data = std.sys.Fs.read(path) ?? []
+    let kind = image_kind(data.view_of())
+    if kind.is_empty() { "" } else { "data:$kind;base64,${std.enc.base64_str(data.view_of(), .Standard)}" }
+}
+
+priv fn image_rpc(w: Caller, p: std.json.Value) -> str needs { Sys, Api } {
+    let c = w.cfg.reload()
+    let can = image_ready(c)
+    let prompt = arg_str(p, "prompt", "").trim()
+    if p.get_view("probe") is .Some(x) && !(x is .Null) || !can { return "{\"available\":$can}" }
+    let v = json_of(run_image_generate(ToolCtx { cfg: c.clone(), sid: "", cwd: w.cwd.clone(), mode: .Yolo, child: false }, json_of("{\"prompt\":${js(prompt)},\"aspect_ratio\":${js(arg_str(p, "aspect_ratio", "landscape"))}}")))
+    let image = arg_str(v, "image", "")
+    let o = Obj.new()
+    o.flag("available", true)
+    o.flag("success", !image.is_empty())
+    o.text("image", image)
+    let data = picture_url(image, std.num.clamp(arg_i64(p, "max_bytes", 20_000_000), 1, 50_000_000).to_u64())
+    if !data.is_empty() { o.text("image_data", data) }
+    if image.is_empty() { o.text("error", arg_str(v, "error", "No picture came back")) }
+    o.done()
+}
+
+priv fn cli_rpc(c: Config, p: std.json.Value) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let args: Vec<str> = []
+    if p.get_view("argv") is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { args.push(x.as_str() ?? "") } } }
+    let first = if args.is_empty() { "" } else { std.text.ascii_lower_str(args[0]) }
+    let hint = match first {
+        "" => "bhermes alone talks with a person: run it in a terminal"
+        "setup" => "bhermes setup asks questions: run it in a terminal"
+        "gateway" | "serve" | "dashboard" | "acp" | "proxy" => "bhermes $first keeps running: start it in a terminal"
+        "config" if args.len() > 1 && args[1] == "edit" => "bhermes config edit opens an editor: run it in a terminal"
+        _ => ""
+    }
+    if !hint.is_empty() { return "{\"blocked\":true,\"hint\":${js(hint)},\"code\":-1,\"output\":\"\"}" }
+    let r = self_run(c, args, std.num.clamp(arg_i64(p, "timeout", 240), 1, 600).to_u64())
+    "{\"blocked\":false,\"code\":${if r.timed_out { 124 } else { r.code }},\"output\":${js(clip_tail(r.out, 48_000))}}"
+}
+
+/// The calls of this file. `.None` for any other method.
+/// Which browser the browser tools drive: `bhermes browser connect` and `disconnect`.
+priv fn browser_rpc(c: Config, p: std.json.Value) -> str needs { Sys } fails { RpcError } {
+    let what = arg_str(p, "action", "status")
+    let url = arg_str(p, "url", "").trim()
+    if url.starts_with("-") { fail rpc_err(4015, "unsupported browser url: ${clip(url, 80)}") }
+    let said: Vec<str> = []
+    match what {
+        "status" => {}
+        "connect" | "disconnect" => {
+            let words: Vec<str> = ["browser", what.clone()]
+            if what == "connect" && !url.is_empty() { words.push(url.clone()) }
+            let got = self_run(c, words, 30)
+            for l in got.out.lines() { if !l.trim().is_empty() { said.push(l.trim()) } }
+            if got.code != 0 { fail rpc_err(5031, clip(std.text.join(said, " "), 600)) }
+        }
+        _ => fail rpc_err(4015, "unknown action: ${clip(what, 40)}")
+    }
+    let (kind, at) = pick_backend(c, false)
+    "{\"connected\":${kind == "cdp"},\"url\":${if kind == "cdp" { js(hidden_url(at)) } else { "\"\"" }},\"messages\":${std.json.encode<Vec<str>>(said)}}"
+}
+
+pub fn session_more(w: Caller, method: str, p: std.json.Value) -> Option<str>
+    needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { RpcError, sql.Error } {
+    let c = w.cfg
+    .Some(match method {
+        "session.control.read" => "{\"control\":${control_json(live_key(live_id(p)?))}}"
+        "session.control" => session_control(w, p)?
+        "rollback.list" | "rollback.diff" | "rollback.session_diff" | "rollback.restore" => rollback_rpc(w, method, p)?
+        "rollback.file_history" | "rollback.file_restore" => versions_rpc(w, method, p)?
+        "session.foreign.list" | "session.foreign.preview" | "session.foreign.import" => foreign_rpc(w, method, p)?
+        "browser.manage" => browser_rpc(c, p)?
+        "i18n.languages" => "{\"languages\":[{\"id\":\"en\",\"endonym\":\"English\",\"rtl\":false,\"source\":\"bundled\",\"surfaces\":[\"core\",\"tui\",\"desktop\"]}]}"
+        "i18n.catalog" => "{\"lang\":\"en\",\"surface\":${js(arg_str(p, "surface", "core"))},\"messages\":{}}"
+        "prompt.background" => {
+            let text = arg_str(p, "text", "").trim()
+            if text.is_empty() { fail rpc_err(4012, "text required") }
+            "{\"task_id\":${js(run_beside(w, live_id(p)?, text)?)}}"
+        }
+        "prompt.btw" => {
+            let _ = live_id(p)?
+            if arg_str(p, "text", "").trim().is_empty() { fail rpc_err(4012, "text required") }
+            "{\"task_id\":\"btw_${clip(new_id(), 8)}\"}"
+        }
+        "subagent.list" | "subagent.roster" | "subagent.tail" | "subagent.interrupt" | "subagent.steer" => subagent_rpc(c, method, p)?
+        "delegation.status" => "{\"active\":${json_array(subagent_rows(all_keys(), true))},\"paused\":${spawn_paused(c)},\"max_spawn_depth\":${spawn_depth(c)},\"max_concurrent_children\":${max_children(c)}}"
+        "delegation.pause" => {
+            pause_spawns(c, arg_bool(p, "paused", true))
+            "{\"paused\":${spawn_paused(c)}}"
+        }
+        "session.context_breakdown" => context_split(w, live_id(p)?)?
+        "vault.list" | "vault.add" | "vault.update" | "vault.remove" | "vault.sources" | "vault.lock" => vault_rpc(c, method, p)?
+        "image.generate" => image_rpc(w, p)
+        "cli.exec" => cli_rpc(c, p)
+        _ if method.starts_with("projects.") => match try projects_rpc(c, w.cwd, method, p) {
+            .Ok(.Some(s)) => {
+                if !["projects.list", "projects.get", "projects.for_cwd", "projects.discover_repos"].to_vec().contains(method) { Hub.cast("projects.changed", "{\"profile\":${js(profile_name(c))}}") }
+                s
+            }
+            .Ok(.None) => return .None
+            .Err(e) => fail rpc_err(if e.why == "no such project" { 5062 } else { 5063 }, e.why)
+        }
+        // No account has a balance to show here.
+        "usage.bars" => "{\"ok\":true,\"available\":false}"
+        _ => return .None
+    })
+}

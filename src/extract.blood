@@ -1,0 +1,756 @@
+/// Text out of documents, for `read_file`: notebooks, Office, OpenDocument, EPUB, RTF, PDF and
+/// SQLite. The layout of the text is Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const MAX_DOCUMENT: u64 = 50 * 1024 * 1024
+/// Repetitive XML packs a thousand to one.
+const MAX_PART: u64 = 96 * 1024 * 1024
+const CELL_OUTPUT: u64 = 20_000
+const NO_TEXT: str = "Document contains no extractable text"
+
+@derive(Show)
+pub struct NoText { pub why: str }
+
+pub fn is_document(path: str) -> bool {
+    match suffix_of(path) {
+        "ipynb" | "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "ppsx" | "ppsm" | "db" | "sqlite" | "sqlite3" | "odt" | "ods" | "odp" | "rtf" | "epub" | "pdf" | "doc" | "xls" | "xlsb" | "ppt" | "pps" | "pot" => true
+        _ => false
+    }
+}
+
+/// The ending of a file name in small letters, without the dot.
+pub fn suffix_of(path: str) -> str {
+    let slash = (try path.rfind("/")).ok() ?? 0
+    match (try path.rfind(".")).ok() {
+        .Some(i) if i > slash => std.text.ascii_lower_str(path[i + 1..].clone())
+        _ => ""
+    }
+}
+
+/// `path` is only used for its ending and in hints.
+pub fn document_text(data: [u8], path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { NoText } {
+    if data.len() > MAX_DOCUMENT { fail NoText { why: "Document too large to convert (${data.len()} bytes, limit is $MAX_DOCUMENT)" } }
+    match suffix_of(path) {
+        "ipynb" => notebook_text(data, path)?
+        "docx" | "docm" => word_text(open_zip(data)?)?
+        "xlsx" | "xlsm" => sheet_text(open_zip(data)?)?
+        "pptx" | "pptm" | "ppsx" | "ppsm" => slides_text(open_zip(data)?)?
+        "odt" | "ods" | "odp" => odf_text(open_zip(data)?)?
+        "epub" => epub_text(open_zip(data)?)?
+        "rtf" => rtf_text(data)?
+        "pdf" => pdf_text(data, path)?
+        "db" | "sqlite" | "sqlite3" => sqlite_text(data)?
+        "doc" => word_text(open_zip(converted(data, "doc", "docx")?.view_of())?)?
+        "xls" | "xlsb" => sheet_text(open_zip(converted(data, suffix_of(path), "xlsx")?.view_of())?)?
+        "ppt" | "pps" | "pot" => slides_text(open_zip(converted(data, suffix_of(path), "pptx")?.view_of())?)?
+        _ => fail NoText { why: "Unsupported document type: $path" }
+    }
+}
+
+/// Old binary Office files go through LibreOffice when it is installed.
+priv fn converted(data: [u8], from: str, to: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { NoText } {
+    let dir = "/tmp/bhermes-doc-${new_id()}"
+    let made: std.Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.Fs.write("$dir/in.$from", data.to_vec())?
+    }
+    defer { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+    if made is .Err(e) { fail NoText { why: "$e" } }
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "o=$$(command -v soffice || command -v libreoffice) || exit 99; exec \"$$o\" -env:UserInstallation=\"file://$$1/profile\" --headless --norestore --convert-to \"$$2\" --outdir \"$$1/out\" \"$$1/in.$$3\"", "sh", dir.clone(), to.clone(), from.clone()]
+    let r: Option<Ran> = try run_bounded(cmd, 120_000_000_000)
+    let back: Option<Vec<u8>> = try std.sys.Fs.read("$dir/out/in.$to")
+    if back is .Some(b) { return b }
+    if r is .Some(r) && r.code != 99 { fail NoText { why: "LibreOffice could not convert this .$from file: ${clip(r.out.trim(), 300)}" } }
+    fail NoText { why: "Cannot convert a .$from file: this format needs LibreOffice (soffice), which is not installed. Install it, or ask the user for a .$to version." }
+}
+
+priv fn bytes_of(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(d.len())
+    b.push_bytes(d)
+    b
+}
+
+priv fn joined_text(lines: Vec<str>, none: str) -> str fails { NoText } {
+    let text = std.text.join(lines, "\n").trim_end()
+    if text.trim().is_empty() { fail NoText { why: none.clone() } }
+    "$text\n"
+}
+
+// Packed XML
+
+priv fn open_zip(data: [u8]) -> zip.Archive fails { NoText } {
+    match try zip.Archive.from_bytes(data) { .Ok(z) => z, .Err(e) => fail NoText { why: "Not a valid document package: $e" } }
+}
+
+priv fn zip_part(z: zip.Archive, name: str) -> Option<Vec<u8>> {
+    let o = zip.Options { max_entry_bytes: MAX_PART, max_inflate_bytes: MAX_PART, max_inflated_bytes: 4 * MAX_PART }
+    try z.bytes(name, o)
+}
+
+/// An opening tag ("name"), a closing one ("/name") or text (""). Names have no prefix.
+priv struct Node { tag: str, text: str = "", attrs: Vec<(str, str)> = [] }
+
+priv fn Node.attr(n: Node, name: str) -> str {
+    for a in n.attrs { if a.0 == name { return a.1.clone() } }
+    ""
+}
+
+priv fn xml_nodes(data: [u8]) -> Vec<Node> fails { NoText } {
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    let out: Vec<Node> = []
+    loop {
+        let step = match try s.next() { .Ok(x) => x, .Err(e) => fail NoText { why: "Malformed XML: $e" } }
+        let .Token { token: t } = step else { return out }
+        let b = s.buffer()
+        match t.kind {
+            .Text => out.push(Node { tag: "", text: xml.decode(t.content(b)) })
+            .Cdata => out.push(Node { tag: "", text: std.text.from_utf8_lossy(t.content(b)) })
+            .EndTag => out.push(Node { tag: "/${std.text.from_utf8_lossy(t.local(b))}" })
+            .StartTag | .EmptyTag => {
+                let n = Node { tag: std.text.from_utf8_lossy(t.local(b)) }
+                let all = t.attrs(b)
+                while all.next(b) is .Some(a) { n.attrs.push((std.text.from_utf8_lossy(a.qualified(b)), a.value(b))) }
+                let end = "/${n.tag}"
+                out.push(move n)
+                if t.kind is .EmptyTag { out.push(Node { tag: end }) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn part_nodes(z: zip.Archive, name: str) -> Vec<Node> fails { NoText } {
+    let .Some(d) = zip_part(z, name) else { fail NoText { why: "Missing or unreadable $name" } }
+    xml_nodes(d.view_of())?
+}
+
+priv fn maybe_nodes(z: zip.Archive, name: str) -> Vec<Node> { (try part_nodes(z, name)).ok() ?? [] }
+
+/// Target of every relationship, by id. Targets are full part names.
+priv fn zip_links(z: zip.Archive, rels: str, base: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for n in maybe_nodes(z, rels) {
+        if n.tag != "Relationship" { continue }
+        let t = n.attr("Target")
+        out.insert(n.attr("Id"), if t.starts_with("/") { t[1..].clone() } else { std.path.normalize("$base/$t") })
+    }
+    out
+}
+
+/// Paragraphs of WordprocessingML and DrawingML: `p` holds `t`, `tab` and `br`.
+priv fn paragraph_lines(nodes: Vec<Node>) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let in_text = false
+    let guide: i64 = 0
+    for n in nodes {
+        match n.tag {
+            "" => if in_text && guide == 0 { line.push(n.text) }
+            "t" => in_text = true
+            "/t" => in_text = false
+            // The phonetic guide over a word is not text of its own.
+            "rt" => guide += 1
+            "/rt" => guide -= 1
+            "tab" => if guide == 0 { line.push("\t") }
+            "br" | "cr" => if guide == 0 { line.push("\n") }
+            "/p" => {
+                out.push(line)
+                line = ""
+            }
+            _ => {}
+        }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+priv fn word_text(z: zip.Archive) -> str fails { NoText } {
+    let nodes = part_nodes(z, "word/document.xml")?
+    // Tab stops in a paragraph's settings are also called `tab`.
+    let kept: Vec<Node> = []
+    let settings: i64 = 0
+    for n in move nodes {
+        if n.tag == "pPr" { settings += 1 }
+        if n.tag == "/pPr" { settings -= 1 }
+        if settings == 0 { kept.push(move n) }
+    }
+    joined_text(paragraph_lines(kept), "DOCX contains no extractable text")?
+}
+
+priv fn slides_text(z: zip.Archive) -> str fails { NoText } {
+    let links = zip_links(z, "ppt/_rels/presentation.xml.rels", "ppt")
+    let out: Vec<str> = []
+    let n: i64 = 0
+    for s in part_nodes(z, "ppt/presentation.xml")? {
+        if s.tag != "sldId" { continue }
+        let .Some(part) = links.lookup(s.attr("r:id")) else { continue }
+        n += 1
+        out.push("# ── Slide $n ──")
+        for l in paragraph_lines(maybe_nodes(z, part)) { if !l.trim().is_empty() { out.push(l.clone()) } }
+        let name = part[((try part.rfind("/")).ok() ?? 0) + 1..].clone()
+        for link in zip_links(z, "ppt/slides/_rels/$name.rels", "ppt/slides").values() {
+            if !link.contains("/notesSlide") { continue }
+            let notes: Vec<str> = []
+            for l in paragraph_lines(maybe_nodes(z, link)) { if !l.trim().is_empty() && parsed_u64(l.trim()) is .None { notes.push(l.clone()) } }
+            if !notes.is_empty() { out.push("Notes: ${std.text.join(notes, "\n")}") }
+        }
+        out.push("")
+    }
+    joined_text(out, "PPTX contains no slides with text")?
+}
+
+/// Column of a cell name, from 0: A1 is 0, AB7 is 27.
+priv fn column_of(name: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..name.len() {
+        let b = std.text.ascii_upper(name.byte(i))
+        if b < 'A' || b > 'Z' || n > 100_000 { break }
+        n = n * 26 + (b - 'A').to_u64() + 1
+    }
+    if n == 0 { 0 } else { n - 1 }
+}
+
+priv fn shared_strings(z: zip.Archive) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let in_text = false
+    let guide = false
+    for n in maybe_nodes(z, "xl/sharedStrings.xml") {
+        match n.tag {
+            "" => if in_text && !guide { now.push(n.text) }
+            "t" => in_text = true
+            "/t" => in_text = false
+            "rPh" => guide = true
+            "/rPh" => guide = false
+            "/si" => {
+                out.push(now)
+                now = ""
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn sheet_rows(nodes: Vec<Node>, shared: Vec<str>) -> Vec<str> {
+    let rows: Vec<str> = []
+    let row = ""
+    let at: u64 = 0
+    let col: u64 = 0
+    let kind = ""
+    let value = ""
+    let take = false
+    let guide = false
+    let cut = false
+    let solid: u64 = 0
+    for n in nodes {
+        match n.tag {
+            "" => if take && !guide { value.push(n.text) }
+            "row" => {
+                row = ""
+                at = 0
+                col = 0
+            }
+            "c" => {
+                kind = n.attr("t")
+                value = ""
+                let name = n.attr("r")
+                if !name.is_empty() { col = column_of(name) }
+            }
+            "v" | "t" => take = true
+            "/v" | "/t" => take = false
+            "rPh" => guide = true
+            "/rPh" => guide = false
+            "/c" => {
+                let text = match kind {
+                    "s" => match parsed_u64(value.trim()) { .Some(i) if i < shared.len() => shared[i].clone(), _ => "" }
+                    "b" => if value.trim() == "1" || std.text.ascii_lower_str(value.trim()) == "true" { "TRUE" } else { "FALSE" }
+                    "e" => if value.is_empty() { "#ERROR" } else { value.clone() }
+                    _ => value.clone()
+                }
+                // A stray cell far to the right must not turn a row into megabytes of tabs.
+                if !text.is_empty() {
+                    if col >= at + 256 { cut = true } else {
+                        row.push(std.text.repeat("\t", col - at))
+                        row.push(text)
+                        at = col
+                    }
+                }
+                col += 1
+            }
+            "/row" => {
+                if !row.trim().is_empty() { solid = rows.len() + 1 }
+                rows.push(row)
+                row = ""
+            }
+            _ => {}
+        }
+    }
+    rows.truncate(solid)
+    if cut && solid > 0 { rows = joined(["[Cells far to the right of the others are missing below. Read the file with Python (e.g. openpyxl) for them.]"], rows) }
+    rows
+}
+
+priv fn sheet_text(z: zip.Archive) -> str fails { NoText } {
+    let shared = shared_strings(z)
+    let links = zip_links(z, "xl/_rels/workbook.xml.rels", "xl")
+    let out: Vec<str> = []
+    for s in part_nodes(z, "xl/workbook.xml")? {
+        if s.tag != "sheet" || s.attr("state") == "hidden" || s.attr("state") == "veryHidden" { continue }
+        let .Some(part) = links.lookup(s.attr("r:id")) else { continue }
+        let nodes: Option<Vec<Node>> = try part_nodes(z, part)
+        let .Some(nodes) = nodes else { continue }
+        out.push("# ── Sheet: ${s.attr("name")} ──")
+        let rows = sheet_rows(nodes, shared)
+        if rows.is_empty() { out.push("(empty)") }
+        for r in move rows { out.push(r) }
+        out.push("")
+    }
+    joined_text(out, "XLSX has no visible sheets with content")?
+}
+
+priv fn odf_text(z: zip.Archive) -> str fails { NoText } {
+    let out: Vec<str> = []
+    let line = ""
+    let cell = ""
+    let row: Vec<str> = []
+    let depth: i64 = 0
+    let repeat: u64 = 1
+    let in_cell = false
+    for n in part_nodes(z, "content.xml")? {
+        match n.tag {
+            "" => if depth > 0 { line.push(n.text) }
+            "p" | "h" => {
+                depth += 1
+                if n.tag == "h" && !in_cell { line.push("${std.text.repeat("#", std.num.clamp(parsed_u64(n.attr("text:outline-level")) ?? 1, 1, 6))} ") }
+            }
+            "/p" | "/h" => {
+                depth -= 1
+                if in_cell {
+                    if !cell.is_empty() { cell.push(" ") }
+                    cell.push(line)
+                } else { out.push(line.clone()) }
+                line = ""
+            }
+            "tab" => line.push("\t")
+            "line-break" => line.push("\n")
+            "s" => line.push(std.text.repeat(" ", std.num.clamp(parsed_u64(n.attr("text:c")) ?? 1, 1, 200)))
+            "table" => if !n.attr("table:name").is_empty() { out.push("# ── Sheet: ${n.attr("table:name")} ──") }
+            "page" => if !n.attr("draw:name").is_empty() { out.push("# ── Slide: ${n.attr("draw:name")} ──") }
+            "table-row" => row = []
+            "table-cell" | "covered-table-cell" => {
+                in_cell = true
+                cell = ""
+                repeat = std.num.clamp(parsed_u64(n.attr("table:number-columns-repeated")) ?? 1, 1, 256)
+            }
+            "/table-cell" | "/covered-table-cell" => {
+                in_cell = false
+                for _i in 0..repeat { row.push(cell.clone()) }
+            }
+            "/table-row" => {
+                let text = std.text.join(row, "\t").trim_end()
+                if !text.is_empty() { out.push(text) }
+            }
+            _ => {}
+        }
+    }
+    joined_text(out, NO_TEXT)?
+}
+
+priv fn epub_text(z: zip.Archive) -> str fails { NoText } {
+    let opf = ""
+    for n in part_nodes(z, "META-INF/container.xml")? { if n.tag == "rootfile" && opf.is_empty() { opf = n.attr("full-path") } }
+    let base = match (try opf.rfind("/")).ok() { .Some(i) => "${opf[0..i]}/", .None => "" }
+    let files: Map<str, str> = Map.new()
+    let out: Vec<str> = []
+    for n in part_nodes(z, opf)? {
+        if n.tag == "item" { files.insert(n.attr("id"), n.attr("href")) }
+        if n.tag != "itemref" { continue }
+        let .Some(href) = files.lookup(n.attr("idref")) else { continue }
+        let full = base.clone()
+        std.enc.push_percent_decode_lossy(mut full, href)
+        let name = std.path.normalize(full)
+        if zip_part(z, name) is .Some(d) {
+            let text = html_text(std.text.from_utf8_lossy(d.view_of())).trim()
+            if !text.is_empty() {
+                out.push(text)
+                out.push("")
+            }
+        }
+    }
+    joined_text(out, NO_TEXT)?
+}
+
+// Notebooks
+
+priv fn source_of(v: std.json.Value, key: str) -> str {
+    let .Some(s) = v.get_view(key) else { return "" }
+    if s.as_str() is .Some(t) { return t }
+    let out = ""
+    for i in 0..s.len() { if s.at_view(i) is .Some(p) && p.as_str() is .Some(t) { out.push(t) } }
+    out
+}
+
+/// What is left on a terminal: no colours, and only the last state of a redrawn line.
+priv fn clean_stream(s: str) -> str {
+    let out: Vec<str> = []
+    for line in ansi_free(s.replace("\r\n", "\n")).split("\n") {
+        let last = ""
+        for f in line.clone().split("\r") { if !f.is_empty() { last = f.clone() } }
+        out.push(last)
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn size_label(n: u64) -> str { if n >= 1024 { "${(n + 512) / 1024} KB" } else { "$n B" } }
+
+priv fn notebook_output(o: std.json.Value) -> str {
+    match arg_str(o, "output_type", "") {
+        "stream" => {
+            let t = clean_stream(source_of(o, "text"))
+            if t.trim().is_empty() { "" } else { t }
+        }
+        "error" | "pyerr" => {
+            let trace: Vec<str> = []
+            if o.get_view("traceback") is .Some(t) { for i in 0..t.len() { if t.at_view(i) is .Some(l) && l.as_str() is .Some(l) { trace.push(l) } } }
+            "Error: ${arg_str(o, "ename", "")}: ${arg_str(o, "evalue", "")}\n${clean_stream(std.text.join(trace, "\n"))}".trim_end()
+        }
+        "execute_result" | "display_data" | "pyout" => {
+            // Version 3 notebooks keep the data on the output itself.
+            let old = o.get_view("data") is .None
+            let plain = if old { source_of(o, "text") } else if o.get_view("data") is .Some(d) { source_of(d, "text/plain") } else { "" }
+            if o.get_view("data") is .Some(d) {
+                if d.get_view("application/vnd.jupyter.widget-view+json") is .Some(_) { return "[interactive widget — omitted]" }
+                if plain.trim().is_empty() { plain = source_of(d, "text/markdown") }
+            }
+            if !plain.trim().is_empty() { return clean_stream(plain) }
+            for kind in [("image/png", "png"), ("image/jpeg", "jpeg"), ("image/svg+xml", "svg"), ("image/gif", "gif"), ("text/html", "html")] {
+                let body = if old { source_of(o, kind.1) } else if o.get_view("data") is .Some(d) { source_of(d, kind.0) } else { "" }
+                if body.is_empty() { continue }
+                return if kind.0 == "text/html" { "[text/html output — ${body.len()} chars, omitted]" } else { "[${kind.0} output — ${size_label(body.trim().len() * 3 / 4)}, omitted]" }
+            }
+            "[unknown output — omitted]"
+        }
+        _ => ""
+    }
+}
+
+priv fn notebook_text(data: [u8], path: str) -> str fails { NoText } {
+    let skip: u64 = if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { 3 } else { 0 }
+    let nb = match try std.json.Value.parse_bytes(data[skip..]) { .Ok(v) => v, .Err(e) => fail NoText { why: "Not a valid notebook: $e" } }
+    let cells: Vec<(str, std.json.Value)> = []
+    if nb.get_view("cells") is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { cells.push((".cells[$i].outputs", x.to_owned())) } } } else if nb.get_view("worksheets") is .Some(ws) {
+        for w in 0..ws.len() {
+            if ws.at_view(w) is .Some(s) && s.get_view("cells") is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { cells.push((".worksheets[$w].cells[$i].outputs", x.to_owned())) } } }
+        }
+    }
+    if cells.is_empty() { fail NoText { why: "Notebook contains no cells" } }
+    let marks: i64 = 0
+    let codes: i64 = 0
+    let out: Vec<str> = []
+    for cell in cells {
+        let kind = arg_str(cell.1, "cell_type", "")
+        let body = source_of(cell.1, "source")
+        match kind {
+            "markdown" => {
+                marks += 1
+                out.push("# ── Markdown cell $marks ──")
+            }
+            "code" => {
+                codes += 1
+                out.push("# ── Code cell $codes ──")
+                if body.is_empty() { body = source_of(cell.1, "input") }
+            }
+            "raw" => out.push("# ── Raw cell ──")
+            _ => continue
+        }
+        out.push(body.trim_end())
+        out.push("")
+        if kind != "code" { continue }
+        let all: Vec<str> = []
+        if cell.1.get_view("outputs") is .Some(os) {
+            for i in 0..os.len() {
+                if os.at_view(i) is .Some(o) {
+                    let t = notebook_output(o)
+                    if !t.is_empty() { all.push(t) }
+                }
+            }
+        }
+        let text = std.text.join(all, "\n")
+        if text.is_empty() { continue }
+        if text.len() > CELL_OUTPUT {
+            let over = text.len() - CELL_OUTPUT
+            text = "${clip(text, CELL_OUTPUT)}\n… [$over output chars truncated — full output: jq -r '${cell.0}' ${sh_quote(path)}]"
+        }
+        out.push("# ── Output (cell $codes) ──")
+        out.push(text.trim_end())
+        out.push("")
+    }
+    joined_text(out, "Notebook contains no readable cells")?
+}
+
+// RTF
+
+priv fn rtf_text(data: [u8]) -> str fails { NoText } {
+    if data.len() < 5 || data[0] != '{' || data[1] != '\\' || data[2] != 'r' { fail NoText { why: "Not an RTF document" } }
+    let out = std.bytes.Bytes.new()
+    // One entry per open group: is it hidden, and how many bytes stand in for a \u character.
+    let hidden: Vec<bool> = [false]
+    let skip: Vec<u64> = [1]
+    let drop: u64 = 0
+    let lead: u32 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        let top = hidden.len() - 1
+        if b == '{' {
+            hidden.push(hidden[top])
+            skip.push(skip[top])
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if top == 0 { break }
+            hidden.truncate(top)
+            skip.truncate(top)
+            i += 1
+            continue
+        }
+        if b == '\r' || b == '\n' {
+            i += 1
+            continue
+        }
+        if b != '\\' {
+            if drop > 0 { drop -= 1 } else if !hidden[top] { push_latin(mut out, b) }
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= data.len() { break }
+        let k = data[i]
+        if k == '\'' {
+            let v = if i + 2 < data.len() { hex_value(data[i + 1]) * 16 + hex_value(data[i + 2]) } else { 63 }
+            i += 3
+            if drop > 0 { drop -= 1 } else if !hidden[top] { push_latin(mut out, v.to_u8()) }
+            continue
+        }
+        if !((k >= 'a' && k <= 'z') || (k >= 'A' && k <= 'Z')) {
+            i += 1
+            if k == '*' { hidden[top] = true } else if !hidden[top] {
+                if k == '~' { out.push_byte(' ') } else if k == '_' { out.push_byte('-') } else if k == '\\' || k == '{' || k == '}' { out.push_byte(k) } else if k == '\n' || k == '\r' { out.push_byte('\n') }
+            }
+            continue
+        }
+        let from = i
+        while i < data.len() && ((data[i] >= 'a' && data[i] <= 'z') || (data[i] >= 'A' && data[i] <= 'Z')) { i += 1 }
+        let word = std.text.from_utf8_lossy(data[from..i])
+        let num_from = i
+        if i < data.len() && data[i] == '-' { i += 1 }
+        while i < data.len() && data[i] >= '0' && data[i] <= '9' { i += 1 }
+        let num = parsed_i64(std.text.from_utf8_lossy(data[num_from..i]))
+        if i < data.len() && data[i] == ' ' { i += 1 }
+        match word {
+            "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "object" | "header" | "footer" | "headerl" | "headerr" | "headerf" | "footerl" | "footerr" | "footerf" | "listtable" | "listoverridetable" | "themedata" | "datastore" | "generator" => hidden[top] = true
+            "bin" => i += std.num.min(std.num.max(num ?? 0, 0).to_u64(), data.len() - i)
+            "uc" => skip[top] = std.num.clamp(num ?? 1, 0, 10).to_u64()
+            "u" => {
+                drop = skip[top]
+                if !hidden[top] {
+                    let n = num ?? 63
+                    let code = (if n < 0 { n + 65_536 } else { n }).to_u64().to_u32()
+                    if code >= 0xd800 && code < 0xdc00 { lead = code } else {
+                        if code >= 0xdc00 && code < 0xe000 && lead > 0 { code = 0x10000 + (lead - 0xd800) * 1024 + (code - 0xdc00) }
+                        lead = 0
+                        push_code(mut out, code)
+                    }
+                }
+            }
+            "par" | "line" | "sect" | "page" | "row" => if !hidden[top] { out.push_byte('\n') }
+            "tab" | "cell" => if !hidden[top] { out.push_byte('\t') }
+            "emdash" => if !hidden[top] { out.push_str("—") }
+            "endash" => if !hidden[top] { out.push_str("–") }
+            "bullet" => if !hidden[top] { out.push_str("•") }
+            "lquote" | "rquote" => if !hidden[top] { out.push_str("'") }
+            "ldblquote" | "rdblquote" => if !hidden[top] { out.push_str("\"") }
+            _ => {}
+        }
+    }
+    joined_text([std.text.from_utf8_lossy(out.view_of())], NO_TEXT)?
+}
+
+priv fn hex_value(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    let l = std.text.ascii_lower(b)
+    if l >= 'a' && l <= 'f' { (l - 'a').to_u64() + 10 } else { 0 }
+}
+
+/// A byte of Windows-1252, which is what RTF files nearly always use.
+priv fn push_latin(mut out: std.bytes.Bytes, b: u8) {
+    if b < 128 { return out.push_byte(b) }
+    let odd = ["€", "", "‚", "ƒ", "„", "…", "†", "‡", "ˆ", "‰", "Š", "‹", "Œ", "", "Ž", "", "", "‘", "’", "“", "”", "•", "–", "—", "˜", "™", "š", "›", "œ", "", "ž", "Ÿ"]
+    if b < 160 { out.push_str(odd[(b - 128).to_u64()]) } else { push_code(mut out, b.to_u32()) }
+}
+
+priv fn push_code(mut out: std.bytes.Bytes, code: u32) {
+    if code >= 0xd800 && code < 0xe000 || code > 0x10ffff { return out.push_str("\u{fffd}") }
+    if code < 0x80 { out.push_byte(code.to_u8()) } else if code < 0x800 {
+        out.push_byte((0xc0 + code / 64).to_u8())
+        out.push_byte((0x80 + code % 64).to_u8())
+    } else if code < 0x10000 {
+        out.push_byte((0xe0 + code / 4096).to_u8())
+        out.push_byte((0x80 + code / 64 % 64).to_u8())
+        out.push_byte((0x80 + code % 64).to_u8())
+    } else {
+        out.push_byte((0xf0 + code / 262_144).to_u8())
+        out.push_byte((0x80 + code / 4096 % 64).to_u8())
+        out.push_byte((0x80 + code / 64 % 64).to_u8())
+        out.push_byte((0x80 + code % 64).to_u8())
+    }
+}
+
+// PDF
+
+/// Poppler's `pdftotext` when it is there, because it knows embedded fonts; else the pdf package.
+priv fn pdf_text(data: [u8], path: str) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { NoText } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "command -v pdftotext >/dev/null || exit 99; exec pdftotext - - 2>/dev/null"]
+    let r: Option<Ran> = try run_with_input(cmd, .Some(bytes_of(data)), 60_000_000_000)
+    if r is .Some(r) && r.code == 0 {
+        let pages: Vec<str> = []
+        for p in r.out.split("\u{c}") { pages.push(p.clone()) }
+        if pages.len() > 1 && pages[pages.len() - 1].trim().is_empty() { pages.truncate(pages.len() - 1) }
+        let body = std.text.join(pages, "\n\n").trim_end()
+        let note = scan_note(pages, path)
+        if body.trim().is_empty() { return note }
+        return "$note$body\n"
+    }
+    let out = std.bytes.Bytes.new()
+    let got: std.Result<(), pdf.Error> = try {
+        let doc = pdf.parse_doc(data)?
+        let pages = pdf.collect_pages(data, mut doc)?
+        pdf.extract_all_text(data, mut doc, pages.view_of(), mut out)?
+    }
+    if got is .Err(e) { fail NoText { why: "This PDF could not be read ($e). Installing poppler-utils (pdftotext) lets read_file read more kinds." } }
+    joined_text([std.text.from_utf8_lossy(out.view_of())], "This PDF has no text layer; its pages are probably scans. Render them with pdftoppm and look at the images.")?
+}
+
+/// A warning when pages gave no text: they are scans, and their content would be missed silently.
+priv fn scan_note(pages: Vec<str>, path: str) -> str {
+    let empty: Vec<u64> = []
+    for i in 0..pages.len() { if pages[i].trim().len() < 20 { empty.push(i + 1) } }
+    let render = "`pdftoppm -jpeg -r 150 -f <first> -l <last> ${sh_quote(path)} $$TMPDIR/page`"
+    let whole = empty.len() == pages.len()
+    if !whole && (empty.len() < 2 || (empty.len() * 5 < pages.len() && empty.len() < 10)) { return "" }
+    if whole && std.text.join(pages, "").trim().is_empty() == false { return "" }
+    let gaps: Vec<str> = []
+    let i: u64 = 0
+    while i < empty.len() {
+        let a = empty[i]
+        let b = a
+        while i + 1 < empty.len() && empty[i + 1] == b + 1 {
+            i += 1
+            b += 1
+        }
+        i += 1
+        let after = if a > 1 { " — after \"${clip(std.text.join(std.text.split_whitespace(pages[a - 2]), " "), 60)}\" (p${a - 1})" } else { "" }
+        gaps.push(if a == b { "  page $a (1 page)$after" } else { "  pages $a-$b (${b - a + 1} pages)$after" })
+    }
+    let more = if gaps.len() > 20 { "\n  … ${gaps.len() - 20} more gaps" } else { "" }
+    gaps.truncate(20)
+    if whole {
+        return "[NEEDS OCR: pages 1-${pages.len()} of this PDF are scanned images with no text layer — their content is MISSING below. If the missing pages matter: render just those pages with $render and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n"
+    }
+    "[EXTRACTION COVERAGE WARNING: ${empty.len()} of ${pages.len()} pages in this PDF yielded no text. Those pages are likely scanned images (or blank) — their content is MISSING from the extracted text below, even where section headers appear with empty bodies. Unreadable gaps, each labeled with the last text extracted before it:\n${std.text.join(gaps, "\n")}$more\nDecide which gaps you actually need — do NOT OCR or render everything. For the gaps that matter, render just that range with $render and inspect each image with the vision_analyze tool.]\n"
+}
+
+// SQLite
+
+priv fn sql_cell(v: sql.Val) -> str {
+    let text = match v {
+        .Null => return "NULL"
+        .Bool(b) => if b { "1" } else { "0" }
+        .Int(i) => "$i"
+        .Real(f) => "$f"
+        .Text(s) => s.clone()
+        .Bytes(b) => return "<blob ${b.len()} bytes>"
+        .Ext { bytes, .. } => return "<blob ${bytes.len()} bytes>"
+    }
+    let flat = text.replace("|", "\\|").replace("\n", " ")
+    if flat.len() <= 80 { flat } else { "${clip(flat, 79)}…" }
+}
+
+priv fn sql_rows(q: str) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(.Auto, .Query, q, [], 0)? {
+        .Rows { rows } => rows
+        .Exec { .. } => sql.Rows { columns: [], items: [] }
+    }
+}
+
+priv fn sqlite_text(data: [u8]) -> str needs { std.sys.Clock, std.sys.Random } fails { NoText } {
+    if data.len() < 100 || std.text.from_utf8_lossy(data[0..15]) != "SQLite format 3" { fail NoText { why: "not a SQLite database (magic bytes do not match)" } }
+    let image = data.to_vec()
+    // A copy in memory has no write-ahead log, so it must not claim to use one.
+    image[18] = 1
+    image[19] = 1
+    let got: std.Result<str, sql.Error> = try { provide { sql.sqlite.OpenBytes(move image, .{}) } { sqlite_overview()? } }
+    match got { .Ok(s) => s, .Err(e) => fail NoText { why: "SQLite read failed: $e" } }
+}
+
+priv fn sqlite_overview() -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    let others: Vec<str> = []
+    let tables: u64 = 0
+    for r in sql_rows("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type DESC, name")?.items {
+        let kind = match r.vals[0] { .Text(s) => s.clone(), _ => "" }
+        let name = match r.vals[1] { .Text(s) => s.clone(), _ => "" }
+        if kind != "table" {
+            others.push("- $kind $name")
+            continue
+        }
+        tables += 1
+        if tables > 200 { continue }
+        let quoted = "\"${name.replace("\"", "\"\"")}\""
+        let made = match r.vals[2] { .Text(s) => s.trim(), _ => "" }
+        // A virtual table may need a module this build lacks.
+        let count: std.Result<sql.Rows, sql.Error> = try sql_rows("SELECT COUNT(*) FROM $quoted")
+        let .Ok(count) = count else {
+            out.push("\n## $name  (not readable here)\n$made")
+            continue
+        }
+        out.push("\n## $name  (${sql_cell(count.items[0].vals[0])} rows)\n$made")
+        let first = sql_rows("SELECT * FROM $quoted LIMIT 5")?
+        if first.is_empty() { continue }
+        out.push("| ${std.text.join(first.columns, " | ")} |\n|${std.text.repeat("---|", first.columns.len())}")
+        for row in first.items {
+            let cells: Vec<str> = []
+            for v in row.vals { cells.push(sql_cell(v)) }
+            out.push("| ${std.text.join(cells, " | ")} |")
+        }
+    }
+    if tables > 200 { out.push("\n... ${tables - 200} more tables omitted") }
+    if !others.is_empty() { out.push("\n## Indexes / views / triggers\n${std.text.join(others, "\n")}") }
+    out.push("\nQuery it with the terminal: sqlite3 <path> 'SELECT ...'  (or Python's sqlite3 module).")
+    "# SQLite database\n\n$tables table(s), ${others.len()} index/view/trigger(s)\n${std.text.join(out, "\n")}"
+}
+
+test "documents become text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let z = zip.Archive.new()
+        z.put("word/document.xml", std.bytes.of_str("<w:document><w:body><w:p><w:pPr><w:tabs><w:tab/></w:tabs></w:pPr><w:r><w:t>Hi &amp; bye</w:t><w:tab/><w:t>x</w:t></w:r></w:p><w:p><w:t>two</w:t></w:p></w:body></w:document>").view_of(), .Deflated)?
+        assert document_text(z.to_bytes().view_of(), "a.DOCX")? == "Hi & bye\tx\ntwo\n"
+        let x = zip.Archive.new()
+        x.put("xl/workbook.xml", std.bytes.of_str("<workbook><sheets><sheet name='One' r:id='r1'/><sheet name='H' state='hidden' r:id='r1'/></sheets></workbook>").view_of(), .Stored)?
+        x.put("xl/_rels/workbook.xml.rels", std.bytes.of_str("<Relationships><Relationship Id='r1' Target='worksheets/sheet1.xml'/></Relationships>").view_of(), .Stored)?
+        x.put("xl/sharedStrings.xml", std.bytes.of_str("<sst><si><t>name</t></si><si><r><t>A</t></r><r><t>nn</t></r></si></sst>").view_of(), .Stored)?
+        x.put("xl/worksheets/sheet1.xml", std.bytes.of_str("<worksheet><sheetData><row><c r='A1' t='s'><v>0</v></c><c r='C1'><v>4.5</v></c></row><row><c r='A2' t='s'><v>1</v></c><c r='B2' t='b'><v>1</v></c></row><row><c r='A3'/></row></sheetData></worksheet>").view_of(), .Stored)?
+        assert document_text(x.to_bytes().view_of(), "a.xlsx")? == "# ── Sheet: One ──\nname\t\t4.5\nAnn\tTRUE\n"
+        let rtf = r#"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\*\x hid}Caf\'e9 \u8364?5\par \b bold\b0  end}"#
+        assert document_text(std.bytes.of_str(rtf).view_of(), "a.rtf")? == "Café €5\nbold end\n"
+        let nb = r#"{"cells":[{"cell_type":"markdown","source":["T\n","x"]},{"cell_type":"code","source":"1+1","outputs":[{"output_type":"execute_result","data":{"text/plain":["2"]}},{"output_type":"display_data","data":{"image/png":"AAAA"}}]}]}"#
+        assert document_text(std.bytes.of_str(nb).view_of(), "a.ipynb")? == "# ── Markdown cell 1 ──\nT\nx\n\n# ── Code cell 1 ──\n1+1\n\n# ── Output (cell 1) ──\n2\n[image/png output — 3 B, omitted]\n"
+        assert (try document_text(std.bytes.of_str("zzz").view_of(), "a.db")) is .Err(_) && (try document_text(std.bytes.of_str("PKzz").view_of(), "a.docx")) is .Err(_)
+    }
+}

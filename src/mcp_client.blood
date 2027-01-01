@@ -1,0 +1,692 @@
+/// The MCP protocol: connecting to servers, keeping them connected, and calls.
+///
+/// A local server has one process. Whoever waits for an answer reads from it and hands messages for
+/// others to `Mcp.push`, so calls from parallel tasks share it. Streamable HTTP servers get one
+/// request per call. A server with the older SSE transport sends everything through one stream, which
+/// `mcp_keep` reads. Wording of errors is Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+@derive(Copy, std.Eq)
+pub enum RpcKind {
+    /// Nothing was sent.
+    NotSent
+    /// It was sent and the connection broke.
+    Lost
+    Timeout
+    Cancelled
+    /// HTTP 401, or a missing sign-in.
+    Auth
+    /// HTTP 403 for a sign-in without this right.
+    Scope
+    /// The server forgot our session.
+    Expired
+    /// The server answered with an error.
+    Refused
+}
+
+pub struct RpcFail {
+    pub kind: RpcKind
+    pub why: str
+    /// How long the server asked us to wait, in milliseconds.
+    pub after: u64 = 0
+    /// Trying again soon cannot help.
+    pub final: bool = false
+}
+
+impl std.Show for RpcFail {
+    fn show(x: Self, mut s: str) { s.push(x.why) }
+}
+
+const MCP_VERSION: str = "2025-11-25"
+const MCP_PAGES: u64 = 50
+/// One answer over HTTP may not be longer.
+const MCP_BODY_CAP: u64 = 10_485_760
+
+priv fn mcp_pause(ms: i64) needs { std.tasks.Tasks } { let _: Option<()> = try std.tasks.sleep(std.time.millis(ms)) }
+
+priv fn rpc_line(id: str, method: str, params: str) -> str {
+    let o = Obj.new()
+    o.text("jsonrpc", "2.0")
+    if !id.is_empty() { o.raw("id", id) }
+    o.text("method", method)
+    if !params.is_empty() { o.raw("params", params) }
+    o.done()
+}
+
+priv fn is_local(s: McpServer) -> bool { s.url.is_empty() }
+
+/// Sorts one message from a server: answers go to whoever waits for that id, requests to whoever is
+/// calling, and the two simple requests are answered here.
+priv fn mcp_arrived(c: Config, s: McpServer, text: str) needs { Sys, Api } {
+    let v = json_value(text)
+    if v.is_array() {
+        for x in json_items(v) { mcp_arrived(c, s, x.encode()) }
+        return
+    }
+    let method = arg_str(v, "method", "")
+    let id = json_member(v, "id")
+    if method.is_empty() {
+        // An answer that nobody waits for any more is dropped.
+        let n = id.as_u64() ?? 0
+        if n > 0 && Mcp.count("wait:$n") == 1 { Mcp.push(s.name, n, text) }
+        return
+    }
+    if id.is_null() {
+        if method == "notifications/tools/list_changed" || method == "notifications/resources/list_changed" || method == "notifications/prompts/list_changed" { Mcp.set_count("stale:${s.name}", 1) }
+        return
+    }
+    if method == "ping" {
+        mcp_answer(c, s, id, .Ok("{}"))
+    } else if (method == "elicitation/create" || method == "sampling/createMessage") && Mcp.count("busy:${s.name}") > 0 {
+        Mcp.push(s.name, 0, text)
+    } else if method == "elicitation/create" {
+        mcp_answer(c, s, id, .Ok(r#"{"action":"cancel"}"#))
+    } else {
+        mcp_answer(c, s, id, .Err("Method not found: ${clip(method, 80)}"))
+    }
+}
+
+priv fn mcp_answer(c: Config, s: McpServer, id: std.json.Value, result: std.Result<str, str>) needs { Sys, Api } {
+    let o = Obj.new()
+    o.text("jsonrpc", "2.0")
+    o.raw("id", id.encode())
+    match result {
+        .Ok(r) => o.raw("result", r)
+        .Err(e) => o.raw("error", "{\"code\":${if e.starts_with("Method not found") { "-32601" } else { "-1" }},\"message\":${std.json.encode<str>(e)}}")
+    }
+    let _: Option<()> = try mcp_tell(c, s, o.done())
+}
+
+/// Sends a message that gets no answer.
+priv fn mcp_tell(c: Config, s: McpServer, line: str) needs { Sys, Api } fails { RpcFail } {
+    if is_local(s) {
+        for _n in 0..2000 {
+            let why = Mcp.send(s.name, line)
+            if why.is_empty() { return }
+            if why != "busy" { fail RpcFail { kind: .NotSent, why } }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        fail RpcFail { kind: .NotSent, why: "the server does not read its input" }
+    }
+    let st = Mcp.state(s.name) ?? McpState { name: s.name.clone() }
+    let h = mcp_post(c, s, st, line, 30_000)?
+    Mcp.close(h.stream)
+}
+
+priv fn mcp_heads(s: McpServer, st: McpState) -> Vec<(str, str)> {
+    let hs: Vec<(str, str)> = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")]
+    for h in s.headers {
+        let low = std.text.ascii_lower_str(h.0)
+        if low != "content-type" && low != "accept" { hs.push(h.clone()) }
+    }
+    if !st.session.is_empty() { hs.push(("Mcp-Session-Id", st.session.clone())) }
+    if !st.version.is_empty() { hs.push(("MCP-Protocol-Version", st.version.clone())) }
+    hs
+}
+
+priv fn mcp_body_text(stream: u64) -> str needs { Mcp } {
+    let b: Vec<u8> = []
+    loop {
+        let got: Option<Option<Vec<u8>>> = try Mcp.read(stream)
+        let .Some(.Some(x)) = got else { break }
+        b.push_bytes(x)
+        if b.len() > MCP_BODY_CAP { break }
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+/// One HTTP request to a server, signed in when its entry says so. Only an answer that carries on
+/// with the protocol comes back; everything else is a failure.
+priv fn mcp_http(c: Config, s: McpServer, st: McpState, r: McpRequest) -> McpHead needs { Sys, Api } fails { RpcFail } {
+    let again = s.oauth
+    let fresh = false
+    // A call reads the entry of the server anew, and has not looked at its certificates yet.
+    let tls = if s.tls.plain() { match mcp_tls(c, s) { .Ok(t) => t, .Err(e) => fail RpcFail { kind: .NotSent, why: e, final: true } } } else { s.tls.clone() }
+    loop {
+        let req = McpRequest { method: r.method.clone(), url: r.url.clone(), headers: mcp_heads(s, st), body: r.body.clone(), wait_ms: r.wait_ms, idle_ms: r.idle_ms, tls: tls.clone() }
+        for h in r.headers { req.headers.push(h.clone()) }
+        if s.oauth {
+            let token = match try oauth_token(c, s, fresh) { .Ok(t) => t, .Err(e) => fail RpcFail { kind: .Auth, why: e.why } }
+            req.headers.retain({ h => std.text.ascii_lower_str(h.0) != "authorization" })
+            req.headers.push(("Authorization", "Bearer $token"))
+        }
+        let h = match try Mcp.open(req) {
+            .Ok(h) => h
+            .Err(e) => fail e
+        }
+        if h.status < 300 { return h }
+        let text = mcp_clean_error(clip(mcp_body_text(h.stream).trim(), 500))
+        Mcp.close(h.stream)
+        let challenge = h.header("www-authenticate")
+        if h.status == 401 && again {
+            again = false
+            fresh = true
+            continue
+        }
+        let what = "HTTP ${h.status} from ${r.method} ${clip(r.url, 200)}${if text.is_empty() { "" } else { ": $text" }}"
+        if h.status == 401 { fail RpcFail { kind: .Auth, why: what } }
+        if h.status == 403 && challenge.contains("insufficient_scope") { fail RpcFail { kind: .Scope, why: challenge_part(challenge, "scope") } }
+        if (h.status == 404 || h.status == 400 && std.text.ascii_lower_str(text).contains("session")) && !st.session.is_empty() { fail RpcFail { kind: .Expired, why: what } }
+        let wait = if h.status == 429 || h.status == 503 { std.num.min(parsed_u64(h.header("retry-after").trim()) ?? 0, 300) * 1000 } else { 0 }
+        fail RpcFail { kind: .Refused, why: what, after: wait, final: h.status == 403 || h.status == 404 || h.status == 405 }
+    }
+}
+
+priv fn mcp_post(c: Config, s: McpServer, st: McpState, line: str, wait_ms: u64) -> McpHead needs { Sys, Api } fails { RpcFail } {
+    let url = if s.sse { st.endpoint.clone() } else { s.url.clone() }
+    if url.is_empty() { fail RpcFail { kind: .NotSent, why: "MCP server '${s.name}' is not connected" } }
+    mcp_http(c, s, st, McpRequest { method: "POST", url, body: line.clone(), wait_ms, idle_ms: wait_ms })?
+}
+
+/// What a JSON-RPC answer says.
+priv fn rpc_result(v: std.json.Value) -> std.json.Value fails { RpcFail } {
+    let e = json_member(v, "error")
+    if !e.is_null() { fail RpcFail { kind: .Refused, why: mcp_clean_error(clip(arg_str(e, "message", e.encode()), 4000)) } }
+    json_member(v, "result")
+}
+
+/// Calls `method` and waits for its result. `ask` allows the server to put questions to the person
+/// and prompts to the model while the call runs.
+pub fn mcp_rpc(c: Config, s: McpServer, st: McpState, method: str, params: str, wait_ms: u64, ask: bool) -> std.json.Value
+    needs { Sys, Front, Llm, Api } fails { RpcFail } {
+    let id = std.sync.next_unique_id()
+    let line = rpc_line("$id", method, params)
+    if ask { let _ = Mcp.bump("busy:${s.name}", 1) }
+    defer if ask { let _ = Mcp.bump("busy:${s.name}", -1) }
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    if !is_local(s) && !s.sse { return mcp_rpc_http(c, s, st, id, line, until, ask)? }
+
+    Mcp.set_count("wait:$id", 1)
+    defer Mcp.set_count("wait:$id", 0)
+    mcp_tell(c, s, line)?
+    let quiet: i64 = 1
+    loop {
+        if Mcp.pull(s.name, id) is .Some(t) { return rpc_result(json_value(t))? }
+        if ask && Mcp.pull(s.name, 0) is .Some(t) { mcp_serve_request(c, s, json_value(t)) }
+        let now = std.sys.Clock.now()
+        let over = std.tasks.scope_cancelled()
+        if over || now >= until {
+            mcp_cancelled(s, id, if over { "cancelled" } else { "timeout" })
+            fail if over { RpcFail { kind: .Cancelled, why: "cancelled" } } else { RpcFail { kind: .Timeout, why: "MCP call timed out after ${std.text.fmt_f64_fixed(wait_ms.to_f64() / 1000.0, 1)}s" } }
+        }
+        if s.sse {
+            if Mcp.count("ended:${s.name}") > 0 { fail RpcFail { kind: .Lost, why: "the event stream ended" } }
+            mcp_pause(quiet)
+            quiet = std.num.min(quiet * 2, 20)
+            continue
+        }
+        match Mcp.recv(s.name, std.num.min((until - now) / 1_000_000 + 1, 100)) {
+            .Line { text } => mcp_arrived(c, s, text)
+            .Quiet => {}
+            .Busy => mcp_pause(1)
+            .Gone { why } => fail RpcFail { kind: .Lost, why }
+        }
+    }
+}
+
+priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, until: u64, ask: bool) -> std.json.Value
+    needs { Sys, Front, Llm, Api } fails { RpcFail } {
+    let begun = std.sys.Clock.now()
+    let left = std.num.max(until - std.num.min(begun, until), 1_000_000) / 1_000_000
+    let h = match try mcp_post(c, s, st, line, left) {
+        .Ok(h) => h
+        .Err(e) => fail mcp_late(s, id, e, left)
+    }
+    // The server hands out its session with the answer to `initialize`.
+    let session = h.header("mcp-session-id")
+    if !session.is_empty() && st.session.is_empty() { Mcp.push(s.name, 1, session) }
+    let last = ""
+    let tries: u64 = 0
+    loop {
+        if !h.header("content-type").contains("event-stream") {
+            let text = mcp_body_text(h.stream)
+            Mcp.close(h.stream)
+            if text.len() > MCP_BODY_CAP { fail RpcFail { kind: .Refused, why: "MCP response body exceeds $MCP_BODY_CAP bytes (from ${clip(s.url, 200)})" } }
+            let v = json_value(text)
+            if v.is_array() { for x in json_items(v) { if (json_member(x, "id").as_u64() ?? 0) == id { return rpc_result(x)? } } }
+            if (json_member(v, "id").as_u64() ?? 0) != id && !has_arg(v, "error") {
+                fail if std.tasks.scope_cancelled() { RpcFail { kind: .Cancelled, why: "cancelled" } } else { mcp_late(s, id, RpcFail { kind: .Lost, why: "the answer was not a JSON-RPC message" }, left) }
+            }
+            return rpc_result(v)?
+        }
+        let p = http.SseParser.new()
+        let broke = ""
+        let slow = false
+        let event: u64 = 0
+        while broke.is_empty() {
+            let bytes = match try Mcp.read(h.stream) {
+                .Ok(.Some(b)) => b
+                .Ok(.None) => {
+                    broke = "the event stream ended before the answer"
+                    continue
+                }
+                .Err(e) => {
+                    broke = e.why.clone()
+                    slow = e.kind == .Timeout
+                    continue
+                }
+            }
+            event += bytes.len()
+            if event > MCP_BODY_CAP {
+                Mcp.close(h.stream)
+                fail RpcFail { kind: .Refused, why: "MCP SSE event exceeds $MCP_BODY_CAP bytes (from ${clip(s.url, 200)})" }
+            }
+            let at: u64 = 0
+            while at < bytes.len() {
+                let got: Option<Option<http.SseEvent>> = try p.step(bytes.view_of(), mut at)
+                let .Some(.Some(ev)) = got else { break }
+                event = 0
+                if !ev.id.is_empty() { last = ev.id.clone() }
+                if ev.data.trim().is_empty() { continue }
+                let v = json_value(ev.data)
+                let method = arg_str(v, "method", "")
+                if method.is_empty() {
+                    if (json_member(v, "id").as_u64() ?? 0) == id || has_arg(v, "error") && json_member(v, "id").is_null() {
+                        Mcp.close(h.stream)
+                        return rpc_result(v)?
+                    }
+                } else if ask && (method == "elicitation/create" || method == "sampling/createMessage") { mcp_serve_request(c, s, v) } else { mcp_arrived(c, s, ev.data) }
+            }
+        }
+        Mcp.close(h.stream)
+        let now = std.sys.Clock.now()
+        // A server that numbers its events lets us pick up a broken stream.
+        if std.tasks.scope_cancelled() || last.is_empty() || now >= until || tries >= 3 { fail mcp_late(s, id, RpcFail { kind: if slow { .Timeout } else { .Lost }, why: broke }, left) }
+        tries += 1
+        mcp_pause(1000)
+        let wait = std.num.max(until - std.num.min(now, until), 1_000_000) / 1_000_000
+        h = match try mcp_http(c, s, st, McpRequest { method: "GET", url: s.url.clone(), headers: [("Last-Event-ID", last.clone())], wait_ms: wait, idle_ms: wait }) {
+            .Ok(x) => x
+            .Err(e) => fail RpcFail { kind: .Lost, why: e.why }
+        }
+    }
+}
+
+/// Leaves word for the server that nobody waits for `id` any more. Its own task sends it, because a
+/// task that was stopped cannot.
+priv fn mcp_cancelled(s: McpServer, id: u64, why: str) needs { Mcp } {
+    Mcp.push(s.name, 3, rpc_line("", "notifications/cancelled", "{\"requestId\":$id,\"reason\":\"$why\"}"))
+}
+
+/// Says what a failed HTTP call really was, and tells the server to stop when we stopped waiting.
+priv fn mcp_late(s: McpServer, id: u64, e: RpcFail, wait_ms: u64) -> RpcFail needs { Mcp, std.tasks.Tasks } {
+    let over = std.tasks.scope_cancelled()
+    let slow = e.kind == .Timeout
+    if !over && !slow { return e.clone() }
+    mcp_cancelled(s, id, if over { "cancelled" } else { "timeout" })
+    if over { RpcFail { kind: .Cancelled, why: "cancelled" } } else { RpcFail { kind: .Timeout, why: "MCP call timed out after ${std.text.fmt_f64_fixed(wait_ms.to_f64() / 1000.0, 1)}s" } }
+}
+
+priv fn mcp_list(c: Config, s: McpServer, st: McpState, method: str, key: str) -> Vec<std.json.Value> needs { Sys, Front, Llm, Api } fails { RpcFail } {
+    let out: Vec<std.json.Value> = []
+    let cursor = ""
+    for _n in 0..MCP_PAGES {
+        let r = mcp_rpc(c, s, st, method, if cursor.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode<str>(cursor)}}" }, s.connect_ms, false)?
+        for x in json_items(json_member(r, key)) { out.push(x.clone()) }
+        let next = arg_str(r, "nextCursor", "")
+        if next.is_empty() || next == cursor { return out }
+        cursor = next
+    }
+    out
+}
+
+/// Reads the tools again and stores them.
+priv fn mcp_refresh(c: Config, s: McpServer, mut st: McpState) needs { Sys, Front, Llm, Api } fails { RpcFail } {
+    Mcp.set_count("stale:${s.name}", 0)
+    let caps = json_value(st.caps)
+    let listed = if has_arg(caps, "tools") || json_keys(caps).is_empty() { mcp_list(c, s, st, "tools/list", "tools")? } else { [] }
+    st.skipped = []
+    st.tools = mcp_build_tools(s, caps, listed, mut st.skipped)
+    Mcp.set_state(st)
+    mcp_save_list(c, s, caps.encode(), listed)
+}
+
+/// Opens the connection and learns what the server offers. An SSE server needs its stream read
+/// meanwhile, see `mcp_read_sse`.
+priv fn mcp_connect(c: Config, s: McpServer, life: i64) -> McpState needs { Sys, Front, Llm, Api } fails { RpcFail } {
+    let old = Mcp.state(s.name) ?? McpState { name: s.name.clone() }
+    let st = McpState { name: s.name.clone(), life, tools: old.tools.clone(), endpoint: old.endpoint.clone() }
+    if is_local(s) {
+        let env = mcp_child_env(c, s.env)
+        let .Some(program) = find_program(c, s.command, env) else {
+            fail RpcFail { kind: .NotSent, why: "command '${s.command}' not found. Install it or use its full path", final: true }
+        }
+        let bad = mcp_vet(c, s)
+        if !bad.is_empty() { fail RpcFail { kind: .Refused, why: bad, final: true } }
+        let (own, watch) = mcp_docker(program, s.args, new_id())
+        let args: Vec<str> = ["-c", "${watch}exec \"$$@\" 2>>\"$$0\"", "${c.home}/logs/mcp-stderr.log", program]
+        for a in own { args.push(a.clone()) }
+        let vars: Vec<str> = []
+        for e in env { vars.push("${e.0}=${e.1}") }
+        let _: Option<()> = try make_private_dir("${c.home}/logs")
+        let cwd = if s.cwd.is_empty() { "" } else { full_path(c, c.user_home, s.cwd) }
+        let why = Mcp.start(s.name, std.sys.Command { program: "/bin/sh", args, cwd, env: .Some(vars), stdout: .Capture, stderr: .Null, timeout_ns: 0 })
+        if !why.is_empty() { fail RpcFail { kind: .NotSent, why } }
+    }
+    let able = Obj.new()
+    if mcp_allows(s, "elicitation") { able.raw("elicitation", "{}") }
+    if mcp_allows(s, "sampling") { able.raw("sampling", if flag_of(json_member(json_member(s.raw, "sampling"), "expose_client_tools"), false) { "{\"tools\":{}}" } else { "{}" }) }
+    let hello = mcp_rpc(c, s, st, "initialize", "{\"protocolVersion\":\"$MCP_VERSION\",\"capabilities\":${able.done()},\"clientInfo\":{\"name\":\"bhermes\",\"version\":\"0.1.0\"}}", s.connect_ms, false)?
+    st.version = arg_str(hello, "protocolVersion", "")
+    if st.version.is_empty() { fail RpcFail { kind: .Refused, why: "the server did not answer 'initialize' properly" } }
+    st.caps = json_member(hello, "capabilities").encode()
+    if st.caps == "null" { st.caps = "{}" }
+    st.info = json_member(hello, "serverInfo").encode()
+    st.instructions = visible_text(clip(arg_str(hello, "instructions", ""), 4000))
+    st.session = Mcp.pull(s.name, 1) ?? ""
+    st.phase = .Connecting
+    Mcp.set_state(st)
+    mcp_tell(c, s, rpc_line("", "notifications/initialized", ""))?
+    st.phase = .Ready
+    mcp_refresh(c, s, mut st)?
+    st
+}
+
+priv fn mcp_allows(s: McpServer, what: str) -> bool { flag_of(json_member(json_member(s.raw, what), "enabled"), true) }
+
+/// Reads the stream of an SSE server until it ends, or the optional listening stream of a
+/// streamable HTTP server.
+priv fn mcp_read_sse(c: Config, s: McpServer, round: i64) needs { Sys, Api } {
+    let st = Mcp.state(s.name) ?? McpState { name: s.name.clone() }
+    let h = match try mcp_http(c, s, st, McpRequest { method: "GET", url: s.url.clone(), wait_ms: 0, idle_ms: 0 }) {
+        .Ok(h) => h
+        .Err(e) => {
+            if s.sse { Mcp.push(s.name, 2, e.why) }
+            return
+        }
+    }
+    defer Mcp.close(h.stream)
+    defer if s.sse { Mcp.set_count("ended:${s.name}", 1) }
+    if !h.header("content-type").contains("event-stream") {
+        if s.sse { Mcp.push(s.name, 2, "the server did not open an event stream") }
+        return
+    }
+    let p = http.SseParser.new()
+    while Mcp.round() == round && !std.tasks.scope_cancelled() {
+        let got: Option<Option<Vec<u8>>> = try Mcp.read(h.stream)
+        let .Some(.Some(bytes)) = got else { break }
+        let at: u64 = 0
+        while at < bytes.len() {
+            let step: Option<Option<http.SseEvent>> = try p.step(bytes.view_of(), mut at)
+            let .Some(.Some(ev)) = step else { break }
+            if s.sse && ev.event == "endpoint" {
+                match mcp_join_url(s.url, ev.data.trim()) {
+                    .Some(u) => {
+                        let now = Mcp.state(s.name) ?? McpState { name: s.name.clone() }
+                        now.endpoint = u
+                        Mcp.set_state(now)
+                    }
+                    .None => {
+                        Mcp.push(s.name, 2, "the server named a message address on another host")
+                        return
+                    }
+                }
+            } else if !ev.data.trim().is_empty() { mcp_arrived(c, s, ev.data) }
+        }
+    }
+}
+
+priv fn url_origin(u: str) -> str {
+    let .Some(a) = find_at(u, "://") else { return "" }
+    let rest = u[a + 3..]
+    let n: u64 = 0
+    while n < rest.len() && rest.byte(n) != '/' && rest.byte(n) != '?' && rest.byte(n) != '#' { n += 1 }
+    std.text.ascii_lower_str(u[0..a + 3 + n].clone())
+}
+
+/// The address `next` seen from `base`, when it is on the same host: credentials go there.
+priv fn mcp_join_url(base: str, next: str) -> Option<str> {
+    let origin = url_origin(base)
+    if next.starts_with("http://") || next.starts_with("https://") { return if url_origin(next) == origin { .Some(next.clone()) } else { .None } }
+    if next.starts_with("//") { return .None }
+    if next.starts_with("/") { return .Some("$origin$next") }
+    let path = base.split("?")[0].clone()
+    let cut = path.len()
+    while cut > origin.len() && path.byte(cut - 1) != '/' { cut -= 1 }
+    .Some("${if cut <= origin.len() { "$origin/" } else { path[0..cut].clone() }}$next")
+}
+
+/// Keeps one server connected until the configuration is read again.
+priv fn mcp_keep(c: Config, entry: McpServer, round: i64) needs { Sys, Front, Llm, Api } {
+    let s = entry.clone()
+    let fails: u64 = 0
+    let parked: u64 = 0
+    let ever = false
+    let life: i64 = 0
+    match mcp_tls(c, s) {
+        .Ok(t) => s.tls = t
+        .Err(e) => {
+            Mcp.set_state(McpState { name: s.name.clone(), phase: .Failed, why: e })
+            return
+        }
+    }
+    let saved = mcp_saved_tools(c, s)
+    let sleeping = s.lazy && !saved.is_empty()
+    Mcp.set_state(McpState { name: s.name.clone(), tools: saved, phase: if sleeping { .Asleep } else { .Connecting } })
+    Mcp.set_count("wake:${s.name}", 0)
+    while Mcp.round() == round && !std.tasks.scope_cancelled() {
+        life += 1
+        if sleeping {
+            while Mcp.count("wake:${s.name}") == 0 {
+                if Mcp.round() != round || std.tasks.scope_cancelled() { return }
+                mcp_pause(50)
+            }
+            sleeping = false
+        }
+        Mcp.set_count("wake:${s.name}", 0)
+        let why = mcp_live_once(c, s, round, life)
+        Mcp.stop(s.name)
+        let st = Mcp.state(s.name) ?? McpState { name: s.name.clone() }
+        if st.phase == .Ready {
+            ever = true
+            fails = 0
+            parked = 0
+        }
+        if Mcp.round() != round || std.tasks.scope_cancelled() { return }
+        if why.kind == .Cancelled {
+            // It ended because nobody used it. The next call starts it again.
+            st.phase = .Asleep
+            st.why = why.why.clone()
+            Mcp.set_state(st)
+            sleeping = true
+            continue
+        }
+        fails += 1
+        st.endpoint = ""
+        st.session = ""
+        st.why = why.why.clone()
+        // After a few tries it only looks again now and then, less often each time.
+        let park = why.final || fails >= if ever { 6 } else { 3 }
+        st.phase = if why.kind == .Auth { .NeedsLogin } else if park { .Failed } else { .Connecting }
+        Mcp.set_state(st)
+        let pause: u64 = if why.kind == .Auth { 30_000 } else if park { std.num.min(300_000 << std.num.min(parked, 4), 3_600_000) } else { std.num.min(500 << std.num.min(fails, 7), 60_000) }
+        if park { parked += 1 }
+        pause = std.num.max(pause, why.after)
+        // Another process holds what it needs: only a reload or a sign-in tries it again.
+        if park && !ever && is_local(s) && flag_of(json_member(s.raw, "single_instance"), false) { pause = 1_000_000_000_000 }
+        let waited: u64 = 0
+        let login = Mcp.count("login:${s.name}")
+        while waited < pause && Mcp.round() == round && !std.tasks.scope_cancelled() && Mcp.count("login:${s.name}") == login {
+            mcp_pause(250)
+            waited += 250
+        }
+    }
+}
+
+/// One connection from start to end. Answers why it ended.
+priv fn mcp_live_once(c: Config, s: McpServer, round: i64, life: i64) -> RpcFail needs { Sys, Front, Llm, Api } {
+    let end = RpcFail { kind: .Lost, why: "the connection ended" }
+    Mcp.set_count("ended:${s.name}", 0)
+    while Mcp.pull(s.name, 3) is .Some(_) {}
+    scope {
+        let scope_end = std.tasks.scope_token()
+        let reader = fork { if s.sse { mcp_read_sse(c, s, round) } }
+        if s.sse {
+            let until = std.sys.Clock.now() + s.connect_ms * 1_000_000
+            loop {
+                if Mcp.pull(s.name, 2) is .Some(why) {
+                    end = RpcFail { kind: if why.contains("HTTP 401") || why.contains("sign") { .Auth } else { .NotSent }, why }
+                    break
+                }
+                let st = Mcp.state(s.name) ?? McpState { name: "" }
+                if !st.endpoint.is_empty() { break }
+                if std.tasks.scope_cancelled() || std.sys.Clock.now() >= until {
+                    end = RpcFail { kind: .Timeout, why: "the server did not name its message address" }
+                    break
+                }
+                mcp_pause(10)
+            }
+        }
+        // `mcp.discovery_concurrency`: not everything starts at once.
+        let most = parsed_i64(c.at("mcp.discovery_concurrency", "4")) ?? 4
+        while most > 0 && Mcp.bump("connecting", 1) > most && !std.tasks.scope_cancelled() {
+            let _ = Mcp.bump("connecting", -1)
+            mcp_pause(20)
+        }
+        let met = try mcp_connect(c, s, life)
+        if most > 0 { let _ = Mcp.bump("connecting", -1) }
+        match met {
+            .Err(e) => end = e
+            .Ok(st) => {
+                let listen = fork { if !is_local(s) && !s.sse { mcp_read_sse(c, s, round) } }
+                if !is_local(s) && !s.sse && !st.session.is_empty() {
+                    let heads = mcp_heads(s, st)
+                    if s.oauth { if (try oauth_token(c, s, false)) is .Ok(t) { heads.push(("Authorization", "Bearer $t")) } }
+                    Mcp.farewell(s.name, .Some(McpRequest { method: "DELETE", url: s.url.clone(), headers: heads, wait_ms: 2000, idle_ms: 2000, tls: s.tls.clone() }))
+                }
+                end = mcp_watch(c, s, mut st, round)
+                mcp_bye(c, s, st)
+                scope_end.cancel()
+                listen.join_ok()
+            }
+        }
+        scope_end.cancel()
+        reader.join_ok()
+    }
+    end
+}
+
+/// Tells a streamable HTTP server that its session is over. One that does not want to know is fine.
+priv fn mcp_bye(c: Config, s: McpServer, st: McpState) needs { Sys, Api } {
+    if is_local(s) || s.sse || st.session.is_empty() || std.tasks.scope_cancelled() { return }
+    Mcp.farewell(s.name, .None)
+    if (try mcp_http(c, s, st, McpRequest { method: "DELETE", url: s.url.clone(), wait_ms: 3000, idle_ms: 3000 })) is .Ok(h) { Mcp.close(h.stream) }
+}
+
+/// Listens between calls and reads the tools again when the server says that they changed.
+priv fn mcp_watch(c: Config, s: McpServer, mut st: McpState, round: i64) -> RpcFail needs { Sys, Front, Llm, Api } {
+    let gap = s.ping_ms
+    let begun = (std.sys.Clock.now() / 1_000_000).to_i64()
+    let idle: u64 = 0
+    while Mcp.round() == round && !std.tasks.scope_cancelled() {
+        if is_local(s) {
+            let more = true
+            while more {
+                match Mcp.recv(s.name, 0) {
+                    .Line { text } => mcp_arrived(c, s, text)
+                    .Gone { why } => return RpcFail { kind: .Lost, why }
+                    _ => more = false
+                }
+            }
+        }
+        while Mcp.pull(s.name, 3) is .Some(line) { let _: Option<()> = try mcp_tell(c, s, line) }
+        if s.sse && Mcp.count("ended:${s.name}") > 0 { return RpcFail { kind: .Lost, why: "the event stream ended" } }
+        if Mcp.count("reset:${s.name}") > 0 {
+            Mcp.set_count("reset:${s.name}", 0)
+            return RpcFail { kind: .Expired, why: "the session ended" }
+        }
+        if Mcp.count("stale:${s.name}") > 0 { let _: Option<()> = try mcp_refresh(c, s, mut st) }
+        let now = (std.sys.Clock.now() / 1_000_000).to_i64()
+        let used = std.num.max(Mcp.count("used:${s.name}"), begun)
+        if Mcp.count("busy:${s.name}") == 0 {
+            if s.idle_ms > 0 && now - used > s.idle_ms.to_i64() { return RpcFail { kind: .Cancelled, why: "stopped after idle_timeout_seconds; the next call starts it" } }
+            if s.life_ms > 0 && now - begun > s.life_ms.to_i64() { return RpcFail { kind: .Cancelled, why: "stopped after max_lifetime_seconds; the next call starts it" } }
+        }
+        if gap > 0 && idle >= gap {
+            idle = 0
+            if (try mcp_rpc(c, s, st, "ping", "", 30_000, false)) is .Err(e) { if e.kind != .Refused || e.final { return e } }
+        }
+        mcp_pause(200)
+        idle += 200
+    }
+    RpcFail { kind: .Cancelled, why: "stopped" }
+}
+
+/// Runs beside the command for as long as the process lives. Does nothing until someone asks for
+/// tools.
+pub fn mcp_worker() needs { Sys, Front, Llm, Api } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(c) = Mcp.wait_wanted() else { return }
+        let round = Mcp.round()
+        for old in Mcp.states() { Mcp.forget(old.name) }
+        let all: Vec<McpServer> = []
+        for s in mcp_active(c) {
+            if s.problem.is_empty() { all.push(s.clone()) } else { Mcp.set_state(McpState { name: s.name.clone(), phase: .Failed, why: s.problem.clone() }) }
+        }
+        let n = all.len()
+        for s in all { Mcp.set_state(McpState { name: s.name.clone() }) }
+        if n > 0 { std.tasks.for_n_unordered(n, n, { i => mcp_keep(c, all[i], round) }) }
+    }
+}
+
+/// The servers this process should be connected to.
+pub fn mcp_active(c: Config) -> Vec<McpServer> {
+    let out: Vec<McpServer> = []
+    if !c.secret("HERMES_SAFE_MODE").is_empty() && c.secret("HERMES_SAFE_MODE") != "0" { return out }
+    for s in mcp_servers(c) { if s.enabled { out.push(s.clone()) } }
+    out
+}
+
+/// The configuration with what other programs changed in its MCP and tool settings since it was
+/// read, or `.None` when that is nothing. A running session follows `bhermes mcp add` this way.
+pub fn mcp_config_changed(c: Config) -> Option<Config> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${c.home}/config.yaml") ?? ""
+    let env = std.sys.Fs.read_text("${c.home}/.env") ?? ""
+    let at = find_at(c.env_text, ENV_MARK) ?? c.env_text.len()
+    let env_same = at == c.env_text.len() || c.env_text[at + ENV_MARK.len()..] == env
+    if text.is_empty() || c.yaml_text == text && env_same || !(yaml_to_json(text) is .Some(_)) { return .None }
+    let next = c.clone()
+    next.yaml_text = text
+    for p in c.session_puts { next.put(p.0, p.1) }
+    if !env_same { next.env_text = "${c.env_text[0..at]}$ENV_MARK$env" }
+    next.plugin_mcp = plugin_mcp(next)
+    for k in ["mcp_servers", "platform_toolsets", "plugins", "hooks", "tools"] { if next.section([k.clone()]) != c.section([k.clone()]) { return .Some(next) } }
+    if env_same { .None } else { .Some(next) }
+}
+
+/// Starts connecting if that has not happened yet, and waits a little for the servers. One that is
+/// slower adds its tools to a later turn.
+pub fn mcp_ready(c: Config, wait_ms: u64) needs { Sys } {
+    if !Mcp.on() { return }
+    let all = mcp_active(c)
+    // Other entries than the ones the worker has: it starts over.
+    let print = mcp_print(all)
+    let had = Mcp.count("config")
+    if had != 0 && had != print {
+        Mcp.reload()
+        for st in Mcp.states() { Mcp.forget(st.name) }
+    }
+    Mcp.set_count("config", print)
+    if all.is_empty() { return }
+    Mcp.want(c)
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        let open = false
+        for s in all { if (Mcp.state(s.name) ?? McpState { name: "" }).phase == .Connecting { open = true } }
+        if !open || std.sys.Clock.now() >= until || std.tasks.scope_cancelled() { return }
+        mcp_pause(5)
+    }
+}
+
+priv fn mcp_print(all: Vec<McpServer>) -> i64 {
+    let text = "-"
+    for s in all {
+        text.push("${s.name}\u{0}${s.raw.encode()}\u{0}${s.url}\u{0}${s.command}")
+        for h in s.headers { text.push("\u{0}${h.1}") }
+        for e in s.env { text.push("\u{0}${e.1}") }
+    }
+    let d = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let n: i64 = 1
+    for i in 0..7 { n = n * 256 + d[i].to_i64() }
+    n
+}

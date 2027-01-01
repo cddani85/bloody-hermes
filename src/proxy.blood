@@ -1,0 +1,335 @@
+/// Outgoing proxies: `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` (either case) with `NO_PROXY`,
+/// matched as Hermes Agent does. Blood's HTTP client has no proxy setting, so this sits below it:
+/// a host that should go through the proxy is given a stand-in address, and dialling that address
+/// opens a CONNECT tunnel to the host. TLS then runs end to end inside the tunnel. Plain `http`
+/// on port 80 goes direct, because proxies seldom tunnel it. Only `http://` proxies are spoken to.
+namespace bhermes
+
+/// A proxy to go through.
+@derive(std.Eq, std.Show)
+pub struct Proxy {
+    host: str
+    port: u16
+    /// The `Proxy-Authorization` value, or "".
+    login: str
+}
+
+/// Where a host's stand-in address leads.
+priv struct Seat { host: str, real: Vec<str> }
+
+priv struct SeatTable { priv seats: std.sync.Shared<std.sync.Mutex<Vec<Seat>>> }
+
+priv fn SeatTable.new() -> SeatTable { SeatTable { seats: std.sync.Shared.new_mutex<Vec<Seat>>([]) } }
+
+priv fn SeatTable.release(move t: SeatTable) {
+    let SeatTable { seats } = move t
+    std.sync.Shared.release_mutex<Vec<Seat>>(move seats)
+}
+
+/// The table both layers share; build it before them and release it after.
+pub struct Tunnels { proxy: Option<Proxy>, skip: str, priv table: SeatTable }
+
+pub fn Tunnels.new(proxy: Option<Proxy>, skip: str) -> Tunnels { Tunnels { proxy: proxy.clone(), skip: skip.clone(), table: SeatTable.new() } }
+
+pub fn Tunnels.release(move t: Tunnels) {
+    let Tunnels { proxy: _, skip: _, table } = move t
+    SeatTable.release(move table)
+}
+
+/// The proxy the environment asks for, and the `NO_PROXY` list; `Err` says what is wrong with it.
+pub fn proxy_of_env() -> Result<Option<Proxy>, str> needs { std.sys.Env } {
+    for k in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] {
+        let v = (std.sys.Env.var(k) ?? "").trim().clone()
+        if !v.is_empty() { return match read_proxy(v) { .Some(p) => .Ok(.Some(p)), .None => .Err("$k is not an http:// proxy address, so connections go direct") } }
+    }
+    .Ok(.None)
+}
+
+pub fn no_proxy_of_env() -> str needs { std.sys.Env } { "${std.sys.Env.var("NO_PROXY") ?? ""},${std.sys.Env.var("no_proxy") ?? ""}" }
+
+/// `http://user:pass@host:port`; the scheme may be left out.
+pub fn read_proxy(text: str) -> Option<Proxy> {
+    let rest = text.trim().clone()
+    if first_at(rest, "://") is .Some(i) {
+        if rest[..i].lower() != "http" { return .None }
+        rest = rest[i + 3..].clone()
+    }
+    if first_at(rest, "/") is .Some(i) { rest = rest[..i].clone() }
+    let login = ""
+    if last_at(rest, "@") is .Some(i) {
+        let pair = ""
+        std.enc.push_percent_decode_lossy(mut pair, rest[..i])
+        login = "Basic ${std.enc.base64_str(std.bytes.of_str(pair), std.enc.Base64.Standard)}"
+        rest = rest[i + 1..].clone()
+    }
+    let (host, port) = split_port(rest)
+    if host.is_empty() || std.bytes.of_str(host).any(|b| b <= 32 || b == 127) { return .None }
+    .Some(Proxy { host, port: port ?? 80, login })
+}
+
+priv fn first_at(s: str, what: str) -> Option<u64> { try s.find(what) }
+priv fn last_at(s: str, what: str) -> Option<u64> { try s.rfind(what) }
+priv fn no_dot(s: str) -> str { if s.ends_with(".") { s[..s.len - 1].clone() } else { s.clone() } }
+
+/// `host:port`, `[v6]:port` or a bare host, the host in lower case.
+priv fn split_port(s: str) -> (str, Option<u16>) {
+    let t = s.trim().lower()
+    if t.starts_with("[") && first_at(t, "]") is .Some(i) {
+        let tail = t[i + 1..]
+        let port: Option<u16> = if tail.starts_with(":") { port_number(tail[1..]) } else { .None }
+        return (t[1..i].clone(), port)
+    }
+    if first_at(t, ":") is .Some(i) && last_at(t, ":") == .Some(i) {
+        let port: Option<u16> = port_number(t[i + 1..])
+        let host = no_dot(t[..i].clone())
+        return (host, port)
+    }
+    (no_dot(t), .None)
+}
+
+priv fn small_number(s: str) -> Option<u64> {
+    if s.is_empty() || s.len > 5 || !std.bytes.of_str(s).all(|b| b >= 48 && b <= 57) { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) { n = n * 10 + (b - 48).to_u64() }
+    .Some(n)
+}
+
+priv fn port_number(s: str) -> Option<u16> {
+    let n = small_number(s)?
+    if n == 0 || n > 65_535 { .None } else { .Some(n.to_u16()) }
+}
+
+priv fn ip_bytes(s: str) -> Option<Vec<u8>> {
+    let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(s)
+    match ip {
+        .Some(.V4(a)) => .Some(std.sys.Ipv4Addr.octets(a).to_vec())
+        .Some(.V6(a)) => .Some(std.sys.Ipv6Addr.octets(a).to_vec())
+        .None => .None
+    }
+}
+
+/// Whether `net` (an address or a CIDR range) holds `ip`; `None` when it is neither.
+priv fn net_holds(net: str, ip: Option<Vec<u8>>) -> Option<bool> {
+    let cut = first_at(net, "/")
+    let base = ip_bytes(net[..cut ?? net.len])?
+    let size: u64 = base.len() * 8
+    if cut is .Some(i) {
+        let n: u64 = small_number(net[i + 1..])?
+        if n > size { return .None }
+        size = n
+    }
+    let ip = match ip { .Some(v) => v, .None => return .Some(false) }
+    if ip.len() != base.len() { return .Some(false) }
+    for i in 0..size {
+        let bit: u8 = (128u64 >> (i % 8)).to_u8()
+        if ip[i / 8] & bit != base[i / 8] & bit { return .Some(false) }
+    }
+    .Some(true)
+}
+
+/// Whether `NO_PROXY` (`list`) names `host`. An entry with a port counts only for that `port`.
+pub fn skips_proxy(list: str, host: str, port: Option<u16>) -> bool {
+    let (h, _) = split_port(if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host })
+    let ip = ip_bytes(h)
+    for part in list.replace(",", " ").split_whitespace() {
+        let e = part.lower()
+        if e == "*" { return true }
+        if net_holds(e, ip) is .Some(yes) {
+            if yes { return true }
+            continue
+        }
+        let (name, p) = split_port(e)
+        if p is .Some(want) && port != .Some(want) { continue }
+        if net_holds(name, ip) is .Some(yes) {
+            if yes { return true }
+            continue
+        }
+        let name = if name.starts_with("*") { name[1..].clone() } else { name }
+        let name = if name.starts_with(".") { name[1..].clone() } else { name }
+        if !name.is_empty() && (h == name || h.ends_with(".$name")) { return true }
+    }
+    false
+}
+
+/// Names that only mean something on the local network; a proxy is never asked for them.
+priv fn is_local_name(h: str) -> bool {
+    !h.contains(".") || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") || h.ends_with(".lan") || h.ends_with(".home.arpa")
+}
+
+/// Stand-ins lie in `4000::/16`, which nobody has been given, so the private-address rule
+/// of the web tools lets them through. `blind` marks a host whose own address is not known here.
+priv fn seat_text(i: u64, blind: bool) -> str {
+    let o: [u8; 16] = [0; 16]
+    o[0] = 64
+    o[13] = if blind { 1 } else { 0 }
+    o[14] = ((i + 1) >> 8).to_u8()
+    o[15] = ((i + 1) & 255).to_u8()
+    "${std.sys.Ipv6Addr.from_octets(o)}"
+}
+
+priv fn seat_index(addr: std.sys.SocketAddr) -> Option<u64> {
+    match addr {
+        .V6 { ip, .. } => {
+            let o = std.sys.Ipv6Addr.octets(ip)
+            if o[0] != 64 { return .None }
+            for i in 1..13 { if o[i] != 0 { return .None } }
+            let n = o[14].to_u64() * 256 + o[15].to_u64()
+            if n == 0 { .None } else { .Some(n - 1) }
+        }
+        .V4 { .. } => .None
+    }
+}
+
+priv fn seat_at(t: SeatTable, addr: std.sys.SocketAddr) -> Option<Seat> {
+    let i = seat_index(addr)?
+    std.sync.Shared.with_mutex<Vec<Seat>, Option<Seat>>(t.seats, |mut v| if i < v.len() { .Some(v[i].clone()) } else { .None })
+}
+
+priv fn seat_for(t: SeatTable, host: str) -> Option<str> {
+    std.sync.Shared.with_mutex<Vec<Seat>, Option<str>>(t.seats, |mut v| {
+        for i in 0..v.len() { if v[i].host == host { return .Some(seat_text(i, v[i].real.is_empty())) } }
+        .None
+    })
+}
+
+priv fn take_seat(t: SeatTable, host: str, real: Vec<str>) -> Option<str> {
+    std.sync.Shared.with_mutex<Vec<Seat>, Option<str>>(t.seats, |mut v| {
+        if v.len() >= 60_000 { return .None }
+        v.push(Seat { host: host.clone(), real: real.clone() })
+        .Some(seat_text(v.len() - 1, real.is_empty()))
+    })
+}
+
+/// Gives hosts that go through the proxy a stand-in address. A host whose own address is private
+/// is left alone, so the web tools still see that address and refuse it.
+pub layer ProxyLookup(t: Tunnels): http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let h = host.lower()
+        if t.proxy is .None || h.starts_with("[") || http.parse_ip(h) is .Some || is_local_name(h) || skips_proxy(t.skip, h, .None) { return http.HostLookup.resolve(host)? }
+        if seat_for(t.table, h) is .Some(a) { return [a] }
+        let real: Vec<str> = http.HostLookup.resolve(host) ?? []
+        if real.any(|a| http.is_private(a)) { return real }
+        match take_seat(t.table, h, real) { .Some(a) => [a], .None => fail http.FetchError.NoAddress { host: h } }
+    }
+}
+
+/// For addresses that come from a model or a page: a host that only the proxy can look up is refused
+/// unless `lax`, because nothing here can tell whether it is a private one.
+pub layer SeenLookup(lax: bool): http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let found = http.HostLookup.resolve(host)?
+        if !lax && found.any(|a| a.starts_with("4000::1:")) { fail http.FetchError.NoAddress { host: host.clone() } }
+        found
+    }
+}
+
+priv fn proxy_trouble(why: str) -> std.sys.IoError { std.sys.io_of(std.os.ECONNREFUSED, why) }
+
+/// Waits until `fd` has something to read.
+priv fn await_bytes(mut p: std.sys.Poller, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let seen: Vec<std.sys.PollEvent> = []
+    if now >= until || std.sys.Poll.wait(mut p, mut seen, .Some(until - now))? == 0 { fail proxy_trouble("the proxy did not answer in time") }
+}
+
+/// Reads the proxy's answer to CONNECT one byte at a time, so that nothing of what follows is lost.
+priv fn read_connect_answer(fd: std.os.Fd, host: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    let p = std.sys.Poll.open()?
+    defer { let _: Option<()> = try std.sys.Poll.close(mut p) }
+    std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let got = std.bytes.Bytes.new()
+    while true {
+        await_bytes(mut p, until)?
+        if std.sys.Net.recv_upto(fd, mut got, 1)? == 0 { fail proxy_trouble("the proxy closed the connection to $host") }
+        if got.view_of().ends_with(std.bytes.of_str("\r\n\r\n")) { break }
+        if got.len() > 16_384 { fail proxy_trouble("the proxy's answer is too long") }
+    }
+    let head = std.text.from_utf8_lossy(got.view_of())
+    let words = (head.lines()[0]).split(" ")
+    let line = words[0].clone()
+    let code = if words.len() > 1 { words[1].clone() } else { "" }
+    if !line.starts_with("HTTP/1.") || code.len != 3 || !code.starts_with("2") { fail proxy_trouble("the proxy refused $host (${if code.len == 3 { code } else { "no HTTP answer" }})") }
+}
+
+priv fn dial_any(addrs: Vec<str>, port: u16, timeout: Option<std.os.Timespec>, name: str) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let last = proxy_trouble("no address for $name")
+    for a in addrs {
+        let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(a)
+        if ip is .Some(ip) {
+            match try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), timeout) {
+                .Ok(fd) => return fd
+                .Err(e) => { last = e }
+            }
+        }
+    }
+    fail last
+}
+
+/// A connected, blocking socket to `s.host`: direct for port 80 and for what `NO_PROXY` exempts by
+/// port, through the proxy otherwise.
+priv fn open_tunnel(t: Tunnels, s: Seat, port: u16, timeout: Option<std.os.Timespec>) -> std.os.Fd from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { std.sys.IoError } {
+    let px = match t.proxy { .Some(p) if port != 80 && !skips_proxy(t.skip, s.host, .Some(port)) => p.clone(), _ => return dial_any(s.real.clone(), port, timeout, s.host)? }
+    let at: Vec<str> = http.HostLookup.resolve(px.host) ?? []
+    let fd = dial_any(at, px.port, .Some(timeout ?? std.os.Timespec { sec: 20, nsec: 0 }), "the proxy ${px.host}")?
+    let auth = if px.login.is_empty() { "" } else { "Proxy-Authorization: ${px.login}\r\n" }
+    let asked: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, std.bytes.of_str("CONNECT ${s.host}:$port HTTP/1.1\r\nHost: ${s.host}:$port\r\n$auth\r\n"))?
+        read_connect_answer(fd, s.host)?
+    }
+    if asked is .Err(e) {
+        let _: Option<()> = try std.sys.Net.close(move fd)
+        fail e
+    }
+    fd
+}
+
+/// Opens the tunnels; every other socket operation is the machine's own.
+pub layer ProxyNet(t: Tunnels): std.sys.Net needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        match seat_at(t.table, addr) {
+            .Some(s) => open_tunnel(t, s, addr.port(), timeout)?
+            .None => std.sys.Net.connect(addr, timeout)?
+        }
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        match seat_at(t.table, addr) {
+            .Some(s) => {
+                let fd = open_tunnel(t, s, addr.port(), .None)?
+                let free: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+                if free is .Err(e) {
+                    let _: Option<()> = try std.sys.Net.close(move fd)
+                    fail e
+                }
+                .Connected { fd }
+            }
+            .None => std.sys.Net.connect_start(addr)?
+        }
+    }
+    ..
+}
+
+test "proxy addresses" {
+    assert read_proxy("http://proxy.corp:3128/") == .Some(Proxy { host: "proxy.corp", port: 3128, login: "" })
+    assert read_proxy("10.0.0.1:8080") == .Some(Proxy { host: "10.0.0.1", port: 8080, login: "" })
+    assert read_proxy("http://u:p%40ss@[::1]:9") == .Some(Proxy { host: "::1", port: 9, login: "Basic dTpwQHNz" })
+    assert read_proxy("socks5://x:1") is .None && read_proxy("https://x:1") is .None && read_proxy("http://") is .None
+}
+
+test "NO_PROXY entries" {
+    let l = "localhost, 10.0.0.0/8 .corp.example,*.svc.local;x,api.one.com:8443,fd00::/8"
+    assert skips_proxy(l, "localhost", .None) && skips_proxy(l, "10.2.3.4", .None) && !skips_proxy(l, "11.2.3.4", .None)
+    assert skips_proxy(l, "corp.example", .None) && skips_proxy(l, "a.corp.example", .None) && !skips_proxy(l, "acorp.example", .None)
+    assert !skips_proxy(l, "api.one.com", .None) && skips_proxy(l, "api.one.com", .Some(8443)) && !skips_proxy(l, "api.one.com", .Some(443))
+    assert skips_proxy(l, "fd00::1", .None) && skips_proxy("*", "any.com", .None) && !skips_proxy("", "any.com", .None)
+}
+
+test "stand-in addresses pass the private-address rule and read back" {
+    for i in [0u64, 254, 255, 256, 59_999] {
+        let a = seat_text(i, i == 255)
+        assert !http.is_private(a) && a.starts_with("4000::1:") == (i == 255)
+        let ip = std.sys.IpAddr.parse(a)?
+        assert seat_index(std.sys.SocketAddr.from_ip(ip, 443)) == .Some(i)
+    }
+}

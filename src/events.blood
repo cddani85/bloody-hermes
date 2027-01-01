@@ -1,0 +1,267 @@
+/// What hooks hear of beyond tool calls and turns: requests to the model, side jobs, approvals,
+/// questions, sessions, skills. Names and fields of the events are Hermes Agent's (MIT, Nous Research).
+/// None of these can change what happens.
+namespace bhermes
+
+/// Tells the hooks of `event` something, for a place without an agent at hand.
+pub fn tell_hooks(c: Config, event: str, kw: str, cwd: str) needs { Sys } {
+    let hooks = session_hooks(c)
+    if hooks.any({ h => h.event == event }) { let _ = fire_hooks(c, hooks, event, kw, cwd) }
+}
+
+/// The hooks an agent's event reaches. One that wakes the session later only makes sense where the
+/// session can be woken: not in a subagent, a one-shot run or a job.
+priv fn hooks_for(ag: Agent) -> Vec<Hook> {
+    if ag.parent.is_empty() && ag.alone.is_empty() && !ag.last_run { return ag.hooks.clone() }
+    ag.hooks.filter({ h => !h.rewake })
+}
+
+pub fn emit(ag: Agent, event: str, kw: str) -> Vec<HookSays> needs { Sys } {
+    if !has_hook(ag, event) { return [] }
+    fire_hooks(ag.cfg, hooks_for(ag), event, kw, ag.cwd)
+}
+
+priv fn seconds_text(ns: i64) -> str { "${ns / 1_000_000_000}.${"${ns / 1_000_000 % 1000 + 1000}"[1..]}" }
+
+priv fn reply_usage_json(r: Reply) -> str {
+    let o = Obj.new()
+    o.num("prompt_tokens", r.tokens_in)
+    o.num("completion_tokens", r.tokens_out)
+    o.num("total_tokens", r.tokens_in + r.tokens_out)
+    o.num("cache_read_tokens", r.cached)
+    o.num("cache_write_tokens", r.cache_write)
+    o.done()
+}
+
+/// What every event about one request tells.
+priv fn request_event(ag: Agent, n: i64) -> Obj {
+    let o = event_base(ag)
+    o.text("api_request_id", "${ag.turn_id}:api:$n")
+    o.text("provider", ag.cfg.at("model.provider", "custom"))
+    o.text("base_url", mask_keys(ag.cfg.base_url))
+    o.text("api_mode", ag.cfg.at("model.api_mode", "chat_completions"))
+    o.num("api_call_count", n)
+    o
+}
+
+/// The size of a request, and the request itself with secrets hidden.
+priv fn request_facts(c: Config, mut o: Obj, body: str) {
+    let v = json_value(body)
+    let list = json_member(v, "messages")
+    o.raw("request_messages", list.encode())
+    o.num("message_count", json_items(list).len().to_i64())
+    o.num("tool_count", json_items(json_member(v, "tools")).len().to_i64())
+    o.num("approx_input_tokens", (body.len() / 4).to_i64())
+    o.num("request_char_count", body.len().to_i64())
+    o.raw("max_tokens", json_member(v, "max_tokens").encode())
+    let safe = c.clone()
+    safe.redact_secrets = true
+    o.raw("request", "{\"method\":\"POST\",\"body\":${post_masked(safe, v, "")}}")
+}
+
+/// One model call, with the events around each attempt. What `send_with_retry` does, and tells.
+pub fn send_told(ag: Agent, body: str) -> Reply needs { Sys, Llm, Front } fails { LlmError } {
+    let side = !ag.task.is_empty()
+    let pre = if side { "pre_auxiliary_call" } else { "pre_api_request" }
+    let post = if side { "post_auxiliary_call" } else { "post_api_request" }
+    if !(has_hook(ag, pre) || has_hook(ag, post) || has_hook(ag, "api_request_error") || has_hook(ag, "on_stream_start") || has_hook(ag, "on_stream_delta") || has_hook(ag, "on_stream_end") || has_hook(ag, "middleware:llm_request") || has_hook(ag, "middleware:llm_execution")) { return send_with_retry(body, ag.live)? }
+    let body = mid_request(ag, body)
+    let n = ag.api_calls + 1
+    let tries: i64 = 0
+    loop {
+        let begun = std.sys.Clock.wall().ns
+        let base = request_event(ag, n)
+        if side { base.text("aux_task", ag.task) }
+        base.num("retry_count", tries)
+        base.raw("started_at", seconds_text(begun))
+        let stream = Obj.new()
+        for f in [("turn_id", ag.turn_id.clone()), ("session_id", ag.sid.clone()), ("model", ag.cfg.model.clone()), ("provider", ag.cfg.at("model.provider", "custom")), ("surface", ag.cfg.platform.clone())] { stream.text(f.0, f.1) }
+        stream.num("iteration", n)
+        if has_hook(ag, pre) {
+            let o = json_obj(base.done())
+            request_facts(ag.cfg, mut o, body)
+            if !side { o.text("user_message", ag.request) }
+            if !side { o.raw("conversation_history", json_member(json_value(body), "messages").encode()) }
+            let _ = emit(ag, pre, o.done())
+        }
+        if !side { let _ = emit(ag, "on_stream_start", stream.done()) }
+        let end = try mid_send(ag, body)
+        let now = std.sys.Clock.wall().ns
+        let o = json_obj(base.done())
+        o.raw("api_duration", seconds_text(now - begun))
+        o.raw("ended_at", seconds_text(now))
+        if !side {
+            if end is .Ok(r) {
+                for part in [("reasoning", r.thought.clone()), ("text", r.content.clone())] {
+                    if part.1.is_empty() || part.0 == "reasoning" && !is_on(ag.cfg.at("plugins.stream_reasoning_deltas", "false")) { continue }
+                    let d = json_obj(stream.done())
+                    d.text("delta", part.1)
+                    d.text("kind", part.0)
+                    let _ = emit(ag, "on_stream_delta", d.done())
+                }
+            }
+            let d = json_obj(stream.done())
+            d.text("final_text", match end { .Ok(r) => r.content.clone(), .Err(_) => "" })
+            d.flag("finished", end is .Ok(_))
+            d.raw("error", match end { .Ok(_) => "null", .Err(e) => js(e.why) })
+            let _ = emit(ag, "on_stream_end", d.done())
+        }
+        match end {
+            .Ok(r) => {
+                if has_hook(ag, post) {
+                    o.text("finish_reason", r.finish)
+                    o.num("message_count", json_items(json_member(json_value(body), "messages")).len().to_i64())
+                    o.text("response_model", ag.cfg.model)
+                    o.raw("usage", reply_usage_json(r))
+                    let m = json_value(assistant_message(r))
+                    let safe = ag.cfg.clone()
+                    safe.redact_secrets = true
+                    o.raw("response", "{\"model\":${js(ag.cfg.model)},\"finish_reason\":${js(r.finish)},\"assistant_message\":${post_masked(safe, m, "")},\"usage\":${reply_usage_json(r)}}")
+                    if !side { o.raw("assistant_message", m.encode()) }
+                    if side { o.raw("error", "null") }
+                    o.num("assistant_content_chars", r.content.len().to_i64())
+                    o.num("assistant_tool_call_count", r.calls.len().to_i64())
+                    let _ = emit(ag, post, o.done())
+                }
+                return r
+            }
+            .Err(e) => {
+                let stopped = std.tasks.scope_cancelled()
+                let again = e.retry && tries < 3 && !stopped
+                if side { o.text("error", e.why) } else {
+                    o.raw("status_code", if e.status > 0 { "${e.status}" } else { "null" })
+                    o.num("max_retries", 3)
+                    o.flag("retryable", e.retry)
+                    o.text("reason", error_kind(e))
+                    o.raw("error", "{\"type\":\"LlmError\",\"message\":${js(redact(ag.cfg, e.why))}}")
+                    request_facts(ag.cfg, mut o, body)
+                }
+                let _ = emit(ag, if side { post } else { "api_request_error" }, o.done())
+                if stopped { fail LlmError { why: "Interrupted", retry: false } }
+                if !again { fail e }
+                tries += 1
+                let pause = if e.wait_ms > 0 { std.num.min(e.wait_ms, 120_000) } else { (500 << tries.to_u64()) }
+                Front.note("[retry $tries of 3 in ${pause / 1000}s] ${clip(e.why, 200)}")
+                std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+            }
+        }
+    }
+}
+
+/// An object that goes on where the JSON object `text` ends.
+priv fn json_obj(text: str) -> Obj {
+    let o = Obj.new()
+    let v = json_value(text)
+    for k in json_keys(v) { o.raw(json_key(k), json_member(v, k).encode()) }
+    o
+}
+
+/// Text between tool calls, which the person sees before the answer.
+pub fn tell_interim(ag: Agent, text: str) needs { Sys } {
+    if text.trim().is_empty() || !has_hook(ag, "on_interim_message") { return }
+    let o = event_base(ag)
+    o.text("text", text)
+    o.flag("already_streamed", ag.live)
+    o.num("iteration", ag.api_calls)
+    o.text("provider", ag.cfg.at("model.provider", "custom"))
+    o.text("surface", ag.cfg.platform)
+    let _ = emit(ag, "on_interim_message", o.done())
+}
+
+priv fn hook_safe(c: Config, text: str) -> str {
+    let safe = c.clone()
+    safe.redact_secrets = true
+    redact(safe, text)
+}
+
+/// The facts of a wait for a person. Give it back to `human_done`.
+pub fn human_wait(c: Config, kind: str, sid: str, prompt: str) -> str needs { Sys } {
+    let o = Obj.new()
+    o.text("kind", kind)
+    o.text("request_id", new_id())
+    o.text("session_id", sid)
+    o.text("session_key", sid)
+    o.text("platform", c.platform)
+    o.text("prompt", hook_safe(c, prompt))
+    let kw = o.done()
+    tell_hooks(c, "on_human_input_request", kw, "")
+    kw
+}
+
+pub fn human_done(c: Config, kw: str, outcome: str) needs { Sys } {
+    tell_hooks(c, "on_human_input_resolved", json_with(json_value(kw), ["outcome"], .Some(js(outcome))), "")
+}
+
+/// Before (`choice` "") and after a question about a command.
+pub fn tell_approval(ag: Agent, keys: Vec<str>, why: str, command: str, choice: str) needs { Sys } {
+    let event = if choice.is_empty() { "pre_approval_request" } else { "post_approval_response" }
+    if !has_hook(ag, event) { return }
+    let o = Obj.new()
+    o.text("command", hook_safe(ag.cfg, command))
+    o.text("description", why)
+    o.text("pattern_key", if keys.is_empty() { why.clone() } else { keys[0].clone() })
+    o.raw("pattern_keys", std.json.encode<Vec<str>>(if keys.is_empty() { [why.clone()] } else { keys.clone() }))
+    o.text("session_key", ag.sid)
+    o.text("session_id", ag.sid)
+    o.text("surface", ag.cfg.platform)
+    o.text("turn_id", ag.turn_id)
+    if !choice.is_empty() { o.text("choice", choice) }
+    let _ = emit(ag, event, o.done())
+}
+
+/// Session events: `on_session_open`, `on_session_finalize`, `on_session_reset`. `next` is the session
+/// that takes the place of `sid`, or "".
+pub fn tell_session(c: Config, event: str, sid: str, reason: str, next: str) needs { Sys } {
+    let o = Obj.new()
+    o.text("session_id", if event == "on_session_reset" && !next.is_empty() { next.clone() } else { sid.clone() })
+    o.text("platform", c.platform)
+    if !reason.is_empty() { o.text("reason", reason) }
+    if !next.is_empty() {
+        o.text("old_session_id", sid)
+        o.text("new_session_id", next)
+    }
+    tell_hooks(c, event, o.done(), "")
+}
+
+/// A session was created or opened again, before its first turn.
+pub fn tell_open(c: Config, sid: str, fresh: bool) needs { Sys } {
+    tell_session(c, "on_session_open", sid, if fresh { "create" } else { "resume" }, "")
+}
+
+/// After sessions were deleted.
+pub fn tell_deleted(c: Config, ids: Vec<str>, reason: str) needs { Sys } {
+    if ids.is_empty() { return }
+    let o = Obj.new()
+    o.text("session_id", ids[0])
+    o.text("reason", reason)
+    o.text("profile", if c.home.contains("/profiles/") { last_part(c.home) } else { "default" })
+    if ids.len() > 1 { o.raw("deleted_ids", std.json.encode<Vec<str>>(ids)) }
+    o.text("sessions_dir", "${c.home}/sessions")
+    tell_hooks(c, "on_session_delete", o.done(), "")
+}
+
+/// A skill was loaded, created, patched, edited, installed or archived.
+pub fn tell_skill(c: Config, sid: str, name: str, action: str) needs { Sys } {
+    let hooks = session_hooks(c)
+    if name.is_empty() || !hooks.any({ h => h.event == "on_skill_lifecycle" }) { return }
+    let o = Obj.new()
+    o.text("action", action)
+    o.text("skill_name", name)
+    let mine: Option<Usage> = .None
+    for u in load_usage(c) { if u.name == name { mine = .Some(u.clone()) } }
+    o.text("provenance", if name.contains(":") { "installed" } else { match mine { .Some(u) => match u.by { "agent" => "agent_created", "hub" => "installed", _ => "local" }, .None => "local" } })
+    o.text("task_id", sid)
+    o.text("session_id", sid)
+    o.raw("use_count", match mine { .Some(u) => "${u.uses + u.views}", .None => "null" })
+    o.raw("reused", match mine { .Some(u) => if u.uses + u.views > 1 { "true" } else { "false" }, .None => "null" })
+    o.raw("reuse_after_patch", match mine { .Some(u) => if u.patches > 0 && action == "loaded" { "true" } else { "false" }, .None => "null" })
+    let _ = fire_hooks(c, hooks, "on_skill_lifecycle", o.done(), "")
+}
+
+/// The skills a `skill_manage` call changed.
+pub fn tell_skill_changes(ag: Agent, a: std.json.Value, result: str) needs { Sys } {
+    if !has_hook(ag, "on_skill_lifecycle") || result.contains("\"error\"") { return }
+    let ops = json_items(json_member(a, "operations"))
+    if ops.is_empty() { ops.push(a.clone()) }
+    for op in ops { tell_skill(ag.cfg, ag.sid, arg_str(op, "name", ""), match arg_str(op, "action", "") { "create" => "created", "patch" => "patched", "delete" => "archived", _ => "edited" }) }
+}

@@ -1,0 +1,398 @@
+/// `/loop` and `/heartbeat`: a prompt that comes back by itself while the session is open. The rules
+/// are Hermes Agent's `hermes_cli/loops.py` and `heartbeat.py` (MIT, Nous Research).
+///
+/// A front end polls `wake_due` every few seconds while a session is idle, sends the prompt it gets
+/// as a turn, and hands the end of every turn to `after_turn`.
+namespace bhermes
+
+/// A turn that is due. Give `kind` back to `after_turn` when the turn has ended.
+pub struct Wake { pub kind: str, pub prompt: str, pub message: str = "" }
+
+const LOOP_DONE: str = "LOOP_COMPLETE"
+
+/// `30s`, `5m`, `1h30m`, `1.5h`, `90sec`, `2hours`, `1d`, as seconds. A bare number is no time.
+pub fn every_secs(text: str) -> Option<i64> {
+    let b = std.bytes.of_str(text.trim().lower())
+    let i: u64 = 0
+    let total: f64 = 0.0
+    while i < b.len() {
+        let from = i
+        while i < b.len() && (std.text.is_ascii_digit(b[i]) || b[i] == '.') { i += 1 }
+        let n: Option<f64> = try std.num.parse_f64(text.trim()[from..i])
+        let at = i
+        while i < b.len() && b[i] >= 'a' && b[i] <= 'z' { i += 1 }
+        let unit: f64 = match text.trim().lower()[at..i].clone() {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.0
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0
+            "d" | "day" | "days" => 86400.0
+            _ => return .None
+        }
+        let .Some(n) = n else { return .None }
+        if n > 100_000.0 { return .None }
+        total += n * unit
+    }
+    if total < 1.0 { .None } else { .Some(total.to_i64()) }
+}
+
+pub fn secs_text(n: i64) -> str {
+    let s = if n < 0 { 0 } else { n }
+    let out = ""
+    if s / 3600 > 0 { out.push("${s / 3600}h") }
+    if s % 3600 / 60 > 0 { out.push("${s % 3600 / 60}m") }
+    if s % 60 > 0 || out.is_empty() { out.push("${s % 60}s") }
+    out
+}
+
+priv fn loop_set_num(c: Config, key: str, usual: i64, least: i64) -> i64 {
+    let n = parsed_i64(c.at("loops.$key", "")) ?? usual
+    if n < least { least } else { n }
+}
+priv fn loop_floor(c: Config) -> i64 { loop_set_num(c, "self_paced_floor_seconds", 60, 10) }
+priv fn loop_ceiling(c: Config) -> i64 { loop_set_num(c, "self_paced_ceiling_seconds", 900, loop_floor(c)) }
+
+pub fn loop_load(sid: str) -> Option<Rec> needs { sql.Db } {
+    let .Some(l) = Rec.parse(meta_get("loop:$sid")) else { return .None }
+    if l.str("status") == "cleared" || l.str("prompt").is_empty() { .None } else { .Some(l) }
+}
+
+priv fn loop_pace(l: Rec) -> str {
+    if l.str("mode") == "self_paced" { return "self-paced, currently ${secs_text(l.int("current_delay", 0))}" }
+    "every ${secs_text(l.int("interval_seconds", 0))}"
+}
+
+priv fn loop_dash(s: str) -> str { if s.is_empty() { "" } else { " — $s" } }
+
+pub fn loop_status(l: Option<Rec>, now: i64) -> str {
+    let .Some(l) = l else { return "No loop set. Start one with /loop [interval] <prompt>." }
+    let n = l.int("ticks_fired", 0)
+    let fired = if n == 1 { "1 tick" } else { "$n ticks" }
+    let meta = "${loop_pace(l)}, ${if l.int("times", 0) > 0 { "$n/${l.int("times", 0)} runs" } else if l.int("max_ticks", 0) > 0 { "$n/${l.int("max_ticks", 0)} budget" } else { "no limit, $fired" }}"
+    if !l.str("until").is_empty() { meta.push(", until: ${l.str("until")}") }
+    match l.str("status") {
+        "active" => {
+            let left = l.int("next_due_at", 0) - now
+            "↻ Loop (active, $meta, ${if l.bool("awaiting_response", false) { "wakeup running" } else if left <= 0 { "due now" } else { "next in ${secs_text(left)}" }}): ${l.str("prompt")}"
+        }
+        "paused" => "⏸ Loop (paused, $meta${loop_dash(l.str("paused_reason"))}): ${l.str("prompt")}"
+        _ => "✓ Loop finished ($fired${loop_dash(l.str("last_stop_reason"))}): ${l.str("prompt")}"
+    }
+}
+
+/// Takes `--name` out of `s`, and answers whether it was there.
+priv fn loop_flag(mut s: str, name: str) -> bool {
+    let out: Vec<str> = []
+    let had = false
+    for w in s.split(" ") { if w == name { had = true } else { out.push(w.clone()) } }
+    if had { s = std.text.join(out, " ").trim() }
+    had
+}
+
+/// `/loop ARG`.
+pub fn loop_command(c: Config, sid: str, arg: str) -> AutoReply needs { sql.Db, std.sys.Clock } {
+    let raw = arg.trim()
+    let was = meta_get("loop:$sid")
+    let now = kb_now()
+    let old = loop_load(sid)
+    let usual = "Usage: /loop [interval] <prompt> — see /loop help."
+    match raw.lower() {
+        "" | "status" => return AutoReply { text: loop_status(old, now) }
+        "help" | "--help" | "-h" => return AutoReply { text: LOOP_HELP.clone() }
+        "pause" | "resume" | "stop" | "clear" | "cancel" | "off" => {
+            let verb = raw.lower()
+            let .Some(l) = old else { return AutoReply { text: if verb == "pause" { "No loop set." } else if verb == "resume" { "No loop to resume." } else { "No active loop." } } }
+            l.put_bool("awaiting_response", false)
+            let text = match verb {
+                "pause" => {
+                    l.put("status", "paused")
+                    l.put("paused_reason", "user-paused")
+                    "⏸ Loop paused: ${l.str("prompt")}\nUse /loop resume to continue."
+                }
+                "resume" => {
+                    l.put("status", "active")
+                    l.put_raw("paused_reason", "null")
+                    if l.int("max_ticks", 0) > 0 && l.int("ticks_fired", 0) >= l.int("max_ticks", 0) { l.put_int("max_ticks", l.int("ticks_fired", 0) + loop_set_num(c, "max_ticks", 100, 1)) }
+                    l.put_int("next_due_at", now + std.num.min(l.int("current_delay", 5), 5))
+                    "▶ Loop resumed (${loop_pace(l)}): ${l.str("prompt")}"
+                }
+                _ => {
+                    l.put("status", "cleared")
+                    "✓ Loop stopped."
+                }
+            }
+            return if meta_swap("loop:$sid", was, l.done()) { AutoReply { text } } else { AutoReply { text: "The loop changed just now. Try again.", bad: true } }
+        }
+        _ => {}
+    }
+    let forever = loop_flag(mut raw, "--forever")
+    let later = loop_flag(mut raw, "--later")
+    let until = ""
+    let found: Option<u64> = try std.text.find(raw, " --until ")
+    if found is .Some(at) {
+        until = raw[at + 9..].trim()
+        raw = raw[..at].trim()
+    }
+    let times: i64 = 0
+    let found: Option<u64> = try std.text.find(raw, " --times ")
+    if found is .Some(at) {
+        let (n, more) = first_word(raw[at + 9..])
+        times = parsed_i64(n) ?? 0
+        if times < 1 { return AutoReply { text: "/loop: --times expects a positive integer, got '$n'", bad: true } }
+        raw = "${raw[..at]} $more".trim()
+    }
+    let (w, more) = first_word(raw)
+    if w.lower() == "every" && !more.is_empty() {
+        raw = more
+        let (a, b) = first_word(raw)
+        w = a
+        more = b
+    }
+    let pace = every_secs(w)
+    if pace is .Some(_) { raw = more.clone() }
+    if raw.is_empty() { return AutoReply { text: if pace is .None { usual } else { "/loop: missing prompt (usage: /loop [interval] <prompt>)" }, bad: true } }
+    let least = loop_set_num(c, "min_interval_seconds", 30, 5)
+    let own = pace is .None
+    let delay = match pace { .Some(n) => std.num.max(n, least), .None => loop_floor(c) }
+    let most = if forever { 0 } else { loop_set_num(c, "max_ticks", 100, 0) }
+    let l = Rec.new()
+    l.put("prompt", raw)
+    l.put("mode", if own { "self_paced" } else { "interval" })
+    l.put_int("interval_seconds", if own { 0 } else { delay })
+    l.put_int("current_delay", delay)
+    l.put("status", "active")
+    l.put_int("times", times)
+    l.put("until", until)
+    l.put_int("max_ticks", most)
+    l.put_int("ticks_fired", 0)
+    l.put_int("created_at", now)
+    l.put_int("next_due_at", if later { now + delay } else { now })
+    l.put_bool("awaiting_response", false)
+    meta_put("loop:$sid", l.done())
+    let out: Vec<str> = ["↻ Loop set (${loop_pace(l)}): $raw"]
+    if old is .Some(o) && o.str("status") != "done" { out.push("(replaced the previous loop for this session)") }
+    if pace is .Some(n) && n < delay { out.push("(interval raised to the ${secs_text(delay)} minimum — loops.min_interval_seconds)") }
+    if own { out.push("Self-paced: first check in ${secs_text(delay)}; backs off up to ${secs_text(loop_ceiling(c))} while nothing changes.") }
+    if times > 0 { out.push("Runs $times time${if times == 1 { "" } else { "s" }}, then stops.") }
+    if !until.is_empty() { out.push("Stops when: $until") }
+    if times == 0 { out.push(if most > 0 { "Backstop budget: $most ticks (loops.max_ticks; 0 = unlimited)." } else { "No run limit: runs until /loop stop." }) }
+    out.push("First wakeup ${if later { "in ${secs_text(delay)}" } else { "fires now, then on the cadence above" }}. Controls: /loop status · pause · resume · stop.")
+    AutoReply { text: std.text.join(out, "\n") }
+}
+
+/// Takes the due tick of this session. Nobody else gets the same one.
+priv fn loop_fire(sid: str, now: i64) -> Option<str> needs { sql.Db } {
+    let .Some(l) = loop_load(sid) else { return .None }
+    let was = meta_get("loop:$sid")
+    // A turn that never came back (the program stopped) holds the loop for an hour at most.
+    let busy = l.bool("awaiting_response", false) && now - l.int("last_fired_at", 0) < 3600
+    if l.str("status") != "active" || busy || now < l.int("next_due_at", 0) { return .None }
+    let n = l.int("ticks_fired", 0) + 1
+    l.put_int("ticks_fired", n)
+    l.put_int("last_fired_at", now)
+    l.put_bool("awaiting_response", true)
+    l.put_int("next_due_at", now + l.int("current_delay", 60))
+    if !meta_swap("loop:$sid", was, l.done()) { return .None }
+    if l.str("prompt").starts_with("/") { return .Some(l.str("prompt")) }
+    let pace = if l.str("mode") == "interval" { ", ${loop_pace(l)}" } else { ", self-paced" }
+    .Some(fill(if l.str("until").is_empty() { LOOP_WAKE } else { LOOP_WAKE_UNTIL }, [("tick", "$n"), ("cadence", pace), ("prompt", l.str("prompt")), ("until", l.str("until"))]))
+}
+
+/// The answer without what changes by itself (times, dates, counts of seconds), to see whether anything new came.
+priv fn loop_digest(text: str) -> str {
+    let out: Vec<str> = []
+    for w in slash_words(text.lower().replace("\"", "").replace("'", "")) { if !std.text.is_ascii_digit(std.bytes.of_str(w)[0]) { out.push(w.clone()) } }
+    clip(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.text.join(out, " ")).view_of()).to_vec().view_of()), 32)
+}
+
+/// The tick's turn has ended: stop, or plan the next one. Answers a line for the person, or "".
+priv fn loop_after(c: Config, sid: str, response: str, failed: str) -> str needs { Sys, sql.Db, Llm, Front } {
+    let .Some(l) = loop_load(sid) else { return "" }
+    if !l.bool("awaiting_response", false) || l.str("status") != "active" { return "" }
+    let was = meta_get("loop:$sid")
+    let now = kb_now()
+    let n = l.int("ticks_fired", 0)
+    let ticks = if n == 1 { "1 tick" } else { "$n ticks" }
+    l.put_bool("awaiting_response", false)
+    let status = ""
+    let why = ""
+    let note = ""
+    for line in response.split("\n") { if line.trim() == LOOP_DONE || line.trim() == "$LOOP_DONE." { status = "done" } }
+    if status == "done" {
+        why = "agent signaled the task is complete"
+        note = "✓ Loop finished after $ticks — task complete."
+    } else if failed.is_empty() && !l.str("until").is_empty() && !response.trim().is_empty() {
+        let j = judge_goal(c, l.str("until"), response, Rec.new(), now)
+        if j.verdict == "done" {
+            status = "done"
+            why = "stop condition met: ${j.reason}"
+            note = "✓ Loop finished after $ticks — ${j.reason}"
+        } else if j.verdict == "blocked" || j.verdict == "needs_user" || j.verdict == "needs_external" {
+            status = "paused"
+            why = "stop condition judged unachievable: ${j.reason}"
+            note = "⏸ Loop paused — $why. /loop resume to keep going, /loop stop to end it."
+        }
+    }
+    let times = l.int("times", 0)
+    let most = l.int("max_ticks", 0)
+    if status.is_empty() && times > 0 && n >= times {
+        status = "done"
+        why = "completed the requested $times runs"
+        note = "✓ Loop finished — ran $n/$times times."
+    } else if status.is_empty() && times == 0 && most > 0 && n >= most {
+        status = "paused"
+        why = "tick budget exhausted ($n/$most)"
+        note = "⏸ Loop paused — $n/$most ticks used (loops.max_ticks). /loop resume to keep going, /loop stop to end it."
+    }
+    if status.is_empty() {
+        if l.str("mode") == "self_paced" {
+            let d = loop_digest(response)
+            let same = d == l.str("last_response_digest")
+            l.put_int("current_delay", if same { std.num.min(l.int("current_delay", 60) * 2, loop_ceiling(c)) } else { loop_floor(c) })
+            l.put("last_response_digest", d)
+        }
+        l.put_int("next_due_at", now + l.int("current_delay", 60))
+    } else {
+        l.put("status", status)
+        l.put(if status == "done" { "last_stop_reason" } else { "paused_reason" }, why)
+    }
+    if meta_swap("loop:$sid", was, l.done()) { note } else { "" }
+}
+
+// ---- /heartbeat ----
+
+pub fn heartbeat_load(sid: str) -> Option<Rec> needs { sql.Db } {
+    let .Some(h) = Rec.parse(meta_get("heartbeat:$sid")) else { return .None }
+    if h.str("status") == "cleared" || h.str("prompt").is_empty() { .None } else { .Some(h) }
+}
+
+/// `/heartbeat every 10m PROMPT`, `status`, `pause`, `resume`, `clear`.
+pub fn heartbeat_command(sid: str, arg: str) -> AutoReply needs { sql.Db, std.sys.Clock } {
+    let raw = arg.trim()
+    let now = kb_now()
+    let none = "No heartbeat. Set one with /heartbeat every <interval> <prompt>."
+    let verb = raw.lower()
+    if ["", "status", "pause", "resume", "clear", "stop", "off"].to_vec().contains(verb) {
+        let .Some(h) = heartbeat_load(sid) else { return AutoReply { text: none } }
+        let every = secs_text(h.int("interval_seconds", 60))
+        if verb == "" || verb == "status" {
+            let n = h.int("fire_count", 0)
+            let fired = if n > 0 { ", fired $n×" } else { "" }
+            if h.str("status") != "active" { return AutoReply { text: "⏸ Heartbeat (paused, every $every$fired): ${h.str("prompt")}" } }
+            let left = std.num.max(0, std.num.max(h.int("last_fired_at", 0), h.int("created_at", 0)) + h.int("interval_seconds", 60) - now)
+            return AutoReply { text: "♥ Heartbeat (every $every, next in ~${left}s$fired): ${h.str("prompt")}" }
+        }
+        h.put("status", if verb == "pause" { "paused" } else if verb == "resume" { "active" } else { "cleared" })
+        if verb == "resume" { h.put_int("last_fired_at", now) }
+        meta_put("heartbeat:$sid", h.done())
+        return AutoReply { text: if verb == "pause" { "⏸ Heartbeat paused: ${h.str("prompt")}" } else if verb == "resume" { "▶ Heartbeat resumed (every $every): ${h.str("prompt")}" } else { "✓ Heartbeat cleared." } }
+    }
+    let (w, more) = first_word(raw)
+    if w.lower() == "every" {
+        let (a, b) = first_word(more)
+        w = a
+        more = b
+        // "every 10 minutes ..."
+        let (unit, rest) = first_word(more)
+        if every_secs(w) is .None && every_secs("$w$unit") is .Some(_) {
+            w = "$w$unit"
+            more = rest
+        }
+    }
+    let .Some(n) = every_secs(w) else { return AutoReply { text: "Usage: /heartbeat every <interval> <prompt> (e.g. /heartbeat every 10m check the build), or status, pause, resume, clear", bad: true } }
+    if n < 60 { return AutoReply { text: "/heartbeat: interval must be at least 60s", bad: true } }
+    if more.is_empty() { return AutoReply { text: "/heartbeat: heartbeat prompt is empty", bad: true } }
+    let h = Rec.new()
+    h.put("prompt", more)
+    h.put_int("interval_seconds", n)
+    h.put("status", "active")
+    h.put_int("created_at", now)
+    h.put_int("last_fired_at", 0)
+    h.put_int("fire_count", 0)
+    meta_put("heartbeat:$sid", h.done())
+    AutoReply { text: "♥ Heartbeat set (every ${secs_text(n)}): $more" }
+}
+
+priv fn heartbeat_fire(sid: str, now: i64) -> Option<str> needs { sql.Db } {
+    let .Some(h) = heartbeat_load(sid) else { return .None }
+    let was = meta_get("heartbeat:$sid")
+    let every = h.int("interval_seconds", 0)
+    if h.str("status") != "active" || every <= 0 || now - std.num.max(h.int("last_fired_at", 0), h.int("created_at", 0)) < every { return .None }
+    // Missed beats count as one: the next one comes a whole interval from now.
+    h.put_int("last_fired_at", now)
+    h.put_int("fire_count", h.int("fire_count", 0) + 1)
+    if !meta_swap("heartbeat:$sid", was, h.done()) { return .None }
+    .Some(fill(HEARTBEAT_WAKE, [("interval", secs_text(every)), ("prompt", h.str("prompt"))]))
+}
+
+// ---- For front ends ----
+
+/// The turn that is due in an idle session. An active goal comes before a loop: both would spend its turns.
+pub fn wake_due(sid: str) -> Option<Wake> needs { sql.Db, std.sys.Clock, std.sys.Process } {
+    let now = kb_now()
+    if goal_due(sid) is .Some(n) { if n.go { return .Some(Wake { kind: "goal", prompt: n.prompt.clone(), message: n.message.clone() }) } }
+    let news = kb_wake_take(sid)
+    if !news.is_empty() { return .Some(Wake { kind: "kanban", prompt: news }) }
+    if goal_load(sid) is .Some(g) { if g.str("status") == "active" && !goal_parked(g, now) { return .None } }
+    if loop_fire(sid, now) is .Some(p) { return .Some(Wake { kind: "loop", prompt: p }) }
+    if heartbeat_fire(sid, now) is .Some(p) { return .Some(Wake { kind: "heartbeat", prompt: p }) }
+    .None
+}
+
+/// Call this at the end of every turn. `kind` is that of the `Wake`, "goal" for a prompt that
+/// `after_turn` or `goal_command` gave, and "user" when a person wrote, whose text is then `user`.
+pub fn after_turn(c: Config, sid: str, cwd: str, kind: str, response: str, user: str, failed: str) -> GoalNext needs { Sys, sql.Db, Llm, Front } {
+    if kind == "loop" { return GoalNext { verdict: "loop", message: loop_after(c, sid, response, failed) } }
+    if kind == "heartbeat" || kind == "kanban" { return GoalNext { verdict: kind.clone() } }
+    goal_after_turn(c, sid, cwd, response, if kind == "user" { user } else { "" }, failed)
+}
+
+/// The sessions that may need a turn by themselves, for a program that looks after many.
+pub fn waking_sessions() -> Vec<str> needs { sql.Db } {
+    let out: Vec<str> = []
+    for prefix in ["goal:", "loop:", "heartbeat:", "kanban:"] {
+        for kv in meta_all(prefix) {
+            let sid = kv.0[prefix.len()..].clone()
+            let r = Rec.parse(kv.1) ?? Rec.new()
+            if (r.str("status") == "active" || r.int("next_blocker_check_at", 0) > 0) && !out.contains(sid) { out.push(sid) }
+        }
+    }
+    out
+}
+
+priv fn test_age(key: str, secs: i64) needs { sql.Db } {
+    let r = Rec.parse(meta_get(key)) ?? Rec.new()
+    for f in ["next_due_at", "last_fired_at", "created_at"] { r.put_int(f, r.int(f, 0) - secs) }
+    meta_put(key, r.done())
+}
+
+test "loops and heartbeats come due, stop and back off" {
+    provide {
+        std.sys.Host, Mcp.Off, std.tasks.PoolTasks, sql.sqlite.Memory, Front.Nobody
+        Llm.Queue([r#"{"verdict":"continue","reason":"no"}"#, r#"{"verdict":"done","reason":"empty"}"#], std.sync.Atomic.new(0))
+    } {
+        assert every_secs("1h30m") == .Some(5400) && every_secs("1.5h") == .Some(5400) && every_secs("90min") == .Some(5400) && every_secs("3") is .None && every_secs("month") is .None
+        let c = test_config("loops")
+        let r = loop_command(c, "s", "5s watch {until} --times 2")
+        assert r.text.contains("raised to the 30s") && r.text.contains("Runs 2 times")
+        let .Some(w) = wake_due("s") else { assert false; return }
+        assert w.kind == "loop" && w.prompt.contains("wakeup #1, every 30s") && w.prompt.contains("watch {until}") && wake_due("s") is .None
+        assert after_turn(c, "s", "/tmp", "loop", "nothing", "", "").message.is_empty() && wake_due("s") is .None
+        test_age("loop:s", 31)
+        assert wake_due("s") is .Some(_) && after_turn(c, "s", "/tmp", "loop", "nothing", "", "").message.contains("ran 2/2")
+        assert loop_command(c, "s", "status").text.contains("finished")
+        // Self-paced: the same news twice doubles the wait.
+        let _ = loop_command(c, "s", "keep an eye on it --until the queue is empty")
+        assert wake_due("s") is .Some(_) && after_turn(c, "s", "/tmp", "loop", "at 10:30 all the same", "", "").message.is_empty()
+        test_age("loop:s", 61)
+        assert wake_due("s") is .Some(_) && after_turn(c, "s", "/tmp", "loop", "at 10:31 all the same", "", "").message.contains("empty")
+        let _ = loop_command(c, "s", "look")
+        assert wake_due("s") is .Some(_)
+        // Stopping it while its turn runs wins.
+        assert loop_command(c, "s", "stop").text == "✓ Loop stopped." && after_turn(c, "s", "/tmp", "loop", "x", "", "").message.is_empty() && wake_due("s") is .None
+        assert heartbeat_command("s", "every 30s x").bad && heartbeat_command("s", "every 10 minutes see the mail").text == "♥ Heartbeat set (every 10m): see the mail"
+        assert wake_due("s") is .None && waking_sessions() == ["s"]
+        test_age("heartbeat:s", 2000)
+        assert wake_due("s") is .Some(w) && w.kind == "heartbeat" && wake_due("s") is .None
+        assert heartbeat_command("s", "off").text.contains("cleared")
+    }
+}

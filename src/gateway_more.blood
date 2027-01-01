@@ -1,0 +1,186 @@
+/// What chats share with the other front ends: slash commands that work on the session, goals and
+/// background news that start a turn by themselves, voice messages, and the services that run beside
+/// the gateway. Texts are Hermes Agent's (MIT, Nous Research), `gateway/slash_commands.py`.
+namespace bhermes
+
+/// True for a command that needs the session's agent: one of the shared table, or a plugin's.
+pub fn is_lane_command(c: Config, name: str) -> bool needs { std.sys.Fs } {
+    if slash_find(std.text.ascii_lower_str(name)) is .Some(k) && k.on != .Cli { return true }
+    for p in active_plugins(c) { for t in p.commands { if t.name == name { return true } } }
+    false
+}
+
+/// What a slash command in a chat leads to: words to show, and a message for the model.
+pub struct LaneAct { pub show: str = "", pub text: str = "", pub kind: str = "user", pub sid: str = "" }
+
+pub fn lane_command(mut ag: Agent, line: str) -> LaneAct needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let .Some(x) = slash_split(line) else { return LaneAct { text: line.clone() } }
+    let act = match slash_find(x.0) { .Some(k) => slash_run(mut ag, k, x.1), .None => slash_other(mut ag, x.0, x.1) }
+    match act {
+        .Say { text } => LaneAct { show: text.clone() }
+        .Send { show, text } => LaneAct { show: show.clone(), text: text.clone() }
+        .Drive { show, text, kind } => LaneAct { show: show.clone(), text: text.clone(), kind: kind.clone() }
+        .Fill { show, text } => LaneAct { show: "$show\n$text".trim() }
+        .Load { id, show, fill } => LaneAct { show: "$show\n$fill".trim(), sid: id.clone() }
+        .Fresh { .. } => LaneAct { show: "Send /new to start over." }
+        .Mine => LaneAct { show: "/${x.0} works only in the terminal." }
+    }
+}
+
+// ---- voice -----------------------------------------------------------------------------------
+
+pub fn voice_mode(s: Source) -> str needs { sql.Db } {
+    let name = "voice:${s.platform}:${s.chat_id}"
+    let v: Option<Option<str>> = try sql"SELECT max(value) FROM gw_meta WHERE name = ${name}".scalar<Option<str>>()
+    (v ?? .None) ?? "off"
+}
+
+/// `/voice [on|off|tts|status]`
+pub fn voice_command(s: Source, args: str) -> str needs { sql.Db, GwHub } fails { sql.Error } {
+    let now = voice_mode(s)
+    let label = match now { "voice_only" => "On (voice reply to voice messages)", "all" => "TTS (voice reply to all messages)", _ => "Off (text only)" }
+    let (mode, says) = match std.text.ascii_lower_str(args.trim()) {
+        "on" | "enable" => ("voice_only", "Voice mode enabled.\nI'll reply with voice when you send voice messages.\nUse /voice tts to get voice replies for all messages.")
+        "off" | "disable" => ("off", "Voice mode disabled. Text-only replies.")
+        "tts" => ("all", "Auto-TTS enabled.\nAll replies will include a voice message.")
+        "status" => return "Voice mode: $label${dv_status(s)}"
+        "channel" | "join" | "leave" => return "Voice channels are not supported on this platform."
+        _ => (if now == "off" { "voice_only" } else { "off" }, "${if now == "off" { "Voice mode enabled." } else { "Voice mode disabled." }}\n\n**How /voice works**\n• `/voice on` — voice reply when you send a voice message\n• `/voice tts` — voice reply to *every* message\n• `/voice off` — back to text-only replies\n• `/voice status` — show the current mode${if s.platform == "discord" { "\n\n**Live voice channels (Discord)**\n• Join a voice channel first, then `/voice channel` — I'll join, listen, and speak my replies\n• `/voice leave` — disconnect from the voice channel" } else { "" }}")
+    }
+    let name = "voice:${s.platform}:${s.chat_id}"
+    let _ = sql"INSERT INTO gw_meta(name, value) VALUES(${name}, ${mode}) ON CONFLICT(name) DO UPDATE SET value = excluded.value".exec()?
+    says.clone()
+}
+
+/// The words of voice messages in place of the notes about their files.
+pub fn heard_text(c: Config, e: Event, text: str) -> str needs { Sys, Api, GwHub } {
+    let out = text.clone()
+    if !is_yes(c.at("stt.enabled", "true")) { return out }
+    for f in e.files {
+        if file_kind(f) != "audio" { continue }
+        let h = transcribe(c, f, "")
+        let note = "[The user sent a voice message: $f]"
+        if h.error.is_empty() && !h.text.trim().is_empty() {
+            out = out.replace(note, "\"${h.text.trim()}\"")
+            // The person sees what was understood.
+            if is_yes(gateway_opt(c, "stt_echo_transcripts", "true")) && e.src.platform != "a2a" { say_later(e.src, "🎙️ \"${clip(h.text.trim(), 3000)}\"", e.id) }
+        } else {
+            gw_log("${e.src.platform}: a voice message was not transcribed: ${h.error}")
+            out = out.replace(note, "[voice message could not be transcribed automatically; the audio is at $f]")
+        }
+    }
+    out
+}
+
+pub fn has_audio(e: Event) -> bool {
+    for f in e.files { if file_kind(f) == "audio" { return true } }
+    false
+}
+
+/// A spoken answer as a file, "" when there should be none or none could be made.
+pub fn spoken_answer(c: Config, e: Event, sid: str, cwd: str, said: str) -> str needs { Sys, Api, sql.Db } {
+    let mode = voice_mode(e.src)
+    if mode == "off" || mode == "voice_only" && !e.spoken && !has_audio(e) || said.trim().is_empty() || said.contains("MEDIA:") { return "" }
+    let a = Obj.new()
+    a.text("text", clip(said, 4000))
+    let v = json_of(run_text_to_speech(ToolCtx { cfg: for_platform(c, e.src.platform), cwd: cwd.clone(), sid: sid.clone(), mode: .Deny, child: false }, json_of(a.done())))
+    let path = arg_str(v, "file_path", "")
+    if path.is_empty() { gw_log("${e.src.platform}: no spoken answer: ${arg_str(v, "error", "")}") }
+    path
+}
+
+// ---- work that starts by itself ----------------------------------------------------------------
+
+@derive(sql.Row) priv struct IdleRow { key: str, sid: str, origin: str }
+
+/// Looks whether background work, goals or loops of idle chats want a turn, and starts it.
+fn due_round(c: Config, queue: std.sync.Channel<Start>) needs { Chat, GwHub, Sys } {
+    let _done: Option<()> = try {
+        provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+            let since = now_ms() / 1000 - 30 * 86_400
+            for r in sql"SELECT key, sid, origin FROM gw_sessions WHERE updated > ${since} AND key NOT LIKE 'agent:b%' AND key NOT LIKE 'a2a%' ORDER BY updated DESC LIMIT 200".query_as<IdleRow>()? {
+                if GwHub.running(r.key) { continue }
+                let src: Option<Source> = try std.json.decode<Source>(r.origin)
+                let .Some(src) = src else { continue }
+                let .Some(d) = due_for(c, r.sid) else { continue }
+                if !d.show.is_empty() && d.kind != "news" { say_later(src, d.show, "") }
+                if d.text.is_empty() { continue }
+                let e = Event { src, text: d.text.clone(), op: "due:${d.kind}" }
+                if claim_lane(r.key, e) is .Some(st) { let _ = std.sync.Channel.send(queue, st.clone()) } else if !GwHub.wait_behind(r.key, e, false) && claim_lane(r.key, e) is .Some(st) { let _ = std.sync.Channel.send(queue, st.clone()) }
+            }
+        }
+    }
+}
+
+/// The chats are only looked through when something was written to the database, when a background
+/// process may have ended, or after ten seconds, for what is due by the clock.
+fn due_task(c: Config, queue: std.sync.Channel<Start>) needs { Chat, Api, GwHub, Sys } {
+    while !std.tasks.scope_cancelled() && GwHub.get("drain").is_empty() {
+        let _: Option<()> = try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { due_watch(c, queue)? } }
+        gw_nap(2000)
+    }
+}
+
+priv fn due_watch(c: Config, queue: std.sync.Channel<Start>) needs { Chat, Api, GwHub, Sys, sql.Db } fails { sql.Error } {
+    let (seen, last): (i64, i64) = (-1, 0)
+    while !std.tasks.scope_cancelled() && GwHub.get("drain").is_empty() {
+        let mark = sql"PRAGMA data_version".scalar<i64>()?
+        let now = now_ms()
+        let procs = !(std.sys.Fs.list("${c.home}/procs") ?? []).is_empty()
+        if mark != seen && now - last >= 1000 || now - last >= if procs { 2000 } else { 10_000 } {
+            seen = mark
+            last = now
+            let f = fresh_config(c)
+            outbox_retry(f)
+            due_round(f, queue)
+            for d in routed_configs(f) {
+                due_round(d, queue)
+                let _: Option<()> = try { provide { sql.sqlite.Open(db_path(d), .{ trusted: true }) } { outbox_retry(d) } }
+            }
+        }
+        gw_nap(500)
+    }
+}
+
+/// Scheduled jobs, kanban boards and webhooks, for as long as the gateway lives.
+fn side_service(c: Config, name: str) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client } {
+    provide { Deliver.Gateway(c) } {
+        match name {
+            "minute" => minute_task(c)
+            "cron" => cron_serve(c, 15)
+            "hooks" => gw_hooks_task(c)
+            "profiles" => profiles_task(c)
+            "kanban" => {
+                let end: std.Result<(), sql.Error> = try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { kb_serve(c, 0) } }
+                if end is .Err(e) { gw_log("kanban is not running: $e") }
+            }
+            _ => {
+                // The webhooks page of the apps asks for this state.
+                GwHub.set("up:webhook", "connected")
+                if (try webhook_serve(c, hook_extra(c, "host", "0.0.0.0"), hook_port(c))) is .Err(e) { GwHub.set("up:webhook", "not served: ${e.why}"); gw_log("webhooks are not served: ${e.why}") }
+            }
+        }
+    }
+}
+
+/// The housekeeping and the services that the settings ask for. They share one `fork` because Blood
+/// 0.0.30 refuses more than a few in one scope.
+fn side_services(c: Config) -> Vec<str> {
+    let out: Vec<str> = ["minute", "hooks"]
+    if serves_profiles(c) { out.push("profiles") }
+    if c.at("cron.enabled", "true") != "false" { out.push("cron") }
+    if c.at("kanban.dispatch_in_gateway", "true") != "false" { out.push("kanban") }
+    if hook_enabled(c) { out.push("webhook") }
+    out
+}
+
+/// `/platforms`
+pub fn platforms_text(c: Config) -> str needs { std.sys.Fs } {
+    let v = json_of(std.sys.Fs.read_text("${c.home}/gateway_state.json") ?? "")
+    if gateway_pid(c).is_empty() { return "The gateway is not running. Start it with `bhermes gateway start`." }
+    let up: Vec<str> = []
+    let down: Vec<str> = []
+    let all = at_path(v, "platforms")
+    for k in json_keys_providers(all) { let s = arg_str(all, k, ""); if s == "connected" { up.push(k.clone()) } else { down.push("  · $k — $s") } }
+    "**Gateway platforms**\nConnected: ${if up.is_empty() { "none" } else { std.text.join(up, ", ") }}${if down.is_empty() { "" } else { "\nFailed or paused:\n${std.text.join(down, "\n")}" }}"
+}

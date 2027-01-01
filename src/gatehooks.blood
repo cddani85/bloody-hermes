@@ -1,0 +1,229 @@
+/// Hooks of the gateway: what plugins may do with a message before a turn, the small `HOOK.yaml` +
+/// `handler.py` hooks in `<home>/hooks`, and what happens on the boards. Events, fields and powers are
+/// Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// Tells the `handler.py` hooks about `event`. They only listen.
+pub fn gate_hook(c: Config, event: str, context: str) needs { Sys } {
+    if !py_gateway_hooks(c) { return }
+    if py_call(c, "gateway", "{\"event\":${js(event)},\"context\":$context}", "", "", 60_000) is .Err(e) { if e != "cancelled" { log_line(c, "WARNING", "", "the hooks in ${c.home}/hooks did not hear $event: $e") } }
+}
+
+/// What these hooks get about one person in one chat.
+priv fn gate_facts(s: Source, key: str, sid: str) -> Obj {
+    let o = Obj.new()
+    o.text("platform", s.platform)
+    o.text("user_id", s.user_id)
+    if !sid.is_empty() { o.text("session_id", sid) }
+    if !key.is_empty() { o.text("session_key", key) }
+    o
+}
+
+/// The chat `key` goes on with the session `next`; `old` ends. Either may be "".
+pub fn gate_session(c: Config, key: str, s: Source, old: str, next: str) needs { Sys } {
+    let mine = c.clone()
+    mine.platform = s.platform.clone()
+    if !old.is_empty() {
+        mem_close(mine, old)
+        wake_end(mine, old)
+        tell_session(mine, "on_session_finalize", old, "session_reset", next)
+        gate_hook(c, "session:end", gate_facts(s, key, "").done())
+    }
+    if !next.is_empty() {
+        if !old.is_empty() { tell_session(mine, "on_session_reset", old, "session_reset", next) }
+        gate_hook(c, "session:start", gate_facts(s, key, next).done())
+    }
+}
+
+priv fn gate_event(e: Event) -> str {
+    let o = Obj.new()
+    o.text("text", e.text)
+    o.raw("source", std.json.encode<Source>(e.src))
+    o.text("message_id", e.id)
+    o.flag("internal", false)
+    o.text("quoted_text", e.quoted)
+    o.raw("media_urls", std.json.encode<Vec<str>>(e.files))
+    o.flag("mentioned", e.to_me)
+    o.done()
+}
+
+/// Lets plugins look at a message before anything else does. False when one of them dropped it.
+pub fn gate_message(c: Config, mut e: Event) -> bool needs { Sys } {
+    let hooks = session_hooks(c)
+    if !hooks.any({ h => h.event == "pre_gateway_dispatch" }) { return true }
+    for s in fire_hooks(c, hooks, "pre_gateway_dispatch", "{\"event\":${gate_event(e)},\"gateway\":null,\"session_store\":null}", "") {
+        match s.action {
+            "skip" => return false
+            "allow" => return true
+            "rewrite" => {
+                e.text = s.message.clone()
+                return true
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// A plugin may answer an admitted message itself. `.Some` is its reply, "" for none: no turn then.
+pub fn gate_admitted(c: Config, key: str, e: Event, text: str) -> Option<str> needs { Sys } {
+    let hooks = session_hooks(c)
+    if !hooks.any({ h => h.event == "post_gateway_admission" }) { return .None }
+    let o = Obj.new()
+    o.text("session_key", key)
+    o.text("platform", e.src.platform)
+    o.raw("source", std.json.encode<Source>(e.src))
+    o.text("message_id", e.id)
+    o.text("text", text)
+    for s in fire_hooks(c, hooks, "post_gateway_admission", o.done(), "") { if s.action == "handled" { return .Some(s.message.clone()) } }
+    .None
+}
+
+/// A turn in a chat begins, or ends with `said`.
+pub fn gate_turn(c: Config, s: Source, key: str, sid: str, text: str, said: Option<str>) needs { Sys } {
+    if !py_gateway_hooks(c) { return }
+    let o = gate_facts(s, key, sid)
+    o.text("chat_id", s.chat_id)
+    o.text("thread_id", s.thread_id)
+    o.text("chat_type", s.chat_type)
+    o.text("message", clip(text, 500))
+    if said is .Some(t) { o.text("response", clip(t, 500)) }
+    gate_hook(c, if said is .Some(_) { "agent:end" } else { "agent:start" }, o.done())
+}
+
+/// A model call of a turn in a chat begins: the `n`-th, after the tools in `ag.msgs`.
+pub fn gate_step(ag: Agent, n: u64) needs { Sys } {
+    let src = chat_source(ag.cfg)
+    if ag.depth > 0 || !src.is_object() || !py_gateway_hooks(ag.cfg) { return }
+    let from = ag.msgs.len()
+    while from > 0 && ag.msgs[from - 1].role == "tool" { from -= 1 }
+    let names: Vec<str> = []
+    let rows: Vec<str> = []
+    if from > 0 && from < ag.msgs.len() {
+        let calls = json_items(json_member(json_value(ag.msgs[from - 1].json), "tool_calls"))
+        for i in from..ag.msgs.len() {
+            let v = json_value(ag.msgs[i].json)
+            let id = arg_str(v, "tool_call_id", "")
+            let name = ""
+            for k in calls { if arg_str(k, "id", "") == id { name = arg_str(json_member(k, "function"), "name", "") } }
+            names.push(name.clone())
+            rows.push("{\"name\":${js(name)},\"result\":${js(json_plain(json_member(v, "content")))}}")
+        }
+    }
+    let o = Obj.new()
+    o.text("platform", arg_str(src, "platform", ""))
+    o.text("user_id", arg_str(src, "user_id", ""))
+    o.text("session_id", ag.sid)
+    o.num("iteration", n.to_i64())
+    o.raw("tool_names", std.json.encode<Vec<str>>(names))
+    o.raw("tools", json_array(rows))
+    gate_hook(ag.cfg, "agent:step", o.done())
+}
+
+/// Old messages of a chat were summarized.
+pub fn gate_compressed(ag: Agent) needs { Sys, sql.Db } {
+    if !chat_source(ag.cfg).is_object() || !py_gateway_hooks(ag.cfg) { return }
+    let n: std.Result<i64, sql.Error> = try sql"SELECT count(*) FROM compactions WHERE session = ${ag.sid}".scalar<i64>()
+    let times = match n { .Ok(x) => x, .Err(_) => 1 }
+    gate_hook(ag.cfg, "session:compress", "{\"platform\":${js(ag.cfg.platform)},\"session_id\":${js(ag.sid)},\"old_session_id\":\"\",\"in_place\":true,\"compression_count\":$times}")
+}
+
+/// A running turn was stopped.
+pub fn gate_stopped(c: Config, key: str, platform: str, reason: str) needs { Sys } {
+    let o = Obj.new()
+    o.text("session_key", key)
+    o.text("platform", platform)
+    o.text("reason", reason)
+    o.text("invalidation_reason", reason)
+    tell_hooks(c, "agent_loop_stopped", o.done(), "")
+}
+
+/// A known slash command is about to run.
+pub fn tell_command(c: Config, surface: str, name: str, alias: str, args: str, key: str) needs { Sys } {
+    let o = Obj.new()
+    o.text("surface", surface)
+    o.text("command", name)
+    o.text("alias_used", alias)
+    o.text("args_raw", args)
+    o.text("session_key", key)
+    o.text("platform", c.platform)
+    tell_hooks(c, "pre_command", o.done(), "")
+}
+
+// ---- Boards ----
+
+/// Tells hooks what happened on a board since the last round. The place in the list of events is kept
+/// beside the board, so nothing is told twice, and a board that is new here starts at its end.
+pub fn kb_tell(c: Config, b: Board) needs { Sys, sql.Db } fails { CronError } {
+    let hooks = session_hooks(c)
+    if !hooks.any({ h => h.event.contains("kanban_") }) { return }
+    let file = "${b.dir}/.hooks-seen"
+    let seen = parsed_i64((std.sys.Fs.read_text(file) ?? "").trim())
+    let .Some(from) = seen else {
+        let last = kb_num(sql"SELECT coalesce(max(id), 0) FROM task_events")?
+        let _: Option<()> = try std.sys.Fs.write_atomic(file, "$last")
+        return
+    }
+    let rows = kb_events_after(from)?
+    let who = kb_profile(c)
+    for e in rows {
+        // Written before the hook runs: a hook that kills this process must not run forever.
+        let _: Option<()> = try std.sys.Fs.write_atomic(file, "${e.int("id", 0)}")
+        let kind = e.str("kind")
+        let p = e.rec("payload")
+        let event = match kind {
+            "claimed" => "kanban_task_claimed"
+            "completed" => "kanban_task_completed"
+            "blocked" | "dependency_wait" | "gave_up" => "kanban_task_blocked"
+            "spawned" => "on_kanban_worker_spawned"
+            "crashed" | "timed_out" | "protocol_violation" => "on_kanban_worker_exited"
+            "stale" | "reclaimed" => "on_kanban_worker_stale_claim"
+            "assigned" | "edited" | "model_override" | "specified" => "on_kanban_task_updated"
+            _ => ""
+        }
+        if event.is_empty() || !hooks.any({ h => h.event == event }) { continue }
+        let t = kb_task(e.str("task_id"))? ?? Rec.new()
+        let o = Obj.new()
+        o.text("task_id", e.str("task_id"))
+        o.text("profile_name", who)
+        o.text("board", b.slug)
+        o.text("assignee", t.str("assignee"))
+        o.raw("run_id", if e.raw("run_id").is_empty() { "null" } else { e.raw("run_id") })
+        match event {
+            "kanban_task_completed" => o.text("summary", if p.has("summary") { p.str("summary") } else { t.str("result") })
+            "kanban_task_blocked" => o.text("reason", if p.has("reason") { p.str("reason") } else { p.str("error") })
+            "on_kanban_worker_spawned" => {
+                o.raw("worker_pid", if p.raw("pid").is_empty() { "null" } else { p.raw("pid") })
+                o.text("workspace_path", t.str("workspace_path"))
+            }
+            "on_kanban_worker_exited" => {
+                o.raw("worker_pid", if p.raw("pid").is_empty() { "null" } else { p.raw("pid") })
+                o.text("exit_kind", kind)
+                o.raw("exit_code", if p.raw("exit_code").is_empty() { "null" } else { p.raw("exit_code") })
+                o.text("outcome", kind)
+                o.text("retry_status", p.str("retry_status"))
+            }
+            "on_kanban_worker_stale_claim" => {
+                o.raw("worker_pid", if p.raw("pid").is_empty() { "null" } else { p.raw("pid") })
+                o.flag("heartbeat_stale", true)
+                o.text("retry_status", p.str("retry_status"))
+            }
+            "on_kanban_task_updated" => o.raw("changed_fields", std.json.encode<Vec<str>>(match kind { "assigned" => ["assignee"], "model_override" => ["model_override"], "specified" => ["title", "body"], _ => if p.has("fields") { p.strs("fields") } else { p.keys() } }))
+            _ => {}
+        }
+        let _ = fire_hooks(c, hooks, event, o.done(), "")
+    }
+}
+
+/// Tells hooks that a round of a board's dispatcher is over.
+pub fn kb_tell_round(c: Config, b: Board, r: std.Result<Rec, CronError>) needs { Sys } {
+    let hooks = session_hooks(c)
+    if !hooks.any({ h => h.event == "on_kanban_dispatch_tick" }) { return }
+    let o = Obj.new()
+    o.text("board", b.slug)
+    o.text("profile_name", kb_profile(c))
+    o.flag("dry_run", false)
+    o.text("outcome", match r { .Ok(x) => if x.strs("spawned").is_empty() && x.raw("spawned") == "[]" { "idle" } else { "dispatched" }, .Err(_) => "error" })
+    o.raw("result", match r { .Ok(x) => x.done(), .Err(_) => "null" })
+    let _ = fire_hooks(c, hooks, "on_kanban_dispatch_tick", o.done(), "")
+}

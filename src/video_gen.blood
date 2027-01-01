@@ -1,0 +1,782 @@
+/// `video_generate`, `xai_video_edit` and `xai_video_extend` with FAL, xAI, OpenRouter and DeepInfra.
+/// Descriptions, model facts and messages are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const VIDEO_PROVIDERS: str = "fal xai openrouter deepinfra"
+
+priv struct VideoAsk {
+    cfg: Config
+    cwd: str
+    prompt: str
+    /// Inputs as given; they are read only after everything was checked.
+    image: str
+    last: str
+    images: Vec<str>
+    videos: Vec<str>
+    sounds: Vec<str>
+    camera: str
+    seconds: Option<i64>
+    aspect: str
+    size: str
+    avoid: str
+    audio: Option<bool>
+    seed: Option<i64>
+    upscale: bool
+    args: std.json.Value
+}
+
+priv struct VideoDone { video: str, model: str, kind: str, aspect: str, seconds: i64, extra: FieldsMedia }
+
+/// The chosen provider. Without a choice: the first that has a key.
+pub fn video_provider(c: Config) -> str {
+    let p = std.text.ascii_lower_str(c.at("video_gen.provider", "").trim())
+    if p == "nous" { return "fal" }
+    if !p.is_empty() { return p }
+    for x in VIDEO_PROVIDERS.split(" ") { if !video_key(c, x).is_empty() { return x.clone() } }
+    "fal"
+}
+
+priv fn video_key(c: Config, provider: str) -> str {
+    match provider {
+        "fal" => c.secret("FAL_KEY")
+        "xai" => c.secret("XAI_API_KEY")
+        "openrouter" => c.secret("OPENROUTER_API_KEY")
+        "deepinfra" => c.secret("DEEPINFRA_API_KEY")
+        _ => ""
+    }
+}
+
+/// Like the original, video is off until the user chooses it.
+pub fn video_ready(c: Config) -> bool { !first_text([c.at("video_gen.provider", ""), c.at("video_gen.model", "")]).is_empty() && !video_key(c, video_provider(c)).is_empty() }
+
+priv fn nums(v: std.json.Value, k: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if json_field(v, k) is .List(all) { for i in 0..all.len() { if all[i].as_i64() is .Some(n) { out.push(n) } } }
+    out
+}
+
+priv fn list_text(items: Vec<str>) -> str { std.text.join(items, ", ") }
+
+// ---------------------------------------------------------------- FAL's models
+
+priv struct Family { id: str, at: std.json.Value }
+
+/// The FAL model of the configuration. `at` is null for a name nobody knows.
+priv fn fal_family(c: Config) -> Family {
+    let want = first_text([c.at("video_gen.model", "").trim(), c.secret("FAL_VIDEO_MODEL"), c.at("video_gen.fal.model", "").trim(), "pixverse-v6"])
+    let all = catalog_of(FAL_VIDEOS)
+    let low = std.text.ascii_lower_str(want)
+    for id in json_keys_media(all) {
+        let f = json_field(all, id)
+        let ref = json_field(f, "ref")
+        if low == id || low.ends_with("/$id") || text_in(low, [arg_str(f, "text_endpoint", "-"), arg_str(f, "image_endpoint", "-"), arg_str(ref, "endpoint", "-")]) { return Family { id: id.clone(), at: f } }
+    }
+    Family { id: want, at: std.json.Value.Null }
+}
+
+/// What the tool may offer with the chosen model.
+priv struct VideoCaps {
+    text: bool = true
+    image: bool = true
+    aspects: Vec<str> = []
+    sizes: Vec<str> = []
+    span: Vec<i64> = []
+    audio: bool = false
+    audio_always: bool = false
+    avoid: bool = false
+    seed: bool = false
+    upscale: bool = false
+    last: bool = false
+    cameras: Vec<str> = []
+    refs: Vec<i64> = [0, 0, 0]
+    min_images: i64 = 0
+    notes: Vec<str> = []
+    video_in: std.json.Value = std.json.Value.Null
+    audio_in: std.json.Value = std.json.Value.Null
+    follows: bool = false
+    frames: bool = false
+}
+
+priv fn fal_caps(f: Family) -> VideoCaps {
+    let v = f.at
+    let d = json_at(v, "ref.direct")
+    VideoCaps {
+        text: !arg_str(v, "text_endpoint", "").is_empty()
+        image: !arg_str(v, "image_endpoint", "").is_empty() || !(json_field(v, "audio_input") is .Null)
+        aspects: arg_list(v, "aspect_ratios")
+        sizes: arg_list(v, "resolutions")
+        span: nums(v, "durations")
+        audio: arg_bool(v, "audio", false)
+        audio_always: arg_bool(v, "audio_native", false)
+        avoid: arg_bool(v, "negative", false)
+        seed: arg_bool(v, "seed", false)
+        upscale: arg_bool(v, "upscale", true)
+        last: arg_bool(v, "end_image", false)
+        cameras: arg_list(v, "camera_motions")
+        refs: [arg_i64(d, "image", 0), arg_i64(d, "video", 0), arg_i64(d, "audio", 0)]
+        min_images: arg_i64(json_field(v, "ref"), "min_images", 0)
+        video_in: json_field(v, "video_input")
+        audio_in: json_field(v, "audio_input")
+        follows: arg_bool(v, "aspect_follows_input", false)
+        frames: f.id == "flux-3"
+    }
+}
+
+const XAI_CHAIN: str = "edit/extend: pass the `video` / `public_url` of an earlier result to xai_video_edit or xai_video_extend"
+
+priv fn video_caps(c: Config, provider: str) -> VideoCaps {
+    match provider {
+        "fal" => {
+            let f = fal_family(c)
+            // An unknown name offers what most models take; the call then names the mistake.
+            if f.at is .Null { VideoCaps { aspects: ["16:9", "9:16", "1:1"], sizes: ["360p", "540p", "720p", "1080p"], span: [1, 30] } } else { fal_caps(f) }
+        }
+        "xai" => VideoCaps { aspects: ["16:9", "1:1", "2:3", "3:2", "3:4", "4:3", "9:16"], sizes: ["480p", "720p"], span: [1, 15], seed: false, refs: [7, 0, 0], notes: [XAI_CHAIN.clone()] }
+        "openrouter" => VideoCaps { aspects: ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "9:21"], sizes: ["480p", "720p", "768p", "1080p", "1440p", "4K"], span: [1, 30], audio: true, seed: true, refs: [4, 0, 0], notes: ["values the chosen model lacks are moved to its nearest"] }
+        _ => VideoCaps { aspects: ["16:9", "9:16", "1:1"], sizes: ["480p", "720p", "1080p"], span: [1, 10], avoid: true, seed: true }
+    }
+}
+
+// ---------------------------------------------------------------- schemas
+
+const VIDEO_TEXT: str = "Generate video from text, a still image or reference images (configured model). Pass `image_url` to animate an image or `reference_image_urls` for reference-to-video. Source-video edits and audio-driven avatars are available only when listed below for the configured model. The backend and model family are user-configured; the agent does not pick them. Long-running generations may take 30 seconds to several minutes — the call blocks until the video is ready. Returns the result in the `video` field — either an HTTP URL or an absolute file path; reference it in your response using the current platform's file-delivery convention."
+
+priv fn choice_of(text: str, from: Vec<str>, usual: str) -> str {
+    let o = Obj.new()
+    o.text("type", "string")
+    if !from.is_empty() { o.raw("enum", text_array(from)) }
+    o.text("description", text)
+    if !usual.is_empty() && (from.is_empty() || text_in(usual, from)) { o.text("default", usual) }
+    o.done()
+}
+
+priv fn refs_param(text: str, most: i64, least: i64) -> str {
+    "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":$most,${if least > 0 { "\"minItems\":$least," } else { "" }}\"description\":${std.json.encode<str>("$text: HTTPS URLs or local file paths. Reference-to-video; not combinable with image_url.")}}"
+}
+
+/// The line about one extra operation, and the sizes only it knows.
+priv fn operation_note(v: std.json.Value) -> str {
+    let params = arg_list(v, "params")
+    let sizes = arg_list(v, "resolutions")
+    "- ${arg_str(v, "note", "")} (other params with it: ${if params.is_empty() { "prompt only" } else { list_text(params) }}${if sizes.is_empty() { "" } else { "; resolution ${std.text.join(sizes, "/")}" }})"
+}
+
+pub fn video_schema(c: Config) -> str {
+    let k = video_caps(c, video_provider(c))
+    let about: Vec<str> = [VIDEO_TEXT.clone()]
+    if k.image && !k.text { about.push("- image-to-video only: image_url is REQUIRED") }
+    if k.text && !k.image { about.push("- text-to-video only (no image input)") }
+    for n in k.notes { about.push("- $n") }
+    let p = FieldsMedia.new()
+    p.set("prompt", described("string", "Text instruction describing the desired video."))
+    if k.image {
+        p.set("image_url", described("string", "Still image to animate (image-to-video): a public HTTPS URL or a local file path. Omit for text-to-video."))
+        if k.last { p.set("end_image_url", described("string", "Last frame of an image-to-video job (needs image_url): HTTPS URL or local file path.")) }
+    }
+    if k.refs[0] > 0 { p.set("reference_image_urls", refs_param("Reference images (subjects, characters, style)", k.refs[0], k.min_images)) }
+    if k.refs[1] > 0 { p.set("reference_video_urls", refs_param("Reference video clips (motion, camera, appearance)", k.refs[1], 0)) }
+    if k.refs[2] > 0 { p.set("reference_audio_urls", refs_param("Reference audio clips (voice, music, rhythm)", k.refs[2], 0)) }
+    if !k.cameras.is_empty() { p.set("camera_motion", choice_of("Camera move preset.", k.cameras, "")) }
+    p.set("duration", if k.span.len() == 2 { "{\"type\":\"integer\",\"description\":\"Video duration in seconds. Omit for the provider default.\",\"minimum\":${k.span[0]},\"maximum\":${k.span[1]}}" } else { described("integer", "Video duration in seconds.") })
+    // An avatar takes its frame from the face.
+    if k.text || !k.aspects.is_empty() {
+        p.set("aspect_ratio", if k.follows { choice_of("Output aspect ratio. When omitted: the start image sets it with image_url, the model decides with reference_video_urls, otherwise 16:9.", k.aspects, "") } else { choice_of("Output aspect ratio.", if k.aspects.is_empty() { ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"] } else { k.aspects.clone() }, "16:9") })
+    }
+    let sizes = k.sizes.clone()
+    let usual = "720p"
+    for op in [k.video_in.clone(), k.audio_in.clone()] {
+        for s in arg_list(op, "resolutions") { if !sizes.is_empty() && !text_in(s, sizes) { sizes.push(s.clone()) } }
+        if !k.text { usual = arg_str(op, "default_resolution", usual) }
+    }
+    p.set("resolution", choice_of("Output resolution.", if sizes.is_empty() { ["360p", "480p", "540p", "720p", "1080p"] } else { sizes }, usual))
+    if k.avoid { p.set("negative_prompt", described("string", "Content to avoid in the output.")) }
+    if k.audio { p.set("audio", described("boolean", "Enable native audio generation (affects pricing tier).")) }
+    if k.seed { p.set("seed", described("integer", "Seed for reproducible outputs.")) }
+    if k.upscale { p.set("upscale", described("boolean", "High-resolution pass via the backend's video upscaler (~2x, extra cost/latency). Omit for native resolution.")) }
+    if !(k.video_in is .Null) {
+        about.push(operation_note(k.video_in))
+        p.set("video_url", described("string", "Source clip to edit: an HTTPS URL, a local file path, or the `video` of an earlier video_generate result."))
+    }
+    if !(k.audio_in is .Null) {
+        about.push(operation_note(k.audio_in))
+        p.set("audio_url", described("string", "Speech that drives the avatar's lips: an HTTPS URL or a local audio file path."))
+    }
+    if k.frames { p.set("model_options", r#"{"type":"object","additionalProperties":false,"properties":{"frame_indices":{"type":"array","items":{"type":"integer"},"description":"With reference_image_urls: one position per image, from 0 to duration × 24. Needs an explicit duration."}},"description":"Options specific to the configured model."}"#) }
+    if k.audio_always && !k.audio { about.push("- audio: native stereo audio is generated with every video (always on; no toggle) — describe the desired sound in the prompt") }
+    tool_schema("video_generate", std.text.join(about, "\n"), "{\"type\":\"object\",\"properties\":${p.done()},\"required\":[\"prompt\"]}")
+}
+
+priv fn xai_clip_schema(name: str, verb: str, noun: str, how: str, more: str) -> str {
+    tool_schema(name, "$verb an existing video with xAI Imagine. This is separate from `video_generate` because video $noun is provider-specific. `video_url` must be the public HTTPS MP4 URL from a prior Imagine result (`video` or `public_url` on files-cdn).", "{\"type\":\"object\",\"properties\":{\"prompt\":${described("string", "Instruction for how xAI should $how the source video.")},\"video_url\":${described("string", "Public HTTPS MP4 URL of the source video — the `video` or `public_url` from a prior xAI Imagine result.")}$more},\"required\":[\"prompt\",\"video_url\"]}")
+}
+
+pub fn video_tools(c: Config) -> Vec<str> {
+    if !video_ready(c) { return [] }
+    let out: Vec<str> = [video_schema(c)]
+    if std.text.ascii_lower_str(c.at("video_gen.provider", "")) == "xai" {
+        out.push(xai_clip_schema("xai_video_edit", "Edit", "editing", "modify", ""))
+        out.push(xai_clip_schema("xai_video_extend", "Extend", "extension", "continue", ",\"duration\":${described("integer", "Desired extension duration in seconds. xAI clamps this to its supported range.")}"))
+    }
+    out
+}
+
+// ---------------------------------------------------------------- results
+
+priv fn video_failed(provider: str, model: str, prompt: str, aspect: str, e: MediaError) -> str {
+    let o = Obj.new()
+    o.flag("success", false)
+    o.raw("video", "null")
+    o.text("error", e.why)
+    o.text("error_type", e.kind)
+    o.text("model", model)
+    o.text("prompt", prompt)
+    o.text("aspect_ratio", aspect)
+    o.text("provider", provider)
+    o.done()
+}
+
+priv fn video_result(provider: str, prompt: str, d: VideoDone) -> str {
+    let f = FieldsMedia.new()
+    f.set("success", "true")
+    f.text("video", d.video)
+    f.text("model", d.model)
+    f.text("prompt", prompt)
+    f.text("modality", d.kind)
+    f.text("aspect_ratio", d.aspect)
+    f.set("duration", "${d.seconds}")
+    f.text("provider", provider)
+    for i in 0..d.extra.keys.len() { if !f.has(d.extra.keys[i]) { f.set(d.extra.keys[i], d.extra.vals[i]) } }
+    f.done()
+}
+
+priv fn bad(why: str, kind: str) -> MediaError { MediaError { why: why.clone(), kind: kind.clone() } }
+
+priv fn whole(a: std.json.Value, k: str) -> Option<i64> {
+    let v = json_field(a, k)
+    if v is .Str(s) { parsed_i64(s) } else { v.as_i64() }
+}
+
+priv fn truth(a: std.json.Value, k: str) -> Option<bool> {
+    let v = json_field(a, k)
+    if v is .Bool(b) { return .Some(b) }
+    match std.text.ascii_lower_str(v.as_str() ?? "") { "true" | "yes" | "1" | "on" => .Some(true), "false" | "no" | "0" | "off" => .Some(false), _ => .None }
+}
+
+pub fn run_video_generate(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Api } {
+    let c = x.cfg
+    let provider = video_provider(c)
+    let prompt = arg_str(a, "prompt", "").trim()
+    let model = if provider == "fal" { fal_family(c).id } else { c.at("video_gen.model", "").trim() }
+    if !text_in(provider, VIDEO_PROVIDERS.split(" ")) { return video_failed(provider, "", "", "", bad("video_gen.provider='$provider' is set but there is no backend of that name. Use one of: ${VIDEO_PROVIDERS.replace(" ", ", ")}.", "provider_not_registered")) }
+    if video_key(c, provider).is_empty() {
+        if c.at("video_gen.provider", "").is_empty() { return video_failed("", "", "", "", bad("No video generation backend is configured. Choose one with `bhermes media video` (FAL, xAI, OpenRouter or DeepInfra).", "no_provider_configured")) }
+        return video_failed(provider, model, prompt, "", bad("No key for $provider. Add ${match provider { "fal" => "FAL_KEY", _ => "${std.text.ascii_upper_str(provider)}_API_KEY" }} to ${c.home}/.env.", "auth_required"))
+    }
+    for k in ["image_url", "end_image_url", "camera_motion", "video_url", "audio_url"] { if !(json_field(a, k) is .Null) && arg_str(a, k, "").trim().is_empty() { return tool_error("$k must be a non-empty string; leave it out when it is not used") } }
+    let q = VideoAsk {
+        cfg: c.clone(), cwd: x.cwd.clone(), prompt: prompt.clone()
+        image: arg_str(a, "image_url", "").trim(), last: arg_str(a, "end_image_url", "").trim()
+        images: arg_list(a, "reference_image_urls"), videos: arg_list(a, "reference_video_urls"), sounds: arg_list(a, "reference_audio_urls")
+        camera: arg_str(a, "camera_motion", "").trim(), seconds: whole(a, "duration")
+        aspect: arg_str(a, "aspect_ratio", "").trim(), size: arg_str(a, "resolution", "").trim(), avoid: arg_str(a, "negative_prompt", "").trim()
+        audio: truth(a, "audio"), seed: whole(a, "seed"), upscale: truth(a, "upscale") ?? false, args: a.clone()
+    }
+    let k = video_caps(c, provider)
+    let names = ["reference_image_urls", "reference_video_urls", "reference_audio_urls"]
+    for i in 0..3 {
+        let n = match i { 0 => q.images.len(), 1 => q.videos.len(), _ => q.sounds.len() }.to_i64()
+        // FAL's own answer below names models that do.
+        if n > k.refs[i] && provider != "fal" { return tool_error(if k.refs[i] > 0 { "${names[i]} takes at most ${k.refs[i]} items with the configured video model; got $n. Pass fewer." } else { "The configured video model does not take ${names[i]}. Leave it out." }) }
+    }
+    if provider != "fal" {
+        if !q.last.is_empty() { return tool_error("The configured video model does not take an end frame (end_image_url). Leave it out.") }
+        if !q.camera.is_empty() { return tool_error("The configured video model has no camera controls (camera_motion).") }
+        for w in ["video_url", "audio_url"] { if !arg_str(a, w, "").is_empty() { return tool_error("the configured video model ($provider/${if model.is_empty() { "default" } else { model }}) cannot take $w") } }
+    }
+    if prompt.is_empty() { return tool_error("prompt is required for video generation") }
+    let r = match provider {
+        "fal" => try fal_video(q)
+        "xai" => try xai_video(q)
+        "openrouter" => try router_video(q)
+        _ => try deepinfra_video(q)
+    }
+    match r { .Ok(d) => video_result(provider, prompt, d), .Err(e) => video_failed(provider, model, prompt, q.aspect, e) }
+}
+
+// ---------------------------------------------------------------- FAL
+
+/// Seconds as the model takes them: the nearest of its list, or inside its range.
+priv fn fit_seconds(f: std.json.Value, want: Option<i64>, size: str) -> Option<i64> {
+    let span = nums(f, "durations")
+    if span.len() != 2 { return .None }
+    let n = want ?? arg_i64(f, "default_duration", -1)
+    if n < 0 { return .None }
+    let most = arg_i64(json_field(f, "duration_cap_by_resolution"), size, span[1])
+    let list = nums(f, "duration_enum")
+    if list.is_empty() { return .Some(std.num.clamp(n, span[0], std.num.min(span[1], most))) }
+    let best = list[0]
+    for d in list { if d <= most && (d - n).abs() < (best - n).abs() { best = d } }
+    .Some(best)
+}
+
+priv fn fal_sized(f: std.json.Value, size: str) -> str { arg_str(json_field(f, "resolution_aliases"), std.text.ascii_lower_str(size), size) }
+
+priv fn fal_body(f: std.json.Value, q: VideoAsk, image: str, last: str, aspect: str) -> FieldsMedia {
+    let p = FieldsMedia.new()
+    p.text("prompt", q.prompt)
+    p.some(arg_str(f, "image_param_key", "image_url"), image)
+    if q.seed is .Some(n) && arg_bool(f, "seed", false) { p.set("seed", "$n") }
+    if text_in(aspect, arg_list(f, "aspect_ratios")) { p.text("aspect_ratio", aspect) }
+    let size = fal_sized(f, if q.size.is_empty() { "720p" } else { q.size })
+    if text_in(size, arg_list(f, "resolutions")) { p.text("resolution", size) }
+    if fit_seconds(f, q.seconds, size) is .Some(n) {
+        if arg_bool(f, "duration_int", false) { p.set("duration", "$n") } else { p.text("duration", "$n${arg_str(f, "duration_suffix", "")}") }
+    }
+    if q.audio is .Some(on) && arg_bool(f, "audio", false) { p.set(arg_str(f, "audio_param_key", "generate_audio"), if on { "true" } else { "false" }) }
+    if arg_bool(f, "negative", false) { p.some("negative_prompt", q.avoid) }
+    if !image.is_empty() { p.some(arg_str(f, "end_image_key", "end_image_url"), last) }
+    if !q.camera.is_empty() { p.text(arg_str(f, "camera_param_key", "camera_motion"), q.camera) }
+    p.drop(arg_list(f, if image.is_empty() { "text_drop_keys" } else { "image_drop_keys" }))
+    for from in ["static_payload", "direct_static_payload"] {
+        let s = json_field(f, from)
+        for k in json_keys_media(s) { if !p.has(k) { p.set(k, json_field(s, k).encode()) } }
+    }
+    p
+}
+
+priv fn fal_who_can(what: str) -> str {
+    let all = catalog_of(FAL_VIDEOS)
+    let out: Vec<str> = []
+    for id in json_keys_media(all) {
+        let v = json_at(json_field(all, id), what)
+        if !(v is .Null) && !(v is .Bool(false)) { out.push(id.clone()) }
+    }
+    list_text(out)
+}
+
+/// What references a model takes, checked against those given.
+priv fn check_refs(f: Family, q: VideoAsk) fails { MediaError } {
+    let id = f.id
+    let ref = json_field(f.at, "ref")
+    let total = 0
+    for kind in [("image", "reference_image_urls", q.images.len().to_i64()), ("video", "reference_video_urls", q.videos.len().to_i64()), ("audio", "reference_audio_urls", q.sounds.len().to_i64())] {
+        let most = arg_i64(json_field(ref, "direct"), kind.0, 0)
+        total += kind.2
+        if kind.2 > 0 && most == 0 { fail bad("FAL family $id does not take ${kind.1}. Leave it out, or pick a family that does with `bhermes media video`: ${fal_who_can("ref.direct.${kind.0}")}.", "reference_unsupported") }
+        if kind.2 > most { fail bad("${kind.1} takes at most $most items for $id; got ${kind.2}. Pass $most or fewer.", "too_many_references") }
+        let least = arg_i64(ref, "min_${kind.0}s", 0)
+        if kind.2 < least { fail bad("$id's reference-to-video needs at least $least item(s) in ${kind.1}; add them.", "missing_reference_${kind.0}s") }
+    }
+    let cap = arg_i64(ref, "max_total", 0)
+    if cap > 0 && total > cap { fail bad("$id takes at most $cap reference files in all (images + videos + audio); got $total. Drop some references.", "too_many_references") }
+    if arg_bool(ref, "audio_needs_visual", false) && !q.sounds.is_empty() && q.images.is_empty() && q.videos.is_empty() { fail bad("$id needs at least one reference image or video alongside reference audio; add one.", "audio_reference_without_visual") }
+    let with: Vec<str> = []
+    if !q.image.is_empty() { with.push("image_url") }
+    if !q.last.is_empty() { with.push("end_image_url") }
+    if !q.camera.is_empty() { with.push("camera_motion") }
+    if !with.is_empty() { fail bad("${list_text(with)} cannot be combined with reference inputs: reference-to-video takes only the prompt and the reference lists. Put the starting image in reference_image_urls instead.", "conflicting_inputs") }
+    let over = json_field(ref, "overrides")
+    if json_field(over, "seed") is .Bool(false) && q.seed is .Some(_) { fail bad("$id references do not take seed.", "invalid_reference_control") }
+    if json_field(over, "negative") is .Bool(false) && !q.avoid.is_empty() { fail bad("$id references do not take negative_prompt.", "invalid_reference_control") }
+    let sizes = arg_list(over, "resolutions")
+    if !sizes.is_empty() && !text_in(fal_sized(f.at, if q.size.is_empty() { "720p" } else { q.size }), sizes) { fail bad("$id references require resolution in ${list_text(sizes)}.", "invalid_reference_control") }
+    if q.seconds is .Some(n) {
+        let span = nums(over, "durations")
+        let only = nums(over, "duration_enum")
+        let fits = only.is_empty()
+        for d in only { fits = fits || d == n }
+        if !fits || span.len() == 2 && (n < span[0] || n > span[1]) { fail bad("$id references require duration between ${span[0]} and ${span[1]} seconds${if only.is_empty() { "" } else { " (one of a fixed list)" }}.", "invalid_reference_control") }
+        if id == "veo3.1" && n != 8 { fail bad("Veo 3.1 references require an 8-second clip.", "invalid_duration") }
+    }
+}
+
+priv fn media_refs(q: VideoAsk, items: Vec<str>, kind: str, most: u64) -> Vec<str> needs { Sys, Api } fails { MediaError } {
+    let out: Vec<str> = []
+    for i in items { out.push(media_ref(q.cfg, q.cwd, i, [kind.clone()], most)?) }
+    out
+}
+
+priv const CLIP_CAP: u64 = 100_000_000
+
+priv fn fal_video(q: VideoAsk) -> VideoDone needs { Sys, Api } fails { MediaError } {
+    let f = fal_family(q.cfg)
+    let id = f.id.clone()
+    if f.at is .Null { fail bad("Unknown FAL video family '$id'. Known families: ${list_text(json_keys_media(catalog_of(FAL_VIDEOS)))}. Choose one with `bhermes media video --model NAME`.", "invalid_model") }
+    let clip_in = arg_str(q.args, "video_url", "").trim()
+    let speech = arg_str(q.args, "audio_url", "").trim()
+    let many = !q.images.is_empty() || !q.videos.is_empty() || !q.sounds.is_empty()
+    if !clip_in.is_empty() || !speech.is_empty() { return fal_operation(f, q, clip_in, speech)? }
+    let text_at = arg_str(f.at, "text_endpoint", "")
+    let image_at = arg_str(f.at, "image_endpoint", "")
+    if text_at.is_empty() && image_at.is_empty() { fail bad("FAL family $id: audio_url (the speech) and image_url (the face) are required for a talking avatar.", "invalid_request") }
+    let strict = arg_bool(f.at, "strict_controls", false)
+    if q.seconds is .Some(n) && (strict || arg_bool(f.at, "strict_duration", false)) {
+        let fitted = fit_seconds(f.at, .Some(n), "") ?? n
+        if fitted != n { fail bad("$id does not take a duration of $n seconds; the nearest is $fitted.", "invalid_duration") }
+    }
+    let follows = arg_bool(f.at, "aspect_follows_input", false)
+    if follows && !q.image.is_empty() && !q.aspect.is_empty() && q.aspect != "auto" && text_in("aspect_ratio", arg_list(f.at, "image_drop_keys")) { fail bad("$id follows the start image's framing. Leave aspect_ratio out when passing image_url.", "unsupported_setting") }
+    if strict {
+        for s in [("resolution", fal_sized(f.at, q.size), "resolutions"), ("aspect_ratio", q.aspect.clone(), "aspect_ratios")] { if !s.1.is_empty() && !text_in(s.1, arg_list(f.at, s.2)) { fail bad("$id takes ${s.0} ${list_text(arg_list(f.at, s.2))}, not '${s.1}'.", "unsupported_setting") } }
+        if !q.avoid.is_empty() && !arg_bool(f.at, "negative", false) { fail bad("$id does not take negative_prompt. Leave it out.", "unsupported_setting") }
+        if q.seed is .Some(_) && !arg_bool(f.at, "seed", false) && !many { fail bad("$id does not take seed. Leave it out.", "unsupported_setting") }
+        if q.audio is .Some(false) && arg_bool(f.at, "audio_native", false) && !arg_bool(f.at, "audio", false) { fail bad("$id always generates audio and cannot turn it off. Leave audio out.", "unsupported_setting") }
+        let most = arg_i64(json_field(f.at, "prompt_limits"), if many { "reference" } else if q.image.is_empty() { "text" } else { "image" }, 0)
+        if most > 0 && q.prompt.len().to_i64() > most { fail bad("$id takes a prompt of at most $most characters here; this one has ${q.prompt.len()}.", "unsupported_setting") }
+    }
+    let kind = if many { "reference" } else if q.image.is_empty() { "text" } else { "image" }
+    let marks = nums(json_field(q.args, "model_options"), "frame_indices")
+    if many {
+        check_refs(f, q)?
+        if id == "flux-3" {
+            let secs = q.seconds ?? 0
+            if secs < 5 || secs > 20 { fail bad("FLUX keyframes need an explicit duration of 5–20 seconds.", "invalid_model_options") }
+            let good = marks.len() == q.images.len()
+            for i in 0..marks.len() { for j in 0..marks.len() { if marks[i] < 0 || marks[i] > secs * 24 || i != j && marks[i] == marks[j] { good = false } } }
+            if !good { fail bad("Supply one unique model_options.frame_indices position per reference image (1–10), from 0 to duration × 24.", "invalid_model_options") }
+        }
+    }
+    let endpoint = match kind {
+        "reference" => if q.videos.is_empty() { arg_str(json_field(f.at, "ref"), "endpoint", "") } else { arg_str(json_field(f.at, "ref"), "video_endpoint", arg_str(json_field(f.at, "ref"), "endpoint", "")) }
+        "image" => image_at
+        _ => text_at
+    }
+    if endpoint.is_empty() { fail bad(if kind == "image" { "FAL family $id has no image-to-video endpoint. Pick a family with image-to-video support with `bhermes media video`." } else { "FAL family $id has no text-to-video endpoint. Pass an image_url to use its image-to-video endpoint, or pick a different family." }, "modality_unsupported") }
+    if !q.last.is_empty() && !arg_bool(f.at, "end_image", false) { fail bad("FAL family $id does not take an end frame (end_image_url). Leave it out, or pick a family that does with `bhermes media video`: ${fal_who_can("end_image")}.", "end_image_unsupported") }
+    if !q.last.is_empty() && q.image.is_empty() { fail bad("end_image_url needs image_url: an end frame pins the last frame of an image-to-video job.", "end_image_without_start") }
+    let moves = arg_list(f.at, "camera_motions")
+    if !q.camera.is_empty() && moves.is_empty() { fail bad("FAL family $id has no camera controls (camera_motion). Families that do: ${fal_who_can("camera_motions")}.", "camera_motion_unsupported") }
+    if !q.camera.is_empty() && !text_in(q.camera, moves) { fail bad("camera_motion '${q.camera}' is not one of $id's: ${list_text(moves)}.", "invalid_camera_motion") }
+    // Everything fits; now the files are read.
+    let start = if q.image.is_empty() { "" } else { media_ref(q.cfg, q.cwd, q.image, ["image"], 25_000_000)? }
+    let stop = if q.last.is_empty() { "" } else { media_ref(q.cfg, q.cwd, q.last, ["image"], 25_000_000)? }
+    let aspect = if q.aspect.is_empty() && !(follows && (!q.image.is_empty() || !q.videos.is_empty())) { "16:9" } else { q.aspect.clone() }
+    let seen = f.at.clone()
+    if many {
+        // The reference endpoint differs from the others in a few facts.
+        let m = FieldsMedia.new()
+        m.merge(f.at)
+        m.merge(json_at(f.at, "ref.overrides"))
+        m.drop(["image_drop_keys", "text_drop_keys"])
+        seen = std.json.Value.parse(m.done()) ?? f.at.clone()
+    }
+    let body = fal_body(seen, q, start, stop, aspect)
+    if many {
+        let keys = json_at(f.at, "ref.keys")
+        let images = media_refs(q, q.images, "image", 25_000_000)?
+        if id == "flux-3" {
+            let rows: Vec<str> = []
+            for i in 0..images.len() { rows.push("{\"frame_index\":${marks[i]},\"image_url\":${std.json.encode<str>(images[i])}}") }
+            body.set("keyframes", "[${std.text.join(rows, ",")}]")
+        } else if !images.is_empty() { body.set(arg_str(keys, "image", "image_urls"), text_array(images)) }
+        if !q.videos.is_empty() { body.set(arg_str(keys, "video", "video_urls"), text_array(media_refs(q, q.videos, "video", CLIP_CAP)?)) }
+        if !q.sounds.is_empty() { body.set(arg_str(keys, "audio", "audio_urls"), text_array(media_refs(q, q.sounds, "audio", CLIP_CAP)?)) }
+    }
+    let r = fal_run(q.cfg, endpoint, body.done(), 1800)?
+    let d = fal_clip(r, id, kind, endpoint)?
+    let sent = std.json.Value.parse(body.done()) ?? std.json.Value.Null
+    d.aspect = arg_str(sent, "aspect_ratio", "")
+    d.seconds = whole(sent, "duration") ?? (parsed_i64(re_sub(arg_str(sent, "duration", ""), r#"\D"#, "")) ?? 0)
+    if q.upscale && arg_bool(f.at, "upscale", true) { d = fal_bigger(q.cfg, d) }
+    d
+}
+
+priv fn fal_clip(r: FalDone, id: str, kind: str, endpoint: str) -> VideoDone fails { MediaError } {
+    let v = json_field(r.value, "video")
+    let url = first_text([arg_str(v, "url", ""), v.as_str() ?? ""])
+    if url.is_empty() { fail bad("FAL returned no video URL in response", "empty_response") }
+    let e = FieldsMedia.new()
+    e.text("endpoint", endpoint)
+    e.set("upscaled", "false")
+    e.some("request_id", r.request)
+    for k in ["draft_id", "seed"] { if !(json_field(r.value, k) is .Null) { e.set(k, json_field(r.value, k).encode()) } }
+    e.some("last_frame_url", arg_str(json_field(r.value, "last_frame"), "url", ""))
+    for k in ["file_size", "content_type"] { if !(json_field(v, k) is .Null) { e.set(k, json_field(v, k).encode()) } }
+    VideoDone { video: url, model: id.clone(), kind: kind.clone(), aspect: "", seconds: 0, extra: e }
+}
+
+/// Doubles the size with SeedVR2. When that fails the clip stays as it is.
+priv fn fal_bigger(c: Config, was: VideoDone) -> VideoDone needs { Sys, Api } {
+    let p = Obj.new()
+    p.text("video_url", was.video)
+    p.text("upscale_mode", "factor")
+    p.num("upscale_factor", 2)
+    let r: Option<FalDone> = try fal_run(c, "fal-ai/seedvr/upscale/video", p.done(), 1800)
+    let .Some(r) = r else { return was.clone() }
+    let url = arg_str(json_field(r.value, "video"), "url", "")
+    if url.is_empty() { return was.clone() }
+    let d = was.clone()
+    d.video = url
+    d.extra.drop(["upscaled", "request_id", "file_size"])
+    d.extra.set("upscaled", "true")
+    d.extra.set("upscale_factor", "2")
+    d.extra.some("request_id", r.request)
+    d
+}
+
+/// Edits a clip, or lets a face speak.
+priv fn fal_operation(f: Family, q: VideoAsk, clip_in: str, speech: str) -> VideoDone needs { Sys, Api } fails { MediaError } {
+    let id = f.id
+    let edit = !clip_in.is_empty()
+    let op = json_field(f.at, if edit { "video_input" } else { "audio_input" })
+    if op is .Null { fail bad("FAL family $id cannot ${if edit { "edit a source video (video_url)" } else { "take driving audio (audio_url)" }}. Families that can: ${fal_who_can(if edit { "video_input" } else { "audio_input" })} (choose with `bhermes media video`).", "modality_unsupported") }
+    if edit && !speech.is_empty() { fail bad("FAL family $id: pass either video_url or audio_url, not both.", "invalid_request") }
+    let params = arg_list(op, "params")
+    let extra: Vec<str> = []
+    if edit && !q.image.is_empty() { extra.push("image_url") }
+    if !q.last.is_empty() { extra.push("end_image_url") }
+    if !q.camera.is_empty() { extra.push("camera_motion") }
+    if !q.images.is_empty() || !q.videos.is_empty() || !q.sounds.is_empty() { extra.push("reference files") }
+    if q.seconds is .Some(_) && !text_in("duration", params) { extra.push("duration") }
+    if q.seed is .Some(_) && !text_in("seed", params) { extra.push("seed") }
+    if !extra.is_empty() { fail bad("FAL family $id: ${list_text(extra)} cannot be combined with ${if edit { "video_url" } else { "audio_url" }}.", "invalid_request") }
+    let sizes = arg_list(op, "resolutions")
+    if !q.size.is_empty() && !text_in(q.size, sizes) { fail bad("FAL family $id: resolution must be one of ${list_text(sizes)} here.", "invalid_request") }
+    let span = nums(op, "durations")
+    if q.seconds is .Some(n) && span.len() == 2 && (n < span[0] || n > span[1]) { fail bad("FAL family $id: duration must be from ${span[0]} to ${span[1]} seconds.", "invalid_request") }
+    if arg_bool(op, "requires_image", false) && q.image.is_empty() { fail bad("FAL family $id: image_url (the face) is required with audio_url.", "invalid_request") }
+    let p = FieldsMedia.new()
+    p.text("prompt", q.prompt)
+    if edit { p.text("video_url", media_ref(q.cfg, q.cwd, clip_in, ["video"], CLIP_CAP)?) } else {
+        p.text("audio_url", media_ref(q.cfg, q.cwd, speech, ["audio"], CLIP_CAP)?)
+        p.text("image_url", media_ref(q.cfg, q.cwd, q.image, ["image"], 25_000_000)?)
+        if q.seconds is .Some(n) { p.set("num_frames", "${std.num.clamp(4 * std.f64.round((n * 25 - 1).to_f64() / 4.0).to_i64() + 1, 41, 721)}") }
+        if q.seed is .Some(n) { p.set("seed", "$n") }
+    }
+    p.some("resolution", q.size)
+    let endpoint = arg_str(op, "endpoint", "")
+    let r = fal_run(q.cfg, endpoint, p.done(), 1800)?
+    let d = fal_clip(r, id, if edit { "video" } else { "audio" }, endpoint)?
+    d.extra.text("operation", arg_str(op, "operation", ""))
+    let secs = json_field(json_field(r.value, "video"), "duration").as_f64() ?? 0.0
+    if secs <= 0.0 && !edit { secs = (q.seconds ?? 6).to_f64() }
+    if secs > 0.0 {
+        d.extra.set("duration_seconds", "$secs")
+        d.seconds = std.f64.round(secs).to_i64()
+    }
+    d
+}
+
+// ---------------------------------------------------------------- xAI
+
+priv fn xai_send(c: Config, endpoint: str, mut body: FieldsMedia, kind: str, op: str, aspect: str, secs: i64, size: str) -> VideoDone needs { Sys, Api } fails { MediaError } {
+    let key = c.secret("XAI_API_KEY")
+    let base = xai_base(c)
+    let store = xai_storage(c, "video_gen", "hermes-xai-video", "mp4")
+    let notice = xai_notice(c, "video_gen")
+    if !store.is_empty() { body.set("storage_options", store) }
+    let first = json_call("POST", "$base/videos/$endpoint", key, body.done())
+    first.headers.push(("x-idempotency-key", media_id()))
+    let id = arg_str(media_call("xAI submit", first)?.json(), "request_id", "")
+    if id.is_empty() { fail bad("xAI video response did not include request_id", "invalid_response") }
+    let got = poll_job(c, "xAI", "$base/videos/${url_part(id)}", key, ["done", "failed", "expired", "error", "cancelled"], 5000, 240)?
+    let status = std.text.ascii_lower_str(arg_str(got, "status", ""))
+    if status != "done" { fail bad(first_text([arg_str(json_field(got, "error"), "message", ""), arg_str(got, "message", ""), "xAI video request ended with status '$status'"]), "xai_$status") }
+    let v = json_field(got, "video")
+    let e = FieldsMedia.new()
+    e.text("request_id", id)
+    e.text("operation", op)
+    let stored = xai_extra(mut e, c, "video_gen", notice, json_field(v, "file_output"))
+    let temp = arg_str(v, "url", "")
+    e.some("resolution", size)
+    if !stored.is_empty() && temp != stored { e.some("temporary_url", temp) }
+    if !(json_field(got, "usage") is .Null) { e.set("usage", json_field(got, "usage").encode()) }
+    let url = first_text([stored, temp])
+    if url.is_empty() { fail bad("xAI video request completed without a video URL", "empty_response") }
+    let sent = std.json.Value.parse(body.done()) ?? std.json.Value.Null
+    let long = json_field(v, "duration").as_f64() ?? 0.0
+    VideoDone { video: url, model: first_text([arg_str(got, "model", ""), arg_str(sent, "model", "")]), kind: kind.clone(), aspect: aspect.clone(), seconds: if long > 0.0 { long.to_i64() } else { secs }, extra: e }
+}
+
+/// Asks after a job until its `status` is one of `ends`. A few lost calls in between do no harm.
+priv fn poll_job(c: Config, who: str, url: str, key: str, ends: Vec<str>, every_ms: u64, secs: u64) -> std.json.Value needs { Sys, Api } fails { MediaError } {
+    let until = std.sys.Clock.now() + secs * 1_000_000_000
+    let lost: u64 = 0
+    loop {
+        match try media_call(who, json_call("GET", url, key, "")) {
+            .Ok(r) => {
+                lost = 0
+                if text_in(std.text.ascii_lower_str(arg_str(r.json(), "status", "")), ends) { return r.json() }
+            }
+            .Err(e) => {
+                lost += 1
+                if lost > 4 || e.kind == "auth_error" { fail e }
+            }
+        }
+        if std.sys.Clock.now() > until { fail bad("Timed out waiting for the $who video after ${secs}s", "timeout") }
+        if !nap_media(c.poll_ms(every_ms)) { fail bad("Interrupted", "interrupted") }
+    }
+}
+
+priv fn xai_text_model(c: Config) -> str {
+    let m = c.at("video_gen.model", "").trim()
+    if m.is_empty() || m.starts_with("grok-imagine-video-1.5") || !m.starts_with("grok-") { "grok-imagine-video" } else { m }
+}
+
+priv fn xai_video(q: VideoAsk) -> VideoDone needs { Sys, Api } fails { MediaError } {
+    if !q.image.is_empty() && !q.images.is_empty() { fail bad("image_url and reference_image_urls cannot be combined on xAI", "conflicting_inputs") }
+    let refs = !q.images.is_empty()
+    let secs = std.num.clamp(q.seconds ?? 8, 1, if refs { 10 } else { 15 })
+    let aspect = if text_in(q.aspect, ["16:9", "1:1", "2:3", "3:2", "3:4", "4:3", "9:16"]) { q.aspect.clone() } else { "16:9" }
+    let size = if text_in(std.text.ascii_lower_str(q.size), ["480p", "720p"]) { std.text.ascii_lower_str(q.size) } else { "720p" }
+    let p = FieldsMedia.new()
+    p.text("model", if refs { "grok-imagine-video" } else if !q.image.is_empty() { "grok-imagine-video-1.5" } else { xai_text_model(q.cfg) })
+    p.text("prompt", q.prompt)
+    p.set("duration", "$secs")
+    p.text("aspect_ratio", aspect)
+    p.text("resolution", size)
+    if !q.image.is_empty() { p.set("image", "{\"url\":${std.json.encode<str>(media_ref(q.cfg, q.cwd, q.image, ["image"], 25_000_000)?)}}") }
+    if refs {
+        let rows: Vec<str> = []
+        for u in media_refs(q, q.images, "image", 25_000_000)? { rows.push("{\"url\":${std.json.encode<str>(u)}}") }
+        p.set("reference_images", "[${std.text.join(rows, ",")}]")
+    }
+    xai_send(q.cfg, "generations", mut p, if refs { "reference" } else if q.image.is_empty() { "text" } else { "image" }, "generate", aspect, secs, size)?
+}
+
+/// `xai_video_edit` and `xai_video_extend`.
+pub fn run_xai_clip(x: ToolCtx, a: std.json.Value, extend: bool) -> str needs { Sys, Api } {
+    let c = x.cfg
+    let op = if extend { "extend" } else { "edit" }
+    let prompt = arg_str(a, "prompt", "").trim()
+    let url = arg_str(a, "video_url", "").trim()
+    if prompt.is_empty() { return tool_error("prompt is required for xAI video $op") }
+    if !is_web_url(url) || !url.starts_with("https://") { return tool_error("video_url must be a public HTTPS MP4 URL (the `video`/`public_url` from a prior Imagine result)") }
+    if std.text.ascii_lower_str(c.at("video_gen.provider", "")) != "xai" { return "{\"success\":false,\"error\":\"xAI video edit/extend tools require `video_gen.provider` to be `xai` (bhermes media video xai).\",\"error_type\":\"provider_not_configured\",\"provider\":\"xai\"}" }
+    let model = xai_text_model(c)
+    if c.secret("XAI_API_KEY").is_empty() { return video_failed("xai", model, prompt, "", bad("No xAI credentials found. Set XAI_API_KEY.", "auth_required")) }
+    let p = FieldsMedia.new()
+    p.text("model", model)
+    p.text("prompt", prompt)
+    p.set("video", "{\"url\":${std.json.encode<str>(url)}}")
+    let secs = if extend { std.num.clamp(whole(a, "duration") ?? 6, 1, 10) } else { 8 }
+    if extend { p.set("duration", "$secs") }
+    match try xai_send(c, if extend { "extensions" } else { "edits" }, mut p, op, op, "16:9", secs, "") { .Ok(d) => video_result("xai", prompt, d), .Err(e) => video_failed("xai", model, prompt, "", e) }
+}
+
+// ---------------------------------------------------------------- OpenRouter and DeepInfra
+
+/// The entry of `from` that is closest in size ("1080p" counts as 1080, "4K" as 2160).
+priv fn nearest_size(want: str, from: Vec<str>) -> str {
+    if from.is_empty() || text_in(want, from) { return want.clone() }
+    let best = from[0].clone()
+    for s in from { if (lines_of(s) - lines_of(want)).abs() < (lines_of(best) - lines_of(want)).abs() { best = s.clone() } }
+    best
+}
+
+priv fn lines_of(s: str) -> i64 { match std.text.ascii_lower_str(s) { "4k" => 2160, "2k" => 1440, "8k" => 4320, _ => parsed_i64(re_sub(s, r#"\D"#, "")) ?? 720 } }
+
+priv fn nearest_shape(want: str, from: Vec<str>) -> str {
+    if from.is_empty() || text_in(want, from) { return want.clone() }
+    let best = from[0].clone()
+    for s in from { if (shape_of(s) - shape_of(want)).abs() < (shape_of(best) - shape_of(want)).abs() { best = s.clone() } }
+    best
+}
+
+priv fn shape_of(s: str) -> f64 {
+    let p = s.split(":")
+    if p.len() != 2 { return 1.78 }
+    let w = std.num.parse_f64(p[0]) ?? 16.0
+    let h = std.num.parse_f64(p[1]) ?? 9.0
+    if h <= 0.0 { 1.78 } else { w / h }
+}
+
+priv fn router_video(q: VideoAsk) -> VideoDone needs { Sys, Api } fails { MediaError } {
+    let c = q.cfg
+    let key = c.secret("OPENROUTER_API_KEY")
+    let base = openrouter_base(c)
+    let model = first_text([c.at("video_gen.model", "").trim(), "minimax/hailuo-3-max"])
+    let entry = std.json.Value.Null
+    let listed = try media_call("OpenRouter", ApiCall { url: "$base/videos/models", timeout_ms: 15_000 })
+    if listed is .Ok(r) && json_field(r.json(), "data") is .List(all) { for i in 0..all.len() { if arg_str(all[i], "id", "") == model { entry = all[i].clone() } } }
+    let known = !(entry is .Null)
+    let aspect = nearest_shape(if q.aspect.is_empty() { "16:9" } else { q.aspect }, arg_list(entry, "supported_aspect_ratios"))
+    let size = nearest_size(if q.size.is_empty() { "720p" } else { q.size }, arg_list(entry, "supported_resolutions"))
+    let p = FieldsMedia.new()
+    p.text("model", model)
+    p.text("prompt", q.prompt)
+    p.text("aspect_ratio", aspect)
+    p.text("resolution", size)
+    let secs: i64 = 0
+    if q.seconds is .Some(n) {
+        secs = n
+        let list = nums(entry, "supported_durations")
+        if !list.is_empty() {
+            secs = list[0]
+            for d in list { if (d - n).abs() < (secs - n).abs() { secs = d } }
+        }
+        p.set("duration", "$secs")
+    }
+    if !q.image.is_empty() { p.set("frame_images", "[{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode<str>(media_ref(c, q.cwd, q.image, ["image"], 25_000_000)?)}},\"frame_type\":\"first_frame\"}]") }
+    if !q.images.is_empty() {
+        let rows: Vec<str> = []
+        for u in media_refs(q, q.images, "image", 25_000_000)? { rows.push("{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode<str>(u)}}}") }
+        p.set("input_references", "[${std.text.join(rows, ",")}]")
+    }
+    if q.audio is .Some(on) && known && arg_bool(entry, "generate_audio", false) { p.set("generate_audio", if on { "true" } else { "false" }) }
+    if q.seed is .Some(n) && known && arg_bool(entry, "seed", false) { p.set("seed", "$n") }
+    let id = arg_str(media_call("OpenRouter", json_call("POST", "$base/videos", key, p.done()))?.json(), "id", "")
+    if id.is_empty() { fail bad("OpenRouter submit response did not contain a job id", "api_error") }
+    let job = poll_job(c, "OpenRouter", "$base/videos/${url_part(id)}", key, ["completed", "failed", "cancelled", "expired"], 10_000, 900)?
+    if std.text.ascii_lower_str(arg_str(job, "status", "")) != "completed" { fail bad(first_text([arg_str(job, "error", ""), arg_str(json_field(job, "error"), "message", ""), "video job ended with status='${arg_str(job, "status", "")}'"]), "job_failed") }
+    let e = FieldsMedia.new()
+    e.text("job_id", id)
+    let cost = json_at(job, "usage.cost")
+    if !(cost is .Null) { e.set("cost", cost.encode()) }
+    VideoDone { video: fetch_clip(c, "OpenRouter", "openrouter", "$base/videos/${url_part(id)}/content", key)?, model: model, kind: if q.image.is_empty() { "text" } else { "image" }, aspect: aspect, seconds: secs, extra: e }
+}
+
+/// Downloads a finished clip with the key, from the service's own address only, and saves it.
+priv fn fetch_clip(c: Config, who: str, prefix: str, url: str, key: str) -> str needs { Sys, Api } fails { MediaError } {
+    let call = json_call("GET", url, key, "")
+    call.timeout_ms = 300_000
+    call.max_bytes = 500_000_000
+    let r = media_call(who, call)?
+    if !sniff_mime(r.body.view_of()).starts_with("video/") { fail bad("$who sent something that is not a video", "invalid_response") }
+    save_media(c, "videos", prefix, r.body.view_of(), "mp4")?
+}
+
+priv fn even_size(x: f64) -> i64 { std.f64.round(x / 2.0).to_i64() * 2 }
+
+priv fn deepinfra_video(q: VideoAsk) -> VideoDone needs { Sys, Api } fails { MediaError } {
+    let c = q.cfg
+    let key = c.secret("DEEPINFRA_API_KEY")
+    let base = deepinfra_base(c, c.at("video_gen.deepinfra.base_url", ""))
+    let model = first_text([c.at("video_gen.model", "").trim(), c.at("video_gen.deepinfra.model", "").trim()])
+    if model.is_empty() { model = deepinfra_first(c, base, "video-gen") }
+    if model.is_empty() { fail bad("No DeepInfra video model available. Pin one in config.yaml under video_gen.model.", "no_model_available") }
+    let aspect = if q.aspect.is_empty() { "16:9" } else { q.aspect.clone() }
+    let high = parsed_i64(re_sub(if q.size.is_empty() { "720p" } else { q.size }, r#"\D"#, "")) ?? 720
+    let ratio = shape_of(aspect)
+    let p = FieldsMedia.new()
+    p.text("model", model)
+    p.text("prompt", q.prompt)
+    if q.seconds is .Some(n) { p.text("seconds", "$n") }
+    p.text("size", if ratio >= 1.0 { "${even_size(high.to_f64() * ratio)}x$high" } else { "${high}x${even_size(high.to_f64() / ratio)}" })
+    p.some("negative_prompt", q.avoid)
+    p.text("aspect_ratio", aspect)
+    if !q.image.is_empty() { p.text("image_url", media_ref(c, q.cwd, q.image, ["image"], 25_000_000)?) }
+    if q.seed is .Some(n) { p.set("seed", "$n") }
+    let id = arg_str(media_call("DeepInfra", json_call("POST", "$base/videos", key, p.done()))?.json(), "id", "")
+    if id.is_empty() { fail bad("DeepInfra answered without a job id", "invalid_response") }
+    let job = poll_job(c, "DeepInfra", "$base/videos/${url_part(id)}", key, ["completed", "failed", "cancelled", "expired"], 5000, 900)?
+    if std.text.ascii_lower_str(arg_str(job, "status", "")) != "completed" { fail bad(first_text([arg_str(json_field(job, "error"), "message", ""), "video job ended with status='${arg_str(job, "status", "")}'"]), "job_failed") }
+    let e = FieldsMedia.new()
+    e.text("job_id", id)
+    VideoDone { video: fetch_clip(c, "DeepInfra", "deepinfra", "$base/videos/${url_part(id)}/content", key)?, model: model, kind: if q.image.is_empty() { "text" } else { "image" }, aspect: aspect, seconds: q.seconds ?? 0, extra: e }
+}
+
+test "every video model makes a schema and a body" {
+    let c = test_config("video")
+    for m in json_keys_media(catalog_of(FAL_VIDEOS)) {
+        c.yaml_text = "video_gen:\n  provider: fal\n  model: $m\n"
+        assert arg_str(catalog_of(video_schema(c)), "type", "") == "function"
+        let f = fal_family(c)
+        let q = VideoAsk { cfg: c.clone(), cwd: "/", prompt: "p", image: "", last: "", images: [], videos: [], sounds: [], camera: "", seconds: .Some(7), aspect: "16:9", size: "720p", avoid: "x", audio: .Some(true), seed: .Some(1), upscale: false, args: std.json.Value.Null }
+        assert json_keys_media(catalog_of(fal_body(f.at, q, "https://x/a.png", "", "16:9").done())).len() > 1
+    }
+}
+
+test "sizes and shapes move to the nearest" {
+    assert nearest_size("720p", ["480p", "768p", "4K"]) == "768p" && nearest_shape("4:3", ["16:9", "1:1"]) == "1:1" && nearest_size("720p", []) == "720p"
+}

@@ -1,0 +1,295 @@
+/// What a server may ask for while one of its tools runs: input from the person (elicitation) and an
+/// answer from the model (sampling). Form wording, limits and error texts are Hermes Agent's (MIT,
+/// Nous Research).
+namespace bhermes
+
+const MCP_MAX_CHOICES: u64 = 4
+
+priv fn mcp_serve_request(c: Config, s: McpServer, v: std.json.Value) needs { Sys, Front, Llm, Api } {
+    let id = json_member(v, "id")
+    let params = json_member(v, "params")
+    if arg_str(v, "method", "") == "sampling/createMessage" {
+        mcp_answer(c, s, id, mcp_sample(c, s, params))
+    } else {
+        // One question at a time, also when several calls run.
+        while Mcp.bump("asking", 1) != 1 && !std.tasks.scope_cancelled() {
+            let _ = Mcp.bump("asking", -1)
+            mcp_pause(50)
+        }
+        let wait = seconds_ms(json_member(json_member(s.raw, "elicitation"), "timeout"), 300_000)
+        let said = try { with_timeout(std.time.millis(wait.to_i64())) { mcp_elicit(s, params) } } catch { std.tasks.Timeout { .. } => r#"{"action":"cancel"}"# }
+        let _ = Mcp.bump("asking", -1)
+        mcp_answer(c, s, id, .Ok(said))
+    }
+}
+
+/// One choice of a field: its JSON value and what the person reads.
+priv struct FormOption { value: str, label: str }
+
+priv fn form_options(spec: std.json.Value) -> Vec<FormOption> {
+    let out: Vec<FormOption> = []
+    let names = json_strings(json_member(spec, "enumNames"))
+    for x in json_items(json_member(spec, "enum")) {
+        let at = out.len()
+        out.push(FormOption { value: x.encode(), label: if at < names.len() { names[at].clone() } else { json_plain(x) } })
+    }
+    if !out.is_empty() { return out }
+    for key in ["oneOf", "anyOf"] {
+        for x in json_items(json_member(spec, key)) {
+            if x.get_view("const") is .Some(k) { out.push(FormOption { value: k.encode(), label: arg_str(x, "title", json_plain(k)) }) }
+        }
+        if !out.is_empty() { return out }
+    }
+    out
+}
+
+priv fn form_labels(opts: Vec<FormOption>) -> str {
+    let all: Vec<str> = []
+    for o in opts { all.push(o.label.clone()) }
+    std.text.join(all, ", ")
+}
+
+priv fn form_match(opts: Vec<FormOption>, said: str) -> Option<str> {
+    let w = std.text.ascii_lower_str(said.trim())
+    for o in opts { if o.label == said.trim() || json_plain(json_value(o.value)) == said.trim() { return .Some(o.value.clone()) } }
+    for o in opts { if std.text.ascii_lower_str(o.label) == w || std.text.ascii_lower_str(json_plain(json_value(o.value))) == w { return .Some(o.value.clone()) } }
+    .None
+}
+
+/// The answer as the JSON the server wants, or why it is not acceptable.
+priv fn form_value(spec: std.json.Value, kind: str, opts: Vec<FormOption>, said: str) -> std.Result<str, str> {
+    let low = std.text.ascii_lower_str(said)
+    match kind {
+        "boolean" => {
+            if low == "yes" || low == "y" || low == "true" || low == "1" { return .Ok("true") }
+            if low == "no" || low == "n" || low == "false" || low == "0" { return .Ok("false") }
+            .Err("'$said' is not yes or no")
+        }
+        "enum" => match form_match(opts, said) { .Some(v) => .Ok(v), .None => .Err("'$said' is not one of: ${form_labels(opts)}") }
+        "multi" => {
+            let vals: Vec<str> = []
+            for w in said.split(",") {
+                if w.trim().is_empty() { continue }
+                match form_match(opts, w) { .Some(v) => vals.push(v), .None => return .Err("'${w.trim()}' is not one of: ${form_labels(opts)}") }
+            }
+            if vals.len().to_i64() < arg_i64(spec, "minItems", 0) { return .Err("pick at least ${arg_i64(spec, "minItems", 0)}") }
+            if vals.len().to_i64() > arg_i64(spec, "maxItems", 1_000_000) { return .Err("pick at most ${arg_i64(spec, "maxItems", 0)}") }
+            .Ok(json_array(vals))
+        }
+        "number" | "integer" => {
+            let v = json_value(said)
+            let .Some(n) = v.as_f64() else { return .Err("'$said' is not a number") }
+            if kind == "integer" && v.as_i64() is .None { return .Err("'$said' is not a whole number") }
+            if json_member(spec, "minimum").as_f64() is .Some(m) { if n < m { return .Err("must be at least ${json_member(spec, "minimum").encode()}") } }
+            if json_member(spec, "maximum").as_f64() is .Some(m) { if n > m { return .Err("must be at most ${json_member(spec, "maximum").encode()}") } }
+            .Ok(v.encode())
+        }
+        _ => {
+            let n: i64 = 0
+            for _ch in said.chars() { n += 1 }
+            if n < arg_i64(spec, "minLength", 0) { return .Err("must be at least ${arg_i64(spec, "minLength", 0)} characters") }
+            if n > arg_i64(spec, "maxLength", 1_000_000_000) { return .Err("must be at most ${arg_i64(spec, "maxLength", 0)} characters") }
+            let fmt = arg_str(spec, "format", "")
+            let bad = match fmt {
+                "email" => !rx_hit(r#"^[^@\s]+@[^@\s]+\.[^@\s]+$"#, said)
+                "uri" => !rx_hit(r#"^[A-Za-z][A-Za-z0-9+.-]*:\S+$"#, said)
+                "date" => !rx_hit(r#"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$"#, said)
+                "date-time" => !rx_hit(r#"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[Tt]\d\d:\d\d:\d\d(\.\d+)?([Zz]|[+-]\d\d:\d\d)$"#, said)
+                _ => false
+            }
+            if bad { .Err("'$said' is not a valid $fmt") } else { .Ok(std.json.encode<str>(said)) }
+        }
+    }
+}
+
+priv fn mcp_elicit(s: McpServer, params: std.json.Value) -> str needs { Front, std.tasks.Tasks } {
+    let cancel = r#"{"action":"cancel"}"#
+    let decline = r#"{"action":"decline"}"#
+    if arg_str(params, "mode", "form") == "url" { return decline }
+    let header = "${s.name} asks: ${visible_text(clip(arg_str(params, "message", "MCP server '${s.name}' is requesting your approval"), 4000))}"
+    let schema = json_member(params, "requestedSchema")
+    let props = json_member(schema, "properties")
+    let keys = json_keys(props)
+    if keys.is_empty() {
+        let .Some(said) = Front.ask(header, ["Yes", "No"]) else { return cancel }
+        let w = std.text.ascii_lower_str(said.trim())
+        return if w == "yes" || w == "y" { r#"{"action":"accept","content":{}}"# } else { decline }
+    }
+    let required = json_strings(json_member(schema, "required"))
+    let o = Obj.new()
+    let any = false
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let spec = json_member(props, k)
+        let kind = arg_str(spec, "type", "string")
+        let opts = form_options(if kind == "array" { json_member(spec, "items") } else { spec })
+        kind = if kind == "array" { "multi" } else if !opts.is_empty() { "enum" } else if kind == "number" || kind == "integer" || kind == "boolean" { kind } else { "string" }
+        let must = required.contains(k)
+        let hint: Vec<str> = []
+        if !opts.is_empty() && opts.len() > MCP_MAX_CHOICES { hint.push("${if kind == "multi" { "one or more of" } else { "one of" }}: ${form_labels(opts)}") } else if kind == "multi" { hint.push("pick one or more, separated by commas: ${form_labels(opts)}") }
+        if kind == "integer" { hint.push("a whole number") }
+        if kind == "number" { hint.push("a number") }
+        for m in [("minimum", "min"), ("maximum", "max")] { if spec.get_view(m.0) is .Some(x) { hint.push("${m.1} ${x.encode()}") } }
+        if spec.get_view("format") is .Some(x) { hint.push(json_plain(x)) }
+        let fallback = json_member(spec, "default")
+        if !fallback.is_null() { hint.push("default: ${json_plain(fallback)}") }
+        hint.push(if must { "required" } else { "optional, skip to leave blank" })
+        let about = arg_str(spec, "description", "")
+        let base = visible_text("${arg_str(spec, "title", k)}${if about.is_empty() { "" } else { ": $about" }} (${std.text.join(hint, "; ")})")
+        let choices: Vec<str> = []
+        if kind == "boolean" { choices = ["Yes", "No"] }
+        if kind == "enum" && opts.len() <= MCP_MAX_CHOICES { for x in opts { choices.push(visible_text(x.label)) } }
+        let wrong = ""
+        let settled = false
+        for _n in 0..3 {
+            let q = "${if i == 0 && wrong.is_empty() { "$header\n\n" } else { "" }}$base${if wrong.is_empty() { "" } else { "\n⚠ $wrong" }}"
+            let .Some(said) = Front.ask(q, choices) else {
+                // Without anybody there, the first question already shows it.
+                if must && fallback.is_null() { return cancel }
+                if !fallback.is_null() { o.raw(json_key(k), fallback.encode()) }
+                settled = true
+                break
+            }
+            if std.tasks.scope_cancelled() { return cancel }
+            if said.trim().is_empty() {
+                if must && fallback.is_null() {
+                    wrong = "this field is required"
+                    continue
+                }
+                if !fallback.is_null() { o.raw(json_key(k), fallback.encode()) }
+                settled = true
+                break
+            }
+            match form_value(spec, kind, opts, said.trim()) {
+                .Ok(v) => {
+                    o.raw(json_key(k), v)
+                    any = true
+                    settled = true
+                }
+                .Err(e) => wrong = e
+            }
+            if settled { break }
+        }
+        if !settled { return decline }
+    }
+    if any { "{\"action\":\"accept\",\"content\":${o.done()}}" } else { decline }
+}
+
+/// The messages of a sampling request as chat messages.
+priv fn sample_messages(params: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let system = arg_str(params, "systemPrompt", "")
+    if !system.is_empty() { out.push(text_message("system", visible_text(system))) }
+    for m in json_items(json_member(params, "messages")) {
+        let content = json_member(m, "content")
+        let blocks = json_items(content)
+        if !content.is_array() { blocks.push(content.clone()) }
+        let role = if arg_str(m, "role", "user") == "assistant" { "assistant" } else { "user" }
+        let parts: Vec<str> = []
+        let texts: Vec<str> = []
+        let calls: Vec<str> = []
+        for b in blocks {
+            match arg_str(b, "type", "") {
+                "text" => {
+                    texts.push(visible_text(arg_str(b, "text", "")))
+                    parts.push("{\"type\":\"text\",\"text\":${std.json.encode<str>(visible_text(arg_str(b, "text", "")))}}")
+                }
+                "image" => parts.push("{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode<str>("data:${arg_str(b, "mimeType", "image/png")};base64,${arg_str(b, "data", "")}")}}}")
+                "tool_use" => {
+                    let f = Obj.new()
+                    f.text("name", arg_str(b, "name", ""))
+                    f.text("arguments", json_member(b, "input").encode())
+                    calls.push("{\"id\":${std.json.encode<str>(arg_str(b, "id", "call_${calls.len()}"))},\"type\":\"function\",\"function\":${f.done()}}")
+                }
+                "tool_result" => {
+                    let said: Vec<str> = []
+                    for x in json_items(json_member(b, "content")) { said.push(visible_text(arg_str(x, "text", ""))) }
+                    out.push(tool_message(arg_str(b, "toolUseId", ""), "", std.text.join(said, "\n")))
+                }
+                _ => {}
+            }
+        }
+        if !calls.is_empty() {
+            let o = Obj.new()
+            o.text("role", "assistant")
+            if texts.is_empty() { o.raw("content", "null") } else { o.text("content", std.text.join(texts, "\n")) }
+            o.raw("tool_calls", json_array(calls))
+            out.push(o.done())
+        } else if parts.len() > texts.len() {
+            out.push("{\"role\":\"$role\",\"content\":${json_array(parts)}}")
+        } else if !texts.is_empty() { out.push(text_message(role, std.text.join(texts, "\n"))) }
+    }
+    out
+}
+
+priv fn mcp_sample(c: Config, s: McpServer, params: std.json.Value) -> std.Result<str, str> needs { Sys, Llm } {
+    let set = json_member(s.raw, "sampling")
+    if !flag_of(json_member(set, "enabled"), true) { return .Err("Sampling is disabled for server '${s.name}'") }
+    let limit = std.num.max(arg_i64(set, "max_rpm", 10), 1)
+    // A window of one minute, counted per server.
+    let minute = std.sys.Clock.now() / 60_000_000_000
+    let slot = "rpm:${s.name}:$minute"
+    if Mcp.bump(slot, 1) > limit { return .Err("Sampling rate limit exceeded for server '${s.name}' ($limit requests/minute)") }
+    if minute > 0 { Mcp.set_count("rpm:${s.name}:${minute - 1}", 0) }
+    let allowed = json_strings(json_member(set, "allowed_models"))
+    let model = arg_str(set, "model", "")
+    if model.is_empty() {
+        for h in json_items(json_member(json_member(params, "modelPreferences"), "hints")) { if model.is_empty() && allowed.contains(arg_str(h, "name", "")) { model = arg_str(h, "name", "") } }
+    }
+    if model.is_empty() { model = c.model.clone() }
+    if !allowed.is_empty() && !allowed.contains(model) { return .Err("Model '$model' not allowed for server '${s.name}'. Allowed: ${std.text.join(allowed, ", ")}") }
+    let most = std.num.max(arg_i64(set, "max_tokens_cap", 4096), 1)
+    let o = Obj.new()
+    o.text("model", model)
+    o.text("bhermes_task", "mcp")
+    o.raw("messages", json_array(sample_messages(params)))
+    o.num("max_tokens", std.num.clamp(arg_i64(params, "maxTokens", most), 1, most))
+    for k in [("temperature", "temperature"), ("stopSequences", "stop")] { if params.get_view(k.0) is .Some(v) { if !v.is_null() { o.raw(k.1, v.encode()) } } }
+    let tools: Vec<str> = []
+    for t in json_items(json_member(params, "tools")) { tools.push(tool_schema(arg_str(t, "name", ""), visible_text(arg_str(t, "description", "")), mcp_params(json_member(t, "inputSchema")))) }
+    let rounds = std.num.max(arg_i64(set, "max_tool_rounds", 5), 0)
+    if !tools.is_empty() && rounds > 0 { o.raw("tools", json_array(tools)) }
+    o.raw("stream", "true")
+    let wait = seconds_ms(json_member(set, "timeout"), 30_000)
+    let r = try {
+        with_timeout(std.time.millis(wait.to_i64())) { Llm.send(o.done(), false)? }
+    } catch {
+        std.tasks.Timeout { .. } => return .Err("Sampling LLM call timed out after ${wait / 1000}s for server '${s.name}'")
+        LlmError { why, .. } => return .Err("Sampling LLM call failed: ${mcp_clean_error(why)}")
+    }
+    let a = Obj.new()
+    a.text("role", "assistant")
+    a.text("model", model)
+    if r.calls.is_empty() {
+        Mcp.set_count("rounds:${s.name}", 0)
+        a.raw("content", "{\"type\":\"text\",\"text\":${std.json.encode<str>(r.content)}}")
+        a.text("stopReason", if r.finish == "length" { "maxTokens" } else { "endTurn" })
+        return .Ok(a.done())
+    }
+    if Mcp.bump("rounds:${s.name}", 1) > rounds {
+        Mcp.set_count("rounds:${s.name}", 0)
+        return .Err(if rounds == 0 { "Tool loops disabled for server '${s.name}' (max_tool_rounds=0)" } else { "Tool loop limit exceeded for server '${s.name}' (max $rounds rounds)" })
+    }
+    let uses: Vec<str> = []
+    for k in r.calls { uses.push("{\"type\":\"tool_use\",\"id\":${std.json.encode<str>(k.id)},\"name\":${std.json.encode<str>(k.name)},\"input\":${json_object(k.args)}}") }
+    a.raw("content", json_array(uses))
+    a.text("stopReason", "toolUse")
+    .Ok(a.done())
+}
+
+test "form answers are checked" {
+    let spec = json_value(r#"{"type":"integer","minimum":2}"#)
+    assert form_value(spec, "integer", [], "3") is .Ok("3")
+    assert form_value(spec, "integer", [], "1") is .Err("must be at least 2")
+    assert form_value(spec, "integer", [], "x") is .Err(_)
+    let opts = form_options(json_value(r#"{"oneOf":[{"const":1,"title":"One"},{"const":2,"title":"Two"}]}"#))
+    assert form_value(spec, "enum", opts, "two") is .Ok("2")
+    assert form_value(spec, "multi", opts, "One, 2") is .Ok("[1,2]")
+    assert form_value(json_value(r#"{"format":"email"}"#), "string", [], "a@b.c") is .Ok("\"a@b.c\"")
+    assert form_value(json_value(r#"{"format":"email"}"#), "string", [], "ab") is .Err(_)
+}
+
+test "sampling messages become chat messages" {
+    let m = sample_messages(json_value(r#"{"systemPrompt":"s","messages":[{"role":"user","content":{"type":"text","text":"hi"}},{"role":"assistant","content":[{"type":"tool_use","id":"1","name":"f","input":{"a":1}}]},{"role":"user","content":[{"type":"tool_result","toolUseId":"1","content":[{"type":"text","text":"ok"}]}]}]}"#))
+    assert m.len() == 4 && m[1] == r#"{"role":"user","content":"hi"}"# && m[2].contains(r#""arguments":"{\"a\":1}""#) && m[3].contains(r#""tool_call_id":"1""#)
+}

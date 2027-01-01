@@ -1,0 +1,135 @@
+/// Memory and skill writes that wait for the user's word: `memory.write_approval`,
+/// `skills.write_approval`, and what the background review may not do alone.
+namespace bhermes
+
+pub struct Pending { pub id: str, pub summary: str, pub origin: str, pub created: f64, pub payload: str }
+
+/// True for the spellings of "on" that Hermes accepts.
+pub fn is_on(s: str) -> bool {
+    match std.text.ascii_lower_str(s.trim()) { "on" | "true" | "yes" | "1" | "approve" | "enabled" => true, _ => false }
+}
+
+priv fn pending_dir(c: Config, kind: str) -> str { "${c.home}/pending/$kind" }
+
+priv fn is_pending_id(id: str) -> bool {
+    if id.len() != 8 { return false }
+    for b in std.bytes.of_str(id) { if !std.text.is_ascii_hexdigit(b) { return false } }
+    true
+}
+
+/// Keeps `payload`, the tool call as JSON, until somebody approves it. Answers its id, or "" when it could
+/// not be kept.
+pub fn stage_write(c: Config, kind: str, payload: str, summary: str, origin: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let id = clip(new_id(), 8)
+    let o = Obj.new()
+    o.text("id", id)
+    o.text("subsystem", kind)
+    o.text("summary", summary.trim())
+    o.text("origin", origin)
+    o.num("created_at", std.sys.Clock.wall().ns / 1_000_000_000)
+    o.raw("payload", payload)
+    let dir = pending_dir(c, kind)
+    let made: Option<()> = try std.sys.Fs.make_dir_all(dir)
+    let kept: Option<()> = try std.sys.Fs.write_atomic("$dir/$id.json", o.done())
+    if made is .Some(_) && kept is .Some(_) { id } else { "" }
+}
+
+pub fn pending_writes(c: Config, kind: str) -> Vec<Pending> needs { std.sys.Fs } {
+    let out: Vec<Pending> = []
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(pending_dir(c, kind))
+    for e in rows ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let text = std.sys.Fs.read_text("${pending_dir(c, kind)}/${e.name}") ?? ""
+        let v = std.json.Value.parse(text) ?? std.json.Value.Null
+        let id = arg_str(v, "id", "")
+        if !is_pending_id(id) || "$id.json" != e.name { continue }
+        let payload = match v.get_view("payload") { .Some(p) => std.json.encode<std.json.Value>(p), .None => "{}" }
+        out.push(Pending { id, summary: arg_str(v, "summary", ""), origin: arg_str(v, "origin", ""), created: arg_i64(v, "created_at", 0).to_f64(), payload })
+    }
+    out.sort_by { a, b => a.created.cmp(b.created) }
+    out
+}
+
+pub fn drop_pending(c: Config, kind: str, id: str) needs { std.sys.Fs } {
+    if is_pending_id(id) { let _: Option<()> = try std.sys.Fs.remove("${pending_dir(c, kind)}/$id.json") }
+}
+
+priv fn pending_list(c: Config, kind: str) -> str needs { std.sys.Fs } {
+    let rows = pending_writes(c, kind)
+    if rows.is_empty() { return "No pending $kind writes." }
+    let out = "Pending $kind writes (${rows.len()}):\n"
+    for r in rows {
+        out.push("  ${r.id}${if r.origin == "background_review" { " [auto]" } else { "" }}  ${r.summary}\n")
+        if kind == "memory" {
+            let v = std.json.Value.parse(r.payload) ?? std.json.Value.Null
+            if v.get_view("operations") is .Some(ops) {
+                for i in 0..ops.len() {
+                    if ops.at_view(i) is .Some(op) && has_arg(op, "matched_entry") { out.push("      ${arg_str(op, "action", "")} entry: ${arg_str(op, "matched_entry", "")}\n") }
+                }
+            }
+        }
+    }
+    out.push("\nApply: /$kind approve <id>   Reject: /$kind reject <id>")
+    if kind == "skills" { out.push("\nReview full text: /skills diff <id>") }
+    out
+}
+
+/// `/memory ...` and `/skills ...` for staged writes: pending, approve ID|all, reject ID|all, diff ID.
+/// "" when the words are not one of these. Any front end may call it on the user's behalf.
+pub fn pending_command(c: Config, kind: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let verb = if args.is_empty() { "" } else { std.text.ascii_lower_str(args[0]) }
+    if verb.is_empty() || verb == "pending" {
+        let list = pending_list(c, kind)
+        return if verb.is_empty() { "$kind.write_approval = ${if is_on(c.at("$kind.write_approval", "")) { "on" } else { "off" }}\n\n$list" } else { list }
+    }
+    let yes = verb == "approve" || verb == "apply"
+    let no = verb == "reject" || verb == "deny" || verb == "drop"
+    if !yes && !no && verb != "diff" { return "" }
+    if args.len() < 2 { return "Usage: /$kind $verb <id>${if verb == "diff" { "" } else { "  (or 'all')" }}" }
+    let chosen: Vec<Pending> = []
+    for r in pending_writes(c, kind) { if args[1] == "all" && verb != "diff" || r.id == args[1] { chosen.push(r.clone()) } }
+    if chosen.is_empty() { return if args[1] == "all" { "No pending $kind writes." } else { "No pending $kind write with id '${args[1]}'." } }
+    if verb == "diff" { return std.json.format_pretty(chosen[0].payload) ?? chosen[0].payload.clone() }
+    let failed = ""
+    let done = ""
+    let n: u64 = 0
+    for r in chosen {
+        if yes {
+            let v = std.json.Value.parse(r.payload) ?? std.json.Value.Null
+            let review = if kind == "memory" { memory_review(c, v) } else { "" }
+            let said = if kind == "memory" { apply_memory(c, v) } else { apply_skill_ops(c, v, r.origin) }
+            let s = std.json.Value.parse(said) ?? std.json.Value.Null
+            if !arg_bool(s, "success", false) {
+                failed.push("\n  ${r.id}: ${arg_str(s, "error", said)}")
+                continue
+            }
+            if kind == "memory" { done.push("\n\n${r.id}:\n$review") }
+        }
+        drop_pending(c, kind, r.id)
+        n += 1
+    }
+    let out = "${if yes { "Approved" } else { "Rejected" }} $n $kind write(s).\nStill waiting for approval: ${pending_writes(c, kind).len()}$done"
+    if !failed.is_empty() { out.push("\nFailed:$failed") }
+    out
+}
+
+test "a staged memory write waits for its approval" {
+    provide { std.sys.Host, Mcp.Off } {
+        let c = test_config("pending")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        c.yaml_text = "memory:\n  write_approval: true\n"
+        let r = run_memory_as(c, cmd_arg(r#"{"target":"memory","operations":[{"action":"add","content":"uses fish"}]}"#), "foreground")
+        assert r.contains("\"staged\":true") && memory_entries(c, "memory").is_empty()
+        let rows = pending_writes(c, "memory")
+        assert rows.len() == 1 && pending_command(c, "memory", ["pending"]).contains(rows[0].id)
+        assert pending_command(c, "memory", ["approve", "../../x"]).contains("No pending")
+        assert pending_command(c, "memory", ["approve", "all"]).starts_with("Approved 1")
+        assert memory_entries(c, "memory") == ["uses fish"] && pending_writes(c, "memory").is_empty()
+        c.yaml_text = ""
+        // The background review may add, but not delete.
+        assert run_memory_as(c, cmd_arg(r#"{"target":"memory","operations":[{"action":"remove","old_text":"fish"}]}"#), "background_review").contains("staged")
+        assert memory_entries(c, "memory") == ["uses fish"] && pending_command(c, "memory", ["pending"]).contains("remove entry: uses fish")
+        assert pending_command(c, "memory", ["reject", "all"]).starts_with("Rejected 1")
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}

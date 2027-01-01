@@ -1,0 +1,149 @@
+/// Modal, Daytona and Vercel sandboxes, reached through the vendors' Python packages.
+namespace bhermes
+
+/// `bridge OP KIND ID SETTINGS [ARGV...]`: open prints the sandbox id, exec runs a program there
+/// with this process's input and output, close stops it and prints a snapshot id if there is one.
+const CLOUD_BRIDGE: str = r#"
+import json, math, os, shlex, sys, uuid
+op, kind, box, s, argv = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), sys.argv[5:]
+def die(m):
+    sys.stderr.write(f'bhermes: {m}\n'); sys.exit(125)
+def out(t):
+    sys.stdout.write(t if isinstance(t, str) else t.decode('utf-8', 'replace')); sys.stdout.flush()
+data = sys.stdin.buffer.read() if s.get('input') else None
+name, keep = s['name'], s['persistent']
+try:
+    if kind == 'modal':
+        import modal
+        if op == 'open':
+            app = modal.App.lookup('bhermes', create_if_missing=True)
+            def image(spec):
+                if spec.startswith('im-'): return modal.Image.from_id(spec)
+                setup = ['RUN rm -rf /usr/local/lib/python*/site-packages/pip* 2>/dev/null; python -m ensurepip --upgrade --default-pip 2>/dev/null || true']
+                if 'ubuntu' in spec or 'debian' in spec:
+                    setup.insert(0, 'RUN apt-get update -qq && apt-get install -y -qq python3 python3-venv > /dev/null 2>&1 || true')
+                return modal.Image.from_registry(spec, setup_dockerfile_commands=setup)
+            def create(spec):
+                kw = {k: s[k] for k in ('cpu', 'memory') if s[k]}
+                return modal.Sandbox.create('sleep', 'infinity', image=image(spec), app=app, timeout=3600, **kw)
+            try: sb = create(s.get('snapshot') or s['image'])
+            except Exception:
+                if not s.get('snapshot'): raise
+                sb = create(s['image'])
+            out(sb.object_id)
+        else:
+            sb = modal.Sandbox.from_id(box)
+            if op == 'exec':
+                if sb.poll() is not None: die(f'sandbox {box} is not running')
+                p = sb.exec(*argv)
+                for i in range(0, len(data or b''), 1 << 20):
+                    p.stdin.write(data[i:i + (1 << 20)]); p.stdin.drain()
+                if data is not None: p.stdin.write_eof(); p.stdin.drain()
+                for part in p.stdout: out(part)
+                sys.exit(p.wait())
+            if keep: out(sb.snapshot_filesystem().object_id)
+            sb.terminate()
+    elif kind == 'daytona':
+        from daytona import CreateSandboxFromImageParams, Daytona, DaytonaConfig, Resources
+        d = Daytona(DaytonaConfig(api_key=os.environ.get('DAYTONA_API_KEY')))
+        if op == 'open':
+            sb = None
+            if keep:
+                try: sb = d.get(name); sb.start()
+                except Exception: sb = None
+            if sb is None:
+                gib = lambda mb: max(1, math.ceil(mb / 1024))
+                sb = d.create(CreateSandboxFromImageParams(image=s['image'], name=name, labels={'bhermes': name}, auto_stop_interval=0,
+                    resources=Resources(cpu=max(1, int(s['cpu'])), memory=gib(s['memory']), disk=min(10, gib(s['disk'])))))
+            out(sb.id)
+        else:
+            sb = d.get(box)
+            if op == 'exec':
+                if str(getattr(sb.state, 'value', sb.state)).lower() in ('stopped', 'archived'): sb.start()
+                cmd = shlex.join(argv)
+                if data is not None:
+                    f = f'/tmp/.bhermes-in-{uuid.uuid4().hex}'
+                    sb.fs.upload_file(data, f); sb.fs.set_file_permissions(f, mode='600')
+                    cmd = f'bash -c {shlex.quote("exec 9<" + f + "; rm -f " + f + "; exec <&9 9<&-; " + cmd)}'
+                r = sb.process.exec(cmd, timeout=s['timeout'])
+                out(r.result or ''); sys.exit(r.exit_code)
+            sb.stop() if keep else d.delete(sb)
+    else:
+        from datetime import timedelta
+        from vercel.sandbox import Sandbox
+        cred = {k: os.environ[e] for k, e in (('token', 'VERCEL_TOKEN'), ('project_id', 'VERCEL_PROJECT_ID'), ('team_id', 'VERCEL_TEAM_ID')) if os.environ.get(e)}
+        if op == 'open':
+            kw = dict(cred, timeout=timedelta(seconds=max(300, s['lifetime'])))
+            if s['cpu']: kw['resources'] = {'vcpus': max(1, math.ceil(s['cpu']))}
+            sb = None
+            if s.get('snapshot'):
+                try: sb = Sandbox.create(**kw, source={'type': 'snapshot', 'snapshot_id': s['snapshot']})
+                except Exception: pass
+            sb = sb or Sandbox.create(**kw, image=s['image'])
+            out(getattr(sb, 'sandbox_id', None) or sb.sandbox.id)
+        else:
+            sb = Sandbox.get(sandbox_id=box, **cred)
+            if op == 'exec':
+                if str(getattr(sb.status, 'value', sb.status)).lower() not in ('running', 'pending', 'none'): die(f'sandbox {box} is not running')
+                if data is not None:
+                    f = f'/tmp/.bhermes-in-{uuid.uuid4().hex}'
+                    sb.write_files([{'path': f, 'content': data, 'mode': 0o600}])
+                    argv = ['bash', '-c', f'exec 9<{f}; rm -f {f}; exec <&9 9<&-; ' + shlex.join(argv)]
+                r = sb.run_command(argv[0], argv[1:])
+                text = r.output() if callable(getattr(r, 'output', None)) else r.stdout()
+                out(text or ''); sys.exit(r.exit_code)
+            if keep: out(str(getattr(sb.snapshot(), 'snapshot_id', '') or ''))
+            else: sb.stop()
+except ModuleNotFoundError as e:
+    die(f"the {kind} backend needs the Python package '{e.name}' (pip install {'vercel' if kind == 'vercel_sandbox' else kind})")
+except SystemExit: raise
+except Exception as e: die(f'{type(e).__name__}: {e}')
+"#
+
+priv fn snapshot_file(c: Config, sid: str) -> str { "${c.home}/sandboxes/${backend(c)}-${docker_key(c, sid)}.snapshot" }
+
+priv fn cloud_settings(c: Config, sid: str, input: bool) -> str {
+    let o = Obj.new()
+    o.text("name", "bhermes-${short_hash(c.home)}-${docker_key(c, sid)}")
+    o.flag("persistent", term_on(c, "container_persistent", true))
+    o.raw("cpu", std.text.fmt_f64_fixed((try std.num.parse_f64(term_setting(c, "container_cpu", "1"))).ok() ?? 1.0, 2))
+    o.raw("memory", "${parsed_u64(term_setting(c, "container_memory", "5120")) ?? 5120}")
+    o.raw("disk", "${parsed_u64(term_setting(c, "container_disk", "51200")) ?? 51200}")
+    o.raw("timeout", "660")
+    o.raw("lifetime", "3600")
+    let image = match backend(c) { "modal" => "modal_image", "daytona" => "daytona_image", _ => "vercel_image" }
+    o.text("image", docker_image(c, image))
+    if input { o.flag("input", true) }
+    o.done()
+}
+
+priv fn cloud_args(c: Config, op: str, id: str, settings: str) -> Vec<str> {
+    ["python3", "-I", "-c", CLOUD_BRIDGE.clone(), op.clone(), backend(c), id.clone(), settings.clone()]
+}
+
+/// The bridge through the same prelude as any command, so that it gets the vendor's key.
+priv fn cloud_call(c: Config, op: str, id: str, settings: str, pass: str, secs: u64) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { PlaceError } {
+    let args: Vec<str> = ["bash", "--norc", "--noprofile", "-c", prelude(), "bhermes", pass.clone()]
+    client(joined(args, cloud_args(c, op, id, settings)), secs, "The ${backend(c)} sandbox failed")?
+}
+
+priv fn cloud_open(c: Config, sid: str, pass: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { PlaceError } {
+    let s = cloud_settings(c, sid, false)
+    let snap = (std.sys.Fs.read_text(snapshot_file(c, sid)) ?? "").trim()
+    if !snap.is_empty() { s = "${s[..s.len() - 1]},\"snapshot\":${std.json.encode<str>(snap)}}" }
+    let lines = cloud_call(c, "open", "", s, pass, 600)?.split("\n")
+    lines[lines.len() - 1].trim()
+}
+
+priv fn cloud_head(c: Config, mut p: Place) -> Vec<str> {
+    p.head_in = cloud_args(c, "exec", p.id, cloud_settings(c, p.sid, true))
+    cloud_args(c, "exec", p.id, cloud_settings(c, p.sid, false))
+}
+
+priv fn cloud_close(c: Config, sid: str, p: Place) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let got: std.Result<str, PlaceError> = try cloud_call(c, "close", p.id, cloud_settings(c, sid, false), p.pass, 300)
+    if got is .Ok(snap) && !snap.trim().is_empty() {
+        let _: Option<()> = try std.sys.Fs.make_dir_all("${c.home}/sandboxes")
+        let _: Option<()> = try std.sys.Fs.write_atomic(snapshot_file(c, sid), snap.trim())
+    }
+}

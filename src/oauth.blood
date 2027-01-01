@@ -1,0 +1,215 @@
+/// Signing in with OAuth, for model providers and MCP servers alike: PKCE, the browser's way back to
+/// this machine, the device code flow, and what a token says about itself. The rules for waiting and
+/// for what ends a sign-in follow Hermes Agent's `auth_device_flow.py` (MIT, Nous Research).
+namespace bhermes
+
+/// What we call ourselves at every service. Never the name of another program.
+pub const OUR_AGENT: str = "BloodyHermes/0.1.0"
+
+priv fn is_loopback_url(u: str) -> bool {
+    let o = url_origin(u)
+    for h in ["http://127.0.0.1", "http://localhost", "http://[::1]"] { if o == h || o.starts_with("$h:") { return true } }
+    false
+}
+
+priv fn url_path(u: str) -> str {
+    let p = before(before(u[url_origin(u).len()..], "?"), "#")
+    while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    p
+}
+
+priv fn form_body(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for p in pairs {
+        if p.1.is_empty() { continue }
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, p.0)
+        out.push("=")
+        std.url.encode_form(mut out, p.1)
+    }
+    out
+}
+
+/// One value of a query string.
+pub fn query_value(q: str, key: str) -> str {
+    for part in q.split("&") {
+        if part.starts_with("$key=") {
+            let out = ""
+            let _: Option<()> = try std.url.decode_component(part[key.len() + 1..].clone().replace("+", " "), mut out)
+            return out
+        }
+    }
+    ""
+}
+
+priv fn oauth_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn random_text(n: u64) -> str needs { std.sys.Random } fails { ApiError } {
+    match try std.sys.Random.bytes(n) { .Ok(b) => std.enc.base64_str(b.view_of(), .UrlNoPad), .Err(e) => fail ApiError { why: "$e" } }
+}
+
+priv fn callback_page(title: str, text: str) -> str { "<!doctype html><meta charset=utf-8><title>$title</title><body style=\"font:16px system-ui;margin:4em auto;max-width:30em\"><h1>$title</h1><p>$text</p>" }
+
+/// The query of a redirect back to us, from the browser or pasted into the terminal.
+priv fn oauth_wait(listener: std.os.Fd, path: str, state: str, wait_ms: u64, sig: i32) -> str needs { Sys, Front } fails { ApiError } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    let tty = std.sys.Stdio.is_tty(0)
+    while std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
+        if fd_ready(sig, 0) { fail ApiError { why: "Stopped" } }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(conn) => {
+                let q = oauth_serve(conn, path, state)
+                std.sys.Net.close_quiet(move conn)
+                if !q.is_empty() { return q }
+                continue
+            }
+            .Err(_) => {}
+        }
+        if tty && fd_ready(0, 150) {
+            let line = std.bytes.Bytes.new()
+            let got: Option<u64> = try std.sys.Stdio.read_in(mut line)
+            if (got ?? 0) == 0 {
+                tty = false
+                continue
+            }
+            let text = std.text.from_utf8_lossy(line.view_of()).trim()
+            if text.is_empty() { continue }
+            let q = if find_at(text, "?") is .Some(i) { text[i + 1..].clone() } else { text.clone() }
+            if query_value(q, "state") == state && (!query_value(q, "code").is_empty() || !query_value(q, "error").is_empty()) { return q }
+            Front.note("  This redirect belongs to a different or expired login, so it was ignored.")
+        } else if !tty { mcp_pause(100) }
+    }
+    fail ApiError { why: "Nobody signed in within ${wait_ms / 1000} seconds" }
+}
+
+priv fn fd_ready(fd: i32, ms: u64) -> bool needs { std.sys.Poll } {
+    if fd < 0 { return false }
+    let p = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return false }
+    defer { let _: Option<()> = try std.sys.Poll.close(mut p) }
+    let on: Option<()> = try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    if on is .None { return false }
+    let out: Vec<std.sys.PollEvent> = []
+    let n: Option<u64> = try std.sys.Poll.wait(mut p, mut out, .Some(ms * 1_000_000))
+    (n ?? 0) > 0
+}
+
+/// Answers one browser request. "" unless it is the redirect we wait for.
+priv fn oauth_serve(conn: std.os.Fd, path: str, state: str) -> str needs { Sys } {
+    let _: Option<()> = try std.sys.Net.set_nonblocking(conn, true)
+    let b = std.bytes.Bytes.new()
+    for _n in 0..300 {
+        let got: Option<u64> = try std.sys.Net.recv_upto(conn, mut b, 16_384)
+        if got is .Some(0) || b.len() > 32_768 || std.text.from_utf8_lossy(b.view_of()).contains("\r\n\r\n") { break }
+        if got is .None { mcp_pause(10) }
+    }
+    let words = std.text.from_utf8_lossy(b.view_of()).split("\r\n")[0].split(" ")
+    let target = if words.len() > 1 && words[0] == "GET" { words[1].clone() } else { "" }
+    let q = if target.starts_with("$path?") { target[path.len() + 1..].clone() } else { "" }
+    let code = query_value(q, "code")
+    let bad = query_value(q, "error")
+    let status = "200 OK"
+    let page = callback_page("Authorization received.", "You can close this tab and return to the terminal.")
+    if code.is_empty() && bad.is_empty() {
+        status = "404 Not Found"
+        page = callback_page("Not found.", "Return to the terminal to continue.")
+        q = ""
+    } else if query_value(q, "state") != state {
+        status = "400 Bad Request"
+        page = callback_page("This sign-in link is for a different or expired login.", "Return to the terminal and finish the sign-in it is waiting for.")
+        q = ""
+    } else if !bad.is_empty() { page = callback_page("Authorization failed.", "Return to the terminal to try again.") }
+    let _: Option<()> = try std.sys.Net.set_nonblocking(conn, false)
+    let _: Option<()> = try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n$page").view_of())
+    q
+}
+
+priv fn open_in_browser(c: Config, url: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if c.secret("DISPLAY").is_empty() && c.secret("WAYLAND_DISPLAY").is_empty() { return }
+    let env = mcp_child_env(c, [])
+    let .Some(p) = find_program(c, "xdg-open", env) else { return }
+    let _: Option<Ran> = try run_bounded(std.sys.Command { program: p, args: [url.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }, 3_000_000_000)
+}
+
+/// Why a sign-in or a renewal did not work. `over` means that only a new sign-in helps.
+pub struct AuthFault { pub why: str, pub over: bool = false }
+
+impl std.Show for AuthFault {
+    fn show(x: Self, mut s: str) { s.push(x.why) }
+}
+
+pub fn pkce_challenge(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier).view_of()), .UrlNoPad) }
+
+/// What a JSON web token says, or null. Nobody checks the signature here: this is only for what the
+/// token's own server told us about it.
+pub fn jwt_claims(token: str) -> std.json.Value {
+    let parts = token.split(".")
+    if parts.len() != 3 || token.len() > 65_536 { return .Null }
+    let body: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(parts[1].replace("=", "")).view_of(), .UrlNoPad)
+    match body { .Some(b) => json_value(std.text.from_utf8_lossy(b)), .None => .Null }
+}
+
+/// Posts a form or, when `json` is not empty, that JSON. Redirects are not followed, so what it
+/// carries stays with this host.
+pub fn auth_post(url: str, more: Vec<(str, str)>, pairs: Vec<(str, str)>, json: str) -> ApiReply needs { Api } fails { AuthFault } {
+    if !url.starts_with("https://") && !is_loopback_url(url) { fail AuthFault { why: "'${clip(url, 120)}' is not a safe address for a sign-in" } }
+    let call = ApiCall { method: "POST", url: url.clone(), headers: [("Content-Type", if json.is_empty() { "application/x-www-form-urlencoded" } else { "application/json" }), ("Accept", "application/json"), ("User-Agent", OUR_AGENT)], timeout_ms: 20_000, max_bytes: 1_000_000 }
+    for h in more { call.headers.push(h.clone()) }
+    call.body = std.bytes.of_str(if json.is_empty() { form_body(pairs) } else { json.clone() })
+    match try Api.call(call) { .Ok(r) => r, .Err(e) => fail AuthFault { why: "${url_host(url)} could not be reached: ${clip(e.why, 200)}" } }
+}
+
+/// The words of an error answer, without codes and tokens that it may repeat.
+pub fn auth_words(r: ApiReply) -> str {
+    let v = r.json()
+    let e = json_member(v, "error")
+    let code = e.as_str() ?? arg_str(e, "code", arg_str(e, "type", ""))
+    let text = arg_str(v, "error_description", arg_str(e, "message", arg_str(v, "message", "")))
+    let both = if code.is_empty() { text } else if text.is_empty() || text == code { code } else { "$code: $text" }
+    std.text.escape_term_hazards(clip(if both.is_empty() { "HTTP ${r.status}" } else { both }, 300))
+}
+
+/// The error's code alone, in lower case.
+pub fn auth_code(r: ApiReply) -> str {
+    let e = json_member(r.json(), "error")
+    std.text.ascii_lower_str(e.as_str() ?? arg_str(e, "code", arg_str(e, "type", "")))
+}
+
+/// True for answers of a server that is busy or that asks for a browser first: ask again later.
+pub fn auth_busy(r: ApiReply) -> bool { r.status == 408 || r.status == 429 || r.status >= 500 || !r.header("x-vercel-mitigated").is_empty() }
+
+/// What one question after a device code gave.
+pub enum Polled {
+    /// Not yet. `slower` when the server wants more time between two questions.
+    Wait { slower: bool }
+    Done { v: std.json.Value }
+}
+
+/// Reads an answer to "has the person agreed yet?" (RFC 8628).
+pub fn read_poll(r: ApiReply) -> Polled fails { AuthFault } {
+    let v = r.json()
+    if r.status < 300 && !arg_str(v, "access_token", "").is_empty() { return .Done { v } }
+    match auth_code(r) {
+        "authorization_pending" => return .Wait { slower: false }
+        "slow_down" => return .Wait { slower: true }
+        "expired_token" => fail AuthFault { why: "The code has expired. Start the sign-in again.", over: true }
+        "access_denied" => fail AuthFault { why: "The sign-in was refused.", over: true }
+        _ => {}
+    }
+    if auth_busy(r) { return .Wait { slower: true } }
+    fail AuthFault { why: "The sign-in server said: ${auth_words(r)}", over: true }
+}
+
+priv fn poll_reply(status: u16, body: str) -> ApiReply { ApiReply { status, headers: [], body: std.bytes.of_str(body) } }
+
+test "the sign-in engine's parts" {
+    assert is_loopback_url("http://localhost:3/x") && !is_loopback_url("http://localhost.evil.com/x")
+    assert url_path("https://h/a/b/?c") == "/a/b" && url_path("https://h").is_empty()
+    assert query_value("a=1&code=x%2Fy+z", "code") == "x/y z" && form_body([("a", "1 2"), ("b", "")]) == "a=1+2"
+    // The example of RFC 7636.
+    assert pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert arg_str(jwt_claims("e30.${std.enc.base64_str(std.bytes.of_str(r#"{"sub":"u1"}"#).view_of(), .UrlNoPad)}.x"), "sub", "") == "u1" && jwt_claims("no").is_null() && jwt_claims("a.b!.c").is_null()
+    assert (try read_poll(poll_reply(400, r#"{"error":"authorization_pending"}"#))) is .Ok(.Wait { slower: false })
+    assert (try read_poll(poll_reply(400, r#"{"error":"slow_down"}"#))) is .Ok(.Wait { slower: true }) && (try read_poll(poll_reply(503, "x"))) is .Ok(.Wait { slower: true })
+    assert (try read_poll(poll_reply(400, r#"{"error":"access_denied"}"#))) is .Err(_) && (try read_poll(poll_reply(200, r#"{"access_token":"t"}"#))) is .Ok(.Done { .. })
+    assert auth_words(poll_reply(400, r#"{"error":{"code":"bad","message":"no"}}"#)) == "bad: no"
+}

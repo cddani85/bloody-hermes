@@ -1,0 +1,569 @@
+/// `bhermes acp`: the Agent Client Protocol over standard input and output, for editors. Tool kinds,
+/// titles, permission options, modes and the replay of old sessions are Hermes Agent's
+/// `acp_adapter` (MIT, Nous Research).
+namespace bhermes
+
+/// Marks a line that is ready to send, among events that still have to be put into ACP's words.
+const READY: str = "\u{2}"
+
+priv fn acp_kind(tool: str) -> str {
+    match tool {
+        "read_file" | "skill_view" | "skills_list" | "vision_analyze" | "browser_snapshot" => "read"
+        "write_file" | "patch" | "skill_manage" => "edit"
+        "search_files" => "search"
+        "terminal" | "process" | "process_manage" | "execute_code" | "delegate_task" | "image_generate" | "text_to_speech" => "execute"
+        "web_search" | "web_extract" | "browser_navigate" => "fetch"
+        _ => "other"
+    }
+}
+
+/// Random bits in the form of a version 4 UUID, which ACP wants for message ids.
+priv fn acp_uuid() -> str needs { std.sys.Random } {
+    let h = digest_hex("${new_id()}${new_id()}")
+    "${h[0..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}"
+}
+
+priv fn acp_text(t: str) -> str { "{\"type\":\"text\",\"text\":${js(t)}}" }
+priv fn acp_block(t: str) -> str { "{\"type\":\"content\",\"content\":${acp_text(t)}}" }
+
+priv fn acp_update(session: str, kind: str, more: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${js(session)},\"update\":${merged("{\"sessionUpdate\":\"$kind\"}", more)}}}"
+}
+
+/// The start of a tool call: title, kind, places and a line about what it does.
+priv fn acp_tool_start(id: str, name: str, args: std.json.Value) -> str {
+    let o = Obj.new()
+    let about = call_context(args.encode())
+    o.text("toolCallId", id)
+    o.text("title", if about.is_empty() { name } else { "$name: $about" })
+    o.text("kind", acp_kind(name))
+    o.text("status", "pending")
+    let path = arg_str(args, "path", "")
+    if !path.is_empty() {
+        let line = arg_i64(args, "offset", 0)
+        o.raw("locations", "[{\"path\":${js(path)}${if line > 0 && name != "search_files" { ",\"line\":$line" } else { "" }}}]")
+    }
+    let text = match name {
+        "terminal" => "$$ ${arg_str(args, "command", "")}"
+        "write_file" => "Preparing write to $path."
+        "patch" => "Preparing edit for $path."
+        "search_files" => "Searching for '${arg_str(args, "pattern", "")}'"
+        "web_search" => "Searching the web for: ${arg_str(args, "query", "")}"
+        "delegate_task" => "Delegating: ${clip(arg_str(args, "goal", ""), 500)}"
+        "read_file" | "web_extract" => ""
+        _ => clip(args.encode(), 1200)
+    }
+    if !text.is_empty() { o.raw("content", "[${acp_block(text)}]") }
+    o.raw("rawInput", args.encode())
+    o.done()
+}
+
+/// The end of a tool call. An edit shows its change, everything else its text.
+priv fn acp_tool_end(id: str, name: str, args: std.json.Value, result: str) -> str {
+    let r: Option<std.json.Value> = try std.json.Value.parse(result)
+    let bad = match r { .Some(v) => !arg_str(v, "error", "").is_empty() || arg_i64(v, "exit_code", 0) != 0, .None => false }
+    let o = Obj.new()
+    o.text("toolCallId", id)
+    o.text("kind", acp_kind(name))
+    o.text("status", if bad { "failed" } else { "completed" })
+    if !bad && name == "patch" && has_arg(args, "old_string") {
+        o.raw("content", "[{\"type\":\"diff\",\"path\":${js(arg_str(args, "path", ""))},\"oldText\":${js(arg_str(args, "old_string", ""))},\"newText\":${js(arg_str(args, "new_string", ""))}}]")
+    } else if !bad && name == "write_file" {
+        o.raw("content", "[{\"type\":\"diff\",\"path\":${js(arg_str(args, "path", ""))},\"newText\":${js(clip(arg_str(args, "content", ""), 200_000))}}]")
+    } else {
+        let text = result.clone()
+        if r is .Some(v) {
+            for k in ["error", "output", "content", "diff", "text"] {
+                let t = arg_str(v, k, "")
+                if !t.trim().is_empty() {
+                    text = t
+                    break
+                }
+            }
+        }
+        if name != "web_extract" || bad { o.raw("content", "[${acp_block(clip_middle(text, 5000, ""))}]") }
+    }
+    o.done()
+}
+
+priv fn acp_plan(todos: std.json.Value) -> str {
+    let rows: Vec<str> = []
+    for i in 0..todos.len() {
+        let .Some(t) = todos.at_view(i) else { continue }
+        let text = arg_str(t, "content", arg_str(t, "id", ""))
+        let status = arg_str(t, "status", "pending")
+        if text.is_empty() { continue }
+        rows.push("{\"content\":${js(if status == "cancelled" { "[cancelled] $text" } else { text })},\"priority\":\"medium\",\"status\":\"${match status { "in_progress" => "in_progress", "completed" | "cancelled" => "completed", _ => "pending" }}\"}")
+    }
+    "{\"entries\":${json_array(rows)}}"
+}
+
+// ── Writer ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Puts events into ACP's words and sends them in order. It also answers `session/prompt`, so that
+/// the answer comes after everything the turn sent.
+priv fn acp_writer(slot: u64, gen: u64) needs { Hub, std.sys.Stdio, std.sys.Random } {
+    let speaking: Map<str, str> = Map.new()
+    loop {
+        let .Some(line) = Hub.next(slot, gen) else { return }
+        if line.starts_with(READY) {
+            say("${line[1..]}\n")
+            continue
+        }
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+        let .Some(v) = parsed else { continue }
+        let .Some(p) = v.get_view("params") else { continue }
+        let rid = arg_str(p, "session_id", "")
+        let key = live_key(rid)
+        if key.is_empty() { continue }
+        let method = arg_str(v, "method", "")
+        if method != "event" {
+            say("${acp_permission(key, arg_str(v, "id", ""), method, p)}\n")
+            continue
+        }
+        let b = p.get("payload") ?? std.json.Value.Null
+        let kind = arg_str(p, "type", "")
+        match kind {
+            "message.delta" | "reasoning.delta" => {
+                let id = speaking.get(rid) ?? acp_uuid()
+                speaking.insert(rid.clone(), id.clone())
+                say("${acp_update(key, if kind == "message.delta" { "agent_message_chunk" } else { "agent_thought_chunk" }, "{\"content\":${acp_text(arg_str(b, "text", ""))},\"messageId\":\"$id\"}")}\n")
+            }
+            "tool.start" => {
+                let _ = speaking.remove(rid)
+                say("${acp_update(key, "tool_call", acp_tool_start(arg_str(b, "tool_id", ""), arg_str(b, "name", ""), b.get("args") ?? std.json.Value.Null))}\n")
+            }
+            "tool.complete" => say("${acp_update(key, "tool_call_update", acp_tool_end(arg_str(b, "tool_id", ""), arg_str(b, "name", ""), b.get("args") ?? std.json.Value.Null, result_text(b)))}\n")
+            "todo.updated" => if b.get_view("todos") is .Some(t) { say("${acp_update(key, "plan", acp_plan(t))}\n") }
+            "session.title" => say("${acp_update(key, "session_info_update", "{\"title\":${js(arg_str(b, "title", ""))}}")}\n")
+            "message.complete" => {
+                let _ = speaking.remove(rid)
+                let status = arg_str(b, "status", "complete")
+                let ids: Vec<str> = []
+                Hub.edit({ mut h =>
+                    let left: Vec<(str, str)> = []
+                    for x in h.prompts { if x.0 == rid && (ids.is_empty() || status == "interrupted") { ids.push(x.1.clone()) } else { left.push(x.clone()) } }
+                    h.prompts = move left
+                })
+                let usage = b.get("usage") ?? std.json.Value.Null
+                say("${acp_update(key, "usage_update", "{\"used\":${arg_i64(usage, "context_used", 0)},\"size\":${arg_i64(usage, "context_max", 0)}}")}\n")
+                for id in ids {
+                    if status == "error" { say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":${js(arg_str(b, "error", "The turn failed"))}}}\n") } else {
+                        say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"${if status == "interrupted" { "cancelled" } else { "end_turn" }}\",\"usage\":{\"inputTokens\":${arg_i64(usage, "input", 0)},\"outputTokens\":${arg_i64(usage, "output", 0)},\"totalTokens\":${arg_i64(usage, "total", 0)}}}}\n")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn acp_option(id: str, kind: str, name: str) -> str { "{\"optionId\":${js(id)},\"kind\":\"$kind\",\"name\":${js(name)}}" }
+
+priv fn first_question(p: std.json.Value) -> std.json.Value {
+    match p.get_view("questions") {
+        .Some(x) => x.at(0) ?? std.json.Value.Null
+        .None => std.json.Value.Null
+    }
+}
+
+/// Asks the editor: whether a command or an edit may go on, or one question with fixed answers.
+priv fn acp_permission(key: str, id: str, method: str, p: std.json.Value) -> str {
+    let call = Obj.new()
+    call.text("toolCallId", "perm-check-$id")
+    let options: Vec<str> = []
+    if method == "clarify" {
+        let q = first_question(p)
+        let text = arg_str(q, "question", "")
+        call.text("title", text)
+        call.text("kind", "other")
+        if q.get_view("choices") is .Some(c) { for i in 0..c.len() { if c.at_view(i) is .Some(y) { options.push(acp_option("choice-$i", "allow_once", y.as_str() ?? "")) } } }
+        options.push(acp_option("deny", "reject_once", "No answer"))
+    } else {
+        let about = arg_str(p, "description", "")
+        let command = arg_str(p, "command", "")
+        let edit = arg_str(p, "kind", "") == "edit"
+        call.text("title", if edit || about.is_empty() { about } else { "$about: $command" })
+        call.text("kind", if edit { "edit" } else { "execute" })
+        if p.get_view("diff") is .Some(d) { call.raw("content", "[${merged("{\"type\":\"diff\"}", d.encode())}]") } else { call.raw("content", "[${acp_block("$about\n$$ $command")}]") }
+        options.push(acp_option("allow_once", "allow_once", "Allow once"))
+        if arg_bool(p, "allow_session", false) { options.push(acp_option("allow_session", "allow_always", "Allow for session")) }
+        if arg_bool(p, "allow_permanent", false) { options.push(acp_option("allow_permanent", "allow_always", "Always allow")) }
+        options.push(acp_option("deny", "reject_once", "Deny"))
+    }
+    call.text("status", "pending")
+    "{\"jsonrpc\":\"2.0\",\"id\":${js(id)},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":${js(key)},\"toolCall\":${call.done()},\"options\":${json_array(options)}}}"
+}
+
+/// The editor's answer to `acp_permission`. Anything unclear is a no.
+priv fn acp_answer(w: Caller, v: std.json.Value) needs { Hub } {
+    let id = match v.get_view("id") { .Some(i) => i.as_str() ?? "", .None => "" }
+    let picked = match v.get_view("result") { .Some(r) => match r.get_view("outcome") { .Some(o) => if arg_str(o, "outcome", "") == "selected" { arg_str(o, "optionId", "") } else { "" }, .None => "" }, .None => "" }
+    let (method, params) = ("", "{}")
+    Hub.edit({ mut h => for o in h.open { if o.id == id { method = o.method.clone(); params = o.params.clone() } } })
+    if method == "clarify" {
+        let text = ""
+        if picked.starts_with("choice-") {
+            let q = first_question(std.json.Value.parse(params) ?? std.json.Value.Null)
+            if q.get_view("choices") is .Some(c) { if c.at_view(parsed_u64(picked[7..].clone()) ?? 9999) is .Some(y) { text = y.as_str() ?? "" } }
+        }
+        let _ = settle_request(id, if text.is_empty() { "{}" } else { "{\"answers\":{\"q1\":${js(text)}}}" }, w.slot)
+        return
+    }
+    let _ = settle_request(id, "{\"choice\":\"${match picked { "allow_once" => "once", "allow_session" => "session", "allow_permanent" => "always", _ => "deny" }}\"}", w.slot)
+}
+
+// ── Sessions ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn acp_mode_of(policy: str) -> str { match policy { "workspace_session" => "accept_edits", "session" => "dont_ask", _ => "default" } }
+
+const ACP_MODES: str = r#"[{"id":"default","name":"Default","description":"Ask before edits."},{"id":"accept_edits","name":"Accept Edits","description":"Auto-allow workspace and temp-dir edits; still asks for sensitive paths."},{"id":"dont_ask","name":"Don't Ask","description":"Auto-allow file edits for this session except sensitive paths."}]"#
+
+/// What a session looks like to the editor: its models, its modes and both as settings.
+priv fn acp_fields(rid: str, names: Vec<str>) -> str needs { Hub } {
+    let (model, policy) = ("", "ask")
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { model = h.live[i].cfg.model.clone(); policy = h.live[i].edits.clone() } })
+    let models: Vec<str> = []
+    let picks: Vec<str> = []
+    for m in names {
+        models.push("{\"modelId\":${js(m)},\"name\":${js(m)}}")
+        picks.push("{\"value\":${js(m)},\"name\":${js(m)}}")
+    }
+    if !names.contains(model) {
+        models.push("{\"modelId\":${js(model)},\"name\":${js(model)}}")
+        picks.push("{\"value\":${js(model)},\"name\":${js(model)}}")
+    }
+    let o = Obj.new()
+    o.raw("models", "{\"availableModels\":${json_array(models)},\"currentModelId\":${js(model)}}")
+    o.raw("modes", "{\"availableModes\":$ACP_MODES,\"currentModeId\":\"${acp_mode_of(policy)}\"}")
+    o.raw("configOptions", "[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":${js(model)},\"options\":${json_array(picks)}},{\"id\":\"edit_approval_policy\",\"name\":\"Edits\",\"type\":\"select\",\"currentValue\":\"$policy\",\"options\":[{\"value\":\"ask\",\"name\":\"Default\"},{\"value\":\"workspace_session\",\"name\":\"Accept Edits\"},{\"value\":\"session\",\"name\":\"Don't Ask\"}]}]")
+    o.done()
+}
+
+priv fn acp_commands(c: Config) -> str needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    for s in slash_commands() { rows.push("{\"name\":${js(s.name)},\"description\":${js(s.help)}${if s.args.is_empty() { "" } else { ",\"input\":{\"hint\":${js(s.args)}}" }}}") }
+    for s in all_skills(c) { rows.push("{\"name\":${js(skill_slug(s.name))},\"description\":${js(clip(s.about.replace("\n", " "), 200))}}") }
+    "{\"availableCommands\":${json_array(rows)}}"
+}
+
+/// Sends the stored messages of a session as updates.
+priv fn acp_replay(w: Caller, key: str) needs { Hub, sql.Db, std.sys.Random } fails { sql.Error } {
+    let calls: Map<str, (str, str)> = Map.new()
+    for m in timed_messages(key)? {
+        let v = std.json.Value.parse(m.json) ?? std.json.Value.Null
+        if m.role == "user" {
+            if !m.content.is_empty() { Hub.tell(w.slot, "$READY${acp_update(key, "user_message_chunk", "{\"content\":${acp_text(m.content)},\"messageId\":\"${acp_uuid()}\"}")}") }
+        } else if m.role == "assistant" {
+            if !m.content.is_empty() { Hub.tell(w.slot, "$READY${acp_update(key, "agent_message_chunk", "{\"content\":${acp_text(m.content)},\"messageId\":\"${acp_uuid()}\"}")}") }
+            let .Some(list) = v.get_view("tool_calls") else { continue }
+            for i in 0..list.len() {
+                let .Some(k) = list.at_view(i) else { continue }
+                let .Some(f) = k.get_view("function") else { continue }
+                let id = arg_str(k, "id", "")
+                let args = arg_str(f, "arguments", "{}")
+                calls.insert(id.clone(), (arg_str(f, "name", ""), args.clone()))
+                Hub.tell(w.slot, "$READY${acp_update(key, "tool_call", acp_tool_start(id, arg_str(f, "name", ""), std.json.Value.parse(args) ?? std.json.Value.Null))}")
+            }
+        } else if m.role == "tool" {
+            let id = arg_str(v, "tool_call_id", "")
+            let k: Option<(str, str)> = try calls.get(id)
+            let .Some(k) = k else { continue }
+            Hub.tell(w.slot, "$READY${acp_update(key, "tool_call_update", acp_tool_end(id, k.0, std.json.Value.parse(k.1) ?? std.json.Value.Null, m.content))}")
+        }
+    }
+}
+
+const ACP_RESOURCE: u64 = 512_000
+
+/// The path behind a `file:` link or a plain path. "" for anything else.
+priv fn acp_path(uri: str) -> str {
+    let raw = uri.trim()
+    let rest = if raw.starts_with("file://localhost/") { raw[16..].clone() } else if raw.starts_with("file:///") { raw[7..].clone() } else if raw.starts_with("/") { raw } else { return "" }
+    let at: Option<u64> = try rest.find("#")
+    if at is .Some(i) { rest = rest[0..i].clone() }
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, rest)
+    out
+}
+
+/// Text and pictures of a prompt's blocks. Attached files come along with their name and address.
+priv fn acp_prompt(list: std.json.Value) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let texts: Vec<str> = []
+    let images: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(b) = list.at_view(i) else { continue }
+        match arg_str(b, "type", "") {
+            "text" => texts.push(arg_str(b, "text", ""))
+            "image" => {
+                let data = arg_str(b, "data", "")
+                if !data.is_empty() { images.push("data:${arg_str(b, "mimeType", "image/png")};base64,$data") } else { texts.push("[Attached image: ${arg_str(b, "uri", "")}]") }
+            }
+            "resource" => if b.get_view("resource") is .Some(r) {
+                let uri = arg_str(r, "uri", "")
+                let text = arg_str(r, "text", "")
+                let mime = arg_str(r, "mimeType", "")
+                let blob = arg_str(r, "blob", "")
+                if !text.is_empty() { texts.push("[Attached file: ${base_name_server(acp_path(uri))}]\nURI: $uri\n\n${clip(text, ACP_RESOURCE)}") } else if mime.starts_with("image/") && !blob.is_empty() {
+                    images.push("data:$mime;base64,$blob")
+                    texts.push("[Attached image: ${base_name_server(acp_path(uri))}]\nURI: $uri")
+                } else { texts.push("[Attached file: ${base_name_server(acp_path(uri))}]\nURI: $uri\n\n[Binary embedded file omitted]") }
+            }
+            "resource_link" => {
+                let uri = arg_str(b, "uri", "")
+                let path = acp_path(uri)
+                let name = arg_str(b, "title", arg_str(b, "name", base_name_server(path)))
+                if path.is_empty() {
+                    texts.push("[Attached file: $name]\nURI: $uri\n\n[Resource link only; non-file resources cannot be read directly.]")
+                    continue
+                }
+                let pic = image_url(path)
+                if !pic.is_empty() {
+                    images.push(pic)
+                    texts.push("[Attached image: $name]\nURI: $uri")
+                    continue
+                }
+                let data: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, ACP_RESOURCE)
+                let body = match data {
+                    .None => "[Could not read the attached file, or it is over $ACP_RESOURCE bytes. Use read_file with its path.]"
+                    .Some(x) => if std.bytes.find_byte(x.view_of(), 0, x.len(), 0) < x.len() { "[Binary file omitted: ${x.len()} bytes]" } else { std.text.from_utf8_lossy(x.view_of()) }
+                }
+                texts.push("[Attached file: $name]\nURI: $uri\n\n$body")
+            }
+            _ => {}
+        }
+    }
+    (std.text.join(texts, "\n"), images)
+}
+
+priv fn acp_live(p: std.json.Value) -> str needs { Hub } fails { RpcError } {
+    let key = arg_str(p, "sessionId", "")
+    let rid = ""
+    Hub.edit({ mut h => let i = h.by_key(key); if i < h.live.len() { rid = h.live[i].rid.clone() } })
+    if rid.is_empty() { fail rpc_err(-32602, "Session not found: ${clip(key, 100)}") }
+    rid
+}
+
+/// Opens a stored session for the editor.
+priv fn acp_open(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let key = find_session(arg_str(p, "sessionId", ""))?
+    if key.is_empty() { fail rpc_err(-32602, "Session not found") }
+    let c = session_config(w, "", "")
+    let mode = open_mode(c)
+    let cwd = session_cwd(w, c, arg_str(p, "cwd", ""))?
+    let row = stored_sessions(Find { id: key.clone(), archived: 2, hidden: true, limit: 1 })?
+    if row.is_empty() { fail rpc_err(-32602, "Session not found") }
+    tell_open(c, key, false)
+    go_live(w, Live { rid: "", key, cfg: c, cwd, mode, edits: "ask", source: row[0].source.clone(), title: row[0].title.clone(), stored: true })
+}
+
+/// One call from the editor. `.None` when the answer comes later, from the writer.
+priv fn acp_call(w: Caller, id: str, method: str, p: std.json.Value, names: Vec<str>) -> Option<str>
+    needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { RpcError, sql.Error } {
+    let c = w.cfg
+    let after = ""
+    let out = match method {
+        "initialize" => {
+            let who = provider_name(c)
+            let ready = if c.model.is_empty() { "" } else { "{\"id\":${js(who)},\"name\":${js("$who runtime credentials")},\"description\":${js("Use the configured $who credentials.")}}," }
+            "{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"hermes-agent\",\"version\":\"$SERVE_VERSION\"},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true},\"sessionCapabilities\":{\"close\":{},\"fork\":{},\"list\":{},\"resume\":{}}},\"authMethods\":[$ready{\"id\":\"hermes-setup\",\"name\":\"Configure the provider\",\"type\":\"terminal\",\"args\":[\"--setup\"],\"description\":\"Shows how to set a model and a key.\"}]}"
+        }
+        "authenticate" => {
+            let m = arg_str(p, "methodId", "")
+            if c.model.is_empty() || m != "hermes-setup" && m != provider_name(c) { fail rpc_err(-32000, "No model is configured. Set model.default in ${c.home}/config.yaml first.") }
+            "{}"
+        }
+        "session/new" => {
+            let own = session_config(w, "", "")
+            if own.model.is_empty() { fail rpc_err(-32000, "No model is configured. Set model.default in ${c.home}/config.yaml first.") }
+            let cwd = session_cwd(w, own, arg_str(p, "cwd", ""))?
+            let mode = open_mode(own)
+            let key = new_session_id()
+            tell_open(own, key, true)
+            let rid = go_live(w, Live { rid: "", key: key.clone(), cfg: own, cwd, mode, edits: "ask", source: "acp" })
+            after = acp_update(key, "available_commands_update", acp_commands(c))
+            merged("{\"sessionId\":${js(key)}}", acp_fields(rid, names))
+        }
+        "session/load" | "session/resume" => {
+            let rid = acp_open(w, p)?
+            let key = live_key(rid)
+            if method == "session/load" { acp_replay(w, key)? }
+            after = acp_update(key, "available_commands_update", acp_commands(c))
+            acp_fields(rid, names)
+        }
+        "session/fork" => {
+            let from = find_session(arg_str(p, "sessionId", ""))?
+            if from.is_empty() { fail rpc_err(-32602, "Session not found") }
+            let v = std.json.Value.parse(rpc_branch(w, std.json.Value.parse("{}") ?? std.json.Value.Null, from, false)?) ?? std.json.Value.Null
+            let rid = arg_str(v, "session_id", "")
+            Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].edits = "ask" } })
+            merged("{\"sessionId\":${js(arg_str(v, "stored_session_id", ""))}}", acp_fields(rid, names))
+        }
+        "session/list" => {
+            let rows: Vec<str> = []
+            let at = parsed_i64(arg_str(p, "cursor", "0")) ?? 0
+            let cwd = arg_str(p, "cwd", "")
+            let all = stored_sessions(Find { min_messages: 1, limit: 1000 })?
+            let n: i64 = 0
+            for s in all {
+                if !cwd.is_empty() && s.cwd != cwd { continue }
+                n += 1
+                if n <= at || rows.len() >= 50 { continue }
+                rows.push("{\"sessionId\":${js(s.id)},\"cwd\":${js(s.cwd)},\"title\":${js(if s.title.is_empty() { clip(s.preview, 80) } else { s.title })},\"updatedAt\":${js(day_text(s.active))}}")
+            }
+            let next = at + rows.len().to_i64()
+            "{\"sessions\":${json_array(rows)}${if next < n { ",\"nextCursor\":\"$next\"" } else { "" }}}"
+        }
+        "session/close" => {
+            close_live(c, acp_live(p)?)
+            "{}"
+        }
+        "session/cancel" => {
+            let rid = acp_live(p)?
+            if stop_turn(rid, true) { return .None }
+            "{}"
+        }
+        "session/set_mode" => {
+            let rid = acp_live(p)?
+            let policy = match arg_str(p, "modeId", "") { "default" => "ask", "accept_edits" => "workspace_session", "dont_ask" => "session", _ => fail rpc_err(-32602, "Unknown mode") }
+            Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].edits = policy.clone() } })
+            "{}"
+        }
+        "session/set_model" => {
+            let _ = set_model(w, acp_live(p)?, arg_str(p, "modelId", ""), "")?
+            "{}"
+        }
+        "session/set_config_option" => {
+            let rid = acp_live(p)?
+            let value = arg_str(p, "value", "")
+            match arg_str(p, "configId", "") {
+                "model" => { let _ = set_model(w, rid, value, "")? }
+                "edit_approval_policy" => {
+                    if value != "ask" && value != "workspace_session" && value != "session" { fail rpc_err(-32602, "Unknown mode") }
+                    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].edits = value.clone() } })
+                }
+                _ => {}
+            }
+            let all = std.json.Value.parse(acp_fields(rid, names)) ?? std.json.Value.Null
+            "{\"configOptions\":${match all.get_view("configOptions") { .Some(x) => x.encode(), .None => "[]" }}}"
+        }
+        "session/prompt" => {
+            let rid = acp_live(p)?
+            let (text, images) = acp_prompt(p.get("prompt") ?? std.json.Value.Null)
+            if text.trim().is_empty() && images.is_empty() { return .Some("{\"stopReason\":\"end_turn\"}") }
+            let ask = text.trim()
+            let whole = ask.clone()
+            if ask.starts_with("/") && images.is_empty() && !ask.contains("\n") {
+                let at: Option<u64> = try ask.find(" ")
+                let cut = at ?? whole.len()
+                let word: str = whole[0..cut].clone()
+                let arg: str = whole[cut..].trim()
+                if !word[1..].contains("/") {
+                    let r = try { run_slash(w, rid, word, arg)? } catch { RpcError { code: _, why } => out_text(why), _ => out_text("Database error") }
+                    let v = std.json.Value.parse(r) ?? std.json.Value.Null
+                    match arg_str(v, "type", "") {
+                        "skill" | "send" => text = arg_str(v, "message", "")
+                        _ => {
+                            let shown = arg_str(v, "output", arg_str(v, "notice", ""))
+                            Hub.tell(w.slot, "$READY${acp_update(live_key(rid), "agent_message_chunk", "{\"content\":${acp_text(shown)},\"messageId\":\"${acp_uuid()}\"}")}")
+                            return .Some("{\"stopReason\":\"end_turn\"}")
+                        }
+                    }
+                }
+            }
+            Hub.edit({ mut h => h.prompts.push((rid.clone(), id.clone())) })
+            if submit_prompt(rid, Prompt { text, images }, false).is_empty() { fail rpc_err(-32602, "Session not found") }
+            return .None
+        }
+        _ => fail rpc_err(-32601, "Method not found: ${clip(method, 80)}")
+    }
+    if !after.is_empty() {
+        Hub.tell(w.slot, "$READY{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$out}")
+        Hub.tell(w.slot, "$READY$after")
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn acp_line(w: Caller, line: str, names: Vec<str>) needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+    let .Some(v) = parsed else {
+        Hub.tell(w.slot, "$READY${rpc_error_line("null", rpc_err(-32700, "parse error"))}")
+        return
+    }
+    let method = arg_str(v, "method", "")
+    if method.is_empty() {
+        acp_answer(w, v)
+        return
+    }
+    let id = rpc_id(v)
+    let p = v.get("params") ?? std.json.Value.Null
+    let back: Option<str> = try { acp_call(w, id, method, p, names)? } catch {
+        RpcError { code, why } => .Some("!${rpc_error_line(id, rpc_err(code, why))}")
+        _ => .Some("!${rpc_error_line(id, rpc_err(-32603, "database error"))}")
+    }
+    // A notification gets no answer.
+    if id == "null" { return }
+    if back is .Some(b) { Hub.tell(w.slot, if b.starts_with("!") { "$READY${b[1..]}" } else { "$READY{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$b}" }) }
+}
+
+pub fn acp_command(c: Config, args: Vec<str>, sig: i32) -> u8 needs { Chat, Sys, Web, Api, http.Client, sql.Db } {
+    if args.contains("-h") || args.contains("--help") {
+        say("usage: bhermes acp [--check] [--setup] [--version]\n\nAgent Client Protocol over standard input and output. An editor such as Zed starts this itself.\n")
+        return 0
+    }
+    if args.contains("--version") {
+        say("$SERVE_VERSION\n")
+        return 0
+    }
+    if args.contains("--setup") {
+        say("Set the model and the endpoint in ${c.home}/config.yaml:\n\nmodel:\n  default: NAME\n  base_url: https://...\n\nand the key in ${c.home}/.env.\n")
+        return 0
+    }
+    let ready: Option<()> = try open_serve_store()
+    if ready is .None {
+        std.sys.Stdio.eprintln("bhermes: the session store in ${c.home} cannot be used")
+        return 1
+    }
+    if args.contains("--check") {
+        say("ACP check OK\n")
+        return 0
+    }
+    let stray = stray_arg(args, [], [])
+    if !stray.is_empty() {
+        std.sys.Stdio.eprintln("bhermes acp: unknown argument ${std.text.escape_term_hazards(stray)}")
+        return 2
+    }
+    provide { Hub.Live } {
+        if !start_hub() { return 1 }
+        let .Some(me) = Hub.join() else { return 1 }
+        Hub.edit({ mut h => h.clients[me.0].answers = true })
+        let w = Caller { cfg: c.clone(), slot: me.0, gen: me.1, cwd: std.sys.Fs.resolve(".") ?? "/" }
+        let names = if c.model.is_empty() { [] } else { endpoint_models(c) }
+        names.truncate(200)
+        scope {
+            let jobs = fork { run_jobs(c, false) }
+            let out = fork { acp_writer(me.0, me.1) }
+            let left = std.bytes.Bytes.new()
+            loop {
+                let .Some(line) = read_line(mut left, sig) else { break }
+                if !line.trim().is_empty() { acp_line(w, line, names) }
+            }
+            Hub.edit({ mut h => for i in 0..h.live.len() { h.live[i].stop = true; h.live[i].queue = [] } })
+            Hub.stop()
+            jobs.join_ok()
+            Hub.leave(me.0)
+            out.join_ok()
+        }
+        0
+    }
+}
+
+test "tool calls in the editor's words" {
+    let a = std.json.Value.parse(r#"{"path":"/x/a.txt","offset":4}"#)?
+    let s = acp_tool_start("c1", "read_file", a)
+    assert s.contains("\"title\":\"read_file: /x/a.txt\"") && s.contains("\"line\":4") && s.contains("\"kind\":\"read\"") && !s.contains("\"content\"")
+    assert acp_tool_end("c1", "terminal", a, r#"{"output":"no","exit_code":2}"#).contains("\"status\":\"failed\"")
+    assert acp_plan(std.json.Value.parse(r#"[{"content":"a","status":"cancelled"}]"#)?).contains("[cancelled] a")
+    assert acp_path("file:///tmp/a%20b#L3") == "/tmp/a b" && acp_path("https://x/y") == "" && acp_path("file://host/x") == ""
+}

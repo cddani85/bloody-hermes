@@ -1,0 +1,233 @@
+/// Outbound webhooks: `hooks.outbound` in config.yaml names web addresses that are told when something
+/// happens here. They only hear of it: no answer changes anything. Settings, body, headers and delivery
+/// rules are Hermes Agent's (MIT, Nous Research).
+///
+/// Events wait in `<home>/cache/webhooks/` until `post_worker` sends them, so that no tool call and no
+/// turn waits for a slow address.
+namespace bhermes
+
+const POST_MOST: u64 = 256
+const POST_STALE: i64 = 600
+
+/// The targets, one `Hook` for each event of each.
+pub fn outbound_hooks(c: Config, mut problems: Vec<str>) -> Vec<Hook> {
+    let out: Vec<Hook> = []
+    let all = json_member(c.section(["hooks"]), "outbound")
+    if all.is_null() || flag_of(json_value(js(c.secret("HERMES_SAFE_MODE"))), false) { return out }
+    if !(all is .List { .. }) {
+        problems.push("hooks.outbound must be a list of webhook targets")
+        return out
+    }
+    let n: u64 = 0
+    for raw in json_items(all) {
+        let at = "hooks.outbound[$n]"
+        n += 1
+        if !raw.is_object() {
+            problems.push("$at must be a mapping with 'url' and 'events' keys")
+            continue
+        }
+        let url = arg_str(raw, "url", "").trim()
+        let low = std.text.ascii_lower_str(url)
+        if url.is_empty() {
+            problems.push("$at is missing a non-empty 'url'")
+            continue
+        }
+        if !low.starts_with("http://") && !low.starts_with("https://") {
+            problems.push("$at.url must be http(s) — skipped")
+            continue
+        }
+        let events: Vec<str> = []
+        for e in json_items(json_member(raw, "events")) { if e is .Str { value } {
+            if ts_words(HOOKS_FIRED).contains(value) { events.push(value.clone()) } else { problems.push(if ts_words(HOOKS_OTHER).contains(value) { "$at: '$value' does not happen in this port, so it is never sent" } else { "$at: unknown event '$value' ignored" }) }
+        } }
+        if events.is_empty() {
+            problems.push("$at has no valid events — skipped")
+            continue
+        }
+        let env = arg_str(raw, "secret_env", "").trim()
+        let secret = if env.is_empty() { arg_str(raw, "secret", "") } else { c.secret(env) }
+        if !env.is_empty() && secret.is_empty() { problems.push("$at.secret_env=$env is not set in the environment — deliveries will be UNSIGNED") }
+        let matcher = arg_str(raw, "matcher", "").trim()
+        if !matcher.is_empty() && !events.any({ e => is_tool_event(e) }) {
+            problems.push("$at.matcher will be ignored: it only works for tool events")
+            matcher = ""
+        }
+        let wait = std.num.clamp(parsed_i64(json_plain(json_member(raw, "timeout"))) ?? 10, 1, 60).to_u64()
+        let name = arg_str(raw, "name", "").trim()
+        for e in events { out.push(Hook { event: e.clone(), command: if name.is_empty() { mask_keys(url) } else { name.clone() }, matcher: if is_tool_event(e) { matcher.clone() } else { "" }, timeout_s: wait, url: url.clone(), secret: secret.clone() }) }
+    }
+    out
+}
+
+/// A JSON value with every secret in it hidden, whatever `security.redact_secrets` says.
+priv fn post_masked(c: Config, v: std.json.Value, name: str) -> str {
+    match v {
+        .Str { value } => if value.len() > 3 && !name.is_empty() && is_secret_name(std.text.ascii_upper_str(name)) { js("***") } else { js(redact(c, value)) }
+        .List { .. } => {
+            let rows: Vec<str> = []
+            for x in json_items(v) { rows.push(post_masked(c, x, name)) }
+            json_array(rows)
+        }
+        _ => {
+            if !v.is_object() { return v.encode() }
+            let o = Obj.new()
+            for k in json_keys(v) { o.raw(json_key(k), post_masked(c, json_member(v, k), k)) }
+            o.done()
+        }
+    }
+}
+
+/// The targets as `hooks list` shows them.
+pub fn show_posts(c: Config) needs { std.sys.Stdio } {
+    put_line("Configured outbound webhooks:\n")
+    for raw in json_items(json_member(c.section(["hooks"]), "outbound")) {
+        let url = arg_str(raw, "url", "").trim()
+        let env = arg_str(raw, "secret_env", "").trim()
+        let secret = if env.is_empty() { arg_str(raw, "secret", "") } else { c.secret(env) }
+        let name = arg_str(raw, "name", "").trim()
+        let m = arg_str(raw, "matcher", "").trim()
+        put_line("  - ${visible_text(if name.is_empty() { mask_keys(url) } else { name })}")
+        put_line("      url:     ${visible_text(mask_keys(url))}")
+        put_line("      events:  ${visible_text(std.text.join(json_strings(json_member(raw, "events")), ", "))}${if m.is_empty() { "" } else { " matcher='${visible_text(m)}'" }} (timeout=${std.num.clamp(parsed_i64(json_plain(json_member(raw, "timeout"))) ?? 10, 1, 60)}s, ${if secret.is_empty() { "UNSIGNED" } else { "signed" }})")
+    }
+    put_line("")
+}
+
+priv fn post_dir(c: Config) -> str { "${c.home}/cache/webhooks" }
+
+priv fn post_rows(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(post_dir(c))
+    let out: Vec<str> = []
+    for e in rows ?? [] { if e.name.ends_with(".json") { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// Puts one event in the queue. `payload` is what a shell hook would read.
+pub fn post_queue(c: Config, h: Hook, payload: str) needs { Sys } {
+    if post_rows(c).len() >= POST_MOST {
+        log_line(c, "WARNING", "", "outbound webhook queue full, dropped ${h.event} for ${h.command}")
+        return
+    }
+    let safe = c.clone()
+    safe.redact_secrets = true
+    let v = json_value(payload)
+    let id = wake_key("${new_id()}${std.sys.Clock.now()}")
+    id.push(wake_key("$id${new_id()}"))
+    let body = Obj.new()
+    for k in json_keys(v) {
+        if k == "tool_input" { body.raw(k, post_masked(safe, json_member(v, k), "")) } else if k == "extra" {
+            body.raw(k, post_masked(safe, json_value(json_with(json_member(v, k), ["terminal_cwd"], .None)), ""))
+        } else { body.raw(k, json_member(v, k).encode()) }
+    }
+    body.text("delivery_id", id)
+    body.text("timestamp", "${std.time.format_rfc3339(std.sys.Clock.wall())[..19]}Z")
+    let o = Obj.new()
+    o.text("url", h.url)
+    o.text("label", h.command)
+    o.text("event", h.event)
+    o.text("id", id)
+    o.text("body", body.done())
+    let _: Option<()> = try {
+        make_private_dir(post_dir(c))?
+        let name = "${std.sys.Clock.wall().ns}-$id"
+        std.sys.Fs.write("${post_dir(c)}/$name.part", std.bytes.of_str(o.done()))?
+        std.sys.Fs.rename("${post_dir(c)}/$name.part", "${post_dir(c)}/$name.json")?
+    }
+}
+
+priv fn post_hmac(secret: str, text: str) -> str { std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(secret).view_of(), std.bytes.of_str(text).view_of())[..]) }
+
+/// Sends one event: twice at most, and the second time only when the address was not reached or had a
+/// fault of its own.
+priv fn post_send(c: Config, v: std.json.Value) needs { Api, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let url = arg_str(v, "url", "")
+    let event = arg_str(v, "event", "")
+    let skipped: Vec<str> = []
+    let h: Option<Hook> = .None
+    for t in outbound_hooks(c, mut skipped) { if t.url == url && t.event == event { h = .Some(t.clone()) } }
+    // The target left the settings while the event waited.
+    let .Some(h) = h else { return }
+    let body = arg_str(v, "body", "")
+    let at = "${std.sys.Clock.wall().ns / 1_000_000_000}"
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("User-Agent", "Hermes-Agent-Webhook"), ("X-Hermes-Event", event.clone()), ("X-Hermes-Delivery", arg_str(v, "id", "")), ("X-Request-ID", arg_str(v, "id", ""))]
+    if !h.secret.is_empty() {
+        headers.push(("X-Hermes-Signature-256", "sha256=${post_hmac(h.secret, body)}"))
+        headers.push(("X-Webhook-Timestamp", at.clone()))
+        headers.push(("X-Webhook-Signature-V2", post_hmac(h.secret, "$at.$body")))
+    }
+    for go in 1..=2 {
+        let r = try Api.call(ApiCall { method: "POST", url: url.clone(), headers: headers.clone(), body: std.bytes.of_str(body), timeout_ms: h.timeout_s * 1000, max_bytes: 1_000_000 })
+        let why = match r {
+            .Ok(x) => if x.status < 300 { return } else { "HTTP ${x.status}" }
+            .Err(e) => visible_text(e.why)
+        }
+        let again = match r { .Ok(x) => x.status >= 500, .Err(_) => true }
+        if !again || go == 2 {
+            log_line(c, "WARNING", "", "outbound webhook ${h.command} did not get $event: $why")
+            return
+        }
+        let _: Option<()> = try std.tasks.sleep(std.time.seconds(1))
+    }
+}
+
+/// Sends what waits. Answers how many it took.
+priv fn post_round(c: Config) -> u64 needs { Api, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let n: u64 = 0
+    for name in post_rows(c) {
+        if std.tasks.scope_cancelled() { return n }
+        let from = "${post_dir(c)}/$name"
+        let mine = "$from.sending"
+        // Another process of the same home may have been faster.
+        if (try std.sys.Fs.rename(from, mine)) is .Err(_) { continue }
+        let text = std.sys.Fs.read_text(mine) ?? ""
+        let born = (parsed_i64(name.split("-")[0]) ?? 0) / 1_000_000_000
+        if std.sys.Clock.wall().ns / 1_000_000_000 - born < POST_STALE { post_send(c, json_value(text)) }
+        let _: Option<()> = try std.sys.Fs.remove(mine)
+        n += 1
+    }
+    n
+}
+
+/// Sends events for as long as the program runs.
+pub fn post_worker(c: Config) needs { Api, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let skipped: Vec<str> = []
+    if outbound_hooks(c, mut skipped).is_empty() { return }
+    loop {
+        let _ = post_round(c)
+        if std.tasks.scope_cancelled() { return }
+        if (try std.tasks.sleep(std.time.millis(200))) is .Err(_) { return }
+    }
+}
+
+priv fn post_busy(c: Config) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(post_dir(c))
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let busy = false
+    for e in rows ?? [] {
+        if !e.name.ends_with(".sending") { continue }
+        // One that a killed process left behind: its event is lost, and nobody should wait for it.
+        if now - (parsed_i64(e.name.split("-")[0]) ?? 0) / 1_000_000_000 >= POST_STALE { let _: Option<()> = try std.sys.Fs.remove("${post_dir(c)}/${e.name}") } else { busy = true }
+    }
+    busy
+}
+
+/// The last events of a program that ends, for up to five seconds.
+pub fn post_flush(c: Config) needs { Api, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let skipped: Vec<str> = []
+    if outbound_hooks(c, mut skipped).is_empty() { return }
+    scope {
+        let all = fork { post_round(c) }
+        let begun = std.sys.Clock.now()
+        while !post_rows(c).is_empty() && std.sys.Clock.now() - begun < 5_000_000_000 { let _: Option<()> = try std.tasks.sleep(std.time.millis(50)) }
+        // The last one may still be on its way.
+        while post_busy(c) && std.sys.Clock.now() - begun < 5_000_000_000 { let _: Option<()> = try std.tasks.sleep(std.time.millis(50)) }
+        all.cancel()
+    }
+}
+
+test "a webhook body hides secrets, also by the name of a field" {
+    let c = Config { home: "/h", user_home: "/u", base_url: "", model: "", api_key: "" }
+    let out = post_masked(c, json_value(r#"{"command":"ls","password":"hunter22","list":[1,{"api_key":"abcdef123"}]}"#), "")
+    assert out.contains("\"ls\"") && !out.contains("hunter22") && !out.contains("abcdef123")
+}

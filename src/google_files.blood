@@ -1,0 +1,148 @@
+/// Files for Google Chat. Google lets no bot upload, so a person gives their own consent once, with
+/// `/setup-files` in the chat. File names, flow and texts are those of Hermes Agent's
+/// `plugins/platforms/google_chat/oauth.py` and `setup_files.py` (MIT, Nous Research).
+namespace bhermes
+
+const GF_SCOPE: str = "https://www.googleapis.com/auth/chat.messages.create"
+const GF_BACK: str = "http://localhost:1"
+
+priv fn gf_leaf(email: str) -> str {
+    let out = ""
+    let gap = false
+    for b in std.bytes.of_str(std.text.ascii_lower_str(email.trim())) {
+        let fine = std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '@' || b == '-'
+        if fine { out.push_byte(b) } else if !gap { out.push("_") }
+        gap = !fine
+    }
+    if out.is_empty() { "_unknown_" } else { out }
+}
+
+priv fn gf_token_file(c: Config, email: str) -> str { "${c.home}/google_chat_user_tokens/${gf_leaf(email)}.json" }
+priv fn gf_pending(c: Config, email: str) -> str { "${c.home}/google_chat_user_oauth_pending/${gf_leaf(email)}.json" }
+
+priv fn gf_read(path: str) -> std.json.Value needs { std.sys.Fs } { json_value(std.sys.Fs.read_text(path) ?? "") }
+
+/// The OAuth client that the owner made for this bot.
+priv fn gf_client(c: Config) -> std.json.Value needs { std.sys.Fs } {
+    let v = gf_read("${c.home}/google_chat_user_client_secret.json")
+    let app = json_member(v, "installed")
+    if app.is_null() { json_member(v, "web") } else { app }
+}
+
+priv fn gf_url(v: std.json.Value, key: str, fallback: str) -> str { if json_text(v, key).is_empty() { fallback.clone() } else { json_text(v, key) } }
+
+/// An access token of the person, or of the one who gave consent for everybody. "" without either.
+priv fn gf_token(c: Config, email: str) -> (str, str) needs { Chat, Api, GwHub } fails { ChatError } {
+    for path in [if email.is_empty() { "" } else { gf_token_file(c, email) }, "${c.home}/google_chat_user_token.json"] {
+        let v = if path.is_empty() { json_value("") } else { gf_read(path) }
+        if json_text(v, "refresh_token").is_empty() { continue }
+        let name = "gc-user:$path"
+        let t = access_token(name, gf_url(v, "token_uri", "https://oauth2.googleapis.com/token"), [("grant_type", "refresh_token"), ("client_id", json_text(v, "client_id")), ("client_secret", json_text(v, "client_secret")), ("refresh_token", json_text(v, "refresh_token"))])?
+        return (t, name)
+    }
+    ("", "")
+}
+
+const GF_ASK: str = "Google Chat takes files only with your permission. Send `/setup-files` to give it"
+
+pub fn gc_file(c: Config, to: Source, path: str, caption: str) -> str needs { Chat, Api, GwHub } fails { ChatError } {
+    let p = file_part("file", path)?
+    let (t, name) = gf_token(c, to.user_id)?
+    if t.is_empty() { fail ChatError { why: GF_ASK } }
+    let edge = "bhermes${new_id()}"
+    let b = std.bytes.Bytes.new()
+    b.push_str("--$edge\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"filename\":${std.json.encode<str>(p.name)}}\r\n--$edge\r\nContent-Type: ${p.mime}\r\n\r\n")
+    b.push_bytes(p.bytes)
+    b.push_str("\r\n--$edge--\r\n")
+    let up = ApiCall { method: "POST", url: "${gc_base(c)}/upload/v1/${gc_name(to.chat_id)}/attachments:upload?uploadType=multipart", headers: [("Authorization", "Bearer $t"), ("Content-Type", "multipart/related; boundary=$edge")], body: b.view_of().to_vec(), timeout_ms: 300_000 }
+    let v = match try chat_call(up, [t.clone()]) {
+        .Ok(r) => json_member(r.json(), "attachmentDataRef")
+        .Err(e) => {
+            let refused = e.why.contains("HTTP 401") || e.why.contains("HTTP 403")
+            if refused { let _ = GwHub.take("token:$name") }
+            fail ChatError { why: if refused { GF_ASK.clone() } else { "Google ${e.why}" }, retry: e.retry, wait_ms: e.wait_ms }
+        }
+    }
+    if v.is_null() { fail ChatError { why: "upload returned no attachmentDataRef" } }
+    let o = Obj.new()
+    if !caption.is_empty() { o.text("text", caption) }
+    o.raw("attachment", "[{\"attachmentDataRef\":${v.encode()}}]")
+    if !to.thread_id.is_empty() { o.raw("thread", "{\"name\":${std.json.encode<str>(to.thread_id)}}") }
+    // What a person uploaded, only that person can post.
+    let say = json_call("POST", "${gc_base(c)}/v1/${gc_name(to.chat_id)}/messages${if to.thread_id.is_empty() { "" } else { "?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" }}", t, o.done())
+    match try chat_call(say, [t.clone()]) { .Ok(r) => json_text(r.json(), "name"), .Err(e) => fail ChatError { why: "Google ${e.why}", retry: e.retry, wait_ms: e.wait_ms } }
+}
+
+/// `/setup-files [start|revoke|CODE|ADDRESS]` for the person who wrote it.
+pub fn setup_files(c: Config, s: Source, arg: str) -> str needs { Chat, Api, GwHub } {
+    if s.platform != "google_chat" { return "The /setup-files command is only for Google Chat." }
+    let mine = gf_token_file(c, s.user_id)
+    let app = gf_client(c)
+    let ready = !json_text(app, "client_id").is_empty()
+    if arg.is_empty() {
+        if !json_text(gf_read(mine), "refresh_token").is_empty() { return "✅ Native attachment delivery is **active** for `${s.user_id}`.\nSend `/setup-files revoke` to disable." }
+        return if ready { "🔧 Client credentials are stored but you haven't authorized yet. Send `/setup-files start` to begin." } else { "🔧 Native attachment delivery is **not configured**.\n**Step 1 (one-time, on the host):** create OAuth client credentials at https://console.cloud.google.com/apis/credentials → *Create credentials* → *OAuth client ID* → *Desktop app*. Download the JSON and save it on the host as `${c.home}/google_chat_user_client_secret.json`.\n**Step 2:** come back here and send `/setup-files start`." }
+    }
+    if arg == "revoke" {
+        let v = gf_read(mine)
+        if v.is_null() { return "No token to revoke." }
+        let call = ApiCall { method: "POST", url: gf_url(v, "revoke_uri", "https://oauth2.googleapis.com/revoke"), headers: [("Content-Type", "application/x-www-form-urlencoded")], body: std.bytes.of_str("token=${chat_url_part(json_text(v, "refresh_token"))}"), timeout_ms: 15_000 }
+        let gone: Option<ApiReply> = try chat_call(call, [json_text(v, "refresh_token")])
+        for f in [mine.clone(), gf_pending(c, s.user_id)] { let _: Option<()> = try std.sys.Fs.remove(f) }
+        let _ = GwHub.take("token:gc-user:$mine")
+        return if gone is .Some(_) { "✅ Done. The token is revoked and deleted." } else { "✅ The token is deleted here, but Google did not confirm that it is revoked. You can end it at https://myaccount.google.com/permissions." }
+    }
+    if !ready { return "⚠️ No client credentials stored for this profile. Send `/setup-files` (no args) for setup instructions." }
+    if arg == "start" {
+        let b: Option<Vec<u8>> = try std.sys.Random.bytes(64)
+        let .Some(b) = b else { return "❌ Couldn't generate the OAuth URL." }
+        let state = std.enc.base64_str(b[..16], .UrlNoPad)
+        let code = std.enc.base64_str(b[16..], .UrlNoPad)
+        let o = Obj.new()
+        o.text("state", state)
+        o.text("code_verifier", code)
+        o.text("redirect_uri", GF_BACK)
+        o.text("email", s.user_id)
+        if (try gw_write_private(gf_pending(c, s.user_id), std.bytes.of_str(o.done()))) is .Err(_) { return "❌ Couldn't generate the OAuth URL." }
+        let want = ""
+        for q in [("response_type", "code"), ("client_id", json_text(app, "client_id")), ("redirect_uri", GF_BACK), ("scope", GF_SCOPE), ("state", state), ("code_challenge", std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(code)), .UrlNoPad)), ("code_challenge_method", "S256"), ("access_type", "offline"), ("prompt", "consent")] { want.push("${if want.is_empty() { "?" } else { "&" }}${q.0}=${chat_url_part(q.1)}") }
+        return "1. Open this URL in your browser and authorize:\n${gf_url(app, "auth_uri", "https://accounts.google.com/o/oauth2/auth")}$want\n\n2. After clicking *Allow*, your browser will fail to load `http://localhost:1/?...&code=...`. That's expected.\n\n3. Copy the entire failed URL from the browser's URL bar and paste it back here as: `/setup-files <PASTE_URL>` (or just the `code=...` value).\n\nTip: the URL contains your access grant — keep it private."
+    }
+    let wait = gf_read(gf_pending(c, s.user_id))
+    let bad = "❌ Token exchange failed. The code may have expired or the URL is malformed. Send `/setup-files start` to get a fresh OAuth URL."
+    if json_text(wait, "code_verifier").is_empty() { return bad }
+    let code = arg.clone()
+    if arg.contains("code=") {
+        let query = if (try std.text.find(arg, "?")).ok() is .Some(i) { arg[i + 1..].clone() } else { arg.clone() }
+        code = std.url.query_param(query, "code") ?? ""
+        let state = std.url.query_param(query, "state") ?? ""
+        if !state.is_empty() && !gw_same_secret(state, json_text(wait, "state")) { return bad }
+    }
+    if code.is_empty() { return bad }
+    let url = gf_url(app, "token_uri", "https://oauth2.googleapis.com/token")
+    let form = ""
+    for q in [("grant_type", "authorization_code"), ("code", code.clone()), ("client_id", json_text(app, "client_id")), ("client_secret", json_text(app, "client_secret")), ("redirect_uri", GF_BACK), ("code_verifier", json_text(wait, "code_verifier"))] { form.push("${if form.is_empty() { "" } else { "&" }}${q.0}=${chat_url_part(q.1)}") }
+    let got: std.Result<ApiReply, ChatError> = try chat_call(ApiCall { method: "POST", url: url.clone(), headers: [("Content-Type", "application/x-www-form-urlencoded")], body: std.bytes.of_str(form), timeout_ms: 30_000 }, [code, json_text(app, "client_secret")])
+    let v = match got {
+        .Ok(r) => r.json()
+        .Err(e) => {
+            gw_log("google_chat: /setup-files: ${e.why}")
+            return bad
+        }
+    }
+    if json_text(v, "refresh_token").is_empty() { return bad }
+    let o = Obj.new()
+    o.text("type", "authorized_user")
+    for k in ["client_id", "client_secret"] { o.text(k, json_text(app, k)) }
+    o.text("refresh_token", json_text(v, "refresh_token"))
+    o.text("token_uri", url)
+    o.raw("scopes", "[${std.json.encode<str>(GF_SCOPE)}]")
+    if (try gw_write_private(mine, std.bytes.of_str(o.done()))) is .Err(_) { return "❌ Error: the token could not be saved." }
+    let _: Option<()> = try std.sys.Fs.remove(gf_pending(c, s.user_id))
+    let _ = GwHub.take("token:gc-user:$mine")
+    "✅ Authorized! Native attachment delivery is now active. Try asking me to send you a PDF."
+}
+
+test "a person's token file has a plain name" {
+    assert gf_leaf(" Ann.Lee@X.y ") == "ann.lee@x.y" && gf_leaf("../../etc") == ".._.._etc" && gf_leaf("a//b") == "a_b" && gf_leaf("") == "_unknown_"
+}

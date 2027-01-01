@@ -1,0 +1,283 @@
+/// `bhermes auth login`, `logout`, `import` and `status`, and the accounts in `bhermes setup`. The
+/// commands are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+pub const ACCOUNT_USAGE: str = """
+  bhermes auth login PROVIDER    sign in with an account or a plan: nous, openai-codex, openrouter, xai-oauth, minimax-oauth, copilot
+  bhermes auth import [NAME]     use a sign-in that Hermes Agent, Codex CLI, Qwen CLI or the GitHub CLI has on this machine
+  bhermes auth status [PROVIDER] how each sign-in stands; with a provider also its plan, credit and limits
+  bhermes auth logout PROVIDER   forget a sign-in here
+"""
+
+const CLAUDE_TEXT: str = "Claude works with API keys only. Anthropic serves the sign-in of a Claude subscription to its own programs, and bhermes does not pretend to be one. 'bhermes auth add anthropic' stores an API key."
+
+/// The account provider that `name` means, or why there is none.
+priv fn account_named(name: str) -> std.Result<Account, str> {
+    let id = match find_provider(name) { .Some(p) => p.id.clone(), .None => std.text.ascii_lower_str(name.trim()) }
+    match id {
+        "anthropic" | "claude-pro" | "claude-max" => return .Err(CLAUDE_TEXT)
+        "openai-api" => id = "openai-codex"
+        "xai" => id = "xai-oauth"
+        "minimax" | "minimax-cn" => id = "minimax-oauth"
+        "alibaba" => id = "qwen-oauth"
+        _ => {}
+    }
+    if find_account(id) is .Some(a) { return .Ok(a) }
+    if find_provider(id) is .Some(p) { return .Err("${p.id} has no sign-in, also not for its plans: they give you a key. 'bhermes auth add ${p.id}' stores it.") }
+    .Err("Unknown provider '$name'. Sign-ins: nous, openai-codex, openrouter, xai-oauth, minimax-oauth, copilot.")
+}
+
+/// Waits `secs` in small steps. False once the person wants out.
+priv fn account_nap(secs: i64, sig: i32) -> bool needs { std.sys.Poll, std.tasks.Tasks } {
+    for _n in 0..secs * 5 {
+        if std.tasks.scope_cancelled() || fd_ready(sig, 0) { return false }
+        mcp_pause(200)
+    }
+    true
+}
+
+priv fn show_page(a: Account, s: SignIn) needs { Front } {
+    Front.note("\n  Signing in to ${a.name}. Open this page${if s.code.is_empty() { "" } else { " and check that it shows the code ${std.text.escape_term_hazards(clip(s.code, 60))}" }}:\n\n    ${std.text.escape_term_hazards(s.url)}\n")
+}
+
+/// A sign-in whose answer comes back to a port of this machine.
+priv fn browser_login(c: Config, a: Account, open: bool, sig: i32) -> SignedIn needs { Sys, Api, Front } fails { AuthFault } {
+    // The port and path that a registered program has to name. OpenRouter takes any, and puts
+    // nothing of ours in its answer, so a secret path stands for the state there.
+    let codex = a.id == "openai-codex"
+    let port: u16 = if codex { 1455 } else { (parsed_u64(c.at("auth.redirect_ports.${a.id}", "0")) ?? 0).to_u16() }
+    let path = if codex { "/auth/callback" } else if a.flow == "paste" { "/callback/${fresh_word(16)?}" } else { "/callback" }
+    let l = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) {
+        .Ok(l) => l
+        .Err(e) => fail AuthFault { why: "Port $port for the browser's answer is in use ($e)" }
+    }
+    defer std.sys.Net.close_quiet(move l)
+    let _: Option<()> = try std.sys.Net.set_nonblocking(l, true)
+    let redirect = "http://${if codex { "localhost" } else { "127.0.0.1" }}:${std.sys.Net.local_port(l) ?? 0}$path"
+    let s = start_sign_in(c, a, "", redirect)?
+    show_page(a, s)
+    if open { open_in_browser(c, s.url) }
+    let q = match try oauth_wait(l, path, s.state, 300_000, sig) { .Ok(q) => q, .Err(e) => fail AuthFault { why: e.why } }
+    let bad = query_value(q, "error")
+    if !bad.is_empty() { fail AuthFault { why: "${a.name} said: ${std.text.escape_term_hazards(clip("$bad ${query_value(q, "error_description")}", 300))}", over: true } }
+    trade_code(c, a, s, query_value(q, "code"), s.verifier, redirect)?
+}
+
+/// Signs in from a terminal and stores what comes of it.
+pub fn account_login(c: Config, a: Account, browser: bool, area: str, label: str, open: bool, sig: i32) -> str needs { Sys, Api, Front } fails { AuthFault } {
+    // A browser on another machine cannot come back to this one.
+    let far = !first_text([c.secret("SSH_CONNECTION"), c.secret("SSH_CLIENT")]).is_empty()
+    if browser || a.flow == "paste" && !far { return keep_sign_in(c, a.id, browser_login(c, a, open && !far, sig)?, label)? }
+    let s = start_sign_in(c, a, area, "")?
+    show_page(a, s)
+    if open && !far { open_in_browser(c, s.url) }
+    if s.flow == "paste" {
+        let code = pasted_code(s, typed("  The code from that page: ") ?? "")
+        if code.is_empty() { fail AuthFault { why: "No code was given", over: true } }
+        return keep_sign_in(c, a.id, trade_code(c, a, s, code, s.verifier, "")?, label)?
+    }
+    let quiet = false
+    loop {
+        if !account_nap(std.num.max(s.every, 1), sig) { fail AuthFault { why: "Stopped" } }
+        match try poll_sign_in(c, a, mut s) {
+            .Ok(.Some(x)) => return keep_sign_in(c, a.id, x, label)?
+            .Ok(.None) => {}
+            .Err(e) => {
+                // A lost connection does not end the wait, a refusal does.
+                if e.over { fail e }
+                if !quiet { Front.note("  ${e.why}; still trying") }
+                quiet = true
+            }
+        }
+    }
+}
+
+priv fn source_word(s: str) -> str { match s { "hermes" => "Hermes Agent", "codex" => "Codex CLI", "qwen" => "Qwen CLI", "gh" => "GitHub CLI", "profile" => "another profile", _ => "" } }
+
+priv fn found_line(f: SignFound) -> str {
+    "${source_word(f.source)}: ${match find_account(f.id) { .Some(a) => a.name, .None => f.id }}${if f.label.is_empty() || f.label == source_word(f.source) { "" } else { " (${safe(f.label)})" }}${if f.note.is_empty() { "" } else { ". ${f.note}" }}"
+}
+
+/// How a stored sign-in stands, in a few words, without asking anyone.
+pub fn sign_in_state(c: Config, id: str, e: std.json.Value, now: i64) -> str needs { std.sys.Fs } {
+    if arg_str(e, "last_status", "") == "dead" { return "signed out: ${safe(arg_str(e, "last_error_message", ""))}" }
+    let wait = rests_until(e, false) - now
+    if wait > 0 { return "used up, back in ${span_word(wait + 59)}" }
+    let link = arg_str(e, "link", "")
+    let place = arg_str(e, "place", "")
+    if place == "gh" { return "signed in, kept by the GitHub CLI" }
+    let g = grant_of(e)
+    if place.starts_with("own:") { return "signed in, kept by another profile" }
+    if !link.is_empty() {
+        match try read_linked(link, place, "It") { .Ok(x) => g = x.1, .Err(x) => return x.why }
+    }
+    let by = if link.is_empty() { "" } else { ", kept by ${source_word(arg_str(e, "source", ""))}" }
+    let end = grant_end(g)
+    if end == 0 { return "signed in$by" }
+    if end > now { return "signed in$by, token good for ${span_word(end - now)}" }
+    if place == "codex" || place == "qwen" { return "ended; start ${source_word(place)} once to renew it" }
+    if g.refresh.is_empty() { "ended" } else { "signed in$by, renews with the next request" }
+}
+
+priv fn account_status(c: Config, only: str) -> u8 needs { Sys, Api } {
+    let auth = match try read_auth(c) { .Ok(v) => v, .Err(e) => return refuse(e.why) }
+    let now = unix_now()
+    let any = false
+    for a in all_accounts() {
+        if !only.is_empty() && a.id != only { continue }
+        for e in ordered_pool(pool_of(auth, a.id)) {
+            if arg_str(e, "auth_type", "api_key") != "oauth" { continue }
+            any = true
+            put("${padded(a.id, 15)} ${padded(safe(arg_str(e, "label", "")), 24)} ${sign_in_state(c, a.id, e, now)}")
+        }
+        if only.is_empty() { continue }
+        for k in pool_keys(auth, a.id, "fill_first", 0, 0, now) {
+            let key = if k.oauth { match try account_key(c, a.id, k, "") { .Ok(x) => x, .Err(e) => return refuse(e.why) } } else { k.clone() }
+            match try account_facts(c, a, key) { .Ok(ls) => { for l in ls { put("  $l") } }, .Err(e) => return refuse(e.why) }
+            any = true
+            break
+        }
+    }
+    if !any {
+        put(if only.is_empty() { "No sign-ins. 'bhermes auth login PROVIDER' makes one; 'bhermes auth list' shows API keys." } else { "Not signed in to $only." })
+        let n = find_sign_ins(c).len()
+        if n > 0 { put("$n found in other programs on this machine: bhermes auth import") }
+        return if only.is_empty() { 0 } else { 1 }
+    }
+    0
+}
+
+/// Takes over the sign-ins that `which` names: a program, a provider or "all". "" asks for each.
+priv fn account_import(c: Config, which: str, label: str) -> u8 needs { Sys } {
+    if is_one(which, ["claude", "claude-code", "anthropic"]) { return refuse(CLAUDE_TEXT) }
+    let all = find_sign_ins(c)
+    let want: Vec<SignFound> = []
+    for f in all { if which.is_empty() || which == "all" || which == f.source || which == f.id || find_provider(which) is .Some(p) && p.id == f.id { want.push(f.clone()) } }
+    if want.is_empty() {
+        put(if all.is_empty() { "No sign-in of Hermes Agent, Codex CLI, Qwen CLI or the GitHub CLI was found on this machine." } else { "Nothing found for '${safe(which)}'. There is:" })
+        for f in all { put("  ${found_line(f)}") }
+        return 1
+    }
+    let ask = which.is_empty()
+    if ask && !std.sys.Stdio.is_tty(0) {
+        put("Found on this machine:")
+        for f in want { put("  ${padded(f.source, 8)} ${f.id}: ${found_line(f)}") }
+        put("'bhermes auth import NAME' or 'bhermes auth import all' uses them.")
+        return 0
+    }
+    let n: u64 = 0
+    for w in want {
+        let f = w.clone()
+        if ask && std.text.ascii_lower_str(typed("Use ${found_line(f)}? [y/N] ") ?? "").trim() != "y" { continue }
+        if !label.is_empty() { f.label = label.clone() }
+        match try link_sign_in(c, f) {
+            .Ok(_) => {
+                n += 1
+                put("${f.id} now uses the sign-in of ${source_word(f.source)}. It stays there and is not copied.")
+            }
+            .Err(e) => return refuse(e.why)
+        }
+    }
+    if n == 0 { put("Nothing was changed.") }
+    0
+}
+
+priv fn account_logout(c: Config, id: str, word: str) -> u8 needs { Sys } {
+    let gone: Vec<str> = []
+    let borrowed = ""
+    let missing = false
+    match try edit_pool(c, id, |rows| {
+        let order = ordered_pool(rows)
+        let only = if word.is_empty() { "" } else { match pool_index(order, word) {
+            .Some(i) => arg_str(order[i], "id", "")
+            .None => {
+                missing = true
+                ""
+            }
+        } }
+        let out: Vec<std.json.Value> = []
+        for e in rows {
+            let ours = arg_str(e, "auth_type", "") == "oauth" || arg_str(e, "source", "") == "sign-in"
+            if missing || !ours || !word.is_empty() && arg_str(e, "id", "") != only {
+                out.push(e.clone())
+                continue
+            }
+            gone.push(arg_str(e, "label", ""))
+            if !arg_str(e, "link", "").is_empty() { borrowed = source_word(arg_str(e, "source", "")) }
+        }
+        out
+    }) { .Ok(_) => {}, .Err(e) => return refuse(e.why) }
+    if gone.is_empty() { return refuse(if missing { "No sign-in '$word' at $id." } else { "Not signed in to $id." }) }
+    for g in gone { put("Signed out of $id (${safe(g)}) here.") }
+    if !borrowed.is_empty() { put("$borrowed itself stays signed in.") }
+    0
+}
+
+/// The sign-in part of `bhermes auth`. `.None` for what is about keys.
+pub fn account_command(c: Config, args: Vec<str>, sig: i32, asks: bool) -> Option<u8> needs { Sys, Api, Front, std.sys.Tty } {
+    let rest = args.clone()
+    let label = option_of_providers(mut rest, "--label")
+    let kind = option_of_providers(mut rest, "--type")
+    let area = option_of_providers(mut rest, "--region")
+    let what = if rest.is_empty() { "" } else { rest[0].clone() }
+    if what == "add" && is_one(kind, ["oauth", "account"]) { what = "login" }
+    if !is_one(what, ["login", "logout", "import", "status"]) { return .None }
+    let words: Vec<str> = []
+    let browser = false
+    let open = true
+    for w in rest[1..] {
+        match w {
+            "--browser" => browser = true
+            "--no-browser" | "--no-open" => open = false
+            "--yes" | "-y" => {}
+            _ => if w.starts_with("-") { return .Some(refuse("Unknown option $w")) } else { words.push(w.clone()) }
+        }
+    }
+    let name = if words.is_empty() { "" } else { words[0].clone() }
+    if what == "import" { return .Some(account_import(c, name, label)) }
+    if what == "status" && name.is_empty() { return .Some(account_status(c, "")) }
+    if name.is_empty() { return .Some(refuse("Usage:\n${ACCOUNT_USAGE.trim_end()}")) }
+    let a = match account_named(name) { .Ok(a) => a, .Err(e) => {
+        if what == "status" && find_provider(name) is .Some(_) { return .None }
+        return .Some(refuse(e))
+    } }
+    .Some(match what {
+        "status" => account_status(c, a.id)
+        "logout" => account_logout(c, a.id, if words.len() > 1 { words[1].clone() } else { "" })
+        _ => {
+            if !asks { return .Some(refuse("A sign-in needs a terminal: bhermes auth login ${a.id}")) }
+            match try account_login(c, a, browser, area, label, open, sig) {
+                .Ok(n) => {
+                    put("Signed in to ${a.name}${if n.is_empty() { "" } else { " as ${safe(n)}" }}. Use it with: bhermes model set NAME --provider ${a.id}")
+                    0
+                }
+                .Err(e) => refuse(e.why)
+            }
+        }
+    })
+}
+
+/// The account part of `bhermes setup`: answers the provider to use, or "".
+pub fn account_setup(c: Config) -> str needs { Sys, Api, Front, std.sys.Tty } {
+    let found = find_sign_ins(c)
+    let usable: Vec<Account> = []
+    for a in all_accounts() { if a.flow == "paste" || a.flow != "none" && !client_for(c, a.id).is_empty() { usable.push(a.clone()) } }
+    say("\nAn account or plan\n")
+    for i in 0..found.len() { say("  ${i + 1}. ${found_line(found[i])}\n") }
+    for i in 0..usable.len() { say("  ${found.len() + i + 1}. Sign in to ${usable[i].name}\n") }
+    if usable.len() < 5 { say("  Others need a client ID first; 'bhermes auth login PROVIDER' tells how.\n  Coding plans of Z.AI, Kimi, MiniMax, Alibaba and StepFun work with their key: bhermes auth add PROVIDER\n") }
+    let n = parsed_u64(typed("Number: ") ?? "") ?? 0
+    if n < 1 || n > found.len() + usable.len() { return "" }
+    if n <= found.len() {
+        let f = found[n - 1].clone()
+        return match try link_sign_in(c, f) { .Ok(_) => f.id.clone(), .Err(e) => {
+            let _ = refuse(e.why)
+            ""
+        } }
+    }
+    let a = usable[n - 1 - found.len()].clone()
+    match try account_login(c, a, false, "", "", true, -1) { .Ok(_) => a.id.clone(), .Err(e) => {
+        let _ = refuse(e.why)
+        ""
+    } }
+}

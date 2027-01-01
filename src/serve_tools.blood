@@ -1,0 +1,654 @@
+/// What an agent can do, for the capabilities pages: skills and the skills hub, toolsets, MCP
+/// servers and plugins. Everything is done by the functions behind the same commands. Paths and
+/// shapes are Hermes Agent's `hermes_cli/web_routers` and `tui_gateway` (MIT, Nous Research).
+namespace bhermes
+
+/// What follows `head` in a path, or `.None`.
+pub fn path_after(path: str, head: str) -> Option<str> { if path.starts_with(head) && path.len() > head.len() { .Some(path[head.len()..].clone()) } else { .None } }
+
+/// "" is a success here.
+pub fn done_or(bad: str, o: Obj) -> Res { if bad.is_empty() { Res.ok("{\"ok\":true${if o.done() == "{}" { "" } else { ",${o.done()[1..o.done().len() - 1]}" }}}") } else { Res.fail(if bad.contains("not found") || bad.contains("There is no") { 404 } else { 400 }, bad) } }
+
+/// Runs this program once more, with the home of `c`, and keeps what it prints. For work that would
+/// disturb the connections and settings of the running server.
+pub fn self_run(c: Config, args: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let cmd = std.sys.command("env")
+    cmd.args = ["BHERMES_HOME=${c.home}", std.sys.Process.self_path() ?? "bhermes"]
+    for a in args { cmd.args.push(a.clone()) }
+    match try run_bounded(cmd, seconds * 1_000_000_000) { .Ok(r) => r, .Err(e) => Ran { code: 127, out: "$e", timed_out: false } }
+}
+
+/// The last line of `text` that is a JSON object.
+pub fn last_json(text: str) -> std.json.Value {
+    let v = std.json.Value.Null
+    for l in text.lines() { if l.starts_with("{") { if (try std.json.Value.parse(l)) is .Ok(x) { v = x.clone() } } }
+    v
+}
+
+/// `v` with the values that were shown as `MASK` taken from `old` again.
+priv fn unmasked(v: std.json.Value, old: std.json.Value, depth: u64) -> str {
+    if depth > 40 { return "null" }
+    if v is .Object { keys, values } {
+        let o = Obj.new()
+        for i in 0..keys.len() { o.raw(json_key(keys[i]), unmasked(values[i], json_member(old, keys[i]), depth + 1)) }
+        return o.done()
+    }
+    if v.as_str() is .Some(s) && s == MASK && old.as_str() is .Some(was) { return js(was) }
+    v.encode()
+}
+
+// ── Skills ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Every skill with its source and use, those that are switched off too.
+pub fn skills_json(c: Config) -> str needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    let base: Vec<str> = []
+    for r in bundled_rows(c) { base.push(r.0.clone()) }
+    let off = c.names("skills.disabled")
+    for s in skills_with(c, true) {
+        let hub = hub_record(c, s.name) is .Some(_)
+        let u = skill_usage_of(c, s.name)
+        let o = Obj.new()
+        o.text("name", s.name)
+        o.text("description", s.about)
+        o.text("category", s.category)
+        o.flag("enabled", !off.contains(s.name))
+        o.text("path", s.dir)
+        o.num("usage", u.uses + u.views + u.patches)
+        o.text("provenance", if hub { "hub" } else if s.place != "home" { "external" } else if base.contains(s.name) { "bundled" } else { "agent" })
+        o.raw("hub_name", if hub { js(s.name) } else { "null" })
+        o.flag("locked", u.pinned)
+        rows.push(o.done())
+    }
+    json_array(rows)
+}
+
+priv fn hub_row(h: HubSkill) -> Rec {
+    let o = Rec.new()
+    o.put("name", h.name)
+    o.put("description", h.about)
+    o.put("source", h.source)
+    o.put("identifier", h.id)
+    o.put("trust_level", h.trust)
+    o.put_raw("repo", if h.source == "github" && h.id.split("/").len() > 1 { js(std.text.join(h.id.split("/")[0..2].to_vec(), "/")) } else { "null" })
+    o.put_raw("tags", "[]")
+    o
+}
+
+/// Hub skills that are here, by identifier.
+priv fn hub_here(c: Config) -> str needs { std.sys.Fs } {
+    let o = Obj.new()
+    for s in skills_with(c, true) {
+        if hub_record(c, s.name) is .Some(r) { o.raw(json_key(arg_str(r, "identifier", s.name)), "{\"name\":${js(s.name)},\"trust_level\":${json_member(r, "trust_level").encode()},\"scan_verdict\":${json_member(r, "scan_verdict").encode()}}") }
+    }
+    o.done()
+}
+
+/// A name for an action log: the verb and what of the word a file name can hold.
+priv fn action_for(verb: str, word: str) -> str {
+    let out = "$verb-"
+    for b in std.bytes.of_str(std.text.ascii_lower_str(clip(word, 60))) { out.push_byte(if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' { b } else { '-' }) }
+    "$out-${sha256_hex(std.bytes.of_str(word))[0..8]}"
+}
+
+priv fn arg_word(s: str) -> bool { !s.is_empty() && !s.starts_with("-") && s.len() <= 400 && !s.contains("\n") && !s.contains("\0") }
+
+priv fn hub_rest(c: Config, r: Req, what: str) -> Res needs { Sys, sql.Db, Web, Api, http.Client } {
+    let get = r.method == "GET" || r.method == "HEAD"
+    let v = r.json()
+    match what {
+        "sources" if get => Res.ok("{\"sources\":[{\"id\":\"official\",\"label\":\"Official\"},{\"id\":\"index\",\"label\":\"Hermes index\",\"available\":true},{\"id\":\"github\",\"label\":\"GitHub\"}],\"index_available\":true,\"featured\":[],\"installed\":${hub_here(c)}}")
+        "official" if get => {
+            let (rows, bad) = hub_search(c, "", "official", 100_000)
+            if rows.is_empty() && !bad.is_empty() { return Res.fail(502, bad[0]) }
+            let here = hub_here(c)
+            let out: Vec<str> = []
+            for h in rows {
+                let p = h.id.split("/")
+                let o = hub_row(h)
+                o.put("category", if p.len() > 2 { p[1].clone() } else { "general" })
+                o.put_bool("installed", here.contains(js(h.id)))
+                out.push(o.done())
+            }
+            Res.ok("{\"skills\":${json_array(out)}}")
+        }
+        "search" if get => {
+            if r.param("q").trim().is_empty() { return Res.ok("{\"results\":[],\"source_counts\":{},\"timed_out\":[],\"installed\":{}}") }
+            let (rows, bad) = hub_search(c, r.param("q"), if r.param("source").is_empty() { "all" } else { r.param("source") }, std.num.clamp(parsed_u64(r.param("limit")) ?? 20, 1, 50))
+            let out: Vec<str> = []
+            let n: Map<str, i64> = Map.new()
+            for h in rows {
+                out.push(hub_row(h).done())
+                n.insert(h.source.clone(), (n.get(h.source) ?? 0) + 1)
+            }
+            Res.ok("{\"results\":${json_array(out)},\"source_counts\":${count_json(n)},\"timed_out\":${std.json.encode<Vec<str>>(bad)},\"installed\":${hub_here(c)}}")
+        }
+        "preview" | "scan" if get => {
+            let full = match full_identifier(c, r.param("identifier")) { .Ok(x) => x, .Err(e) => return Res.fail(404, e) }
+            let b = match hub_fetch(c, full) { .Ok(x) => x, .Err(e) => return Res.fail(502, e) }
+            let o = hub_row(HubSkill { name: b.name.clone(), about: skill_meta(bundle_text(b, "SKILL.md")).1, source: b.source.clone(), id: b.id.clone(), trust: b.trust.clone() })
+            if what == "preview" {
+                let names: Vec<str> = []
+                for f in b.files { names.push(f.0.clone()) }
+                names.sort()
+                o.put("skill_md", bundle_text(b, "SKILL.md"))
+                o.put_strs("files", names)
+                return Res.ok(o.done())
+            }
+            let stage = "${c.home}/skills/.hub/quarantine/${new_id()}"
+            defer { let _: Option<()> = try std.sys.Fs.remove_tree(stage) }
+            let wrong = write_bundle(b, "$stage/skill")
+            if !wrong.is_empty() { return Res.fail(400, wrong) }
+            let scan = scan_skill("$stage/skill", b.name, if b.source == "github" { o.str("repo") } else { b.source.clone() }, b.trust)
+            let (say, why) = install_decision(scan, false)
+            let rows: Vec<str> = []
+            let n: Map<str, i64> = Map.new()
+            for s in ["critical", "high", "medium", "low"] { n.insert(s.clone(), 0) }
+            for f in scan.findings {
+                rows.push("{\"severity\":${js(f.severity)},\"category\":${js(f.category)},\"file\":${js(f.file)},\"line\":${f.line},\"description\":${js(f.why)}}")
+                n.insert(f.severity.clone(), (n.get(f.severity) ?? 0) + 1)
+            }
+            o.put("verdict", scan.verdict)
+            o.put("summary", scan_report(scan, false))
+            o.put("policy", if say == "block" || say == "ask" { say } else { "allow" })
+            o.put_raw("policy_reason", if why.is_empty() { "null" } else { js(why) })
+            o.put_raw("findings", json_array(rows))
+            o.put_raw("severity_counts", count_json(n))
+            Res.ok(o.done())
+        }
+        "updates" if get => {
+            let out: Vec<str> = []
+            for s in hub_states(c, "") { if s.1 == "update_available" { let h = hub_record(c, s.0) ?? std.json.Value.Null; out.push("{\"name\":${js(s.0)},\"identifier\":${js(arg_str(h, "identifier", ""))},\"source\":${js(arg_str(h, "source", ""))}}") } }
+            Res.ok("{\"updates\":${json_array(out)}}")
+        }
+        "install" if r.method == "POST" => {
+            let id = arg_str(v, "identifier", "").trim()
+            if arg_word(id) { start_action(c, action_for("skills-install", id), ["skills", "install", id, "--yes"]) } else { Res.fail(400, "identifier is required") }
+        }
+        "uninstall" | "update-one" if r.method == "POST" => {
+            let n = arg_str(v, "name", "").trim()
+            if !arg_word(n) { return Res.fail(400, "name is required") }
+            start_action(c, action_for("skills-$what", n), if what == "uninstall" { ["skills", "uninstall", n, "--yes"] } else { ["skills", "update", n] })
+        }
+        "update" if r.method == "POST" => start_action(c, "skills-update", ["skills", "update"])
+        _ => Res.fail(404, "Not Found")
+    }
+}
+
+/// One change to a skill by the person, past the gate that waits for the person.
+priv fn skill_op(c: Config, v: std.json.Value, action: str) -> Res needs { Sys } {
+    let o = Rec.new()
+    o.put("action", action)
+    o.put("name", arg_str(v, "name", ""))
+    o.put("content", arg_str(v, "content", ""))
+    o.put("category", arg_str(v, "category", ""))
+    let out = apply_skill_ops(c, json_of("{\"operations\":[${o.done()}]}"), "user")
+    let bad = arg_str(json_of(out), "error", "")
+    if bad.is_empty() { Res.ok("{\"success\":true,\"ok\":true,\"name\":${js(arg_str(v, "name", ""))}}") } else { Res.fail(if bad.contains("not found") { 404 } else { 400 }, bad) }
+}
+
+priv fn skill_switch(c: Config, name: str, on: bool) -> str needs { std.sys.Fs } {
+    if !skills_with(c, true).any({ s => s.name == name }) { return "Skill '${clip(name, 80)}' not found." }
+    let off = c.reload().names("skills.disabled").filter({ n => n != name })
+    if !on { off.push(name.clone()) }
+    let x = c.clone()
+    match try set_config(mut x, ["skills", "disabled"], .Some(std.json.encode<Vec<str>>(off))) { .Ok(_) => "", .Err(e) => e.why }
+}
+
+priv fn skills_rest(c: Config, r: Req) -> Option<Res> needs { Sys, sql.Db, Web, Api, http.Client } {
+    let v = r.json()
+    let name = arg_str(v, "name", "")
+    if path_after(r.path, "/api/skills/hub/") is .Some(w) { return .Some(hub_rest(c, r, w)) }
+    .Some(match r.path {
+        "/api/skills" if r.method == "GET" => Res.ok(skills_json(c))
+        "/api/skills" if r.method == "POST" => skill_op(c, v, "create")
+        "/api/skills/content" if r.method == "PUT" => skill_op(c, v, "patch")
+        "/api/skills/content" if r.method == "GET" => {
+            for k in skills_with(c, true) { if k.name == r.param("name") { return .Some(Res.ok("{\"name\":${js(k.name)},\"content\":${js(std.sys.Fs.read_text("${k.dir}/SKILL.md") ?? "")},\"path\":${js("${k.dir}/SKILL.md")}}")) } }
+            Res.fail(404, "Skill '${clip(r.param("name"), 80)}' not found.")
+        }
+        "/api/skills/toggle" if r.method == "PUT" => {
+            let o = Obj.new()
+            o.text("name", name)
+            o.flag("enabled", arg_bool(v, "enabled", true))
+            done_or(skill_switch(c, name, arg_bool(v, "enabled", true)), o)
+        }
+        "/api/skills/lock" if r.method == "PUT" => {
+            if skill_named(c, name) is .None { return .Some(Res.fail(404, "Skill '${clip(name, 80)}' not found.")) }
+            note_skill(c, name, if arg_bool(v, "locked", true) { "pin" } else { "unpin" })
+            Res.ok("{\"ok\":true,\"name\":${js(name)},\"locked\":${arg_bool(v, "locked", true)}}")
+        }
+        _ => return .None
+    })
+}
+
+// ── Toolsets ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn toolset_json(t: ToolsetRow) -> Rec {
+    let o = Rec.new()
+    o.put("name", t.name)
+    o.put("label", t.label)
+    o.put("description", t.label)
+    o.put_bool("enabled", t.on)
+    o.put_bool("configured", true)
+    o.put_int("tool_count", t.tools.len().to_i64())
+    o.put_strs("tools", t.tools)
+    o
+}
+
+pub fn toolsets_json(c: Config) -> str {
+    let out: Vec<str> = []
+    for t in toolset_rows(c) { out.push(toolset_json(t).done()) }
+    json_array(out)
+}
+
+priv fn toolsets_rest(c: Config, r: Req) -> Option<Res> needs { Sys } {
+    if r.path == "/api/tools/toolsets" { return if r.method == "GET" { .Some(Res.ok(toolsets_json(c))) } else { .None } }
+    let .Some(name) = path_after(r.path, "/api/tools/toolsets/") else { return .None }
+    if (try name.find("/")) is .Ok(at) { return services_rest(c, name[..at].clone(), name[at + 1..].clone(), r) }
+    if r.method != "PUT" { return .None }
+    let on = arg_bool(r.json(), "enabled", true)
+    let o = Obj.new()
+    o.text("name", name)
+    o.flag("enabled", on)
+    .Some(done_or(switch_toolsets(c, [name], on), o))
+}
+
+// ── MCP ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// A server as the page lists it: names of variables, never their values.
+priv fn mcp_row(c: Config, name: str, e: std.json.Value, plugin: str) -> str needs { std.sys.Fs } {
+    let web = has_arg(e, "url")
+    let s = mcp_server(c, name, e)
+    let o = Obj.new()
+    o.text("name", name)
+    o.text("transport", if web { "http" } else { "stdio" })
+    o.raw("url", if web { js(plain_url(arg_str(e, "url", ""))) } else { "null" })
+    o.raw("command", if web { "null" } else { js(arg_str(e, "command", "")) })
+    let args: Vec<str> = []
+    for a in json_strings(json_member(e, "args")) { args.push(mcp_clean_error(a)) }
+    o.raw("args", std.json.encode<Vec<str>>(args))
+    o.raw("env", std.json.encode<Vec<str>>(json_keys(json_member(e, "env"))))
+    o.raw("auth", if s.oauth { "\"oauth\"" } else if json_keys(json_member(e, "headers")).any({ h => std.text.ascii_lower_str(h) == "authorization" }) { "\"header\"" } else { "null" })
+    o.raw("oauth_tokens_present", if s.oauth { "${oauth_signed_in(c, name)}" } else { "null" })
+    o.flag("enabled", s.enabled)
+    o.raw("tools", json_member(e, "tools").encode())
+    o.text("source", if plugin.is_empty() { "config" } else { "plugin" })
+    o.raw("plugin", if plugin.is_empty() { "null" } else { js(plugin) })
+    o.done()
+}
+
+/// The servers of `config.yaml`, then those that plugins bring, with the plugin's name.
+priv fn mcp_named_entries(c: Config) -> Vec<(str, std.json.Value, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, std.json.Value, str)> = []
+    let own = c.section(["mcp_servers"])
+    for n in json_keys(own) { out.push((n.clone(), json_member(own, n), "")) }
+    for p in active_plugins(c) { for s in p.servers { if !has_arg(own, s.0) { out.push((s.0.clone(), json_value(s.1), p.name.clone())) } } }
+    out
+}
+
+pub fn mcp_rows(c: Config) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in mcp_named_entries(c) { out.push(mcp_row(c, e.0, e.1, e.2)) }
+    json_array(out)
+}
+
+/// Saves a server. "" or why not: the same checks as `mcp add`.
+priv fn mcp_put(c: Config, name: str, e: std.json.Value, over: bool) -> str needs { std.sys.Fs } {
+    if !arg_word(name) || name.contains("/") || !e.is_object() { return "A server needs a name and its settings" }
+    if arg_str(e, "url", "").is_empty() && arg_str(e, "command", "").is_empty() { return "A server needs a url or a command" }
+    if !over && mcp_named_entries(c).any({ x => x.0 == name }) { return "Server '$name' already exists" }
+    let issues = mcp_entry_issues(mcp_server(c, name, e))
+    if !issues.is_empty() { return "Server '$name' rejected: ${issues[0]}" }
+    let x = c.clone()
+    match try set_config(mut x, ["mcp_servers", name.clone()], .Some(e.encode())) { .Ok(_) => "", .Err(why) => why.why }
+}
+
+/// A new server from a page's form or an RPC's parameters. A token goes into `.env`.
+priv fn mcp_add_from(c: Config, v: std.json.Value) -> str needs { std.sys.Fs } {
+    let name = arg_str(v, "name", "").trim()
+    let e = if json_member(v, "config").is_object() { json_member(v, "config") } else {
+        let o = Rec.new()
+        for k in ["url", "command", "transport", "auth"] { if !arg_str(v, k, "").is_empty() && arg_str(v, k, "") != "header" { o.put(k, arg_str(v, k, "")) } }
+        for k in ["args", "env", "headers"] { if json_member(v, k).len() > 0 { o.put_raw(k, json_member(v, k).encode()) } }
+        json_of(o.done())
+    }
+    let token = arg_str(v, "bearer_token", "").trim()
+    if token.is_empty() { return mcp_put(c, name, e, false) }
+    if mcp_named_entries(c).any({ x => x.0 == name }) { return "Server '$name' already exists" }
+    let key = mcp_key_name(name)
+    let bad = save_env(c, key, .Some(token))
+    if !bad.is_empty() { return bad }
+    mcp_put(c, name, json_value(json_with(e, ["headers"], .Some("{\"Authorization\":\"Bearer $${$key}\"}"))), false)
+}
+
+/// Connects to a server and lists its tools: from the running connection, or by a run of its own.
+priv fn mcp_try(c: Config, name: str, fresh: bool) -> str needs { Sys } {
+    if !arg_word(name) { return "{\"ok\":false,\"tools\":[],\"error\":\"No such server\",\"oauth_needed\":false}" }
+    if !fresh { if Mcp.state(name) is .Some(st) && st.phase == .Ready {
+        let rows: Vec<str> = []
+        for t in mcp_own_tools(st) { rows.push("{\"name\":${js(t.raw)},\"description\":${js(t.description)}}") }
+        return "{\"ok\":true,\"tools\":${json_array(rows)},\"oauth_needed\":false}"
+    } }
+    let ran = self_run(c, ["mcp", "get", name.clone(), "--json", "--probe"], 70)
+    let p = json_member(last_json(ran.out), "probe")
+    let why = arg_str(p, "error", if p.is_object() { "" } else { clip(ran.out.trim(), 400) })
+    "{\"ok\":${arg_bool(p, "ok", false)},\"tools\":${if json_member(p, "tools").is_array() { json_member(p, "tools").encode() } else { "[]" }},\"error\":${if why.is_empty() { "null" } else { js(why) }},\"oauth_needed\":${why.contains("mcp login") || why.contains("HTTP 401")}}"
+}
+
+/// A sign-in that runs beside the server: `mcp login` opens a port for the browser's answer, and
+/// its log holds the address to open.
+priv fn mcp_flow(c: Config, name: str) -> Rec needs { Sys } {
+    let st = json_of(action_state(c, action_for("mcp-login", name), 400) ?? "{}")
+    let url = ""
+    let why = ""
+    for l in json_strings(json_member(st, "lines")) {
+        if url.is_empty() && l.trim().starts_with("http") { url = l.trim() }
+        if l.trim().starts_with("✗") { why = l.trim().replace("✗", "").trim() }
+    }
+    let code = json_member(st, "exit_code").as_i64() ?? -1
+    let o = Rec.new()
+    o.put("flow_id", action_for("mcp-login", name))
+    o.put("server_name", name)
+    o.put("status", if code == 0 { "approved" } else if arg_bool(st, "running", false) { if url.is_empty() { "starting" } else { "authorization_required" } } else { "error" })
+    o.put_raw("authorization_url", if url.is_empty() { "null" } else { js(url) })
+    o.put_raw("error", if code == 0 || arg_bool(st, "running", false) { "null" } else { js(if why.is_empty() { "The sign-in did not finish" } else { why }) })
+    o
+}
+
+priv fn mcp_start_login(c: Config, name: str) -> Rec needs { Sys } {
+    let _ = start_action(c, action_for("mcp-login", name), ["mcp", "login", name.clone()])
+    // The address is there as soon as the server has been asked where to sign in.
+    for _n in 0..100 {
+        let f = mcp_flow(c, name)
+        if f.str("status") != "starting" { return f }
+        mcp_pause(150)
+    }
+    mcp_flow(c, name)
+}
+
+priv fn mcp_flow_name(c: Config, id: str) -> str needs { std.sys.Fs } {
+    for e in mcp_named_entries(c) { if action_for("mcp-login", e.0) == id { return e.0.clone() } }
+    ""
+}
+
+priv fn mcp_rest(c: Config, r: Req) -> Option<Res> needs { Sys } {
+    let v = r.json()
+    if path_after(r.path, "/api/mcp/oauth/flows/") is .Some(id) {
+        let name = mcp_flow_name(c, id)
+        if name.is_empty() { return .Some(Res.fail(404, "OAuth flow not found or expired")) }
+        if r.method == "DELETE" {
+            stop_action(c, id)
+            return .Some(Res.ok("{\"ok\":true}"))
+        }
+        let f = mcp_flow(c, name)
+        if f.str("status") == "approved" { f.put_raw("tools", json_member(json_of(mcp_try(c, name, false)), "tools").encode()) }
+        return .Some(Res.ok(f.done()))
+    }
+    if r.path == "/api/mcp/catalog" { return .Some(Res.ok("{\"entries\":[],\"diagnostics\":[]}")) }
+    if r.path == "/api/mcp/servers" {
+        return .Some(match r.method {
+            "GET" => Res.ok("{\"servers\":${mcp_rows(c)}}")
+            "POST" => {
+                let bad = mcp_add_from(c, v)
+                if !bad.is_empty() { return .Some(Res.fail(if bad.contains("already exists") { 409 } else { 400 }, bad)) }
+                let x = c.reload()
+                let n = arg_str(v, "name", "").trim()
+                Res.ok(mcp_row(x, n, json_member(x.section(["mcp_servers"]), n), ""))
+            }
+            "PUT" => {
+                let old = json_member(json_of(yaml_to_json_server(c.yaml_text, true) ?? "{}"), "mcp_servers")
+                let all = json_of(unmasked(json_member(v, "servers"), old, 0))
+                if !all.is_object() { return .Some(Res.fail(400, "servers must be an object")) }
+                for n in json_keys(all) { for i in mcp_entry_issues(mcp_server(c, n, json_member(all, n))) { return .Some(Res.fail(400, "$n: $i")) } }
+                let x = c.clone()
+                match try set_config(mut x, ["mcp_servers"], .Some(all.encode())) { .Ok(_) => Res.ok("{\"ok\":true}"), .Err(e) => Res.fail(400, e.why) }
+            }
+            _ => return .None
+        })
+    }
+    let .Some(rest) = path_after(r.path, "/api/mcp/servers/") else { return .None }
+    let verb = ""
+    for end in ["/test", "/auth", "/sign-out", "/enabled", "/tools"] { if rest.ends_with(end) { verb = end.clone() } }
+    let name = rest[0..rest.len() - verb.len()].clone()
+    let found: Option<(str, std.json.Value, str)> = .None
+    for e in mcp_named_entries(c) { if e.0 == name { found = .Some((e.0.clone(), e.1.clone(), e.2.clone())) } }
+    let .Some(e) = found else { return .Some(Res.fail(404, "Server '${clip(name, 80)}' not found")) }
+    let x = c.clone()
+    .Some(match verb {
+        "" if r.method == "DELETE" => {
+            if !e.2.is_empty() { return .Some(Res.fail(409, "Server '$name' is provided by plugin '${e.2}' and cannot be modified")) }
+            if (try set_config(mut x, ["mcp_servers", name.clone()], .None)) is .Err(why) { return .Some(Res.fail(400, why.why)) }
+            oauth_forget(c, name)
+            Res.ok("{\"ok\":true}")
+        }
+        "/test" if r.method == "POST" => Res.ok(mcp_try(c, name, r.param("refresh") == "true"))
+        "/auth" if r.method == "POST" => Res.ok(mcp_start_login(c, name).done())
+        "/auth" if r.method == "GET" => Res.ok("{\"stored\":${oauth_signed_in(c, name)}}")
+        "/sign-out" if r.method == "POST" => {
+            oauth_forget(c, name)
+            Res.ok("{\"ok\":true}")
+        }
+        "/enabled" if r.method == "PUT" => {
+            let o = Obj.new()
+            o.text("name", name)
+            o.flag("enabled", arg_bool(v, "enabled", true))
+            done_or(set_server_on(c, name, arg_bool(v, "enabled", true)), o)
+        }
+        "/tools" if r.method == "PUT" => {
+            let o = Rec.new()
+            for k in ["include", "exclude"] { if json_member(v, k).is_array() { o.put_raw(k, json_member(v, k).encode()) } }
+            let was = json_member(e.1, "tools")
+            for k in ["resources", "prompts"] { if has_arg(was, k) { o.put_raw(k, json_member(was, k).encode()) } }
+            let next: Option<str> = if o.done() == "{}" { .None } else { .Some(o.done()) }
+            match try set_config(mut x, ["mcp_servers", name.clone(), "tools"], next) { .Ok(_) => Res.ok("{\"ok\":true,\"name\":${js(name)},\"tools\":${if o.done() == "{}" { "null" } else { o.done() }}}"), .Err(why) => Res.fail(400, why.why) }
+        }
+        _ => return .None
+    })
+}
+
+priv fn mcp_rpc_call(c: Config, method: str, p: std.json.Value) -> Option<str> needs { Sys } fails { RpcError } {
+    let name = arg_str(p, "name", "")
+    if method != "mcp.servers.list" && method != "mcp.servers.status" && method != "mcp.servers.add" && method != "mcp.catalog" && method != "reload.mcp" {
+        if !mcp_named_entries(c).any({ x => x.0 == name }) { fail rpc_err(4004, "There is no MCP server '${clip(name, 80)}'") }
+    }
+    let x = c.clone()
+    .Some(match method {
+        "mcp.catalog" => "{\"servers\":[]}"
+        "mcp.servers.list" => "{\"servers\":${mcp_rows(c)}}"
+        "mcp.servers.status" => {
+            let rows: Vec<str> = []
+            for e in mcp_named_entries(c) {
+                let s = mcp_server(c, e.0, e.1)
+                let st = Mcp.state(e.0)
+                let (word, n): (str, u64) = match st { .Some(t) => (match t.phase { .Ready => "connected", .Connecting => "connecting", _ => "failed" }, t.tools.len()), .None => ("configured", 0) }
+                let o = Obj.new()
+                o.text("name", e.0)
+                o.text("transport", if s.url.is_empty() { "stdio" } else { "http" })
+                o.num("tools", n.to_i64())
+                o.flag("connected", word == "connected")
+                o.flag("disabled", !s.enabled)
+                o.text("status", if s.enabled { word } else { "disabled" })
+                o.text("source", if e.2.is_empty() { "config" } else { "plugin" })
+                o.raw("plugin", if e.2.is_empty() { "null" } else { js(e.2) })
+                o.flag("needs_auth", s.oauth && !oauth_signed_in(c, e.0))
+                rows.push(o.done())
+            }
+            "{\"servers\":${json_array(rows)},\"checked_at\":${gw_now_s() * 1000}}"
+        }
+        "mcp.servers.add" => {
+            let bad = mcp_add_from(c, p)
+            if !bad.is_empty() { fail rpc_err(4000, bad) }
+            let n = c.reload()
+            "{\"ok\":true,\"name\":${js(name)},\"server\":${mcp_row(n, name, json_member(n.section(["mcp_servers"]), name), "")}}"
+        }
+        "mcp.servers.remove" => {
+            if (try set_config(mut x, ["mcp_servers", name.clone()], .None)) is .Err(e) { fail rpc_err(5000, e.why) }
+            oauth_forget(c, name)
+            "{\"ok\":true,\"removed\":true}"
+        }
+        "mcp.servers.test" => mcp_try(c, name, arg_bool(p, "refresh", false))
+        "mcp.servers.set_api_key" => {
+            let e = json_member(c.section(["mcp_servers"]), name)
+            if !e.is_object() { fail rpc_err(4003, "A plugin provides '$name'; its key cannot be set here") }
+            let web = has_arg(e, "url")
+            let key = arg_str(p, "env_var", mcp_key_name(name))
+            let bad = save_env(c, key, .Some(arg_str(p, "value", "").trim()))
+            if !bad.is_empty() { fail rpc_err(4000, bad) }
+            let spot: Vec<str> = if web { ["mcp_servers", name.clone(), "headers", "Authorization"] } else { ["mcp_servers", name.clone(), "env", key.clone()] }
+            if (try set_config(mut x, spot, .Some(js(if web { "Bearer $${$key}" } else { "$${$key}" })))) is .Err(why) { fail rpc_err(5000, why.why) }
+            let n = c.reload()
+            "{\"ok\":true,\"name\":${js(name)},\"env_var\":${js(key)},\"server\":${mcp_row(n, name, json_member(n.section(["mcp_servers"]), name), "")}}"
+        }
+        "mcp.servers.oauth.start" => {
+            let f = mcp_start_login(c, name)
+            "{\"ok\":${f.str("status") != "error"},\"session_id\":${js(f.str("flow_id"))},\"auth_url\":${js(f.str("authorization_url"))},\"flow\":\"loopback\",\"error_message\":${f.raw("error")}}"
+        }
+        "mcp.servers.oauth.poll" => {
+            let f = mcp_flow(c, name)
+            let st = f.str("status")
+            "{\"ok\":${st != "error"},\"status\":${js(if st == "approved" || st == "error" { st } else { "pending" })},\"session_id\":${js(f.str("flow_id"))},\"auth_url\":${f.raw("authorization_url")},\"error_message\":${f.raw("error")}}"
+        }
+        "mcp.servers.oauth.cancel" => {
+            stop_action(c, action_for("mcp-login", name))
+            "{\"ok\":true,\"status\":\"cancelled\"}"
+        }
+        "reload.mcp" => {
+            Mcp.reload()
+            "{\"status\":\"reloaded\",\"output\":\"MCP servers reload with the next message.\"}"
+        }
+        _ => return .None
+    })
+}
+
+// ── Plugins ─────────────────────────────────────────────────────────────────────────────────────
+
+priv fn plugin_row(c: Config, p: Plugin) -> str needs { std.sys.Fs } {
+    let note = json_value(std.sys.Fs.read_text(plugin_note(c, p.name)) ?? "")
+    let st = plugin_status(c, p)
+    let o = Obj.new()
+    o.text("name", p.name)
+    o.text("key", p.name)
+    o.text("version", p.version)
+    o.text("description", p.description)
+    o.text("source", if has_arg(note, "commit") { "git" } else { "user" })
+    o.text("status", if st == "enabled" || st == "disabled" { st } else if plugin_on(c, p.name) { "enabled" } else { "not enabled" })
+    o.flag("portable", false)
+    o.text("install_dir", p.dir)
+    o.flag("has_desktop_half", std.sys.Fs.exists("${p.dir}/desktop/plugin.js") ?? false)
+    o.raw("servers", "[]")
+    o.raw("installed_source", json_member(note, "source").encode())
+    o.raw("installed_sha", json_member(note, "commit").encode())
+    o.raw("load_error", if p.broken.is_empty() { "null" } else { js(p.broken) })
+    let tools: Vec<str> = []
+    for t in p.tools { tools.push(t.name.clone()) }
+    o.raw("tools", std.json.encode<Vec<str>>(tools))
+    // What the user agrees to by switching it on, and the names it reads from `.env`.
+    o.raw("powers", std.json.encode<Vec<str>>(plugin_powers(p)))
+    let wants: Vec<str> = []
+    for n in p.wants_env { wants.push("{\"name\":${js(n)},\"is_set\":${!c.secret(n).is_empty()}}") }
+    o.raw("requires_env", json_array(wants))
+    o.done()
+}
+
+priv fn plugin_rows(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in installed_plugins(c) { out.push(plugin_row(c, p)) }
+    out
+}
+
+/// `plugins.manage`. Each action is the `bhermes plugins` command of the same kind; a program that a
+/// plugin brings runs only after the separate `toggle`.
+priv fn plugins_manage(c: Config, p: std.json.Value) -> str needs { Sys, sql.Db, Web, Api, http.Client } fails { RpcError } {
+    let action = arg_str(p, "action", "list")
+    let name = arg_str(p, "key", arg_str(p, "name", ""))
+    let from = arg_str(p, "identifier", arg_str(p, "repo", arg_str(p, "catalog_name", "")))
+    let words: Vec<str> = match action {
+        "list" | "check" => {
+            let all = plugin_rows(c)
+            return "{\"ok\":true,\"plugins\":${json_array(all)},\"user_count\":${all.len()},\"bundled_count\":0}"
+        }
+        "toggle" => [if arg_bool(p, "enable", true) { "enable" } else { "disable" }, name.clone()]
+        "remove" => ["remove", name.clone(), "--force"]
+        "update" => ["update", name.clone(), "--yes"]
+        "update_all" => ["update", "--yes"]
+        "install" => if arg_bool(p, "force", false) { ["install", from.clone(), "--no-enable", "--force"] } else { ["install", from.clone(), "--no-enable"] }
+        "inspect" | "settings" | "onboarding" | "presence" | "install_desktop" | "remove_desktop" | "auto_update" => fail rpc_err(4017, "plugins.manage $action is not available in this build")
+        _ => fail rpc_err(4017, "unknown plugins action: ${clip(action, 60)}")
+    }
+    if words.len() > 1 && action != "update_all" && !arg_word(words[1]) { fail rpc_err(4000, if action == "install" { "a repository is required" } else { "a plugin name is required" }) }
+    let (out, code) = cli_run(c, "plugins", words)
+    let o = Obj.new()
+    o.flag("ok", code == 0)
+    if code != 0 { o.text("error", clip(out, 2000)) } else { o.text("output", clip(out, 2000)) }
+    if !name.is_empty() { o.text("name", name) }
+    o.flag("restart_required", false)
+    let x = c.reload()
+    for q in installed_plugins(x) { if q.name == name || action == "install" && out.contains("Plugin ${q.name} installed") { o.raw("plugin", plugin_row(x, q)) } }
+    o.done()
+}
+
+// ── Together ────────────────────────────────────────────────────────────────────────────────────
+
+pub fn tools_rest(c: Config, r: Req) -> Option<Res> needs { Sys, sql.Db, Web, Api, http.Client } {
+    if r.path.starts_with("/api/skills") { return skills_rest(c, r) }
+    if r.path.starts_with("/api/tools/toolsets") { return toolsets_rest(c, r) }
+    if r.path.starts_with("/api/mcp/") { return mcp_rest(c, r) }
+    .None
+}
+
+pub fn tools_rpc(c: Config, method: str, p: std.json.Value) -> Option<str> needs { Sys, sql.Db, Web, Api, http.Client } fails { RpcError } {
+    if method.starts_with("mcp.") || method == "reload.mcp" { return mcp_rpc_call(c, method, p)? }
+    .Some(match method {
+        "toolsets.list" | "tools.list" => "{\"toolsets\":${toolsets_json(c)}}"
+        "tools.configure" => {
+            let names = json_strings(json_member(p, "names"))
+            let on = arg_str(p, "action", "enable") == "enable"
+            let sets: Vec<str> = []
+            for n in names {
+                let bad = if mcp_named_entries(c).any({ e => e.0 == n }) { set_server_on(c, n, on) } else { switch_toolsets(c.reload(), [n.clone()], on) }
+                if !bad.is_empty() { fail rpc_err(4000, bad) }
+            }
+            for t in toolset_rows(c.reload()) { if t.on { sets.push(t.name.clone()) } }
+            "{\"changed\":${std.json.encode<Vec<str>>(names)},\"enabled_toolsets\":${std.json.encode<Vec<str>>(sets)}}"
+        }
+        "plugins.manage" => plugins_manage(c, p)?
+        "plugins.list" => {
+            let out: Vec<str> = []
+            for q in installed_plugins(c) { out.push("{\"name\":${js(q.name)},\"version\":${js(q.version)},\"enabled\":${plugin_on(c, q.name)},\"tools\":${q.tools.len()},\"hooks\":${q.hooks.len()},\"commands\":${q.commands.len()},\"error\":${if q.broken.is_empty() { "null" } else { js(q.broken) }}}") }
+            "{\"plugins\":${json_array(out)}}"
+        }
+        "plugins.catalog.lookup" => "{\"status\":\"unavailable\",\"entry\":null}"
+        "skills.reload" => "{\"output\":\"${all_skills(c).len()} skills found.\",\"result\":{\"total\":${all_skills(c).len()}}}"
+        _ => return .None
+    })
+}
+
+/// `skills.manage` beyond the list: the hub.
+priv fn skills_hub_rpc(c: Config, action: str, p: std.json.Value) -> str needs { Sys, sql.Db, Web, Api, http.Client } fails { RpcError } {
+    let query = arg_str(p, "query", "").trim()
+    match action {
+        "search" | "browse" => {
+            let size = std.num.clamp(arg_i64(p, "page_size", 20), 1, 100).to_u64()
+            let page = std.num.clamp(arg_i64(p, "page", 1), 1, 100_000).to_u64()
+            let (rows, _bad) = hub_search(c, if action == "browse" { "" } else { query }, "all", if action == "browse" { 100_000 } else { size })
+            let out: Vec<str> = []
+            for i in 0..rows.len() { if action == "search" || i >= (page - 1) * size && i < page * size { let o = hub_row(rows[i]); o.put("trust", rows[i].trust); out.push(o.done()) } }
+            if action == "search" { "{\"results\":${json_array(out)}}" } else { "{\"items\":${json_array(out)},\"page\":$page,\"total_pages\":${(rows.len() + size - 1) / size},\"total\":${rows.len()}}" }
+        }
+        "inspect" => {
+            let full = match full_identifier(c, query) { .Ok(x) => x, .Err(e) => fail rpc_err(4004, e) }
+            let b = match hub_fetch(c, full) { .Ok(x) => x, .Err(e) => fail rpc_err(5000, e) }
+            let o = hub_row(HubSkill { name: b.name.clone(), about: skill_meta(bundle_text(b, "SKILL.md")).1, source: b.source.clone(), id: b.id.clone(), trust: b.trust.clone() })
+            o.put("skill_md_preview", clip(bundle_text(b, "SKILL.md"), 4000))
+            "{\"info\":${o.done()}}"
+        }
+        "install" => {
+            if !arg_word(query) { fail rpc_err(4000, "a skill is required") }
+            let (out, code) = cli_run(c, "skills", ["install", query.clone(), "--yes"])
+            if code != 0 { fail rpc_err(5000, clip(out, 2000)) }
+            "{\"installed\":true,\"name\":${js(query)},\"log\":${js(clip(out, 4000))}}"
+        }
+        _ => fail rpc_err(4017, "unknown skills action: ${clip(action, 60)}")
+    }
+}

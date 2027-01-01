@@ -1,0 +1,728 @@
+/// Runs the full-screen interface: reads keys, draws frames, and passes work to the agent's task.
+namespace bhermes
+
+const PICTURE_MAX: u64 = 20_000_000
+
+/// The pictures a model can take, by their first bytes.
+priv fn picture_type(b: Vec<u8>) -> str {
+    let s = b.view_of()
+    if s.len() < 12 { return "" }
+    if s[0] == 0x89 && s[1] == 'P' && s[2] == 'N' && s[3] == 'G' { return "image/png" }
+    if s[0] == 0xFF && s[1] == 0xD8 && s[2] == 0xFF { return "image/jpeg" }
+    if s[0] == 'G' && s[1] == 'I' && s[2] == 'F' && s[3] == '8' { return "image/gif" }
+    if s[0] == 'R' && s[1] == 'I' && s[2] == 'F' && s[3] == 'F' && s[8] == 'W' && s[9] == 'E' && s[10] == 'B' && s[11] == 'P' { return "image/webp" }
+    ""
+}
+
+/// A picture file as its name and a data URL.
+pub fn load_picture(c: Config, cwd: str, path: str) -> std.Result<(str, str), str> needs { std.sys.Fs } {
+    let p = path.trim()
+    if p.len() > 2 && (p.starts_with("'") && p.ends_with("'") || p.starts_with("\"") && p.ends_with("\"")) { p = p[1..p.len() - 1].clone() }
+    if p.starts_with("file://") { p = p[7..].clone() }
+    let file = full_path(c, cwd, p.replace("\\ ", " "))
+    let no = read_refusal(c, file)
+    if !no.is_empty() { return .Err(no) }
+    if !(std.sys.Fs.exists(file) ?? false) || is_ref_folder(file) { return .Err("There is no file $file") }
+    if file_len(file) > PICTURE_MAX { return .Err("$file is larger than 20 MB") }
+    let got: Option<Vec<u8>> = try std.sys.Fs.read(file)
+    let .Some(b) = got else { return .Err("$file cannot be read") }
+    let kind = picture_type(b)
+    if kind.is_empty() { return .Err("$file is not a PNG, JPEG, GIF or WebP picture") }
+    .Ok(((std.path.file_name(file) ?? "picture"), "data:$kind;base64,${std.enc.base64_str(b.view_of(), .Standard)}"))
+}
+
+// ---- History file --------------------------------------------------------------------------------
+
+/// The typed lines of earlier sessions, oldest first. The file has the layout of `prompt_toolkit`,
+/// which Hermes uses: a `#` line with the time, then the text with `+` before each line.
+pub fn read_history(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let one: Vec<str> = []
+    for l in (std.sys.Fs.read_text("${c.home}/.hermes_history") ?? "").split("\n") {
+        if l.starts_with("+") {
+            one.push(l[1..].clone())
+            continue
+        }
+        if !one.is_empty() { out.push(std.text.join(one, "\n")) }
+        one = []
+    }
+    if !one.is_empty() { out.push(std.text.join(one, "\n")) }
+    if out.len() > 2000 { out[out.len() - 2000..].to_vec() } else { out }
+}
+
+priv fn add_history(c: Config, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    let t = "\n# ${std.time.format_rfc3339(std.sys.Clock.wall())}\n"
+    for l in text.split("\n") { t.push("+$l\n") }
+    let _: std.Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${c.home}/.hermes_history"), std.sys.OpenHow.Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(t))?
+    }
+}
+
+priv fn clock_text() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let t: Option<std.time.DateTime> = try std.time.local(now)
+    std.time.format_civil(t ?? std.time.utc(now), "%H:%M")
+}
+
+// ---- What the agent's side says ------------------------------------------------------------------
+
+pub fn Screen.news(mut s: Screen, n: DeskNews, now: u64) needs { Desk, Sys, sql.Db } {
+    match n {
+        .Text { s: t } => {
+            let last = s.items.len()
+            // Text that came after a call starts a new answer; the newline the loop adds does not.
+            if last > 0 && s.items[last - 1].kind == .Answer {
+                s.items[last - 1].text.push(t)
+                s.items[last - 1].width = 0
+            } else if !t.trim().is_empty() { s.items.push(Item { kind: .Answer, text: t.clone(), at: clock_text() }) }
+        }
+        .Think { s: t } => {
+            let last = s.items.len()
+            if last > 0 && s.items[last - 1].kind == .Think {
+                s.items[last - 1].text.push(t)
+                s.items[last - 1].width = 0
+            } else { s.items.push(Item { kind: .Think, text: t.clone() }) }
+        }
+        .Began { id, name, args } => {
+            s.close_thoughts()
+            s.items.push(Item { kind: .Tool, id: id.clone(), name: name.clone(), args: args.clone(), begun: now })
+        }
+        .Ended { id, name, args: _, result } => {
+            for i in 0..s.items.len() {
+                let j = s.items.len() - 1 - i
+                if s.items[j].kind == .Tool && s.items[j].id == id && s.items[j].took_ms < 0 {
+                    s.items[j].text = result.clone()
+                    s.items[j].took_ms = ((now - std.num.min(s.items[j].begun, now)) / 1_000_000).to_i64()
+                    s.items[j].width = 0
+                    break
+                }
+            }
+            if name == "todo_list" { s.show_todos(result) }
+        }
+        .Note { s: t } => s.say(.Note, t)
+        .Agree { seq, why, command, more } => {
+            let choices: Vec<(str, str)> = [("once", "Run it once")]
+            if more > 0 { choices.push(("session", "Allow this kind for the session")) }
+            if more > 1 { choices.push(("always", "Always allow this kind (saved in config.yaml)")) }
+            choices.push(("no", "Do not run it"))
+            s.panels.push(Panel { kind: .Agree, seq, title: "This command needs your approval: $why", body: command.clone(), choices })
+        }
+        .Ask { seq, question, choices } => {
+            let many = question.ends_with(PICK_MANY)
+            let rows: Vec<(str, str)> = []
+            for c in choices { rows.push((c.clone(), c.clone())) }
+            if many { rows.push(("\0send", "Send these answers")) }
+            s.panels.push(Panel { kind: .Ask, seq, title: "A question for you", body: if many { question[0..question.len() - PICK_MANY.len()].clone() } else { question.clone() }, choices: rows, many })
+        }
+        .Secret { seq, question } => s.ask_secret(seq, question)
+        .Withdrawn { seq } => {
+            if !s.panels.is_empty() && s.panels[0].secret && s.panels[0].seq == seq { s.end_secret() }
+            let rest: Vec<Panel> = []
+            for p in s.panels { if p.seq != seq || p.kind == .Pick { rest.push(p.clone()) } }
+            s.panels = move rest
+        }
+        .Done { stats, cfg, bad, stopped } => {
+            s.close_thoughts()
+            for i in 0..s.items.len() {
+                if s.items[i].kind == .Tool && s.items[i].took_ms < 0 {
+                    s.items[i].took_ms = ((now - std.num.min(s.items[i].begun, now)) / 1_000_000).to_i64()
+                    s.items[i].width = 0
+                }
+            }
+            s.busy = false
+            s.stopping = false
+            s.stats = stats.clone()
+            s.yolo = stats.yolo
+            if !stats.sid.is_empty() { s.sid = stats.sid.clone() }
+            if s.title.is_empty() { s.title = title_of(s.sid) }
+            s.take_settings(cfg)
+            if stopped { s.say(.Note, "[stopped]") } else if !bad.is_empty() { s.say(.Note, bad) }
+        }
+        .Act { act } => s.carry_out(act)
+        .Opened { id, title, old, show, fill } => {
+            s.sid = id.clone()
+            s.title = title.clone()
+            s.items = items_of(old)
+            s.scroll = 0
+            if !show.is_empty() { s.say(.Note, show) }
+            if !fill.is_empty() { s.set_input(fill) }
+        }
+        .Title { id, title } => if id == s.sid { s.title = title.clone() }
+        .Pick { what, rows } => s.panels.push(Panel { kind: .Pick, what: what.clone(), title: if what == "model" { "Switch the model of this session" } else { what.clone() }, choices: rows.clone() })
+        .Aside { head, text } => s.items.push(Item { kind: .Plain, name: head.clone(), text: text.clone() })
+    }
+}
+
+pub fn Screen.close_thoughts(mut s: Screen) {
+    for i in 0..s.items.len() {
+        if s.items[i].kind == .Think && s.items[i].took_ms < 0 {
+            s.items[i].took_ms = 0
+            s.items[i].width = 0
+        }
+    }
+}
+
+pub fn Screen.show_todos(mut s: Screen, result: str) {
+    let v = std.json.Value.parse(result) ?? std.json.Value.Null
+    let out = ""
+    if v.get_view("todos") is .Some(l) {
+        for i in 0..l.len() {
+            if l.at_view(i) is .Some(t) {
+                let mark = match arg_str(t, "status", "") { "completed" => "✓", "in_progress" => "▶", "cancelled" => "✗", _ => "○" }
+                out.push("${if out.is_empty() { "" } else { "\n" }}    $mark ${arg_str(t, "content", "")}")
+            }
+        }
+    }
+    if !out.is_empty() { s.say(.Note, out) }
+}
+
+/// New settings, and what follows from them on the screen.
+pub fn Screen.take_settings(mut s: Screen, cfg: Config) needs { std.sys.Fs } {
+    if cfg.yaml_text != s.c.yaml_text {
+        let old = s.c.at("display.skin", "default")
+        s.c = cfg.clone()
+        if s.c.at("display.skin", "default") != old { s.skin = load_skin(s.c, s.c.at("display.skin", "default")) }
+        s.relay()
+    } else { s.c = cfg.clone() }
+}
+
+pub fn Screen.carry_out(mut s: Screen, act: SlashAct) needs { Desk } {
+    match act {
+        .Say { text } => s.items.push(Item { kind: .Plain, text: text.clone() })
+        .Send { show, text } => {
+            if !show.is_empty() { s.say(.Note, show) }
+            // It goes ahead of what waits.
+            let rest: Vec<str> = ["\0user\0$text"]
+            for q in s.queue { rest.push(q.clone()) }
+            s.queue = move rest
+        }
+        // What the person has already typed goes first.
+        .Drive { show, text, kind } => {
+            if !show.is_empty() { s.say(.Note, show) }
+            s.queue.push("\0$kind\0$text")
+        }
+        .Fill { show, text } => {
+            s.say(.Note, show)
+            s.set_input(text)
+        }
+        .Load { id, show, fill } => Desk.give(.Open { id: id.clone(), show: show.clone(), fill: fill.clone() })
+        .Fresh { title } => Desk.give(.Fresh { title: title.clone() })
+        .Mine => s.say(.Note, "That command works in a chat app or in the plain interface (bhermes --cli).")
+    }
+}
+
+// ---- What the person does ------------------------------------------------------------------------
+
+pub fn Screen.start(mut s: Screen, j: DeskJob, now: u64) needs { Desk } {
+    s.busy = true
+    s.begun = now
+    Desk.give(j)
+}
+
+/// Stops the running turn, and with it every question it waits for.
+pub fn Screen.halt(mut s: Screen) needs { Desk } {
+    if !s.busy { return }
+    s.stopping = true
+    Desk.edit({ mut d => d.stop = true })
+}
+
+/// Sends a line that was typed, queued or stands for a command.
+pub fn Screen.send_line(mut s: Screen, line: str, now: u64) needs { Desk, Sys, sql.Db, Llm, Web, Api, Front } {
+    if line.starts_with("\0") {
+        // Written by a command, so it is not read as one and not shown.
+        let at = line.find_from("\0", 1) ?? 1
+        s.start(.Turn { text: line[at + 1..].clone(), images: [], kind: line[1..at].clone() }, now)
+        return
+    }
+    let text = s.whole_text(line)
+    // Only what was typed can be a command: a pasted text that starts with / or ! stays a message.
+    if slash_split(line) is .Some(x) {
+        s.items.push(Item { kind: .User, text: line.clone(), at: clock_text() })
+        s.command(x.0, s.whole_text(x.1), now)
+        return
+    }
+    let pics: Vec<str> = []
+    let names = ""
+    for p in s.images {
+        pics.push(p.1.clone())
+        names.push("\n📎 ${p.0}")
+    }
+    s.images = []
+    s.items.push(Item { kind: .User, text: "$line$names", at: clock_text() })
+    s.start(.Turn { text: if text.is_empty() { "See the attached picture." } else { text }, images: pics, kind: "user" }, now)
+}
+
+pub fn Screen.submit(mut s: Screen, text: str, now: u64) needs { Desk, Sys, sql.Db, Llm, Web, Api, Front } {
+    if !text.is_empty() && (s.hist.is_empty() || s.hist[s.hist.len() - 1] != text) {
+        s.hist.push(text.clone())
+        add_history(s.c, s.whole_text(text))
+    }
+    s.hist_at = s.hist.len()
+    if text.starts_with("!") {
+        let what = s.whole_text(text[1..].clone()).trim()
+        if what.is_empty() { s.say(.Note, "!COMMAND runs a shell command without the model, such as !git status") } else {
+            s.items.push(Item { kind: .User, text: text.clone(), at: clock_text() })
+            Desk.aside(.Shell { cfg: s.c.clone(), cwd: s.stats.cwd.clone(), command: what, yolo: s.yolo })
+        }
+        return
+    }
+    if !s.busy {
+        s.send_line(text, now)
+        return
+    }
+    if slash_split(text) is .Some(x) {
+        if slash_find(x.0) is .Some(k) && k.busy != .Now {
+            s.queue.push(text.clone())
+            if k.busy == .Stop { s.halt() }
+            return
+        }
+        s.items.push(Item { kind: .User, text: text.clone(), at: clock_text() })
+        s.command(x.0, s.whole_text(x.1), now)
+        return
+    }
+    match s.c.at("display.busy_input_mode", "interrupt") {
+        "queue" => s.queue.push(text.clone())
+        "steer" => s.steer(text)
+        _ => {
+            let rest: Vec<str> = [text.clone()]
+            for q in s.queue { rest.push(q.clone()) }
+            s.queue = move rest
+            s.halt()
+        }
+    }
+}
+
+pub fn Screen.steer(mut s: Screen, text: str) needs { Desk } {
+    let said = s.whole_text(text)
+    Desk.edit({ mut d => d.steer = if d.steer.is_empty() { said.clone() } else { "${d.steer}\n$said" } })
+    s.say(.Note, "[goes to the agent after its next tool call] $text")
+}
+
+/// Runs a slash command: here, beside the turn, or as a job.
+pub fn Screen.command(mut s: Screen, name: str, args: str, now: u64) needs { Desk, Sys, sql.Db, Llm, Web, Api, Front } {
+    let .Some(k) = slash_find(name) else {
+        // A skill, a bundle or a plugin's command, or nothing.
+        if s.busy { s.queue.push(if args.is_empty() { "/$name" } else { "/$name $args" }) } else { s.start(.Slash { name: name.clone(), args: args.clone() }, now) }
+        return
+    }
+    if k.on == .Chat {
+        s.say(.Note, "/${k.name} belongs to a chat app.")
+        return
+    }
+    let words = std.text.split_whitespace(args)
+    match k.name {
+        "help" => s.items.push(Item { kind: .Plain, text: "${slash_help(s.c, false, args)}${if args.is_empty() { "\nKeys: Shift-Enter or Ctrl-J new line · ↑↓ history · Tab complete · PageUp, PageDown and the wheel scroll · Ctrl-O tool details · Ctrl-G editor · Ctrl-L redraw · Esc stop · Esc Esc rewind · Ctrl-C twice leaves\n@file:PATH, @folder:PATH, @diff, @staged, @git:N and @url:ADDRESS attach context." } else { "" }}" })
+        "history" => s.show_history()
+        "bg" => if args.is_empty() { s.say(.Note, "Usage: /bg <prompt>") } else {
+            Desk.aside(.Run { cfg: s.c.clone(), cwd: s.stats.cwd.clone(), prompt: args.clone(), yolo: s.yolo })
+            s.say(.Note, "[working on it in the background] $args")
+        }
+        "btw" => if args.is_empty() { s.say(.Note, "Usage: /btw <question>") } else { Desk.aside(.Btw { cfg: s.c.clone(), sid: s.sid.clone(), cwd: s.stats.cwd.clone(), question: args.clone() }) }
+        "steer" => if args.is_empty() { s.say(.Note, "Usage: /steer <prompt>") } else if s.busy { s.steer(args) } else { s.send_line(args, now) }
+        "queue" => s.queue_command(words, args)
+        "statusbar" => s.bar = !s.bar
+        "yolo" => {
+            s.yolo = !s.yolo
+            let on = s.yolo
+            Desk.edit({ mut d => d.yolo = on })
+            s.stats.yolo = on
+            s.say(.Note, yolo_text(on))
+        }
+        "image" => match load_picture(s.c, s.stats.cwd, args) {
+            .Ok(p) => s.images.push(p)
+            .Err(why) => s.say(.Note, why)
+        }
+        "paste" => s.paste_picture()
+        "stop" => {
+            s.halt()
+            s.start(.Slash { name: "stop", args: "" }, now)
+        }
+        "resume" | "sessions" if words.is_empty() => s.pick_session()
+        "sessions" if args == "import" => s.pick_foreign()
+        "skills" if words.is_empty() => s.pick_skill()
+        "setup" => if s.busy { s.say(.Note, "Wait for the answer, or /stop first.") } else if words.len() > 1 || words.len() == 1 && words[0] != "model" && words[0] != "gateway" && words[0] != "voice" { s.say(.Note, "Usage: /setup [model|gateway|voice]") } else { s.setup_asked = if words.is_empty() { "model" } else { words[0].clone() } }
+        "rewind" if words.is_empty() => s.pick_turn()
+        "model" if words.is_empty() => s.start(.Models, now)
+        "worktree" => s.items.push(Item { kind: .Plain, text: worktree_command(s.c, s.stats.cwd, words) })
+        "backup" => s.items.push(Item { kind: .Plain, text: snapshot_command(s.c, words) })
+        _ => if s.busy || k.busy == .Now { s.beside(k, args) } else { s.start(.Slash { name: k.name.clone(), args: args.clone() }, now) }
+    }
+}
+
+/// A command that only looks or changes settings, done while the agent may be working. It sees the
+/// conversation as it is stored.
+pub fn Screen.beside(mut s: Screen, k: SlashCmd, args: str) needs { Desk, Sys, sql.Db, Llm, Web, Api, Front } {
+    let peek = Agent.new(s.c, s.sid, s.stats.cwd, if s.yolo { .Yolo } else { .Ask }, system_prompt(s.c, s.stats.cwd))
+    let _: std.Result<(), sql.Error> = try peek.load()
+    peek.last_prompt = s.stats.used
+    peek.tokens_in = s.stats.tokens_in
+    peek.tokens_out = s.stats.tokens_out
+    peek.api_calls = s.stats.calls
+    let act = slash_run(mut peek, k, args)
+    if peek.cfg.yaml_text != s.c.yaml_text {
+        s.take_settings(peek.cfg)
+        Desk.give(.Settings { cfg: peek.cfg.clone() })
+    }
+    s.carry_out(act)
+}
+
+pub fn Screen.queue_command(mut s: Screen, words: Vec<str>, args: str) {
+    let verb = if words.is_empty() { "list" } else { words[0].clone() }
+    let n = if words.len() > 1 { parsed_u64(words[1]) ?? 0 } else { 0 }
+    let fits = n >= 1 && n <= s.queue.len()
+    match verb {
+        "list" if words.len() <= 1 => {
+            let out = ""
+            for i in 0..s.queue.len() { out.push("  ${i + 1}. ${shown_text_tui(s.queue[i])}\n") }
+            s.items.push(Item { kind: .Plain, text: if out.is_empty() { "Nothing is waiting." } else { out } })
+        }
+        "clear" if words.len() == 1 => {
+            s.queue = []
+            s.say(.Note, "The queue is empty.")
+        }
+        "rm" if fits && words.len() == 2 => { let _: Option<str> = try s.queue.remove(n - 1) }
+        "edit" if fits && words.len() > 2 => s.queue[n - 1] = std.text.join(words[2..].to_vec(), " ")
+        "move" if fits && words.len() == 3 => {
+            let to = parsed_u64(words[2]) ?? 0
+            if to < 1 || to > s.queue.len() { s.say(.Note, "Usage: /queue move A B") } else {
+                let it = s.queue[n - 1].clone()
+                let rest: Vec<str> = []
+                for i in 0..s.queue.len() { if i != n - 1 { rest.push(s.queue[i].clone()) } }
+                let out: Vec<str> = []
+                for i in 0..s.queue.len() {
+                    if i == to - 1 { out.push(it.clone()) }
+                    if i < rest.len() { out.push(rest[i].clone()) }
+                }
+                s.queue = move out
+            }
+        }
+        "add" if words.len() > 1 => s.queue.push(std.text.join(words[1..].to_vec(), " "))
+        _ => s.queue.push(args.clone())
+    }
+}
+
+pub fn Screen.show_history(mut s: Screen) needs { sql.Db } {
+    let out = ""
+    let rows: Option<Vec<MessageRow>> = try session_messages(s.sid)
+    let n: u64 = 0
+    for m in rows ?? [] {
+        if m.content.trim().is_empty() || m.role == "tool" { continue }
+        n += 1
+        out.push("  ${pad_cell("$n", 4)}${pad_cell(if m.role == "user" { "You" } else { "Hermes" }, 8)}${cut_to(shown_text_tui(quoted_start(typed_part(m.content))), if s.w > 30 { s.w - 16 } else { 14 })}\n")
+    }
+    s.items.push(Item { kind: .Plain, text: if out.is_empty() { "This session has no messages yet." } else { out } })
+}
+
+pub fn Screen.pick_session(mut s: Screen) needs { sql.Db, std.sys.Clock } {
+    let rows: Option<Vec<SessionInfo>> = try list_sessions(200, "")
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let choices: Vec<(str, str)> = []
+    for r in rows ?? [] { if r.id != s.sid { choices.push((r.id.clone(), "${pad_cell(time_ago(now - r.last), 10)}${pad_cell("${r.messages}", 5)}${if r.pinned != 0 { "★ " } else { "" }}${quoted_start(if r.title.is_empty() { r.preview } else { r.title })}")) } }
+    if choices.is_empty() { s.say(.Note, "There are no other sessions.") } else { s.panels.push(Panel { kind: .Pick, what: "session", title: "Go on with a session", choices }) }
+}
+
+/// Conversations of Claude Code and Codex CLI on this machine.
+pub fn Screen.pick_foreign(mut s: Screen) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let choices: Vec<(str, str)> = []
+    for f in foreign_list(s.c, "", 50) { choices.push(("${f.from}:${f.path}", "${pad_cell(time_ago(now - f.at), 10)}${pad_cell(foreign_name(f.from), 13)}${pad_cell("${f.turns.len()}", 5)}${quoted_start(f.title)}")) }
+    if choices.is_empty() { s.say(.Note, "There are no Claude Code or Codex CLI sessions on this machine.") } else { s.panels.push(Panel { kind: .Pick, what: "foreign", title: "Import a session", choices }) }
+}
+
+pub fn Screen.pick_skill(mut s: Screen) needs { std.sys.Fs } {
+    let choices: Vec<(str, str)> = []
+    for k in all_skills(s.c) { choices.push((skill_slug(k.name), "${pad_cell(k.name, 28)} ${quoted_start(k.about)}")) }
+    if choices.is_empty() { s.say(.Note, "No skills are installed. /skills browse shows what there is.") } else { s.panels.push(Panel { kind: .Pick, what: "skill", title: "Use a skill (/skills search TEXT looks for more)", choices }) }
+}
+
+pub fn Screen.pick_turn(mut s: Screen) needs { sql.Db } {
+    let turns: Option<Vec<(i64, str)>> = try user_turns(s.sid)
+    let all = turns ?? []
+    let choices: Vec<(str, str)> = []
+    for i in 0..all.len() { choices.push(("${i + 1}", "${pad_cell("${i + 1}", 4)}${quoted_start(all[all.len() - 1 - i].1)}")) }
+    if choices.is_empty() { s.say(.Note, "There is nothing to rewind to.") } else { s.panels.push(Panel { kind: .Pick, what: "rewind", title: "Go back to before one of your messages", choices }) }
+}
+
+pub fn Screen.picked(mut s: Screen, what: str, value: str, now: u64) needs { Desk, std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db } {
+    match what {
+        "foreign" => {
+            let at = (try value.find(":")).ok() ?? 0
+            let (from, path) = (value[..at].clone(), value[at + 1..].clone())
+            let b: Option<Vec<u8>> = try std.sys.Fs.read(path)
+            let f = foreign_read(from, path, if b is .Some(x) { std.text.from_utf8_lossy(x.view_of()) } else { "" })
+            let made: std.Result<str, sql.Error> = if f.turns.is_empty() { .Ok("") } else { try foreign_import(s.c, f, s.stats.cwd) }
+            match made {
+                .Ok("") => s.say(.Note, "That file holds no conversation any more.")
+                .Ok(id) => s.start(.Open { id: id.clone(), show: "Imported from ${foreign_name(from)}.", fill: "" }, now)
+                .Err(e) => s.say(.Note, "Not imported: $e")
+            }
+        }
+        "skill" => s.set_input("/$value ")
+        "session" => s.start(.Open { id: value.clone(), show: "Resumed.", fill: "" }, now)
+        "rewind" => s.start(.Slash { name: "rewind", args: value.clone() }, now)
+        "model" => s.start(.Slash { name: "model", args: value.clone() }, now)
+        _ => {}
+    }
+}
+
+/// The picture on the clipboard, through whichever helper program the system has.
+pub fn Screen.paste_picture(mut s: Screen) needs { Sys } {
+    let file = "${s.c.home}/images/clip_${new_id()}.png"
+    let _: Option<()> = try make_private_dir("${s.c.home}/images")
+    let run = "if command -v wl-paste >/dev/null && [ -n \"$$WAYLAND_DISPLAY\" ]; then wl-paste --type image/png; elif command -v xclip >/dev/null; then xclip -selection clipboard -t image/png -o; elif command -v pngpaste >/dev/null; then pngpaste -; else exit 9; fi > \"$$0\" 2>/dev/null"
+    let cmd = std.sys.command("sh")
+    let a: Vec<str> = ["-c", run, file.clone()]
+    cmd.args = a
+    let r: Option<Ran> = try run_bounded(cmd, 5_000_000_000)
+    let code = match r { .Some(x) => x.code, .None => -1 }
+    if code == 0 && load_picture(s.c, "/", file) is .Ok(p) {
+        s.images.push(p)
+        return
+    }
+    let _: Option<()> = try std.sys.Fs.remove(file)
+    s.say(.Note, if code == 9 { "Reading the clipboard needs wl-paste, xclip or pngpaste." } else { "The clipboard holds no picture." })
+}
+
+/// The `n`-th last answer.
+pub fn Screen.answer_text(s: Screen, n: u64) -> str {
+    let left = n
+    for i in 0..s.items.len() {
+        let it = s.items[s.items.len() - 1 - i].clone()
+        if it.kind == .Answer {
+            left -= 1
+            if left == 0 { return it.text.trim().clone() }
+        }
+    }
+    ""
+}
+
+/// Starts what waits, once the agent is free.
+pub fn Screen.next_line(mut s: Screen, now: u64) needs { Desk, Sys, sql.Db, Llm, Web, Api, Front } {
+    while !s.busy && !s.queue.is_empty() {
+        let line = s.queue[0].clone()
+        let _: Option<str> = try s.queue.remove(0)
+        s.send_line(line, now)
+    }
+}
+
+// ---- The terminal --------------------------------------------------------------------------------
+
+priv fn color_of(rgb: u32) -> ui.tokens.PackedColor { if rgb == 0 { ui.tokens.PackedColor.default() } else { ui.tokens.PackedColor.hex(rgb) } }
+
+priv fn draw_row(mut v: tui.View<u8>, s: Screen, r: InkRow) {
+    if r.segs.is_empty() {
+        v.text(" ")
+        return
+    }
+    v.rich(.{ width: .Fill, height: .Fixed(1) }) { v =>
+        for g in r.segs { v.span(g.text, tui.Style { foreground: color_of(s.ink(g.look.pen)), bold: g.look.bold, dim: g.look.dim, italic: g.look.italic, underline: g.look.under }) }
+    }
+}
+
+priv fn draw(mut v: tui.View<u8>, s: Screen, f: ScreenFrame) {
+    v.col(.fill()) { v =>
+        for r in f.top { draw_row(mut v, s, r) }
+        v.row(.{ width: .Fill, height: .Fixed(f.lines.len().to_u16()) }) { v =>
+            v.text("${s.skin.get("branding.prompt_symbol").trim()} ", .{ foreground: color_of(s.ink(.Accent)), bold: true })
+            let soft = f.empty && s.panels.is_empty()
+            let words = if soft { if s.busy { "" } else { "Type a message, / for commands, @ to attach" } } else { std.text.join(f.lines, "\n") }
+            v.input_box("input", if words.is_empty() { " " } else { words }, .{ cursor_col: f.col.to_u32(), cursor_row: f.row.to_u32(), multiline: true, height: .Fixed(f.lines.len().to_u16()), is_placeholder: soft, placeholder_color: color_of(s.ink(.Dim)) })
+        }
+        for r in f.low { draw_row(mut v, s, r) }
+    }
+}
+
+priv fn screen_config(c: Config) -> tui.RunConfig { tui.RunConfig { alt_screen: true, mouse: c.at("display.mouse_tracking", "true") != "false", kitty: true, probes: true, title: "bhermes" } }
+
+/// `$VISUAL` or `$EDITOR` on a file with `text`. The terminal must be free.
+priv fn edited(c: Config, editor: str, text: str) -> std.Result<str, str> needs { Sys } {
+    let _: Option<()> = try make_private_dir("${c.home}/tmp")
+    let file = "${c.home}/tmp/prompt_${new_id()}.md"
+    let r: std.Result<str, std.sys.IoError> = try {
+        save_private(file, text)?
+        let argv: Vec<std.bytes.Bytes> = []
+        // The variable may hold arguments, so a shell splits it; the file is not part of its text.
+        for w in ["sh", "-c", "exec $editor \"$$0\"", file.clone()] {
+            let b = std.bytes.Bytes.new()
+            b.push_str(w)
+            argv.push(move b)
+        }
+        let _ = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+        std.sys.Fs.read_text(file) ?? text
+    }
+    let _: Option<()> = try std.sys.Fs.remove(file)
+    match r { .Ok(t) => .Ok(t.trim_end().clone()), .Err(e) => .Err("The editor did not run: $e") }
+}
+
+pub layer ScreenHost = { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env }
+
+/// The terminal's own background and text colour stay, so that any colour scheme and a transparent window work.
+priv fn dress(mut rt: tui.Runtime<u8>, light: bool) {
+    rt.set_mode(if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+    let t = rt.theme()
+    t.base = ui.tokens.PackedColor.default()
+    t.text = tui.InkPen {}
+    rt.set_theme(t)
+}
+
+/// Shows the interface until the person leaves. Answers the id of the last session, or "" when it was deleted.
+pub fn run_screen(first: Screen, wch: terminal.WakeChannel, w: std.sys.SignalWatcher) -> str
+    needs { ScreenHost, Desk, Sys, std.sys.Signals, sql.Db, Llm, Web, Api, Front } {
+    let s = first.clone()
+    let cfg = screen_config(s.c)
+    let host = tui.open_host(cfg)
+    let size = host.size()
+    let rt = tui.Runtime.new<u8>(size.ws_col, size.ws_row, ui.tokens.Theme.Dark, terminal.caps_from_env(), cfg)
+    dress(mut rt, false)
+    rt.note_host_size(size)
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let events: Vec<terminal.Event> = []
+    let forget = false
+    let dirty = true
+    let over = false
+    while !over {
+        let now = host.now()
+        let fresh: Vec<DeskNews> = []
+        Desk.edit({ mut d => fresh = std.mem.replace(mut d.news, []) })
+        for n in fresh {
+            s.news(n, now)
+            dirty = true
+        }
+        let waits = s.queue.len()
+        s.next_line(now)
+        if s.queue.len() != waits { dirty = true }
+        if rt.modes.want != 0 && !host.apply(mut rt.modes) { break }
+        if dirty || s.busy || !s.hint.is_empty() {
+            s.w = rt.cols.to_u64()
+            s.h = rt.rows.to_u64()
+            if s.hint_to < now { s.hint = "" }
+            let f = s.frame(now)
+            rt.set_title("${if s.busy { "⏳ " } else { "" }}${if s.title.is_empty() { "bhermes" } else { shown_text_tui(s.title) }}")
+            let _ = rt.render(now, { mut v => draw(mut v, s, f) })
+            if !rt.flush(mut host) { break }
+            dirty = false
+        }
+        let till = host.now() + (if s.busy || !s.hint.is_empty() { 100_000_000 } else { 1_000_000_000 })
+        // A lone Esc is a key of its own only when nothing follows it in time.
+        if rt.keys.deadline != 0 { till = rt.keys.wait_deadline(till) }
+        let got = rt.poll_host(mut host, wch, till, mut scratch)
+        if got < 0 || !host.is_tty() { break }
+        events.clear()
+        let after = host.now()
+        rt.step_bytes(b"", after, mut events)
+        if rt.is_dirty() { dirty = true }
+        let deeds: Vec<Deed> = []
+        for ev in events {
+            let _ = rt.route_event(ev)
+            dirty = true
+            match ev {
+                .Key { code, mods, kind, .. } => deeds.push(s.key(code, mods, kind, after))
+                .Paste { span } => {
+                    let text = std.text.from_utf8_lossy(rt.rx.view_span(span))
+                    // A dropped file arrives as its path.
+                    let one = text.trim()
+                    let pic = one.len() < 1000 && !one.contains("\n") && (one.starts_with("/") || one.starts_with("~") || one.starts_with("'/") || one.starts_with("file://")) && load_picture(s.c, s.stats.cwd, one) is .Ok(p)
+                    if pic { if load_picture(s.c, s.stats.cwd, one) is .Ok(p) { s.images.push(p) } } else { s.pasted(text) }
+                }
+                .Mouse { kind, row, button, .. } => {
+                    if kind == terminal.MOUSE_SCROLL_UP { s.roll(true, 3) } else if kind == terminal.MOUSE_SCROLL_DOWN { s.roll(false, 3) } else if kind == terminal.MOUSE_PRESS && button == 0 { deeds.push(s.click(row.to_u64())) }
+                }
+                .Background { light } => if light != s.light {
+                    s.light = light
+                    dress(mut rt, light)
+                }
+                _ => {}
+            }
+        }
+        match taken_signal(w) {
+            1 => deeds.push(s.key('c', terminal.MOD_CTRL, terminal.KEY_PRESS, after))
+            2 => over = true
+            _ => {}
+        }
+        for d in deeds {
+            match d {
+                .Nothing => {}
+                .Quit => over = true
+                .Stop => s.halt()
+                .Redraw => {
+                    s.relay()
+                    rt.resize(rt.cols, rt.rows)
+                }
+                .Submit { text } => {
+                    let x = slash_split(text) ?? ("", "")
+                    let name = match slash_find(x.0) { .Some(k) => k.name.clone(), .None => "" }
+                    match name {
+                        "quit" => {
+                            over = true
+                            forget = x.1 == "--delete"
+                        }
+                        "redraw" => rt.resize(rt.cols, rt.rows)
+                        "copy" => {
+                            let n = if x.1.is_empty() { 1 } else { parsed_u64(x.1) ?? 1 }
+                            let t = s.answer_text(std.num.max(n, 1))
+                            if t.is_empty() { s.say(.Note, "There is no answer to copy.") } else {
+                                let b = std.bytes.Bytes.new()
+                                let fits = terminal.write_clipboard_target(mut b, .Clipboard, std.bytes.of_str(t), rt.caps.mux)
+                                s.say(.Note, if fits && host.write(b.view_of()) { "Sent ${t.len()} bytes to the clipboard, if this terminal allows it (OSC 52)." } else { "It was not copied." })
+                            }
+                        }
+                        "prompt" => {
+                            s.set_input(x.1)
+                            s.edit_asked = true
+                        }
+                        _ => s.submit(text, after)
+                    }
+                }
+                .Edit => s.edit_asked = true
+                .Answer { seq, said } => Desk.edit({ mut d => d.replies.push((seq, said.clone())) })
+                .Picked { what, value } => s.picked(what, value, after)
+                .Rewind => s.pick_turn()
+                .Suspend => s.leave_asked = true
+            }
+        }
+        if s.edit_asked || s.leave_asked || !s.setup_asked.is_empty() {
+            let editor = std.sys.Env.var("VISUAL") ?? (std.sys.Env.var("EDITOR") ?? "vi")
+            let _ = terminal.Host.close(move host)
+            let r: std.Result<str, str> = .Ok(s.whole_text(s.input.text()))
+            if s.edit_asked { r = edited(s.c, editor, s.whole_text(s.input.text())) } else if !s.setup_asked.is_empty() {
+                setup_outside(s.c, s.setup_asked)
+                let fresh = s.c.reload()
+                settle_window(mut fresh)
+                s.take_settings(fresh)
+                Desk.give(.Settings { cfg: fresh.clone() })
+            } else {
+                // Ctrl-Z: the shell gets the terminal until `fg`.
+                let stop = std.sys.command("sh")
+                let a: Vec<str> = ["-c", "kill -TSTP $$PPID"]
+                stop.args = a
+                let _: Option<Ran> = try run_bounded(stop, 5_000_000_000)
+                let _: Option<()> = try std.tasks.sleep(std.time.millis(50))
+            }
+            s.edit_asked = false
+            s.leave_asked = false
+            s.setup_asked = ""
+            host = tui.open_host(cfg)
+            let again = host.size()
+            rt = tui.Runtime.new<u8>(again.ws_col, again.ws_row, ui.tokens.Theme.Dark, terminal.caps_from_env(), cfg)
+            dress(mut rt, s.light)
+            rt.note_host_size(again)
+            match r { .Ok(t) => s.set_input(t), .Err(why) => s.say(.Note, why) }
+            dirty = true
+        }
+    }
+    s.halt()
+    // Nobody is left to answer.
+    Desk.edit({ mut d =>
+        d.stop = true
+        for p in s.panels { d.replies.push((p.seq, .None)) }
+    })
+    Desk.close()
+    let _ = terminal.Host.close(move host)
+    if forget {
+        let _: Option<()> = try drop_session(s.c, s.sid)
+        return ""
+    }
+    s.sid.clone()
+}

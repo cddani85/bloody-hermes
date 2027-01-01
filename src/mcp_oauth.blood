@@ -1,0 +1,252 @@
+/// OAuth 2.1 sign-in for remote MCP servers: discovery, client registration, PKCE, refresh. There are
+/// no built-in client ids: a server either registers us or the user configures `oauth.client_id`.
+/// The files under `mcp-tokens/` have Hermes Agent's layout.
+namespace bhermes
+
+priv fn oauth_file(c: Config, server: str, suffix: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(server) { out.push_byte(if is_word_byte(b) || b == '-' { b } else { '_' }) }
+    let n = clip(std.text.from_utf8_lossy(out), 128)
+    "${c.home}/mcp-tokens/${if n.replace("_", "").is_empty() { "default" } else { n }}$suffix"
+}
+
+priv fn oauth_read(c: Config, server: str, suffix: str) -> std.json.Value needs { std.sys.Fs } {
+    json_value(std.sys.Fs.read_text(oauth_file(c, server, suffix)) ?? "")
+}
+
+priv fn oauth_write(c: Config, server: str, suffix: str, json: str) needs { std.sys.Fs } fails { ApiError } {
+    let done: Option<()> = try {
+        make_private_dir("${c.home}/mcp-tokens")?
+        std.sys.Fs.write(oauth_file(c, server, suffix), std.bytes.of_str(json))?
+    }
+    if done is .None { fail ApiError { why: "Could not save the sign-in under ${c.home}/mcp-tokens" } }
+}
+
+pub fn oauth_forget(c: Config, server: str) needs { std.sys.Fs } {
+    for s in [".json", ".client.json", ".meta.json"] { let _: Option<()> = try std.sys.Fs.remove(oauth_file(c, server, s)) }
+}
+
+pub fn oauth_signed_in(c: Config, server: str) -> bool needs { std.sys.Fs } { !arg_str(oauth_read(c, server, ".json"), "access_token", "").is_empty() }
+
+/// The value of `key` in a `WWW-Authenticate` header.
+priv fn challenge_part(h: str, key: str) -> str {
+    let at: u64 = 0
+    loop {
+        let .Some(n) = find_at(h[at..], "$key=") else { return "" }
+        let i = at + n
+        at = i + key.len() + 1
+        if i > 0 && is_word_byte(h.byte(i - 1)) { continue }
+        let rest = h[at..]
+        if rest.starts_with("\"") { return before(rest[1..], "\"") }
+        return before(before(rest, ","), " ")
+    }
+}
+
+/// An address that may see codes and tokens: encrypted, on this machine, or the host of the server
+/// the user configured.
+priv fn oauth_safe_url(s: McpServer, u: str) -> bool { u.starts_with("https://") || is_loopback_url(u) || u.starts_with("http://") && url_origin(u) == url_origin(s.url) }
+
+priv fn oauth_get(s: McpServer, url: str) -> std.json.Value needs { Api } {
+    if !oauth_safe_url(s, url) { return std.json.Value.Null }
+    match try Api.call(ApiCall { url: url.clone(), headers: [("Accept", "application/json"), ("MCP-Protocol-Version", MCP_VERSION)], timeout_ms: 20_000, max_bytes: 1_000_000 }) {
+        .Ok(r) => if r.status == 200 { r.json() } else { std.json.Value.Null }
+        .Err(_) => std.json.Value.Null
+    }
+}
+
+/// What signing in needs to know: the endpoints, the scopes and the name of the resource.
+priv struct OauthPlan { meta: std.json.Value, scope: str, resource: str }
+
+priv fn oauth_discover(s: McpServer) -> OauthPlan needs { Api } fails { ApiError } {
+    let origin = url_origin(s.url)
+    let path = url_path(s.url)
+    // Asking without a token makes the server say where its description is.
+    let challenge = ""
+    let body = rpc_line("1", "initialize", "{\"protocolVersion\":\"$MCP_VERSION\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bhermes\",\"version\":\"0.1.0\"}}")
+    match try Api.call(ApiCall { method: "POST", url: s.url.clone(), headers: [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")], body: std.bytes.of_str(body), timeout_ms: 20_000, max_bytes: 1_000_000 }) {
+        .Ok(r) => challenge = r.header("www-authenticate")
+        .Err(e) => if e.why.contains("onnect") || e.why.contains("ns") { fail ApiError { why: "Could not reach ${origin}: ${e.why}" } }
+    }
+    let named = challenge_part(challenge, "resource_metadata")
+    let res = std.json.Value.Null
+    if url_origin(named) == origin { res = oauth_get(s, named) }
+    for p in ["$origin/.well-known/oauth-protected-resource$path", "$origin/.well-known/oauth-protected-resource"] { if !res.is_object() { res = oauth_get(s, p) } }
+    let resource = arg_str(res, "resource", "")
+    if !resource.is_empty() && (url_origin(resource) != origin || !"$path/".starts_with("${url_path(resource)}/")) {
+        fail ApiError { why: "The server describes itself as '$resource', which is not ${s.url}" }
+    }
+    let scope = arg_str(json_member(s.raw, "oauth"), "scope", "")
+    if scope.is_empty() { scope = challenge_part(challenge, "scope") }
+    if scope.is_empty() { scope = std.text.join(json_strings(json_member(res, "scopes_supported")), " ") }
+    let servers = json_strings(json_member(res, "authorization_servers"))
+    let issuer = if servers.is_empty() { origin.clone() } else { servers[0].clone() }
+    while issuer.ends_with("/") { issuer = issuer[0..issuer.len() - 1].clone() }
+    let home = url_origin(issuer)
+    let sub = url_path(issuer)
+    let meta = std.json.Value.Null
+    for p in ["$home/.well-known/oauth-authorization-server$sub", "$home/.well-known/openid-configuration$sub", "$issuer/.well-known/openid-configuration"] {
+        if meta.is_object() { continue }
+        let m = oauth_get(s, p)
+        let said = arg_str(m, "issuer", "")
+        if said == issuer || said == "$issuer/" { meta = m }
+    }
+    if !meta.is_object() {
+        if !servers.is_empty() { fail ApiError { why: "The sign-in server $issuer does not describe itself" } }
+        meta = json_value("{\"issuer\":\"$origin\",\"authorization_endpoint\":\"$origin/authorize\",\"token_endpoint\":\"$origin/token\",\"registration_endpoint\":\"$origin/register\"}")
+    }
+    for k in ["authorization_endpoint", "token_endpoint"] { if !oauth_safe_url(s, arg_str(meta, k, "")) { fail ApiError { why: "The sign-in server gives no safe address for its $k" } } }
+    let methods = json_strings(json_member(meta, "code_challenge_methods_supported"))
+    if !methods.is_empty() && !methods.contains("S256") { fail ApiError { why: "The sign-in server does not support PKCE with S256" } }
+    OauthPlan { meta, scope, resource: if resource.is_empty() { s.url.split("#")[0].clone() } else { resource } }
+}
+
+/// Registers this program with the sign-in server, or takes the client the user configured.
+priv fn oauth_client(c: Config, s: McpServer, plan: OauthPlan, redirect: str) -> std.json.Value needs { std.sys.Fs, Api } fails { ApiError } {
+    let set = json_member(s.raw, "oauth")
+    let missing: Vec<str> = []
+    let id = expand_refs(c, "", arg_str(set, "client_id", ""), mut missing)
+    if !id.is_empty() {
+        let secret = expand_refs(c, "", arg_str(set, "client_secret", ""), mut missing)
+        let o = Obj.new()
+        o.text("client_id", id)
+        if !secret.is_empty() { o.text("client_secret", secret) }
+        o.text("token_endpoint_auth_method", arg_str(set, "token_endpoint_auth_method", if secret.is_empty() { "none" } else { "client_secret_post" }))
+        o.raw("redirect_uris", json_array([std.json.encode<str>(redirect)]))
+        return json_value(o.done())
+    }
+    let old = oauth_read(c, s.name, ".client.json")
+    if !arg_str(old, "client_id", "").is_empty() && json_strings(json_member(old, "redirect_uris")).contains(redirect) && arg_str(old, "issuer", "") == arg_str(plan.meta, "issuer", "") { return old }
+    let at = arg_str(plan.meta, "registration_endpoint", "")
+    if at.is_empty() || !oauth_safe_url(s, at) { fail ApiError { why: "This server does not register new programs. Create a client for it and set oauth.client_id in mcp_servers.${s.name}" } }
+    let o = Obj.new()
+    o.text("client_name", arg_str(set, "client_name", "Bloody Hermes"))
+    o.raw("redirect_uris", json_array([std.json.encode<str>(redirect)]))
+    o.raw("grant_types", r#"["authorization_code","refresh_token"]"#)
+    o.raw("response_types", r#"["code"]"#)
+    o.text("token_endpoint_auth_method", "none")
+    o.text("application_type", "native")
+    if !plan.scope.is_empty() { o.text("scope", plan.scope) }
+    let r = Api.call(json_call("POST", at, "", o.done()))?
+    let v = r.json()
+    if r.status >= 300 || arg_str(v, "client_id", "").is_empty() { fail ApiError { why: "The sign-in server refused to register this program: HTTP ${r.status} ${mcp_clean_error(clip(r.text(), 300))}" } }
+    let save = json_with(json_value(json_with(v, ["issuer"], .Some(json_member(plan.meta, "issuer").encode()))), ["redirect_uris"], .Some(json_array([std.json.encode<str>(redirect)])))
+    oauth_write(c, s.name, ".client.json", save)?
+    json_value(save)
+}
+
+/// Asks the token endpoint and saves what it gives.
+priv fn oauth_exchange(c: Config, s: McpServer, meta: std.json.Value, client: std.json.Value, pairs: Vec<(str, str)>, old: std.json.Value, resource: str) -> str needs { std.sys.Fs, std.sys.Clock, Api } fails { ApiError } {
+    let at = arg_str(meta, "token_endpoint", "")
+    if !oauth_safe_url(s, at) { fail ApiError { why: "The sign-in server gives no safe address for tokens" } }
+    let call = ApiCall { method: "POST", url: at, headers: [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")], timeout_ms: 30_000, max_bytes: 1_000_000 }
+    let form = pairs.clone()
+    let id = arg_str(client, "client_id", "")
+    let secret = arg_str(client, "client_secret", "")
+    if !secret.is_empty() && arg_str(client, "token_endpoint_auth_method", "") == "client_secret_basic" {
+        let a = ""
+        std.url.encode_form(mut a, id)
+        a.push(":")
+        std.url.encode_form(mut a, secret)
+        call.headers.push(("Authorization", "Basic ${std.enc.base64_str(std.bytes.of_str(a).view_of(), .Standard)}"))
+    } else {
+        form.push(("client_id", id))
+        if !secret.is_empty() { form.push(("client_secret", secret)) }
+    }
+    form.push(("resource", resource.clone()))
+    call.body = std.bytes.of_str(form_body(form))
+    let r = Api.call(call)?
+    let v = r.json()
+    let token = arg_str(v, "access_token", "")
+    if r.status >= 300 || token.is_empty() {
+        let code = arg_str(v, "error", "")
+        // A client the server forgot is registered again next time.
+        if code == "invalid_client" && arg_str(json_member(s.raw, "oauth"), "client_id", "").is_empty() { let _: Option<()> = try std.sys.Fs.remove(oauth_file(c, s.name, ".client.json")) }
+        fail ApiError { why: "The sign-in server answered HTTP ${r.status}${if code.is_empty() { "" } else { " $code" }}: ${mcp_clean_error(clip(arg_str(v, "error_description", ""), 300))}" }
+    }
+    let o = Obj.new()
+    o.text("access_token", token)
+    o.text("token_type", arg_str(v, "token_type", "Bearer"))
+    let life = json_member(v, "expires_in").as_i64() ?? (parsed_i64(json_plain(json_member(v, "expires_in"))) ?? 0)
+    if life > 0 {
+        life = std.num.min(life, 3_153_600_000)
+        o.num("expires_in", life)
+        o.num("expires_at", oauth_now() + life)
+    }
+    o.text("scope", arg_str(v, "scope", arg_str(old, "scope", "")))
+    let next = arg_str(v, "refresh_token", arg_str(old, "refresh_token", ""))
+    if !next.is_empty() { o.text("refresh_token", next) }
+    o.text("resource", resource)
+    oauth_write(c, s.name, ".json", o.done())?
+    token
+}
+
+/// The access token for a server, renewed when it is about to end or when `fresh` says that the
+/// server just refused it.
+priv fn oauth_token(c: Config, s: McpServer, fresh: bool) -> str needs { Sys, Api } fails { ApiError } {
+    let t = oauth_read(c, s.name, ".json")
+    let token = arg_str(t, "access_token", "")
+    let need = ApiError { why: "Sign in with: bhermes mcp login ${s.name}" }
+    if token.is_empty() { fail need }
+    let ends = json_member(t, "expires_at").as_f64() ?? 0.0
+    let soon = ends > 0.0 && oauth_now() + 60 >= ends.to_i64()
+    if !fresh && !soon { return token }
+    // Refresh tokens often work once, so only one process or task renews at a time.
+    let lock = match try std.sys.Fs.lock_path_within(oauth_file(c, s.name, ".lock"), std.time.seconds(40)) { .Ok(l) => l, .Err(_) => fail ApiError { why: "The sign-in of ${s.name} is busy" } }
+    defer std.sys.Fs.Lock.release(move lock)
+    let now = oauth_read(c, s.name, ".json")
+    let other = arg_str(now, "access_token", "")
+    if !other.is_empty() && other != token { return other }
+    let again = arg_str(now, "refresh_token", "")
+    if again.is_empty() { fail need }
+    let meta = oauth_read(c, s.name, ".meta.json")
+    let client = oauth_read(c, s.name, ".client.json")
+    if arg_str(client, "client_id", "").is_empty() { fail need }
+    oauth_exchange(c, s, meta, client, [("grant_type", "refresh_token"), ("refresh_token", again)], now, arg_str(now, "resource", s.url))?
+}
+
+/// Signs in to one server in the browser. The new sign-in only replaces the old one when it worked.
+pub fn oauth_login(c: Config, s: McpServer, sig: i32) needs { Sys, Api, Front } fails { ApiError } {
+    let plan = oauth_discover(s)?
+    let set = json_member(s.raw, "oauth")
+    let port = arg_i64(set, "redirect_port", 0)
+    if port == 0 {
+        // A registered client only accepts the address it was registered with.
+        for u in json_strings(json_member(oauth_read(c, s.name, ".client.json"), "redirect_uris")) { port = parsed_i64(last_part(u.replace("/callback", "").replace(":", "/"))) ?? 0 }
+    }
+    if port < 0 || port > 65_535 { fail ApiError { why: "oauth.redirect_port is not a port" } }
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions {}) {
+        .Ok(l) => l
+        .Err(e) => fail ApiError { why: "OAuth callback port $port is already in use ($e). Close any other in-progress login, or set a free `oauth.redirect_port` in the server config, then retry." }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _: Option<()> = try std.sys.Net.set_nonblocking(listener, true)
+    let real = std.sys.Net.local_port(listener) ?? 0
+    let redirect = "http://127.0.0.1:$real/callback"
+    let client = oauth_client(c, s, plan, redirect)?
+    let verifier = random_text(48)?
+    let state = random_text(24)?
+    let at = arg_str(plan.meta, "authorization_endpoint", "")
+    let url = "$at${if at.contains("?") { "&" } else { "?" }}${form_body([
+        ("response_type", "code"), ("client_id", arg_str(client, "client_id", "")), ("redirect_uri", redirect.clone()), ("state", state.clone()),
+        ("code_challenge", pkce_challenge(verifier)), ("code_challenge_method", "S256"),
+        ("scope", plan.scope.clone()), ("resource", plan.resource.clone()),
+    ])}"
+    Front.note("\n  MCP OAuth: authorization required.\n  Open this URL in your browser:\n\n    ${std.text.escape_term_hazards(url)}\n\n  On another computer? Forward the port first:  ssh -N -L $real:127.0.0.1:$real <user>@<this-host>\n  Or paste the redirect URL here and press Enter.\n")
+    open_in_browser(c, url)
+    let q = oauth_wait(listener, "/callback", state, seconds_ms(json_member(set, "timeout"), 300_000), sig)?
+    let bad = query_value(q, "error")
+    if !bad.is_empty() { fail ApiError { why: "The sign-in server said: ${std.text.escape_term_hazards(clip("$bad ${query_value(q, "error_description")}", 300))}" } }
+    let iss = query_value(q, "iss")
+    if !iss.is_empty() && iss != arg_str(plan.meta, "issuer", "") { fail ApiError { why: "The answer came from a different sign-in server" } }
+    let _ = oauth_exchange(c, s, plan.meta, client, [("grant_type", "authorization_code"), ("code", query_value(q, "code")), ("redirect_uri", redirect), ("code_verifier", verifier)], std.json.Value.Null, plan.resource)?
+    oauth_write(c, s.name, ".meta.json", plan.meta.encode())?
+    oauth_write(c, s.name, ".client.json", json_with(client, ["issuer"], .Some(json_member(plan.meta, "issuer").encode())))?
+    let _ = Mcp.bump("login:${s.name}", 1)
+}
+
+test "challenges and addresses" {
+    let h = r#"Bearer error="insufficient_scope", scope="a b", resource_metadata="https://h/x""#
+    assert challenge_part(h, "scope") == "a b" && challenge_part(h, "error") == "insufficient_scope" && challenge_part(h, "metadata").is_empty()
+    assert url_origin("HTTPS://Ex.com:8/a/b?c") == "https://ex.com:8"
+    assert mcp_join_url("http://h/a/sse", "/m?x=1") == .Some("http://h/m?x=1") && mcp_join_url("http://h/a/sse", "m") == .Some("http://h/a/m") && mcp_join_url("http://h/a", "http://evil/m") is .None
+}

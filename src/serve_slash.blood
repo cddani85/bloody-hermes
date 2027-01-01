@@ -1,0 +1,220 @@
+/// Slash commands of the desktop app and of editors. The table and nearly all of the work are those
+/// of the terminal (`commands.blood`, `slashrun.blood`); here are the commands that touch the live
+/// session, its queue and its windows.
+namespace bhermes
+
+@derive(sql.Row) pub struct TextRow { pub id: i64, pub content: str }
+
+/// Commands that only make sense in a terminal or in a chat app.
+const SLASH_ELSEWHERE: str = " start topic clear redraw prompt approve deny sethome mute restart statusbar timestamps voice copy paste image quit mcp "
+
+/// The commands `slash.exec` can run.
+pub fn slash_commands() -> Vec<SlashCmd> { slash_table().filter({ k => !SLASH_ELSEWHERE.contains(" ${k.name} ") }) }
+
+/// A skill's slash name: lower case with dashes.
+priv fn skill_slug(name: str) -> str { std.text.ascii_lower_str(name).replace(" ", "-").replace("_", "-") }
+
+priv fn words_list(s: str) -> Vec<str> { s.split(" ").filter({ w => !w.is_empty() }) }
+
+priv fn rpc_catalog(w: Caller) -> str needs { std.sys.Fs } {
+    let lang = slash_lang(w.cfg)
+    let all = slash_commands()
+    let pairs: Vec<str> = []
+    let (canon, sub, meta, skills) = (Obj.new(), Obj.new(), Obj.new(), Obj.new())
+    let groups: Vec<str> = []
+    for s in all {
+        pairs.push("[${js("/${s.name}${if s.args.is_empty() { "" } else { " ${s.args}" }}")},${js(slash_about(lang, s))}]")
+        canon.text("/${s.name}", "/${s.name}")
+        for a in words_list(s.aliases) { canon.text("/$a", "/${s.name}") }
+        if !s.subs.is_empty() { sub.raw("/${s.name}", std.json.encode<Vec<str>>(words_list(s.subs))) }
+        meta.raw("/${s.name}", "{\"slash_exec\":true}")
+        if !groups.contains(s.group) { groups.push(s.group.clone()) }
+    }
+    let cats: Vec<str> = []
+    for g in groups {
+        let rows: Vec<str> = []
+        for s in all { if s.group == g { rows.push("[${js("/${s.name}")},${js(slash_about(lang, s))}]") } }
+        cats.push("{\"name\":${js(g)},\"pairs\":${json_array(rows)}}")
+    }
+    let n: i64 = 0
+    for s in all_skills(w.cfg) {
+        let slug = skill_slug(s.name)
+        if slash_find(slug) is .None {
+            pairs.push("[${js("/$slug")},${js(clip(s.about.replace("\n", " "), 200))}]")
+            skills.raw(json_name("/$slug"), "{\"usage\":0}")
+            n += 1
+        }
+    }
+    let o = Obj.new()
+    o.raw("pairs", json_array(pairs))
+    o.raw("sub", sub.done())
+    o.raw("canon", canon.done())
+    o.raw("commands", meta.done())
+    o.raw("categories", json_array(cats))
+    o.raw("skills", skills.done())
+    o.num("skill_count", n)
+    o.done()
+}
+
+priv fn rpc_complete_slash(w: Caller, p: std.json.Value) -> str needs { std.sys.Fs } {
+    let text = arg_str(p, "text", "")
+    if !text.starts_with("/") { return "{\"items\":[]}" }
+    let rows: Vec<str> = []
+    let at: Option<u64> = try text.find(" ")
+    if at is .Some(i) {
+        // The first word after a command.
+        let part = std.text.ascii_lower_str(text[i + 1..].clone())
+        if slash_find(std.text.ascii_lower_str(text[1..i].clone())) is .Some(k) { for s in words_list(k.subs) { if s.starts_with(part) { rows.push("{\"text\":${js(s)},\"display\":${js(s)},\"meta\":\"\",\"kind\":\"argument\"}") } } }
+        return "{\"items\":${json_array(rows)},\"replace_from\":${i + 1}}"
+    }
+    let want = std.text.ascii_lower_str(text[1..].clone())
+    let lang = slash_lang(w.cfg)
+    for s in slash_commands() { if s.name.starts_with(want) { rows.push("{\"text\":${js("/${s.name}")},\"display\":${js("/${s.name}")},\"meta\":${js(slash_about(lang, s))},\"kind\":\"command\"}") } }
+    for s in all_skills(w.cfg) {
+        let slug = skill_slug(s.name)
+        if slug.contains(want) { rows.push("{\"text\":${js("/$slug")},\"display\":${js("/$slug")},\"meta\":${js(clip(s.about.replace("\n", " "), 160))},\"kind\":\"skill\"}") }
+    }
+    rows.truncate(50)
+    "{\"items\":${json_array(rows)},\"replace_from\":0}"
+}
+
+/// What a slash command answers: text, or a message for the model.
+priv fn out_text(s: str) -> str { "{\"type\":\"exec\",\"output\":${js(s)}}" }
+
+priv fn skill_message(c: Config, s: Skill, arg: str) -> str needs { std.sys.Fs } {
+    let body = std.sys.Fs.read_text("${s.dir}/SKILL.md") ?? ""
+    let m = "[IMPORTANT: The user has invoked the \"${s.name}\" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]\n\n${clip(body, 200_000)}\n\n[Skill directory: ${s.dir}]"
+    if !arg.is_empty() { m.push("\n\nThe user has provided the following instruction alongside the skill invocation: $arg") }
+    "{\"type\":\"skill\",\"name\":${js(s.name)},\"message\":${js(m)}}"
+}
+
+/// The agent of a live session, for a command between its turns. While a turn runs it holds the
+/// agent, and this is a second one that has read the same history.
+pub fn live_agent(w: Caller, rid: str) -> (Agent, bool) needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let found: Option<(Config, str, str, Approval, bool)> = .None
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { found = .Some((h.live[i].cfg.clone(), h.live[i].key.clone(), h.live[i].cwd.clone(), h.live[i].mode, h.live[i].stored)) } })
+    let .Some(f) = found else { fail rpc_err(4001, "session not found") }
+    let held = Hub.take_agent(rid)
+    if held is .Some(a) {
+        a.cfg = f.0.clone()
+        a.mode = f.3
+        return (a, true)
+    }
+    let a = Agent.new(f.0, f.1, f.2, f.3, system_prompt(f.0, f.2))
+    if f.4 { a.load()? }
+    (a, false)
+}
+
+/// Runs a command of the shared table on the agent of the session.
+priv fn run_shared(w: Caller, rid: str, k: Option<SlashCmd>, name: str, arg: str) -> str needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { RpcError, sql.Error } {
+    let busy = false
+    Hub.edit({ mut h => let i = h.at(rid); busy = i < h.live.len() && h.live[i].running })
+    if busy && !(k is .Some(x) && x.busy == .Now) { fail rpc_err(4009, "session busy: /$name works when the turn has ended") }
+    let (ag, held) = live_agent(w, rid)?
+    let c = ag.cfg.clone()
+    let act = provide { Front.Wire(rid), Llm.Router(c) } { match k { .Some(x) => slash_run(mut ag, x, arg), .None => slash_other(mut ag, name, arg) } }
+    // What the command changed for this session stays with it.
+    let (cfg, mode) = (ag.cfg.clone(), ag.mode)
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].cfg = cfg.clone(); h.live[i].mode = mode } })
+    if held { Hub.give_agent(rid, ag) }
+    Hub.emit(rid, "session.info", live_info(rid))
+    if name == "goal" || name == "loop" || name == "heartbeat" { tell_control(rid, live_key(rid), false) }
+    match act {
+        .Say { text } => out_text(text)
+        .Send { show, text } => "{\"type\":\"send\",\"message\":${js(text)},\"notice\":${js(show)}}"
+        .Fill { show, text } => "{\"type\":\"prefill\",\"message\":${js(text)},\"notice\":${js(show)}}"
+        .Drive { show, text, kind } => {
+            let _ = submit_prompt(rid, Prompt { text: text.clone(), hidden: true, kind: kind.clone() }, false)
+            out_text(show)
+        }
+        .Load { id, show, fill: _ } => out_text("$show\nSession: $id")
+        .Fresh { title: _ } => out_text("Start a new session with the New button.")
+        .Mine => out_text("/$name works in a terminal or a chat app, not here.")
+    }
+}
+
+/// Runs `/name arg` for a live session.
+pub fn run_slash(w: Caller, rid: str, word: str, arg: str) -> str needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { RpcError, sql.Error } {
+    let c = w.cfg.reload()
+    let typed = std.text.ascii_lower_str(if word.starts_with("/") { word[1..].clone() } else { word.clone() })
+    let k = slash_find(typed)
+    let name = match k { .Some(x) => x.name.clone(), .None => "" }
+    let key = live_key(rid)
+    match name {
+        "title" if !arg.is_empty() => {
+            rename_session(key, clip(arg.replace("\n", " "), 200))?
+            out_text("Title set: ${clip(arg, 200)}")
+        }
+        "compress" if arg.is_empty() => {
+            let v = json_of(compress_live(w, rid)?)
+            out_text(match v.get_view("summary") { .Some(s) => "${arg_str(s, "headline", "")} (${arg_str(s, "token_line", "")})", .None => "" })
+        }
+        "undo" | "retry" if arg.is_empty() => {
+            let busy = false
+            Hub.edit({ mut h => let i = h.at(rid); busy = i < h.live.len() && h.live[i].running })
+            if busy { fail rpc_err(4009, "session busy") }
+            let last = sql"SELECT id, content FROM messages WHERE session = ${key} AND role = 'user' AND content <> '' ORDER BY id DESC LIMIT 1".query_as<TextRow>()?
+            if last.is_empty() { return out_text("Nothing to undo.") }
+            let _ = cut_history(key, last[0].id)?
+            if name == "retry" { return "{\"type\":\"send\",\"message\":${js(last[0].content)}}" }
+            "{\"type\":\"prefill\",\"message\":${js(last[0].content)},\"notice\":\"Went back one turn.\"}"
+        }
+        "branch" => {
+            let v = json_of(rpc_branch(w, json_of("{\"name\":${js(arg.replace("--here", "").trim())}}"), key, false)?)
+            out_text("Branched to ${arg_str(v, "title", "")} (${arg_str(v, "stored_session_id", "")})")
+        }
+        "stop" => {
+            let was = stop_turn(rid, true)
+            let n = kill_processes(c, key)
+            stop_delegations(key)
+            out_text("${if was { "Stopped the turn" } else { "No turn is running" }}; $n background processes ended.")
+        }
+        "queue" => {
+            if arg.is_empty() { return out_text("Usage: /queue PROMPT") }
+            let how = submit_prompt(rid, Prompt { text: arg.clone() }, false)
+            out_text(if how == "queued" { "Queued for the next turn." } else { "Sent." })
+        }
+        "steer" => {
+            if arg.is_empty() { return out_text("Usage: /steer PROMPT") }
+            let took = false
+            Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() && h.live[i].running { h.live[i].nudges.push(arg.clone()); took = true } })
+            if took { out_text("Steering after the next tool call.") } else { "{\"type\":\"send\",\"message\":${js(arg)}}" }
+        }
+        "bg" => {
+            if arg.is_empty() { return out_text("Usage: /bg PROMPT") }
+            let id = run_beside(w, rid, arg)?
+            out_text("Working on it in the background ($id).")
+        }
+        "model" if !arg.is_empty() && !arg.starts_with("reset") && !arg.contains("--reasoning") => {
+            let _ = set_model(w, rid, arg, "")?
+            out_text("Model: ${model_words(arg).0}")
+        }
+        "approvals" if arg == "manual" || arg == "smart" || arg == "off" => {
+            let _ = rpc_config_set(w, json_of("{\"key\":\"approvals.mode\",\"value\":${js(arg)}}"))?
+            out_text("Approvals: $arg")
+        }
+        "" => {
+            let slug = skill_slug(typed)
+            for s in all_skills(c) { if skill_slug(s.name) == slug { return skill_message(c, s, arg) } }
+            run_shared(w, rid, .None, typed, arg)?
+        }
+        "help" => {
+            let t = ""
+            for s in slash_commands() { if arg.is_empty() || "${s.name} ${s.help}".contains(arg) { t.push("/${s.name}${if s.args.is_empty() { "" } else { " ${s.args}" }}  ${slash_about(slash_lang(c), s)}\n") } }
+            out_text(t.trim())
+        }
+        _ => run_shared(w, rid, k, name, arg)?
+    }
+}
+
+/// Starts `text` in a session of its own that knows nothing of this one. Its answer comes to this
+/// session as `background.complete`.
+pub fn run_beside(w: Caller, rid: str, text: str) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let found: Option<(Config, str, Approval)> = .None
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { found = .Some((h.live[i].cfg.clone(), h.live[i].cwd.clone(), h.live[i].mode)) } })
+    let .Some(f) = found else { fail rpc_err(4001, "session not found") }
+    let task = "bg_${clip(new_id(), 8)}"
+    let side = go_live(w, Live { rid: "", key: new_session_id(), cfg: f.0.clone(), cwd: f.1.clone(), mode: f.2, source: "background", title: clip(text.replace("\n", " "), 80) })
+    let _ = submit_prompt(side, Prompt { text: text.clone(), report: rid.clone(), run: task.clone() }, false)
+    task
+}

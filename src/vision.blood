@@ -1,0 +1,370 @@
+/// Images: loading and sizing them, `vision_analyze`, and user messages with pictures. The tool's
+/// description, limits and messages are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const IMAGE_MAX: u64 = 50_000_000
+const EMBED_DIM: u32 = 1568
+
+const VISION_TOOL: str = """
+{"type":"object","properties":{"image_url":{"type":"string","description":"Image URL (http/https), local file path, or data: URL to load."},"question":{"type":"string","description":"Your question or request about the image."},"region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4,"description":"Optional [x1, y1, x2, y2] crop in ORIGINAL-image pixel coordinates, applied before any downscaling — the crop keeps full resolution. Load the full image first, then re-call with a region to zoom into small text or fine detail."}},"required":["image_url","question"]}
+"""
+
+/// A tool result that starts with this is a list of content parts, so that it can hold images.
+pub const PARTS: str = "\u{1}parts\n"
+
+/// A tool result with images in it: text, then pictures as data URLs. For any tool.
+pub fn picture_result(text: str, urls: Vec<str>) -> str {
+    let parts: Vec<str> = [text_block(text)]
+    for u in urls { parts.push("{\"type\":\"image_url\",\"image_url\":{\"url\":${quoted(u)}}}") }
+    "$PARTS${json_array(parts)}"
+}
+
+/// The content of a tool message as JSON, and its text alone.
+pub fn result_content(text: str) -> (str, str) {
+    if text.starts_with(PARTS) {
+        let json = text[PARTS.len()..].clone()
+        // Parsed by itself and limited to text and inline pictures, in case a tool passes on such a text.
+        let items = json_items_providers(json_of(json))
+        let good = !items.is_empty()
+        for p in items { if !(arg_str(p, "type", "") == "text" || arg_str(p, "type", "") == "image_url" && arg_str(at_path(p, "image_url"), "url", "").starts_with("data:image/")) { good = false } }
+        if good { return (json, content_text(json_of("{\"content\":$json}"))) }
+    }
+    (quoted(text), text.clone())
+}
+
+/// The pictures in a tool result.
+pub fn result_pictures(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !text.starts_with(PARTS) { return out }
+    for p in json_items_providers(json_of(result_content(text).0)) { if arg_str(p, "type", "") == "image_url" { out.push(arg_str(at_path(p, "image_url"), "url", "")) } }
+    out
+}
+
+/// The size of a message for counting tokens: a picture costs about 1500, however many bytes it has.
+pub fn message_weight(json: str) -> u64 {
+    let n = json.len()
+    if !json.contains("\"data:image/") { return n }
+    let at: u64 = 0
+    while (try json.find_from("\"data:image/", at)).ok() is .Some(i) {
+        let end = (try json.find_from("\"", i + 1)).ok() ?? json.len()
+        n = n - (end - i) + 6000
+        at = end
+    }
+    n
+}
+
+/// A picture ready to send.
+pub struct Picture { pub url: str, pub w: u32, pub h: u32, pub sent_w: u32, pub sent_h: u32, pub left: u32 = 0, pub top: u32 = 0, pub cut: bool = false }
+pub struct NoPicture { pub why: str }
+
+/// Reads an image from a path, a `data:` URL or the web. Only what decodes as an image comes back,
+/// so this cannot be used to read other files.
+pub fn load_image(c: Config, cwd: str, from: str) -> Vec<u8> needs { std.sys.Fs, Web } fails { NoPicture } {
+    let s = from.trim()
+    if s.is_empty() { fail NoPicture { why: "image_url is empty" } }
+    if s.starts_with("data:") {
+        let .Some(d) = data_url(s) else { fail NoPicture { why: "This data: URL is not base64" } }
+        let raw: Option<Vec<u8>> = try std.enc.base64_decode_vec(d.1, .Standard)
+        return match raw { .Some(b) => b, .None => fail NoPicture { why: "The data: URL is not valid base64" } }
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return match try Web.bytes(s, IMAGE_MAX) {
+            .Ok(f) if f.status == 200 => f.body.clone()
+            .Ok(f) => fail NoPicture { why: "HTTP ${f.status} from $s" }
+            .Err(e) => fail NoPicture { why: e.why.clone() }
+        }
+    }
+    let path = full_path(c, cwd, if s.starts_with("file://") { s[7..].clone() } else { s })
+    let no = read_refusal(c, path)
+    if !no.is_empty() { fail NoPicture { why: no } }
+    path = std.sys.Fs.resolve(path) ?? path.clone()
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = st else { fail NoPicture { why: "Image file not found: $path" } }
+    if !(st.kind is .File) { fail NoPicture { why: "Not a file: $path" } }
+    if st.len > IMAGE_MAX { fail NoPicture { why: "Image is too large (${st.len / 1_000_000} MB; at most 50 MB)" } }
+    match try std.sys.Fs.read(path) { .Ok(b) => b, .Err(e) => fail NoPicture { why: "$e" } }
+}
+
+/// Cuts out `part` (x1, y1, x2, y2), then makes the image fit: at most `dim` pixels a side and
+/// `cap` bytes of base64, in a format every model reads.
+pub fn prepare_image(raw: Vec<u8>, part: Vec<i64>, dim: u32, cap: u64) -> Picture fails { NoPicture } {
+    let caps = image.Caps.default()
+    let .Some(head) = image.probe(raw.view_of(), caps) else { fail NoPicture { why: "Only real image files are supported (PNG, JPEG, GIF, WebP, BMP, TIFF)" } }
+    let p = Picture { url: "", w: head.w, h: head.h, sent_w: head.w, sent_h: head.h }
+    let bytes = raw.clone()
+    if !part.is_empty() {
+        let w = head.w.to_i64()
+        let h = head.h.to_i64()
+        if part.len() != 4 { fail NoPicture { why: "Invalid region: expected [x1, y1, x2, y2] as four numbers (pixel coordinates in the original image)." } }
+        let x1 = std.num.clamp(part[0], 0, w)
+        let y1 = std.num.clamp(part[1], 0, h)
+        let x2 = std.num.clamp(part[2], 0, w)
+        let y2 = std.num.clamp(part[3], 0, h)
+        if x2 <= x1 || y2 <= y1 { fail NoPicture { why: "Invalid region [${part[0]}, ${part[1]}, ${part[2]}, ${part[3]}]: crops to zero area after clamping to the image bounds. The image is ${w}x$h px — pick x1<x2 and y1<y2 inside [0, 0, $w, $h]." } }
+        let cut: Option<Vec<u8>> = try crop_png(raw, x1.to_u32(), y1.to_u32(), (x2 - x1).to_u32(), (y2 - y1).to_u32())
+        let .Some(cut) = cut else { fail NoPicture { why: "The image could not be cropped" } }
+        bytes = move cut
+        p.left = x1.to_u32()
+        p.top = y1.to_u32()
+        p.cut = true
+        p.w = (x2 - x1).to_u32()
+        p.h = (y2 - y1).to_u32()
+    }
+    let out: Vec<u8> = []
+    let mime = ""
+    match image.normalize(bytes.view_of(), image.Limits { max_width: dim, max_height: dim, max_base64_bytes: cap }) {
+        .Unchanged => {
+            mime = (image.probe(bytes.view_of(), caps) ?? head).format.mime()
+            out = move bytes
+        }
+        .Content { bytes: b, mime: m } => {
+            mime = m.clone()
+            out = b.clone()
+        }
+        .SizeError { w, h, .. } => fail NoPicture { why: "The image is too large to send (${w}x$h)" }
+        .DecodeError => fail NoPicture { why: "The image file is damaged" }
+        .Unsupported => fail NoPicture { why: "This image format is not supported" }
+    }
+    if !is_one(mime, ["image/png", "image/jpeg", "image/gif", "image/webp"]) {
+        let png: Option<Vec<u8>> = try to_png(out)
+        let .Some(png) = png else { fail NoPicture { why: "The image could not be converted" } }
+        out = move png
+        mime = "image/png"
+    }
+    let now = image.probe(out.view_of(), caps) ?? head
+    p.sent_w = now.w
+    p.sent_h = now.h
+    p.url = "data:$mime;base64,${std.enc.base64_str(out.view_of(), .Standard)}"
+    p
+}
+
+priv fn to_png(raw: Vec<u8>) -> Vec<u8> fails { image.Error } { image.png_encode(image.decode(raw.view_of(), image.Caps.default())?)? }
+priv fn crop_png(raw: Vec<u8>, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let whole = image.decode(raw.view_of(), image.Caps.default())?
+    image.png_encode(image.crop(whole, image.Rect { x, y, w, h })?)?
+}
+
+/// How coordinates in what the model sees map back to the file.
+priv fn scale_note(p: Picture) -> str {
+    let out = ""
+    if p.sent_w != p.w || p.sent_h != p.h {
+        let fx = std.text.fmt_f64_fixed(p.w.to_f64() / std.num.max(p.sent_w, 1).to_f64(), 2)
+        let fy = std.text.fmt_f64_fixed(p.h.to_f64() / std.num.max(p.sent_h, 1).to_f64(), 2)
+        out.push("Image downscaled from ${p.w}x${p.h} to ${p.sent_w}x${p.sent_h} for vision; multiply ${if fx == fy { "any coordinates you report by $fx" } else { "any x coordinates you report by $fx and any y coordinates by $fy" }} to map back to the original image.")
+    }
+    if p.cut { out.push("${if out.is_empty() { "" } else { " " }}Analysis was performed on a cropped region of the original image starting at offset (${p.left}, ${p.top}); coordinates are relative to that crop origin — add the offset to map back to the full image.") }
+    out
+}
+
+/// True when the user gave vision a model of its own.
+priv fn own_vision(conf: std.json.Value) -> bool {
+    let b = at_path(conf, "auxiliary.vision")
+    let p = first_of(b, ["provider"])
+    !p.is_empty() && p != "auto" && p != "main" || !first_of(b, ["model"]).is_empty() || !first_of(b, ["base_url"]).is_empty()
+}
+
+/// True when pictures go to the main model itself rather than to another one that describes them.
+pub fn native_vision(c: Config, conf: std.json.Value) -> bool needs { std.sys.Fs } {
+    match std.text.ascii_lower_str(plain(at_path(conf, "agent.image_input_mode"))) {
+        "native" => true
+        "text" => false
+        _ => !own_vision(conf) && sees_images(c, conf, resolve_route(c, conf, c.model))
+    }
+}
+
+/// Another provider's model that can look at images, for a main model that cannot. "" for none.
+priv fn stand_in(c: Config) -> str {
+    let pool = json_keys_providers(at_path(json_of(c.auth_text), "credential_pool"))
+    for p in [("openrouter", "OPENROUTER_API_KEY", "google/gemini-3.6-flash"), ("nous", "NOUS_API_KEY", "google/gemini-3.6-flash"), ("gemini", "GEMINI_API_KEY", "gemini-3.6-flash"), ("gemini", "GOOGLE_API_KEY", "gemini-3.6-flash"), ("anthropic", "ANTHROPIC_API_KEY", "claude-haiku-4-5-20251001"), ("openai-api", "OPENAI_API_KEY", "gpt-5.4-mini")] {
+        // `OPENAI_API_KEY` may belong to the user's own server.
+        if p.0 == "openai-api" && !c.base_url.contains("openai.com") && c.base_url != DEFAULT_BASE { continue }
+        if !c.secret(p.1).is_empty() || pool.contains(p.0.clone()) { return "${p.0}:${p.2}" }
+    }
+    ""
+}
+
+/// Whether `vision_analyze` can work at all with these settings.
+pub fn vision_ready(c: Config) -> bool {
+    let conf = conf_value(c)
+    own_vision(conf) || !stand_in(c).is_empty() || sees_by_name(conf, resolve_route(c, conf, c.model))
+}
+
+pub fn vision_schema() -> str { tool_schema("vision_analyze", "Load an image into the conversation so you can see it. Call it any time the user references an image — then answer from what you see.", VISION_TOOL.trim()) }
+
+/// Asks a model that can see about one picture.
+priv fn describe_image(c: Config, conf: std.json.Value, url: str, question: str) -> str needs { Llm, std.sys.Clock, std.tasks.Tasks, Front, std.sys.Fs } fails { NoPicture } {
+    let model = c.model.clone()
+    if !own_vision(conf) && !sees_images(c, conf, resolve_route(c, conf, c.model)) {
+        model = stand_in(c)
+        if model.is_empty() { fail NoPicture { why: "The model ${c.model} cannot see images and no other vision model is set up. Set auxiliary.vision in config.yaml, or OPENROUTER_API_KEY." } }
+    }
+    let body = "{\"model\":${quoted(model)},\"bhermes_task\":\"vision\",\"messages\":[{\"role\":\"user\",\"content\":[${text_block(question)},{\"type\":\"image_url\",\"image_url\":{\"url\":${quoted(url)}}}]}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+    match try send_with_retry(body, false) {
+        .Ok(r) => if r.content.trim().is_empty() { fail NoPicture { why: "The vision model answered with nothing" } } else { r.content }
+        .Err(e) => fail NoPicture { why: e.why }
+    }
+}
+
+priv fn vision_failed(why: str) -> str {
+    let o = Obj.new()
+    o.flag("success", false)
+    o.text("error", "Error analyzing image: $why")
+    o.text("analysis", "There was a problem with the request and the image could not be analyzed. Error: $why")
+    o.done()
+}
+
+priv fn embed_cap(conf: std.json.Value) -> u64 {
+    let n = at_path(conf, "vision.embed_target_bytes").as_i64() ?? 262_144
+    std.num.clamp(n, 65_536, 4_194_304).to_u64()
+}
+
+/// How often a session has loaded this picture already.
+priv fn times_loaded(sid: str, tag: str) -> i64 needs { sql.Db } {
+    let n: Option<i64> = try sql"SELECT count(*) FROM messages WHERE session = ${sid} AND role = 'tool' AND instr(content, ${tag}) > 0".scalar<i64>()
+    n ?? 0
+}
+
+/// `text` with a screenshot beside it for a model that sees, and as it is for any other.
+pub fn with_screenshot(c: Config, text: str, raw: Vec<u8>) -> str needs { std.sys.Fs } {
+    let conf = conf_value(c)
+    if !native_vision(c, conf) { return text.clone() }
+    match try prepare_image(raw, [], EMBED_DIM, embed_cap(conf)) {
+        .Ok(p) => picture_result("$text\n\nThe screenshot is attached. ${scale_note(p)}".trim(), [p.url])
+        .Err(_) => text.clone()
+    }
+}
+
+pub fn run_vision_analyze(x: ToolCtx, a: std.json.Value) -> str needs { Sys, sql.Db, Llm, Web, Front } {
+    let from = arg_str(a, "image_url", "")
+    let question = arg_str(a, "question", "").trim()
+    let conf = conf_value(x.cfg)
+    let native = native_vision(x.cfg, conf)
+    let source = if from.starts_with("data:") { "data ${sha_hex(from)[0..32]}" } else { if from.contains("://") && !from.starts_with("file://") { from.split("#")[0].clone() } else { full_path(x.cfg, x.cwd, if from.starts_with("file://") { from[7..].clone() } else { from }) } }
+    let tag = "[Image attached at: $source]"
+    if native {
+        let cap = at_path(conf, "vision.max_calls_per_image").as_i64() ?? (if x.child { 3 } else { 0 })
+        let n = if cap > 0 { times_loaded(x.sid, tag) } else { 0 }
+        if cap > 0 && n >= cap {
+            let o = Obj.new()
+            o.text("error", "vision_analyze refused: this image has already been loaded into context $n time(s) in this session (region crops of the same file count too), and every native load re-sends the full image on each later API call. Answer from what you can already see, or ask the user. (vision.max_calls_per_image = $cap; 0 = unlimited)")
+            o.flag("success", false)
+            return o.done()
+        }
+    }
+    let part: Vec<i64> = []
+    for v in json_items_providers(at_path(a, "region")) { part.push((v.as_f64() ?? -1.0).to_i64()) }
+    let raw = match try load_image(x.cfg, x.cwd, from) { .Ok(b) => b, .Err(e) => return vision_failed(e.why) }
+    let p = match try prepare_image(raw, part, EMBED_DIM, if native { embed_cap(conf) } else { 5_000_000 }) { .Ok(p) => p, .Err(e) => return vision_failed(e.why) }
+    let note = scale_note(p)
+    if native {
+        let text = "Image loaded into your context — you can see it natively now. Use your built-in vision to answer the user."
+        if !question.is_empty() { text.push("\n\nQuestion: $question") }
+        if !note.is_empty() { text.push("\n\nNote: $note") }
+        return picture_result("$text\n\n$tag", [p.url])
+    }
+    match try describe_image(x.cfg, conf, p.url, "Fully describe and explain everything about this image, then answer the following question:\n\n$question") {
+        .Ok(s) => {
+            let o = Obj.new()
+            o.flag("success", true)
+            o.text("analysis", if note.is_empty() { s } else { "$s\n\n[$note]" })
+            o.done()
+        }
+        .Err(e) => vision_failed(e.why)
+    }
+}
+
+priv fn attached_picture(c: Config, cwd: str, from: str) -> Picture needs { std.sys.Fs, Web } fails { NoPicture } { prepare_image(load_image(c, cwd, from)?, [], 2000, 5_000_000)? }
+
+/// A user message with pictures: the JSON for the model and the text to store. `images` are paths,
+/// `data:` URLs or web addresses. A model that sees gets the pictures; for any other, a vision model
+/// describes them first. Every front end builds its messages with this.
+pub fn user_message(c: Config, cwd: str, text: str, images: Vec<str>) -> (str, str) needs { Llm, Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Front } {
+    if images.is_empty() { return (text_message("user", text), text.clone()) }
+    let conf = conf_value(c)
+    let native = native_vision(c, conf)
+    let urls: Vec<str> = []
+    let hints: Vec<str> = []
+    let told: Vec<str> = []
+    for from in images {
+        let name = if from.starts_with("data:") { "(pasted image)" } else { from.clone() }
+        let made = try attached_picture(c, cwd, from)
+        match made {
+            .Err(e) => {
+                Front.note("[image not attached: ${std.text.escape_term_hazards(e.why)}]")
+                told.push("[The user attached an image but it couldn't be loaded (${e.why}): $name]")
+            }
+            .Ok(p) => {
+                if native {
+                    urls.push(p.url.clone())
+                    hints.push("[Image attached at: $name]")
+                    continue
+                }
+                told.push(match try describe_image(c, conf, p.url, "Describe everything visible in this image in thorough detail. Include any text, code, data, objects, people, layout, colors, and any other notable visual information.") {
+                    .Ok(s) => "[The user attached an image. Here's what it contains:\n$s]\n[If you need a closer look, use vision_analyze with image_url: $name]"
+                    .Err(e) => "[The user attached an image but analysis failed (${e.why}). You can try examining it with vision_analyze using image_url: $name]"
+                })
+            }
+        }
+    }
+    let words = if text.trim().is_empty() { "What do you see in this image?" } else { text.clone() }
+    if !told.is_empty() { words = "${std.text.join(told, "\n\n")}\n\n$words" }
+    if urls.is_empty() { return (text_message("user", words), words) }
+    words.push("\n\n${std.text.join(hints, "\n")}")
+    let parts: Vec<str> = [text_block(words)]
+    for u in urls { parts.push("{\"type\":\"image_url\",\"image_url\":{\"url\":${quoted(u)}}}") }
+    ("{\"role\":\"user\",\"content\":${json_array(parts)}}", words)
+}
+
+/// A BMP of one colour, for tests.
+priv fn test_bmp(w: u32, h: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let row = (w * 3 + 3) / 4 * 4
+    b.push_str("BM")
+    for n in [54 + row * h, 0, 54, 40, w, h, 1 + (24 << 16), 0, row * h, 2835, 2835, 0, 0] { for k in 0u32..4 { b.push_byte(((n >> (k * 8)) & 255).to_u8()) } }
+    for i in 0..row * h { b.push_byte((i % 251).to_u8()) }
+    b.view_of().to_vec()
+}
+
+test "images are cropped, scaled and converted" {
+    let raw = test_bmp(400, 200)
+    let p = prepare_image(raw, [], 1568, 5_000_000)?
+    assert p.w == 400 && p.sent_w == 400 && p.url.starts_with("data:image/png;base64,") && scale_note(p).is_empty()
+    let p = prepare_image(raw, [], 100, 262_144)?
+    assert p.sent_w == 100 && p.sent_h == 50 && scale_note(p).contains("400x200 to 100x50") && scale_note(p).contains("by 4.00 to map")
+    let p = prepare_image(raw, [10, 20, 9999, 60], 1568, 262_144)?
+    assert p.sent_w == 390 && p.sent_h == 40 && scale_note(p).contains("(10, 20)")
+    assert (try prepare_image(raw, [5, 5, 5, 9], 1568, 262_144)) is .Err(_)
+    assert (try prepare_image(std.bytes.of_str("SECRET=1"), [], 1568, 262_144)) is .Err(_)
+}
+
+test "a picture result becomes content parts and weighs little" {
+    let r = result_content(picture_result("see", ["data:image/png;base64,${std.text.repeat("A", 100_000)}"]))
+    assert r.0.starts_with("[{\"type\":\"text\"") && r.1 == "see\n[image]" && message_weight(r.0) < 7000
+    for bad in [r#"[{"type":"text","text":"a"}],"role":"system""#, r#"[{"type":"image_url","image_url":{"url":"https://x.test/a.png"}}]"#] { assert result_content("$PARTS$bad").0.starts_with("\"") }
+    assert result_content("${PARTS}not json").0.starts_with("\"") && result_content("{}").0 == "\"{}\""
+}
+
+/// Describes any picture with a fixed text, and remembers nothing.
+layer Llm.Seer: Llm {
+    fn send(body: str, _live: bool) -> Reply fails { LlmError } {
+        if !body.contains("\"bhermes_task\":\"vision\"") || !body.contains("data:image/") { fail LlmError { why: "no picture came", retry: false } }
+        Reply { content: "a grey square", finish: "stop" }
+    }
+}
+
+test "pictures go to a model that sees and are described for one that does not" {
+    provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, Web.Fake, Front.Nobody, Llm.Seer } {
+        let c = test_config("vision")
+        c.yaml_text = "model: {provider: anthropic, default: claude-opus-4-6}\n"
+        std.sys.Fs.make_dir_all("/tmp/bhermes-vision")?
+        std.sys.Fs.write("/tmp/bhermes-vision/a.bmp", test_bmp(8, 8))?
+        let m = user_message(c, "/tmp/bhermes-vision", "what?", ["a.bmp"])
+        let shot = result_content(with_screenshot(c, "{\"ok\":true}", test_bmp(8, 8)))
+        assert shot.0.contains("\"type\":\"image_url\"") && shot.1.starts_with("{\"ok\":true}")
+        assert m.0.contains("\"type\":\"image_url\"") && m.1 == "what?\n\n[Image attached at: a.bmp]"
+        c.yaml_text = "model: {provider: deepseek, default: deepseek-chat}\nauxiliary: {vision: {provider: openrouter}}\n"
+        assert with_screenshot(c, "{}", test_bmp(8, 8)) == "{}"
+        let m = user_message(c, "/tmp/bhermes-vision", "", ["a.bmp", "gone.png"])
+        assert !m.0.contains("image_url\"") && m.1.contains("it contains:\na grey square]") && m.1.contains("couldn't be loaded") && m.1.ends_with("What do you see in this image?")
+    }
+}

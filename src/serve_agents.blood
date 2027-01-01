@@ -1,0 +1,123 @@
+/// What the agents do at this moment, in one answer for a page that asks every other second: the
+/// subagents of each open chat with those they started themselves, and the commands that still run.
+/// `agents.board` is our own method: the original draws its page from events of the chats alone.
+namespace bhermes
+
+/// The subagents of the session `key` and of its subagents, parents before children.
+pub fn subagent_tree(key: str, running: bool) -> Vec<str> needs { sql.Db, std.sys.Process } {
+    let out = subagent_rows([key.clone()], running)
+    let at: u64 = 0
+    while at < out.len() && out.len() < 400 {
+        let sid = arg_str(json_of(out[at]), "subagent_id", "")
+        // A child that ended may have left others at work.
+        if !sid.is_empty() && sid != key { for r in subagent_rows([sid], running) { if !out.contains(r) { out.push(r.clone()) } } }
+        at += 1
+    }
+    out
+}
+
+@derive(sql.Row) priv struct BoardTime { started: i64, session: str }
+@derive(sql.Row) priv struct BoardCount { n: i64, last: i64 }
+
+/// A tool call in a line: its name, and the first of its arguments that is text.
+priv fn step_line(call: std.json.Value) -> str {
+    let f = call.get("function") ?? std.json.Value.Null
+    let args = json_of(arg_str(f, "arguments", "{}"))
+    let what = ""
+    for k in ["command", "path", "query", "url", "pattern", "goal", "name", "action"] { if what.is_empty() { what = arg_str(args, k, "").replace("\n", " ").trim() } }
+    clip("${arg_str(f, "name", "")} $what".trim(), 160)
+}
+/// The latest tool calls of the session `sid`, the oldest first.
+priv fn steps_of(sid: str) -> Vec<str> needs { sql.Db } {
+    let out: Vec<str> = []
+    let rows: Option<Vec<TextRow>> = try sql"SELECT id, json AS content FROM messages WHERE session = ${sid} AND role = 'assistant' ORDER BY id DESC LIMIT 6".query_as<TextRow>()
+    let all = rows ?? []
+    for i in 0..all.len() {
+        let calls = json_of(all[all.len() - 1 - i].content).get("tool_calls") ?? std.json.Value.Null
+        for x in json_items(calls) { out.push(step_line(x)) }
+    }
+    while out.len() > 6 { let _ = try out.remove(0) }
+    out
+}
+
+/// The rows of a page: each with its parent, its times and its last words.
+priv fn board_agents(key: str) -> Vec<str> needs { sql.Db, std.sys.Process } {
+    let out: Vec<str> = []
+    let all = subagent_tree(key, false)
+    let from = if all.len() > 60 { all.len() - 60 } else { 0 }
+    for i in from..all.len() {
+        let v = json_of(all[i])
+        let sid = arg_str(v, "subagent_id", "")
+        let job = arg_str(v, "delegation_id", "")
+        let o = some_fields(Rec.from_value(v) ?? Rec.new(), "subagent_id delegation_id task_index depth goal model status accepting_steer")
+        let t: Option<Vec<BoardTime>> = try sql"SELECT started, session FROM delegations WHERE id = ${job}".query_as<BoardTime>()
+        for x in t ?? [] { o.put("parent", x.session); o.put_raw("started", "${x.started}") }
+        let n: Option<Vec<BoardCount>> = try sql"SELECT count(*) AS n, COALESCE(MAX(at), 0) AS last FROM messages WHERE session = ${sid}".query_as<BoardCount>()
+        for x in n ?? [] { o.put_raw("messages", "${x.n}"); o.put_raw("last", "${x.last}") }
+        let words: Option<Vec<TextRow>> = try sql"SELECT id, content FROM messages WHERE session = ${sid} AND role = 'assistant' AND content <> '' ORDER BY id DESC LIMIT 1".query_as<TextRow>()
+        for x in words ?? [] { o.put("words", clip(x.content, 400)) }
+        o.put_raw("steps", std.json.encode<Vec<str>>(steps_of(sid)))
+        let asked: i64 = sql"SELECT count(*) FROM inbox WHERE session = ${sid} AND kind = 'stop'".scalar<i64>() catch { _ => 0 }
+        o.put_raw("stopping", "${asked > 0}")
+        out.push(o.done())
+    }
+    out
+}
+
+pub fn agents_rpc(w: Caller, method: str) -> Option<str> needs { Hub, Sys } {
+    if method != "agents.board" { return .None }
+    let c = w.cfg
+    let open: Vec<(str, str, Config)> = []
+    Hub.edit({ mut h => for l in h.live { open.push((l.rid.clone(), l.key.clone(), l.cfg.clone())) } })
+    let rows: Vec<str> = []
+    for x in open {
+        let who = w.clone()
+        who.cfg = x.2.clone()
+        let jobs = rpc_processes(who, x.1)
+        let o = Obj.new()
+        let kids: Vec<str> = []
+        let title = ""
+        try {
+            provide { sql.sqlite.Open(db_path(x.2), .{ trusted: true }) } {
+                open_delegations()
+                kids = board_agents(x.1)
+                title = sql"SELECT title FROM sessions WHERE id = ${x.1}".scalar<str>() catch { _ => "" }
+            }
+        } catch { _ => {} }
+        if kids.is_empty() && jobs.is_empty() { continue }
+        o.text("session_id", x.0)
+        o.text("session_key", x.1)
+        o.text("profile", profile_name(x.2))
+        o.text("title", title)
+        o.raw("subagents", json_array(kids))
+        o.raw("processes", json_array(jobs))
+        rows.push(o.done())
+    }
+    .Some("{\"chats\":${json_array(rows)},\"paused\":${spawn_paused(c)},\"max_spawn_depth\":${spawn_depth(c)},\"max_concurrent_children\":${max_children(c)}}")
+}
+
+test "a subagent of a subagent is in the tree of the chat" {
+    provide { std.sys.Host } {
+        let c = test_config("board")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        std.sys.Fs.make_dir_all(c.home)?
+        provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+            open_store()?
+            open_delegations()
+            let done = "[{\"status\":\"completed\"}]"
+            for x in [("d1", "chat", "kid"), ("d2", "kid", "grandkid")] {
+                let spec = "{\"depth\":0,\"tasks\":[{\"sid\":\"${x.2}\",\"goal\":\"look\"}]}"
+                let _ = sql"INSERT INTO delegations(id, session, spec, state, result, started) VALUES(${x.0}, ${x.1}, ${spec}, 'done', ${done}, 5)".exec()?
+            }
+            let call = r#"{"tool_calls":[{"function":{"name":"terminal","arguments":"{\"command\":\"ls\"}"}}]}"#
+            let _ = sql"INSERT INTO messages(session, role, content, json, at) VALUES('grandkid', 'assistant', 'found it', ${call}, 7)".exec()?
+            send_inbox("kid", "stop", "")
+            let rows = board_agents("chat")
+            assert rows.len() == 2
+            let v = json_of(rows[1])
+            assert arg_str(v, "parent", "") == "kid" && arg_str(v, "words", "") == "found it" && arg_str(v, "status", "") == "completed" && arg_i64(v, "last", 0) == 7
+            assert rows[1].contains("\"steps\":[\"terminal ls\"]") && rows[1].contains("\"stopping\":false") && rows[0].contains("\"stopping\":true")
+            assert subagent_tree("chat", true).is_empty()
+        }
+    }
+}

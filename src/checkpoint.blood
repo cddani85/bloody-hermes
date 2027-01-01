@@ -1,0 +1,644 @@
+/// Snapshots of a project before the agent changes it, and `/rollback` to one of them. The store, its
+/// settings and the texts follow Hermes Agent's `agent/checkpoints` (MIT, Nous Research).
+///
+/// One private git repository under `checkpoints/store` holds the snapshots of every folder, one ref
+/// each. Nothing is ever written to the project's own repository.
+namespace bhermes
+
+const CHECKPOINT_IGNORES: str = "node_modules/ dist/ build/ target/ out/ .next/ .nuxt/ __pycache__/ *.pyc *.pyo .cache/ .pytest_cache/ .mypy_cache/ .ruff_cache/ coverage/ .coverage .venv/ venv/ env/ .git/ .hg/ .svn/ .worktrees/ *.so *.dylib *.dll *.o *.a *.jar *.class *.exe *.obj *.mp4 *.mov *.mkv *.webm *.zip *.tar *.tar.gz *.tgz *.7z *.rar *.iso .env .env.* .DS_Store Thumbs.db *.log"
+const CHECKPOINT_FILES: i64 = 50_000
+
+/// `$1` store, `$2` folder, `$3` its name in the store. The user's git settings stay out: they could
+/// sign, ask or run programs.
+const CHECKPOINT_ENV: str = r#"unset GIT_NAMESPACE GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY GIT_COMMON_DIR
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 LC_ALL=C
+export GIT_AUTHOR_NAME=bhermes GIT_AUTHOR_EMAIL=checkpoints@localhost GIT_COMMITTER_NAME=bhermes GIT_COMMITTER_EMAIL=checkpoints@localhost
+s=$1 w=$2 h=$3 ref=refs/hermes/$3
+export GIT_DIR="$s" GIT_WORK_TREE="$w" GIT_INDEX_FILE="$s/indexes/$h"
+cd -- "$w" || exit 1
+skip=(); case "$s/" in "$w"/*) b=${s#"$w"/}; b=${b%/store}; skip=(":(exclude,top,literal)$b");; esac
+"#
+
+/// `$4` reason, `$5` largest file in bytes, `$6` most files. Prints the new snapshot, or nothing.
+const CHECKPOINT_TAKE: str = r#"rm -f "$GIT_INDEX_FILE.lock"
+n=$(find . \( -name .git -o -name node_modules -o -name .venv -o -name venv -o -name target -o -name __pycache__ -o -name build -o -name dist \) -prune -o -type f -print 2>/dev/null | head -n $(($6 + 1)) | wc -l)
+[ "$n" -gt "$6" ] && exit 3
+tip=$(git rev-parse -q --verify "$ref") || rm -f "$GIT_INDEX_FILE"
+t=$(mktemp -d "$s/take.XXXXXX") || exit 1; trap 'rm -rf -- "$t"' EXIT
+git ls-files -ciz --exclude-from="$s/info/exclude" > "$t/old"; [ -s "$t/old" ] && xargs -0 git --literal-pathspecs rm --cached -qf --ignore-unmatch -- < "$t/old"
+printf '%s\0' . "${skip[@]}" > "$t/spec"
+if [ "$5" -gt 0 ]; then
+  find . -name .git -prune -o -type f -size +"$5"c -print0 2>/dev/null | while IFS= read -r -d '' f; do printf ':(exclude,top,literal)%s\0' "${f#./}"; git --literal-pathspecs rm --cached -qf --ignore-unmatch -- "${f#./}"; done >> "$t/spec"
+fi
+for try in 1 2; do git add -A --pathspec-from-file="$t/spec" --pathspec-file-nul 2> "$t/err" && break; [ $try = 1 ] && grep -q 'No such file\|Not a directory' "$t/err" || { cat "$t/err"; exit 1; }; done
+if [ -n "$tip" ]; then git diff-index --cached --quiet "$tip" && exit 0; else [ -n "$(git ls-files --cached | head -n 1)" ] || exit 0; fi
+tree=$(git write-tree) || exit 1
+m=$(printf '%s' "$4" | tr '\n' ' ')
+nested=$(git ls-tree -r "$tree" | sed -n 's/^160000 commit [0-9a-f]*\t//p' | head -n 3 | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+[ -n "$nested" ] && m="$m [nested git repos not captured: $nested]"
+new=$(git commit-tree "$tree" ${tip:+-p "$tip"} -m "$m") || exit 1
+git update-ref "$ref" "$new" "$tip" && printf 'taken %s' "$new""#
+
+/// Keeps the newest `$1` snapshots of each folder and the whole store under `$2` KiB. The oldest one
+/// kept is marked as the start of the history, so that the older ones can go.
+const CHECKPOINT_TRIM: str = r#"cd -- "$s" || exit 1; unset GIT_WORK_TREE GIT_INDEX_FILE
+graft() { # keep only so many
+  : > shallow.new; local cut=
+  for r in $(git for-each-ref --format='%(refname)' refs/hermes); do
+    git log --format=%H -n "$1" "$r" | tail -n 1 >> shallow.new
+    [ "$(git rev-list --count "$r")" -gt "$1" ] && cut=1
+  done
+  [ -n "$cut" ] || { rm -f shallow.new; return 1; }
+  mv -f shallow.new shallow; git gc -q --prune=now 2>/dev/null; return 0
+}
+used() { du -sk . | cut -f1; }
+loose=$(find objects -type f 2>/dev/null | wc -l)
+if graft "$1"; then :; elif [ -n "$3" ] || [ "$loose" -gt 2000 ]; then git gc -q --prune=now 2>/dev/null; fi
+[ "$2" -gt 0 ] || exit 0
+k=$1; while [ "$(used)" -gt "$2" ] && [ "$k" -gt 1 ]; do k=$((k * 3 / 4)); [ "$k" -ge 1 ] || k=1; graft "$k"; done"#
+
+/// How the folder differs from snapshot `$4`. `$5`: "names", or the options for `git diff`.
+const CHECKPOINT_DIFF: str = r#"git cat-file -e "$4^{commit}" 2>/dev/null || { echo missing; exit 4; }
+t=$(mktemp -d "$s/diff.XXXXXX") || exit 1; trap 'rm -rf -- "$t"' EXIT
+[ -f "$GIT_INDEX_FILE" ] && cp "$GIT_INDEX_FILE" "$t/index"; export GIT_INDEX_FILE="$t/index"
+printf '%s\0' . "${skip[@]}" > "$t/spec"
+[ "$6" -gt 0 ] && find . -name .git -prune -o -type f -size +"$6"c -print0 2>/dev/null | while IFS= read -r -d '' f; do printf ':(exclude,top,literal)%s\0' "${f#./}"; done >> "$t/spec"
+git add -A --ignore-errors --pathspec-from-file="$t/spec" --pathspec-file-nul 2>/dev/null
+if [ "$5" = names ]; then git diff --no-ext-diff --no-renames --name-only -z "$4" --cached -- . "${skip[@]}"; else git diff --no-ext-diff --no-color $5 "$4" --cached -- . "${skip[@]}"; fi"#
+
+/// Puts back what standard input names, one path and a NUL each, as it was in snapshot `$4`.
+const CHECKPOINT_BACK: str = r#"t=$(mktemp -d "$s/back.XXXXXX") || exit 1; trap 'rm -rf -- "$t"' EXIT
+cat > "$t/want"; [ -s "$t/want" ] || exit 0
+GIT_LITERAL_PATHSPECS=1 git checkout "$4" --pathspec-from-file="$t/want" --pathspec-file-nul 2>&1"#
+
+/// The paths on standard input that the user's own git settings hide, apart from `.gitignore`.
+const CHECKPOINT_HIDDEN: str = r#"unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; cd -- "$1" || exit 1
+git -c core.fsmonitor=false check-ignore -v -z --stdin 2>/dev/null; exit 0"#
+
+priv fn checkpoint_store(c: Config) -> str { "${c.home}/checkpoints/store" }
+priv fn checkpoint_num(c: Config, key: str, default: i64) -> i64 { parsed_i64(c.at("checkpoints.$key", "")) ?? default }
+pub fn checkpoints_on(c: Config) -> bool { let v = c.at("checkpoints.enabled", "false"); v == "true" || v == "yes" || v == "on" }
+
+priv fn sum_hex(data: [u8]) -> str {
+    let d = std.crypto.sha256(data)
+    std.enc.hex_str(d[..])
+}
+
+priv fn project_id(dir: str) -> str { sum_hex(std.bytes.of_str(dir).view_of())[..16].clone() }
+
+priv fn snapshot_git(c: Config, dir: str, script: str, more: Vec<str>, input: Option<std.bytes.Bytes>) -> Ran needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let cmd = std.sys.command("bash")
+    cmd.args = ["--norc", "--noprofile", "-c", "$CHECKPOINT_ENV$script", "bhermes", checkpoint_store(c), dir.clone(), project_id(dir)]
+    for m in more { cmd.args.push(m.clone()) }
+    match try run_with_input(cmd, input, 120_000_000_000) { .Ok(r) => r, .Err(e) => Ran { code: -1, out: "$e", timed_out: false } }
+}
+
+priv struct Project { id: str, dir: str, created: i64, touched: i64 }
+
+priv fn checkpoint_projects(c: Config) -> Vec<Project> needs { std.sys.Fs } {
+    let at = "${checkpoint_store(c)}/projects"
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(at)
+    let out: Vec<Project> = []
+    for r in rows ?? [] {
+        let text: Option<str> = try std.sys.Fs.read_text("$at/${r.name}")
+        let .Ok(v) = (try std.json.Value.parse(text ?? "")) else { continue }
+        let dir = arg_str(v, "workdir", "")
+        if dir.is_empty() || r.name != "${project_id(dir)}.json" { continue }
+        out.push(Project { id: project_id(dir), dir, created: arg_f64(v, "created_at").to_i64(), touched: arg_f64(v, "last_touch").to_i64() })
+    }
+    out
+}
+
+priv fn arg_f64(v: std.json.Value, name: str) -> f64 { match v.get_view(name) { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 } }
+
+priv fn save_project(c: Config, p: Project) needs { std.sys.Fs } {
+    let o = Obj.new()
+    o.text("workdir", p.dir)
+    o.num("created_at", p.created)
+    o.num("last_touch", p.touched)
+    let _: Option<()> = try std.sys.Fs.write_atomic("${checkpoint_store(c)}/projects/${p.id}.json", o.done())
+}
+
+priv fn checkpoint_ready(c: Config) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let s = checkpoint_store(c)
+    if !(std.sys.Fs.exists("$s/HEAD") ?? false) {
+        let made: Option<()> = try make_private_dir("${c.home}/checkpoints")
+        if made is .None { return false }
+        let cmd = std.sys.command("bash")
+        cmd.args = ["--norc", "--noprofile", "-c", "umask 077; unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null; git init -q --bare \"$$1\" && mkdir -p \"$$1/indexes\" \"$$1/projects\" \"$$1/info\"", "bhermes", s.clone()]
+        cmd.timeout_ns = 30_000_000_000
+        let r: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+        if !(r is .Some(o) && o.status is .Code(0)) { return false }
+    }
+    // Every byte is kept as it is, whatever the project's .gitattributes say about line ends.
+    let _: Option<()> = try std.sys.Fs.write_atomic("$s/info/attributes", "* -text -ident -filter -working-tree-encoding\n")
+    (try std.sys.Fs.write_atomic("$s/info/exclude", "${CHECKPOINT_IGNORES.replace(" ", "\n")}\n")) is .Ok(_)
+}
+
+/// The folder that is snapshotted for work in `dir`: one that already has snapshots, or the project
+/// around it, or `dir` itself.
+pub fn checkpoint_dir(c: Config, dir: str) -> str needs { std.sys.Fs } {
+    let at = real_path(dir)
+    let best = ""
+    for p in checkpoint_projects(c) { if is_inside(at, p.dir) && p.dir.len() > best.len() { best = p.dir.clone() } }
+    if !best.is_empty() { return best }
+    let home = real_path(c.user_home)
+    let up = at.clone()
+    while up != "/" && !is_inside(home, up) {
+        for m in [".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod", "Makefile", "pom.xml", ".hg", "Gemfile"] { if std.sys.Fs.exists("$up/$m") ?? false { return up } }
+        up = match try std.path.parent(up) { .Ok(u) => u, .Err(_) => break }
+    }
+    at
+}
+
+/// Whether `path` is `dir` or below it.
+priv fn is_inside(path: str, dir: str) -> bool { path == dir || dir == "/" || path.starts_with("$dir/") }
+
+/// Runs `take` alone: agents of other processes use the same store.
+priv fn store_lock(c: Config) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let _: Option<()> = try make_private_dir("${c.home}/checkpoints")
+    let .Ok(fd) = (try std.sys.Fs.open("${c.home}/checkpoints/.lock", .ReadWriteCreate)) else { return .None }
+    let _: Option<()> = try std.sys.Fs.lock(fd, .Exclusive)
+    .Some(move fd)
+}
+
+/// A snapshot of `dir` as it is now. True when there was something new to keep.
+priv fn take_checkpoint(c: Config, dir: str, reason: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if !checkpoint_ready(c) { return false }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let p = Project { id: project_id(dir), dir: dir.clone(), created: now, touched: now }
+    for old in checkpoint_projects(c) { if old.id == p.id { p.created = old.created } }
+    let r = snapshot_git(c, dir, CHECKPOINT_TAKE, [clip(reason, 300), "${checkpoint_num(c, "max_file_size_mb", 10) * 1_048_576}", "$CHECKPOINT_FILES"], .None)
+    if r.code != 0 { return false }
+    save_project(c, p)
+    r.out.contains("taken ")
+}
+
+priv fn trim_checkpoints(c: Config, dir: str, all: bool) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let args: Vec<str> = ["${std.num.max(checkpoint_num(c, "max_snapshots", 20), 1)}", "${checkpoint_num(c, "max_total_size_mb", 500) * 1024}", if all { "all" } else { "" }]
+    let _ = snapshot_git(c, dir, "shift 3; $CHECKPOINT_TRIM", args, .None)
+}
+
+/// Snapshots the project around `dir` before a change, when the setting is on. `done` holds the
+/// folders this step has taken already. Trouble here never stops the change.
+pub fn checkpoint_before(c: Config, mut done: Vec<str>, dir: str, reason: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if !checkpoints_on(c) { return }
+    let at = checkpoint_dir(c, dir)
+    // The home folder and what is above it are never a project.
+    if has_item(done, at) || is_inside(real_path(c.user_home), at) || !(std.sys.Fs.exists(at) ?? false) { return }
+    done.push(at.clone())
+    let .Some(fd) = store_lock(c) else { return }
+    defer { let _: Option<()> = try std.sys.Fs.close(move fd) }
+    if take_checkpoint(c, at, reason) { trim_checkpoints(c, at, false) }
+    if c.at("checkpoints.auto_prune", "true") == "true" {
+        let mark = "${c.home}/checkpoints/.last_prune"
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let last = parsed_i64((std.sys.Fs.read_text(mark) ?? "").trim()) ?? 0
+        if now - last >= checkpoint_num(c, "min_interval_hours", 24) * 3600 {
+            let _: Option<()> = try std.sys.Fs.write_atomic(mark, "$now")
+            if last > 0 { let _ = prune_checkpoints(c, checkpoint_num(c, "retention_days", 7), c.at("checkpoints.delete_orphans", "true") == "true") }
+        }
+    }
+}
+
+/// The folder a terminal command may change files in calls for a snapshot too.
+pub fn changes_files(command: str) -> bool {
+    for w in ["rm", "rmdir", "cp", "install", "mv", "truncate", "dd", "shred", "sed -i", "git reset", "git clean", "git checkout", "git restore"] {
+        for before_ in ["", " ", "\n", ";", "`", "&&", "||", "("] { if command.contains("$before_$w ") && (!before_.is_empty() || command.starts_with("$w ")) { return true } }
+    }
+    let t = command.replace(">>", "").replace("2>&1", "").replace(">/dev/null", "").replace("> /dev/null", "").replace("=>", "").replace("->", "")
+    t.contains(">") && !t.ends_with(">")
+}
+
+priv fn write_log() needs { sql.Db } { let _: Option<i64> = try sql"CREATE TABLE IF NOT EXISTS agent_writes (path TEXT PRIMARY KEY, sha TEXT NOT NULL)".exec() }
+
+priv fn file_sum(path: str) -> str needs { std.sys.Fs } {
+    let b: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    match b { .Some(b) => sum_hex(b.view_of()), .None => "" }
+}
+
+/// Notes what the agent wrote, so that a rollback can tell its work from the person's.
+pub fn note_write(c: Config, path: str) needs { std.sys.Fs, sql.Db } {
+    if !checkpoints_on(c) { return }
+    let at = real_path(path)
+    let sum = file_sum(at)
+    write_log()
+    if !sum.is_empty() { let _: Option<i64> = try sql"INSERT OR REPLACE INTO agent_writes (path, sha) VALUES (${at}, ${sum})".exec() }
+}
+
+@derive(sql.Row)
+priv struct WriteRow { path: str, sha: str }
+
+pub struct Checkpoint { pub hash: str, pub time: str, pub reason: str, pub stat: str, pub dir: str }
+
+/// The snapshots of the project around `dir`, newest first.
+pub fn list_checkpoints(c: Config, dir: str) -> Vec<Checkpoint> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let at = checkpoint_dir(c, dir)
+    let out: Vec<Checkpoint> = []
+    if !(std.sys.Fs.exists("${checkpoint_store(c)}/HEAD") ?? false) || !(std.sys.Fs.exists(at) ?? false) { return out }
+    let r = snapshot_git(c, at, r#"git log "$ref" --shortstat --format='%x01%H%x02%ad%x02%s%x02' --date=format-local:'%Y-%m-%d %H:%M' -n "$4" 2>/dev/null"#, ["${std.num.max(checkpoint_num(c, "max_snapshots", 20), 1)}"], .None)
+    if r.code != 0 { return out }
+    for part in r.out.split("\u{1}") {
+        let f = part.split("\u{2}")
+        if f.len() < 4 { continue }
+        out.push(Checkpoint { hash: f[0].clone(), time: f[1].clone(), reason: f[2].clone(), stat: short_stat(f[3]), dir: at.clone() })
+    }
+    // The first one of all has nothing before it that it could differ from.
+    let n = out.len()
+    if n > 0 { out[n - 1].stat = "" }
+    out
+}
+
+/// " 2 files changed, 3 insertions(+), 1 deletion(-)" as "  (2 files, +3/-1)".
+priv fn short_stat(line: str) -> str {
+    let files = ""
+    let plus = "0"
+    let minus = "0"
+    for p in line.trim().split(",") {
+        let n = before(p.trim(), " ")
+        if p.contains("file") { files = n } else if p.contains("insertion") { plus = n } else if p.contains("deletion") { minus = n }
+    }
+    if files.is_empty() { "" } else { "  ($files file${if files == "1" { "" } else { "s" }}, +$plus/-$minus)" }
+}
+
+priv fn checkpoint_table(list: Vec<Checkpoint>, title: str, mixed: bool) -> str {
+    let out = "📸 Checkpoints for $title:\n"
+    for i in 0..list.len() {
+        let k = list[i]
+        let label = if mixed { "  [${base_name(k.dir)}]" } else { "" }
+        out.push("\n  ${i + 1}. ${k.hash[..8]}  ${k.time}$label  ${k.reason}${k.stat}")
+    }
+    out.push("\n\n  /rollback <N>             restore to checkpoint N\n  /rollback diff <N>        preview changes since checkpoint N\n  /rollback <N> <file>      restore a single file from checkpoint N")
+    out
+}
+
+/// What the folder's files look like against a snapshot. `options` go to `git diff`.
+pub fn checkpoint_diff(c: Config, k: Checkpoint, options: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(fd) = store_lock(c) else { return "" }
+    defer { let _: Option<()> = try std.sys.Fs.close(move fd) }
+    snapshot_git(c, k.dir, CHECKPOINT_DIFF, [k.hash.clone(), options.clone(), "${checkpoint_num(c, "max_file_size_mb", 10) * 1_048_576}"], .None).out
+}
+
+/// All that changed in the project since its oldest snapshot. For `/diff session`.
+pub fn session_diff(c: Config, dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let all = list_checkpoints(c, dir)
+    if all.is_empty() { "" } else { checkpoint_diff(c, all[all.len() - 1], "") }
+}
+
+pub struct Restored {
+    /// Why nothing was done, or "".
+    pub error: str = ""
+    pub files: Vec<str> = []
+    /// Files the person changed after the agent, left as they are.
+    pub kept: Vec<str> = []
+    pub too_large: Vec<str> = []
+    pub failed: Vec<str> = []
+}
+
+priv fn nul_list(names: Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for n in names {
+        b.push_str(n)
+        b.push_byte(0)
+    }
+    b
+}
+
+/// Puts files back as they were in snapshot `k`: one `file`, or what changed since. Without `all`, a
+/// file that is not as the agent left it stays.
+pub fn restore_checkpoint(c: Config, k: Checkpoint, cwd: str, file: str, all: bool) -> Restored needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, sql.Db } {
+    let out = Restored {}
+    let .Some(fd) = store_lock(c) else { out.error = "The checkpoint store cannot be used"; return out }
+    defer { let _: Option<()> = try std.sys.Fs.close(move fd) }
+    let tree = snapshot_git(c, k.dir, r#"git ls-tree -r -z "$4""#, [k.hash.clone()], .None)
+    if tree.code != 0 { out.error = "Checkpoint '${k.hash[..8]}' not found"; return out }
+    let held: Map<str, bool> = Map.new()
+    let nested: Vec<str> = []
+    for rec in tree.out.split("\u{0}") {
+        let cut = (try rec.find("\t")).ok()
+        let .Some(cut) = cut else { continue }
+        held.insert(rec[cut + 1..].clone(), true)
+        if rec.starts_with("160000 ") { nested.push(rec[cut + 1..].clone()) }
+    }
+    let wanted: Vec<str> = []
+    if !file.is_empty() {
+        if file.starts_with("/") { out.error = "File path must be relative, got absolute path: '$file'"; return out }
+        // A name as the diff prints it, or one seen from the current folder.
+        let rel = std.path.normalize(file)
+        if held.lookup(rel) is .None { rel = std.path.normalize("${real_path(cwd)}/$file"); rel = if is_inside(rel, k.dir) && rel != k.dir { rel[k.dir.len() + 1..].clone() } else { "" } }
+        if rel.is_empty() || rel.starts_with("../") || !is_inside(real_path("${k.dir}/$rel"), k.dir) { out.error = "File path escapes the working directory via traversal: '$file'"; return out }
+        for h in held.keys() { if h == rel || h.starts_with("$rel/") { wanted.push(h.clone()) } }
+        if wanted.is_empty() { out.error = "Restore selection matched no files in checkpoint: $file"; return out }
+    } else {
+        let d = snapshot_git(c, k.dir, CHECKPOINT_DIFF, [k.hash.clone(), "names", "${checkpoint_num(c, "max_file_size_mb", 10) * 1_048_576}"], .None)
+        if d.code != 0 { out.error = "Could not compute changed files: ${clip(d.out.trim(), 500)}"; return out }
+        for n in d.out.split("\u{0}") { if !n.is_empty() { wanted.push(n.clone()) } }
+        let hidden = hidden_by_user(k.dir, wanted)
+        let rest: Vec<str> = []
+        for n in wanted { if !has_item(hidden, n) { rest.push(n.clone()) } }
+        wanted = rest
+    }
+    for n in nested {
+        let hit = file.is_empty()
+        for w in wanted { if is_inside(w, n) { hit = true } }
+        if hit { out.error = "Checkpoint contains nested git repositories that were not captured (${std.text.join(nested, ", ")}); rollback was not performed"; return out }
+    }
+    let gone: Vec<str> = []
+    if file.is_empty() {
+        write_log()
+        let rows: Vec<WriteRow> = (try sql"SELECT path, sha FROM agent_writes".query_as<WriteRow>()).ok() ?? []
+        let mine: Map<str, str> = Map.new()
+        let cap = checkpoint_num(c, "max_file_size_mb", 10) * 1_048_576
+        for r in rows {
+            if !is_inside(r.path, k.dir) { continue }
+            mine.insert(r.path.clone(), r.sha.clone())
+            // No snapshot holds a file of that size, so there is nothing to go back to.
+            let st: Option<std.sys.Stat> = try std.sys.Fs.stat(r.path)
+            if cap > 0 && st is .Some(s) && s.len.to_i64() > cap { out.too_large.push(r.path[k.dir.len() + 1..].clone()) }
+        }
+        let back: Vec<str> = []
+        for n in wanted {
+            let path = "${k.dir}/$n"
+            let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+            let wrote = mine.lookup(path) ?? ""
+
+            // Without any note of the agent's writes, everything goes back.
+            if !all && !mine.is_empty() && (wrote.is_empty() || st is .Some(_) && file_sum(path) != wrote) { out.kept.push(n.clone()); continue }
+            if held.lookup(n) is .Some(_) { back.push(n.clone()); continue }
+            // Made since then. Only what the agent made goes.
+            if !wrote.is_empty() { gone.push(n.clone()) }
+        }
+        wanted = back
+    }
+    if wanted.is_empty() && gone.is_empty() { return out }
+    let _ = take_checkpoint(c, k.dir, "pre-rollback snapshot (restoring to ${k.hash[..8]})")
+    for n in gone {
+        let path = "${k.dir}/$n"
+        let up = match try std.path.parent(path) { .Ok(u) => u, .Err(_) => continue }
+        if is_inside(real_path(up), k.dir) && (try std.sys.Fs.remove(path)) is .Ok(_) { out.files.push(n.clone()) } else { out.failed.push(n.clone()) }
+    }
+    let r = snapshot_git(c, k.dir, CHECKPOINT_BACK, [k.hash.clone()], .Some(nul_list(wanted)))
+    if r.code != 0 { out.error = "Restore failed: ${clip(r.out.trim(), 1000)}"; return out }
+    for n in wanted { out.files.push(n.clone()) }
+    trim_checkpoints(c, k.dir, false)
+    out
+}
+
+priv fn hidden_by_user(dir: str, names: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    if names.is_empty() { return out }
+    let asked = names.clone()
+    asked.push(".")
+    let cmd = std.sys.command("bash")
+    cmd.args = ["--norc", "--noprofile", "-c", CHECKPOINT_HIDDEN.clone(), "bhermes", dir.clone()]
+    let r: Option<Ran> = try run_with_input(cmd, .Some(nul_list(asked)), 30_000_000_000)
+    let .Some(r) = r else { return out }
+    let f = r.out.split("\u{0}")
+    let i: u64 = 0
+    while i + 3 < f.len() {
+        if !f[i + 2].starts_with("!") && (f[i].starts_with("/") || base_name(f[i]) != ".gitignore") { out.push(f[i + 3].clone()) }
+        i += 4
+    }
+    // The folder itself is ignored by a repository around it: that says nothing about its files.
+    if has_item(out, ".") { [] } else { out }
+}
+
+priv fn some_paths(names: Vec<str>) -> str {
+    let few = names.clone()
+    few.truncate(5)
+    "${std.text.join(few, ", ")}${if names.len() > 5 { " (+${names.len() - 5} more)" } else { "" }}"
+}
+
+/// What `/rollback ARGS` answers, and whether files changed. Every front end can call it.
+pub fn rollback(c: Config, cwd: str, args: str) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, sql.Db } {
+    if !checkpoints_on(c) { return ("Checkpoints are not enabled.\nEnable in config.yaml: checkpoints: { enabled: true }", false) }
+    if is_sandboxed(c) { return ("Checkpoints are not taken for terminal.backend=${c.at("terminal.backend", "")}: file paths belong to the container, not this host.", false) }
+    let words: Vec<str> = []
+    let all = false
+    for w in std.text.split_whitespace(args) { if w == "--all" || w == "--force" { all = true } else { words.push(w.clone()) } }
+    let list = list_checkpoints(c, cwd)
+    if words.is_empty() {
+        if !list.is_empty() { return (checkpoint_table(list, cwd, false), false) }
+        let every: Vec<Checkpoint> = []
+        for p in checkpoint_projects(c) { for k in list_checkpoints(c, p.dir) { every.push(k.clone()) } }
+        if every.is_empty() { return ("No checkpoints found for $cwd", false) }
+        every.sort_by { x, y => y.time.cmp(x.time) }
+        return ("No checkpoints for $cwd — showing all directories.\n${checkpoint_table(every, "all directories", true)}", false)
+    }
+    let diff = words[0] == "diff"
+    if diff && words.len() < 2 { return ("Usage: /rollback diff <N>", false) }
+    if list.is_empty() { return ("No checkpoints found for $cwd", false) }
+    let which = words[if diff { 1 } else { 0 }].clone()
+    let at: Option<u64> = .None
+    if parsed_u64(which) is .Some(n) && n >= 1 && n <= list.len() { at = .Some(n - 1) }
+    if at is .None && which.len() >= 4 { for i in 0..list.len() { if list[i].hash.starts_with(which) && at is .None { at = .Some(i) } } }
+    let .Some(at) = at else { return ("Invalid checkpoint number. Use 1-${list.len()}.", false) }
+    let k = list[at].clone()
+    if diff {
+        let stat = checkpoint_diff(c, k, "--stat").trim_end()
+        if stat.is_empty() { return ("No changes since this checkpoint.", false) }
+        let lines: Vec<str> = []
+        for l in checkpoint_diff(c, k, "").lines() { lines.push(l.clone()) }
+        let more = if lines.len() > 80 { "\n\n... (${lines.len() - 80} more lines, showing first 80)" } else { "" }
+        lines.truncate(80)
+        return ("$stat\n\n${std.text.join(lines, "\n")}$more", false)
+    }
+    let file = if words.len() > 1 { std.text.join(words[1..].to_vec(), " ") } else { "" }
+    let r = restore_checkpoint(c, k, cwd, file, all)
+    if !r.error.is_empty() { return ("❌ ${r.error}", false) }
+    let out = if r.files.is_empty() { "Nothing to restore." } else if file.is_empty() { "✅ Restored to checkpoint ${k.hash[..8]}: ${k.reason}" } else { "✅ Restored $file from checkpoint ${k.hash[..8]}: ${k.reason}" }
+    if !r.kept.is_empty() { out.push("\n↷ Kept your hand-edits: ${some_paths(r.kept)}\nUse /rollback <N> --all to restore those too.") }
+    if !r.too_large.is_empty() { out.push("\n↷ Kept (too large for checkpoints, no stored copy to revert to): ${some_paths(r.too_large)}") }
+    if !r.failed.is_empty() { out.push("\n⚠️ Could not remove (left in place): ${some_paths(r.failed)}") }
+    if !r.files.is_empty() { out.push("\nA pre-rollback snapshot was saved automatically.") }
+    (out, !r.files.is_empty())
+}
+
+/// Forgets folders that are gone or that nobody worked in for `days`, and frees their space. Counts
+/// both.
+pub fn prune_checkpoints(c: Config, days: i64, orphans: bool) -> (i64, i64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let gone: i64 = 0
+    let old: i64 = 0
+    let s = checkpoint_store(c)
+    for p in checkpoint_projects(c) {
+        let here = std.sys.Fs.exists(p.dir) ?? true
+        let stale = days > 0 && now - p.touched > days * 86_400
+        if !(!here && orphans || stale) { continue }
+        let r = snapshot_git(c, s, "git update-ref -d \"refs/hermes/$$4\" && rm -f \"$$s/indexes/$$4\" \"$$s/projects/$$4.json\"", [p.id.clone()], .None)
+        if r.code != 0 { continue }
+        if here { old += 1 } else { gone += 1 }
+    }
+    trim_checkpoints(c, s, true)
+    (gone, old)
+}
+
+priv fn folder_size(path: str) -> i64 needs { std.sys.Process } {
+    let cmd = std.sys.command("du")
+    cmd.args = ["-sk", path.clone()]
+    let r: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match r { .Some(r) => (parsed_i64(before(r.stdout, "\t")) ?? 0) * 1024, .None => 0 }
+}
+
+priv fn blanks(s: str, width: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) { if b < 128 || b >= 192 { n += 1 } }
+    for _i in std.num.min(n, width)..width { out.push(" ") }
+    out
+}
+priv fn pad_after(s: str, width: u64) -> str { "$s${blanks(s, width)}" }
+priv fn pad_before(s: str, width: u64) -> str { "${blanks(s, width)}$s" }
+
+priv fn ago_text(seconds: i64) -> str {
+    if seconds < 0 { return "now" }
+    if seconds < 60 { return "${seconds}s ago" }
+    if seconds < 3600 { return "${seconds / 60}m ago" }
+    if seconds < 86_400 { return "${seconds / 3600}h ago" }
+    "${seconds / 86_400}d ago"
+}
+
+const CHECKPOINTS_USAGE: str = "usage: bhermes checkpoints [status [--limit N] | prune [--retention-days N] [--max-size-mb N] [--keep-orphans] [-f] | clear [-f]]"
+
+priv fn confirm(question: str) -> bool needs { std.sys.Stdio, Front } {
+    if !std.sys.Stdio.is_tty(0) { std.sys.Stdio.eprintln("$question Needs --force when nobody can answer."); return false }
+    let said = std.text.ascii_lower_str(Front.ask("$question [y/N]", []) ?? "")
+    if said == "y" || said == "yes" { return true }
+    say("Aborted.\n")
+    false
+}
+
+/// `bhermes checkpoints ...`
+pub fn checkpoints_command(cfg: Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Front } {
+    let c = cfg.clone()
+    let what = ""
+    let force = false
+    let keep = false
+    let limit: i64 = 20
+    let days: i64 = 7
+    let size: i64 = 500
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "-f" || a == "--force" { force = true; continue }
+        if a == "--keep-orphans" { keep = true; continue }
+        if a == "--limit" || a == "--retention-days" || a == "--max-size-mb" {
+            let n = if i < args.len() { parsed_i64(args[i]) } else { std.Option<i64>.None }
+            let .Some(n) = n else { std.sys.Stdio.eprintln(CHECKPOINTS_USAGE); return 2 }
+            i += 1
+            if a == "--limit" { limit = n } else if a == "--retention-days" { days = n } else { size = n }
+            continue
+        }
+        if !what.is_empty() || a.starts_with("-") { std.sys.Stdio.eprintln(CHECKPOINTS_USAGE); return 2 }
+        what = a
+    }
+    let base = "${c.home}/checkpoints"
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let all = checkpoint_projects(c)
+    all.sort_by { x, y => y.touched.cmp(x.touched) }
+    match what {
+        "" | "status" | "list" => {
+            let used = folder_size("$base/store")
+            say("Checkpoint base: $base\nTotal size:      ${size_text(std.num.max(used, 0).to_u64())}\nProjects:        ${all.len()}${if checkpoints_on(c) { "" } else { "\n\nCheckpoints are off. Turn them on in config.yaml: checkpoints: { enabled: true }" }}\n")
+            if all.is_empty() { return 0 }
+            say("\n  ${pad_after("WORKDIR", 60)}  COMMITS    LAST TOUCH  STATE\n")
+            for p in all {
+                if limit <= 0 { break }
+                limit -= 1
+                let wd = if p.dir.len() > 60 { "…${p.dir[p.dir.floor_char_boundary(p.dir.len() - 59)..]}" } else { p.dir.clone() }
+                let n = snapshot_git(c, "$base/store", "git rev-list --count \"refs/hermes/$$4\" 2>/dev/null", [p.id.clone()], .None).out.trim()
+                say("  ${pad_after(std.text.escape_term_hazards(wd), 60)}  ${pad_before(n, 7)}  ${pad_before(ago_text(now - p.touched), 12)}  ${if std.sys.Fs.exists(p.dir) ?? true { "live" } else { "orphan" }}\n")
+            }
+            0
+        }
+        "prune" => {
+            if !(std.sys.Fs.exists("$base/store/HEAD") ?? false) { say("There are no checkpoints.\n"); return 0 }
+            let lost = ""
+            for p in all { if !(std.sys.Fs.exists(p.dir) ?? true) { lost.push("  ${std.text.escape_term_hazards(p.dir)}\n") } }
+            if !lost.is_empty() && !keep && !force {
+                say("This will permanently delete the checkpoints of folders that cannot be reached now:\n\n$lost\nA folder can be out of reach because it was deleted, or because a drive or network share is not connected.\nPass --keep-orphans to prune stale entries only.\n")
+                if !confirm("Delete these orphan projects?") { return 1 }
+            }
+            let was = folder_size("$base/store")
+            c.yaml_text = with_setting(c.yaml_text, "checkpoints", "max_total_size_mb", "$size")
+            let .Some(fd) = store_lock(c) else { std.sys.Stdio.eprintln("bhermes: the checkpoint store cannot be used"); return 1 }
+            defer { let _: Option<()> = try std.sys.Fs.close(move fd) }
+            let (gone, old) = prune_checkpoints(c, days, !keep)
+            say("Scanned:         ${all.len()}\nDeleted orphan:  $gone\nDeleted stale:   $old\nBytes reclaimed: ${size_text(std.num.max(was - folder_size("$base/store"), 0).to_u64())}\n")
+            0
+        }
+        "clear" => {
+            if !(std.sys.Fs.exists(base) ?? false) { say("Nothing to clear — checkpoint base does not exist.\n"); return 0 }
+            let used = folder_size(base)
+            say("This will delete the ENTIRE checkpoint base at $base\n  size:        ${size_text(std.num.max(used, 0).to_u64())}\n  projects:    ${all.len()}\n\nAll /rollback history for every working directory will be lost.\n")
+            if !force && !confirm("Proceed?") { return 1 }
+            if (try std.sys.Fs.remove_tree(base)) is .Err(_) { std.sys.Stdio.eprintln("bhermes: the checkpoint base could not be deleted"); return 2 }
+            say("Cleared. Reclaimed ${size_text(std.num.max(used, 0).to_u64())}.\n")
+            0
+        }
+        _ => { std.sys.Stdio.eprintln(CHECKPOINTS_USAGE); 2 }
+    }
+}
+
+test "a project goes back to a snapshot and the person's own edits stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let c = test_config("checkpoint")
+        c.user_home = "/tmp/bhermes-test-checkpoint/user"
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        c.yaml_text = "checkpoints:\n  enabled: true\n  max_snapshots: 3\n  max_file_size_mb: 1\n"
+        let w = "${c.home}/user/my proj"
+        std.sys.Fs.make_dir_all("$w/sub")?
+        std.sys.write_text("$w/Makefile", "all:\n")?
+        std.sys.write_text("$w/.env", "SECRET=1\n")?
+        std.sys.write_text("$w/sub/a[1].txt", "one\n")?
+        std.sys.write_text("$w/sub/a1.txt", "other\r\n")?
+        std.sys.write_text("$w/.gitattributes", "* text eol=lf\n")?
+        std.sys.write_text("$w/big.bin", std.text.repeat("x", 1_100_000))?
+        let done: Vec<str> = []
+        checkpoint_before(c, mut done, "$w/sub", "before patch")
+        checkpoint_before(c, mut done, "$w/sub", "before patch")
+        assert done == ["${real_path(w)}"] && list_checkpoints(c, "$w/sub").len() == 1
+        // The agent changes one file and adds one, the person changes another.
+        std.sys.write_text("$w/sub/a[1].txt", "two\n")?
+        note_write(c, "$w/sub/a[1].txt")
+        std.sys.write_text("$w/new.txt", "made\n")?
+        note_write(c, "$w/new.txt")
+        std.sys.write_text("$w/sub/a1.txt", "by hand\n")?
+        let (diff, _) = rollback(c, "$w/sub", "diff 1")
+
+        assert diff.contains("-one\n+two") && diff.contains("3 files changed") && !diff.contains("SECRET") && !diff.contains("big.bin")
+        assert rollback(c, "$w/sub", "1 ../../outside").0.contains("escapes") && rollback(c, w, "9").0.contains("Use 1-1") && rollback(c, w, "1 .env").0.contains("matched no files")
+        let (text, changed) = rollback(c, "$w/sub", "1")
+        assert changed && text.contains("✅ Restored to checkpoint") && text.contains("Kept your hand-edits: sub/a1.txt")
+        assert std.sys.Fs.read_text("$w/sub/a[1].txt")? == "one\n" && std.sys.Fs.read_text("$w/sub/a1.txt")? == "by hand\n" && !(std.sys.Fs.exists("$w/new.txt")?) && std.sys.Fs.read_text("$w/.env")? == "SECRET=1\n" && std.sys.Fs.exists("$w/big.bin")?
+        // The rollback can be undone, and one file can be taken by name from the folder it is in.
+        assert rollback(c, "$w/sub", "1 a[1].txt").1 && std.sys.Fs.read_text("$w/sub/a[1].txt")? == "two\n"
+        let n = list_checkpoints(c, w).len()
+        assert n == 3 && rollback(c, w, "").0.contains("pre-rollback snapshot")
+        assert rollback(c, w, "$n --all").1 && std.sys.Fs.read_text("$w/sub/a1.txt")? == "other\r\n"
+        // Old snapshots go, and the store stays whole.
+        for i in 0..4 {
+            std.sys.write_text("$w/Makefile", "all: $i\n")?
+            let again: Vec<str> = []
+            checkpoint_before(c, mut again, w, "step $i")
+        }
+        let all = list_checkpoints(c, w)
+        assert all.len() == 3 && all[0].reason == "step 3" && all[1].stat == "  (1 file, +1/-1)"
+        let r = snapshot_git(c, w, "git fsck --full 2>&1 && git rev-list --count \"$$ref\"", [], .None)
+        assert r.code == 0 && r.out.trim().ends_with("3")
+        // The home folder is never taken.
+        let home: Vec<str> = []
+        checkpoint_before(c, mut home, c.user_home, "no")
+        assert home.is_empty()
+        std.sys.Fs.remove_tree(w)?
+        let (gone, old) = prune_checkpoints(c, 7, true)
+        assert gone == 1 && old == 0 && checkpoint_projects(c).is_empty()
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}
+
+test "commands that change files" {
+    for x in ["rm a", "cd x && mv a b", "echo hi > f", "sed -i s/a/b/ f", "x;git checkout main", "cat a >f"] { assert changes_files(x) }
+    for x in ["ls", "make 2>&1", "echo a >> f", "grep '=>' f", "x > /dev/null", "farm out"] { assert !changes_files(x) }
+}

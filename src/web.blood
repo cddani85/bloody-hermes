@@ -1,21 +1,62 @@
 /// `web_extract`: fetches pages and turns HTML into readable text.
 namespace bhermes
 
-pub struct Page { pub status: u16, pub kind: str, pub body: str, pub url: str }
+/// `raw` is set when the body is not text: `body` then lost some of it.
+pub struct Page { pub status: u16, pub kind: str, pub body: str, pub url: str, pub raw: Vec<u8> = [] }
 pub struct WebError { pub why: str }
 
-pub shareable service Web { fn fetch(url: str) -> Page fails { WebError }; }
+/// One answer as it came, without following a redirect. `next` is where it redirects to.
+pub struct RawPage { pub status: u16, pub kind: str, pub body: Vec<u8>, pub next: str = "" }
+pub struct WebFile { pub status: u16, pub kind: str, pub body: Vec<u8> }
+
+pub shareable service Web {
+    fn fetch(url: str) -> Page fails { WebError };
+    /// A single request, for callers that check every redirect themselves.
+    fn raw(_url: str) -> RawPage fails { WebError } { fail WebError { why: "no network" } }
+    /// The bytes behind `url`, at most `cap` of them, under the same address rules as `fetch`.
+    fn bytes(_url: str, _cap: u64) -> WebFile fails { WebError } { fail WebError { why: "Files cannot be fetched here" } }
+    /// The addresses behind a host name. Empty when it has none.
+    fn resolve(_host: str) -> Vec<str> { [] }
+}
 
 /// Fetches over the network. Private and loopback addresses are refused unless `allow_private`,
 /// after DNS and on every redirect.
 pub layer Web.Live(allow_private: bool): Web
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     fn fetch(url: str) -> Page fails { WebError } {
-        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }) } {
+        provide { SeenLookup(allow_private), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }) } {
             let req = http.ClientRequest.get(url).with_max_response_bytes(10_000_000)
             let req = match try req.with_header("User-Agent", "Mozilla/5.0 (compatible; bhermes/0.1)") { .Ok(r) => r, .Err(_) => fail WebError { why: "bad header" } }
             match try http.execute_with_redirects(req, http.RedirectConfig {}) {
-                .Ok(r) => Page { status: r.status, kind: r.headers.get("content-type") ?? "", body: std.text.from_utf8_lossy(r.body.view_of()), url: if r.url.is_empty() { url.clone() } else { r.url.clone() } }
+                .Ok(r) => {
+                    let body = std.text.from_utf8_lossy(r.body.view_of())
+                    let raw = if std.bytes.of_str(body).view_of() == r.body.view_of() { [] } else { r.body.view_of().to_vec() }
+                    Page { status: r.status, kind: r.headers.get("content-type") ?? "", body, url: if r.url.is_empty() { url.clone() } else { r.url.clone() }, raw }
+                }
+                .Err(e) => fail WebError { why: "$e" }
+            }
+        }
+    }
+    fn raw(url: str) -> RawPage fails { WebError } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }) } {
+            let req = http.ClientRequest.get(url).with_max_response_bytes(30_000_000)
+            let req = match try req.with_header("User-Agent", "Mozilla/5.0 (compatible; bhermes/0.1)") { .Ok(r) => r, .Err(_) => fail WebError { why: "bad header" } }
+            match try http.Client.execute(req) {
+                .Ok(r) => RawPage { status: r.status, kind: r.headers.get("content-type") ?? "", body: r.body.clone(), next: if r.status >= 300 && r.status < 400 { r.headers.get("location") ?? "" } else { "" } }
+                .Err(e) => fail WebError { why: "$e" }
+            }
+        }
+    }
+    fn resolve(host: str) -> Vec<str> {
+        let ips: Option<Vec<str>> = try http.HostLookup.resolve(host)
+        ips ?? []
+    }
+    fn bytes(url: str, cap: u64) -> WebFile fails { WebError } {
+        provide { SeenLookup(allow_private), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }) } {
+            let req = http.ClientRequest.get(url).with_max_response_bytes(cap)
+            let req = match try req.with_header("User-Agent", "Mozilla/5.0 (compatible; bhermes/0.1)") { .Ok(r) => r, .Err(_) => fail WebError { why: "bad header" } }
+            match try http.execute_with_redirects(req, http.RedirectConfig {}) {
+                .Ok(r) => WebFile { status: r.status, kind: r.headers.get("content-type") ?? "", body: r.body.view_of().to_vec() }
                 .Err(e) => fail WebError { why: "$e" }
             }
         }
@@ -71,9 +112,9 @@ pub fn html_text(page: str) -> str {
             at = ((try page.find_from("-->", lt + 4)).ok() ?? page.len() - 3) + 3
             continue
         }
-        let gt = (try page.find_from(">", lt)).ok() ?? page.len() - 1
-        let body = page[lt + 1..std.num.max(gt, lt + 1)].clone()
-        at = gt + 1
+        let gt = (try page.find_from(">", lt)).ok() ?? page.len()
+        let body = page[lt + 1..gt].clone()
+        at = std.num.min(gt + 1, page.len())
         let closing = body.starts_with("/")
         let name_end: u64 = if closing { 1 } else { 0 }
         let from = name_end
@@ -113,60 +154,17 @@ priv fn page_title(page: str) -> str {
     html.decode_entities(page[b + 1..z].clone()).trim()
 }
 
-priv fn extract_one(c: Config, url: str, cap: u64) -> str needs { Web, std.sys.Fs, std.sys.Random } {
-    let o = Obj.new()
-    o.text("url", url)
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        o.text("error", "Only http and https URLs can be fetched")
-        return o.done()
-    }
-    let p = match try Web.fetch(url) {
-        .Ok(p) => p
-        .Err(e) => {
-            o.text("error", e.why)
-            return o.done()
-        }
-    }
-    let is_html = p.kind.contains("html") || p.kind.is_empty() && p.body.trim_start().starts_with("<")
-    o.text("title", if is_html { page_title(p.body) } else { "" })
-    let text = if is_html { html_text(p.body) } else { p.body.clone() }
-    if p.status >= 400 { o.text("error", "HTTP ${p.status}") }
-    if text.len() > cap {
-        let dir = "${c.home}/cache/web"
-        let full = "$dir/${new_id()}.txt"
-        let _: Option<()> = try std.sys.Fs.make_dir_all(dir)
-        let kept: Option<()> = try std.sys.Fs.write_atomic(full, text)
-        text = clip_middle(text, cap, if kept is .Some(_) { "Full text: $full" } else { "" })
-    }
-    o.text("content", text)
-    o.done()
-}
-
-pub fn run_web_extract(c: Config, a: std.json.Value) -> str needs { Web, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
-    let urls: Vec<str> = []
-    if a.get_view("urls") is .Some(list) {
-        for i in 0..std.num.min(list.len(), 5) { if list.at_view(i) is .Some(u) && u.as_str() is .Some(s) { urls.push(s) } }
-    }
-    if urls.is_empty() { return tool_error("web_extract needs urls") }
-    let cap = std.num.clamp(arg_i64(a, "char_limit", 15000), 2000, 200_000).to_u64()
-    cap = std.num.min(cap, std.num.max(result_cap(c, 200_000) / std.num.min(urls.len(), 5), 2000))
-    let rows = std.tasks.par_map_dynamic<str, str>(urls.view_of(), 1, { u => extract_one(c, u, cap) })
-    "{\"results\":${json_array(rows)}}"
-}
-
 layer Web.Fake: Web {
     fn fetch(url: str) -> Page fails { WebError } {
         if url.contains("bad") { fail WebError { why: "no route" } }
-        Page { status: 200, kind: "text/html", body: "<html><head><title>T &amp; U</title><style>x{}</style></head><body><h1>Big</h1><p>Hello <a href=\"/x\">link</a> there</p><script>var a = '<p>no</p>'</script><ul><li>one</li><li>two</li></ul></body></html>", url: url.clone() }
+        Page { status: 200, kind: "text/html", body: FAKE_PAGE.clone(), url: url.clone() }
     }
+    fn raw(url: str) -> RawPage fails { WebError } {
+        if url.contains("bad") { fail WebError { why: "no route" } }
+        if url.contains("move") { return RawPage { status: 302, kind: "", body: [], next: "http://inside.test/" } }
+        RawPage { status: 200, kind: "text/html", body: std.bytes.of_str(FAKE_PAGE) }
+    }
+    fn resolve(host: str) -> Vec<str> { if host == "inside.test" { ["10.0.0.5"] } else { ["93.184.216.34"] } }
 }
 
-test "html becomes readable text" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Web.Fake } {
-        let c = test_config("web")
-        let r = run_web_extract(c, cmd_arg(r#"{"urls":["https://a.test/","https://bad.test/","file:///etc/passwd"]}"#))
-        assert r.contains(r#""title":"T & U""#)
-        assert r.contains(r#"# Big\n\nHello [link](/x) there\n- one\n- two"#)
-        assert r.contains("no route") && r.contains("Only http and https") && !r.contains("var a")
-    }
-}
+const FAKE_PAGE: str = "<html><head><title>T &amp; U</title><style>x{}</style></head><body><h1>Big</h1><p>Hello <a href=\"/x\">link</a> there</p><script>var a = '<p>no</p>'</script><ul><li>one</li><li>two</li></ul></body></html>"

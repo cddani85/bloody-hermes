@@ -1,0 +1,1082 @@
+/// `bhermes kanban`: the task board for people. Commands, options and output follow Hermes Agent's
+/// `hermes_cli/kanban*.py` (MIT, Nous Research).
+namespace bhermes
+
+const KANBAN_USAGE: str = "usage: bhermes kanban [--board SLUG] COMMAND
+  create TITLE                     --body T | --body-file F --assignee P --parent ID (again for more) --priority N --tenant T
+                                   --workspace scratch|dir:PATH|worktree[:PATH] --branch B --skill S (again for more) --triage
+                                   --max-runtime 2h --max-retries N --model M --provider P --goal --goal-max-turns N
+                                   --idempotency-key K --initial-status running|blocked --created-by NAME --json
+  list                             --mine --assignee P --status S --tenant T --session ID --archived --sort ORDER --json
+  show ID [--json]                 the task, its comments, events and runs
+  edit ID                          --title T --body T --priority N --result T [--summary T --metadata JSON]
+  assign ID PROFILE|none, set-model ID MODEL|none [--provider P]
+  reclaim ID, reassign ID PROFILE [--reclaim] [--reason R]
+  link PARENT CHILD, unlink PARENT CHILD
+  comment ID TEXT [--author A]
+  attach ID FILE [--name N --content-type T], attachments ID, attach-rm NUMBER
+  complete ID... [--result T --summary T --metadata JSON --force]
+  block ID REASON [--kind dependency|needs_input|capability|transient] [--ids ID...]
+  schedule ID [REASON] [--until TIME], unblock ID... [--reason R]
+  request-review ID [--summary T --reviewer P --metadata JSON --force]
+  request-changes ID REASON, reopen-review ID... [--reason R]
+  promote ID [REASON] [--ids ID... --dry-run --json], archive ID..., archive --rm ID...
+  claim ID [--ttl SECONDS], heartbeat ID [--note T]
+  specify ID|--all, decompose ID|--all [--tenant T --author A --json]
+  swarm GOAL --worker PROFILE:TITLE[:SKILL,...] (again for more) --verifier P --synthesizer P
+  dispatch [--dry-run --max N --failure-limit N --json]
+  daemon [--interval SECONDS]      the dispatcher without a gateway, until Ctrl-C
+  watch [--assignee P --tenant T --kinds K,K], tail ID, log ID [--tail BYTES], runs ID, context ID
+  stats, assignees, diagnostics [--task ID --severity S --json]
+  notify-subscribe ID --platform P --chat-id C [--thread-id T --delivery-mode notify|notify+wake|wake]
+  notify-list [ID], notify-unsubscribe ID --platform P --chat-id C [--thread-id T]
+  init, gc [--event-retention-days N --log-retention-days N]
+  boards [list|create|rm|switch|show|rename|set-default-workdir|export|import]
+"
+
+const KANBAN_TAKES: str = "board body body-file assignee parent priority tenant workspace branch skill max-runtime max-retries model provider goal-max-turns idempotency-key initial-status created-by status session sort title result summary metadata reason author max-len name content-type kind ids until reviewer rm ttl note worker verifier synthesizer max failure-limit interval kinds tail task severity platform chat-id thread-id user-id delivery-mode event-retention-days log-retention-days description icon color default-workdir output as"
+const KANBAN_SWITCHES: str = "json triage goal mine archived reclaim force dry-run all switch delete no-attachments include-logs verbose"
+
+/// `--ids a b c` means `--ids a --ids b --ids c`, and so for `--rm`.
+priv fn kanban_spread(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let on = ""
+    let n: u64 = 0
+    for a in args {
+        let x = if a == "-o" { "--output" } else if a == "-v" { "--verbose" } else { a.clone() }
+        if x.starts_with("--") {
+            on = if x == "--ids" || x == "--rm" { x.clone() } else { "" }
+            n = 0
+        } else if !on.is_empty() {
+            if n > 0 { out.push(on.clone()) }
+            n += 1
+        }
+        out.push(x)
+    }
+    out
+}
+
+pub fn kanban_command(c: Config, args: Vec<str>, sig: i32) -> u8 needs { Sys, Deliver, sql.Db, Llm, Web, Api, Front } {
+    let p = CliArgs.read(kanban_spread(args), KANBAN_TAKES, KANBAN_SWITCHES)
+    if !p.bad.is_empty() || p.plain.is_empty() {
+        std.sys.Stdio.eprintln("${if p.bad.is_empty() { "" } else { "bhermes kanban: ${p.bad}\n\n" }}$KANBAN_USAGE")
+        return 2
+    }
+    if p.at(0) == "worker" { return kb_worker(c, sig) }
+    match try kanban_cli(c, p, sig) {
+        .Ok(code) => code
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bhermes kanban: ${safe_text(e.why)}")
+            1
+        }
+    }
+}
+
+/// What a command prints, and its exit code.
+pub struct KbOut { text: str, code: u8 = 0 }
+
+/// Runs `kanban_do` for one board: everything it changes is one step.
+pub fn kanban_step(c: Config, b: Board, p: CliArgs, id: str) -> KbOut needs { Sys } fails { CronError } {
+    board_ready(b)?
+    let r: std.Result<KbOut, CronError> = .Err(CronError { why: "the board did not open" })
+    let opened: Option<()> = try {
+        provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { r = try kanban_in(c, b, p, id) }
+    }
+    if opened is .None { fail cron_bad("Could not open the board ${b.db}") }
+    match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+priv fn kanban_in(c: Config, b: Board, p: CliArgs, id: str) -> KbOut needs { Sys, sql.Db } fails { CronError } {
+    kb_tables()?
+    let tx = cron_ok(try sql.Db.begin(sql.TxMode.Immediate))?
+    let r = provide { sql.InTx(tx) } { try kanban_do(c, b, p, id, kb_now()) }
+    kb_close(tx, move r)?
+}
+
+priv fn kanban_ids(p: CliArgs) -> Vec<str> {
+    let out: Vec<str> = []
+    let what = p.at(0)
+    let many = ["complete", "unblock", "reopen-review", "archive"].to_vec().contains(what)
+    for i in 1..p.plain.len() { if (many || i == 1) && !out.contains(p.at(i)) { out.push(p.at(i)) } }
+    for k in ["ids", "rm"] { for x in p.all(k) { if !out.contains(x) { out.push(x.clone()) } } }
+    out
+}
+
+priv fn kanban_cli(c: Config, p: CliArgs, sig: i32) -> u8 needs { Sys, Deliver, sql.Db, Llm, Web, Api, Front } fails { CronError } {
+    let what = p.at(0)
+    if what == "boards" { return kanban_boards(c, p)? }
+    let b = board_for(c, p.get("board"))?
+    board_ready(b)?
+    match what {
+        "complete" | "block" | "schedule" | "unblock" | "reopen-review" | "archive" | "request-review" | "promote" => {
+            let ids = kanban_ids(p)
+            if ids.is_empty() { fail cron_bad("at least one task_id is required") }
+            if what == "complete" && ids.len() > 1 && (p.has("summary") || p.has("metadata")) { fail cron_bad("--summary / --metadata are per-task and can't be used with multiple ids (would apply the same handoff to every task). Complete tasks one at a time, or drop the flags for the bulk close.") }
+            if what == "archive" && p.has("rm") && p.plain.len() > 1 { fail cron_bad("choose either task_ids to archive or --rm archived task_ids") }
+            let code: u8 = 0
+            let rows: Vec<str> = []
+            for id in ids {
+                let r: std.Result<KbOut, CronError> = try kanban_one(c, b, p, id)
+                match r {
+                    .Ok(o) => {
+                        if p.has("json") { rows.push(o.text.clone()) } else { cli_say(safe_text(o.text)) }
+                        if o.code != 0 { code = o.code }
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln(safe_text(e.why))
+                        code = 1
+                    }
+                }
+            }
+            if p.has("json") { cli_say(if rows.len() == 1 { rows[0].clone() } else { json_array(rows) }) }
+            code
+        }
+        "dispatch" => {
+            let r = kb_dispatch(c, b, parsed_i64(p.get("max")) ?? 0, parsed_i64(p.get("failure-limit")) ?? 0, p.has("dry-run"))?
+            if p.has("json") { cli_say(r.done()) } else { kanban_dispatched(c, r, p.has("dry-run")) }
+            0
+        }
+        "daemon" => {
+            let every = parsed_i64(p.get("interval").split(".")[0]) ?? 0
+            cli_say("Kanban dispatcher running every ${if every > 0 { every } else { parsed_i64(c.at("kanban.dispatch_interval_seconds", "")) ?? 60 }}s. Ctrl-C stops it; workers that run go on.")
+            scope {
+                let t = fork { kb_serve(c, every) }
+                let _ = wait_for([sig])
+                t.cancel()
+            }
+            cli_say("(dispatcher stopped)")
+            0
+        }
+        "specify" | "decompose" => kanban_plan(c, b, p)?
+        "watch" | "tail" => kanban_watch(c, b, p, sig)?
+        "log" => {
+            let id = p.at(1)
+            if !kb_task_name_ok(id) { fail cron_bad("log needs a task id") }
+            let at = kb_log(b, id)
+            let text: Option<Vec<u8>> = try std.sys.Fs.read(at)
+            let .Some(t) = text else { fail cron_bad("no log for $id at $at") }
+            let n = parsed_u64(p.get("tail")) ?? 0
+            let v = t.view_of()
+            cli_say(safe_text(std.text.from_utf8_lossy(if n > 0 && n < v.len() { v[v.len() - n..] } else { v }).trim_end()))
+            0
+        }
+        "attach" => {
+            let at = full_path(c, (try std.sys.Fs.resolve(".")).ok() ?? "/", p.at(2))
+            if p.at(2).is_empty() { fail cron_bad("attach needs a task id and a file") }
+            let data = match try std.sys.Fs.read_regular_bounded_nofollow((try std.sys.Fs.resolve(at)).ok() ?? at, KB_FILE_MAX) { .Ok(d) => d, .Err(e) => fail cron_bad("no such file, or it is over 25 MB: $at ($e)") }
+            let name = if p.has("name") { p.get("name") } else { at.split("/")[at.split("/").len() - 1].clone() }
+            let r: std.Result<i64, CronError> = .Err(CronError { why: "the board did not open" })
+            let _: Option<()> = try { provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { kb_tables()?; let _ = kb_mine(c, p.at(1))?; r = try kb_attach(b, p.at(1), name, data.view_of(), p.get("content-type"), kanban_author(c, p), kb_now()) } }
+            let n = match move r { .Ok(n) => n, .Err(e) => fail e }
+            cli_say("Attached ${safe_line(name)} to ${p.at(1)} (attachment $n, ${data.view_of().len()} bytes)")
+            0
+        }
+        "reclaim" | "reassign" => {
+            // Its worker ends first: nobody may hold the task when the next one gets it.
+            if (what == "reclaim" || p.has("reclaim")) && kb_peek(b, p.at(1)) is .Some(t) { if t.str("claim_lock").starts_with("${kb_host()}:") { kb_kill(t.int("worker_pid", 0), t.int("worker_started_at", 0)) } }
+            let o = kanban_step(c, b, p, p.at(1))?
+            cli_say(safe_text(o.text))
+            o.code
+        }
+        _ => {
+            let o = kanban_step(c, b, p, p.at(1))?
+            cli_say(if p.has("json") { o.text } else { safe_text(o.text) })
+            o.code
+        }
+    }
+}
+
+/// One task of a command that takes several. The goal judge comes before the board is locked.
+priv fn kanban_one(c: Config, b: Board, p: CliArgs, id: str) -> KbOut needs { Sys, Llm, Front } fails { CronError } {
+    let what = p.at(0)
+    if what == "complete" || what == "request-review" {
+        let said = if p.get("summary").trim().is_empty() { p.get("result").trim() } else { p.get("summary").trim() }
+        if kb_peek(b, id) is .Some(t) && t.int("goal_mode", 0) == 1 {
+            let j = judge_goal(c, "${t.str("title")}\n\n${t.str("body")}".trim(), said, Rec.new(), kb_now())
+            if !j.down && j.verdict != "done" { fail cron_bad("kanban: goal ${if what == "complete" { "completion" } else { "review handoff" }} of $id rejected by judge: ${j.reason}. Provide evidence matching the task's acceptance criteria, or record the block with kanban block.") }
+        }
+    }
+    let before = kb_peek(b, id)
+    let o = kanban_step(c, b, p, id)?
+    if what == "archive" && before is .Some(t) { if t.str("claim_lock").starts_with("${kb_host()}:") { kb_kill(t.int("worker_pid", 0), t.int("worker_started_at", 0)) } }
+    o
+}
+
+priv fn kanban_author(c: Config, p: CliArgs) -> str {
+    if p.has("author") { return p.get("author") }
+    let own = c.secret("HERMES_PROFILE")
+    if !own.is_empty() { own } else if kb_profile(c) != "default" { kb_profile(c) } else { "user" }
+}
+
+/// The run of a worker that uses this command on its own task, 0 for everybody else. A worker may
+/// not touch other tasks.
+priv fn kb_mine(c: Config, id: str) -> i64 fails { CronError } {
+    let own = c.secret("HERMES_KANBAN_TASK")
+    if own.is_empty() { return 0 }
+    if own != id { fail cron_bad("worker is scoped to task $own; refusing to mutate $id") }
+    let run = parsed_i64(c.secret("HERMES_KANBAN_RUN_ID")) ?? 0
+    if run == 0 { fail cron_bad("this worker cannot prove which run it is (HERMES_KANBAN_RUN_ID)") }
+    run
+}
+
+priv fn kanban_meta(p: CliArgs) -> Rec fails { CronError } {
+    if !p.has("metadata") { return Rec.new() }
+    match Rec.parse(p.get("metadata")) { .Some(r) => r, .None => fail cron_bad("--metadata must be a JSON object") }
+}
+
+priv fn kanban_seconds(s: str) -> Option<i64> {
+    let t = s.trim().lower()
+    if parsed_i64(t) is .Some(n) { return .Some(n) }
+    if t.len() < 2 { return .None }
+    let unit: i64 = match t[t.len() - 1..] { "s" => 1, "m" => 60, "h" => 3600, "d" => 86_400, _ => 0 }
+    let n: Option<f64> = try std.num.parse_f64(t[..t.len() - 1])
+    if unit == 0 { return .None }
+    match n { .Some(x) => if x > 0.0 && x < 1e9 { .Some((x * unit.to_f64()).to_i64()) } else { .None }, .None => .None }
+}
+
+priv fn kanban_icon(status: str) -> str {
+    match status { "triage" => "◇", "todo" => "◻", "scheduled" => "⏱", "ready" => "▶", "running" => "●", "blocked" => "⊘", "review" => "◎", "done" => "✓", "archived" => "—", _ => "?" }
+}
+
+priv fn kanban_line(t: Rec) -> str {
+    let who = if t.has("assignee") { t.str("assignee") } else { "(unassigned)" }
+    let level = t.int("priority", 0)
+    "${kanban_icon(t.str("status"))} ${cli_pad(t.str("id"), 10)}  ${cli_pad(t.str("status"), 8)}  ${cli_pad(who, 20)}${if t.has("tenant") { " [${t.str("tenant")}]" } else { "" }}  ${t.str("title")}${if level != 0 { "  (p$level)" } else { "" }}"
+}
+
+priv fn kanban_counts(rows: Vec<Rec>, none: str) -> str {
+    let out: Vec<str> = []
+    for r in rows { out.push("${r.str("status")}=${r.int("n", 0)}") }
+    if out.is_empty() { none.clone() } else { std.text.join(out, ", ") }
+}
+
+priv fn kanban_do(c: Config, b: Board, p: CliArgs, id: str, now: i64) -> KbOut needs { Sys, sql.Db } fails { CronError } {
+    let what = p.at(0)
+    let json = p.has("json")
+    let me = kanban_author(c, p)
+    let z = zone_for(c, "")
+    let out: Vec<str> = []
+    let limit = kb_says(c, "failure_limit", KB_FAILURE_LIMIT)
+    let free = ["init", "create", "swarm", "list", "ls", "stats", "assignees", "diagnostics", "diag", "gc", "notify-list"].to_vec().contains(what)
+    if !free && what != "attach-rm" {
+        if id.is_empty() { fail cron_bad("$what needs a task id") }
+        if kb_task(id)? is .None { fail cron_bad("no such task: $id") }
+    }
+    let run = if ["complete", "block", "schedule", "request-review", "request-changes", "heartbeat"].to_vec().contains(what) { kb_mine(c, id)? } else { 0 }
+    if !c.secret("HERMES_KANBAN_TASK").is_empty() && ["unblock", "promote", "archive", "reclaim", "reassign", "assign", "reopen-review", "edit", "set-model", "claim", "gc"].to_vec().contains(what) { fail cron_bad("kanban $what is orchestrator-only; workers must hand off their assigned task") }
+    match what {
+        "init" => {
+            out.push("Kanban DB initialized at ${b.db}\n")
+            out.push("These profiles can be an --assignee:")
+            for n in profile_names(c) { out.push("  $n") }
+            out.push("\nNext step: start the gateway so ready tasks actually get picked up (or `bhermes kanban daemon`).")
+        }
+        "create" => {
+            if p.at(1).trim().is_empty() { fail cron_bad("create needs a title") }
+            if p.has("body") && p.has("body-file") { fail cron_bad("--body and --body-file are mutually exclusive") }
+            let w = Rec.new()
+            w.put("title", p.rest(1))
+            w.put("body", p.get("body"))
+            if p.has("body-file") {
+                let at = p.get("body-file")
+                let text: Option<str> = if at == "-" { try { std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(10_000_000)?.view_of()) } } else { try std.sys.Fs.read_text(at) }
+                match text { .Some(t) => w.put("body", t), .None => fail cron_bad("--body-file: cannot read $at") }
+            }
+            let ws = p.get("workspace")
+            let kind = (ws.split(":")[0]).clone()
+            if !ws.is_empty() {
+                w.put("workspace_kind", kind)
+                if ws.len() > kind.len() + 1 { w.put("workspace_path", full_path(c, (try std.sys.Fs.resolve(".")).ok() ?? "/", ws[kind.len() + 1..].clone())) }
+            }
+            for o in [("assignee", "assignee"), ("tenant", "tenant"), ("branch", "branch_name"), ("idempotency-key", "idempotency_key"), ("model", "model_override"), ("provider", "provider_override"), ("initial-status", "initial_status")] { if p.has(o.0) { w.put(o.1, p.get(o.0)) } }
+            for o in [("priority", "priority"), ("max-retries", "max_retries"), ("goal-max-turns", "goal_max_turns")] {
+                if !p.has(o.0) { continue }
+                match parsed_i64(p.get(o.0)) { .Some(n) => w.put_int(o.1, n), .None => fail cron_bad("--${o.0} must be a whole number") }
+            }
+            if p.has("max-retries") && w.int("max_retries", 0) < 1 { fail cron_bad("--max-retries must be >= 1; use 1 to trip on the first failure.") }
+            if p.has("max-runtime") { match kanban_seconds(p.get("max-runtime")) { .Some(n) => w.put_int("max_runtime_seconds", n), .None => fail cron_bad("--max-runtime: malformed duration '${p.get("max-runtime")}' (expected 30s, 5m, 2h, 1d, or a number)") } }
+            w.put_strs("parents", p.all("parent"))
+            if p.has("skill") { w.put_strs("skills", p.all("skill")) }
+            w.put_bool("triage", p.has("triage"))
+            w.put_bool("goal_mode", p.has("goal"))
+            let t = kb_need(kb_create(b, w, if p.has("created-by") { p.get("created-by") } else { me }, c.secret("HERMES_KANBAN_TASK"), now)?)?
+            if json { return KbOut { text: t.done() } }
+            out.push("Created ${t.str("id")}  (${t.str("status")}, assignee=${if t.has("assignee") { t.str("assignee") } else { "-" }})")
+            if t.has("assignee") && profile_home(c, t.str("assignee")) is .None { out.push("⚠  There is no profile '${t.str("assignee")}' here, so the dispatcher will not start it.") }
+        }
+        "list" | "ls" => {
+            let _ = kb_recompute(limit, now)?
+            let who = if p.has("assignee") { p.get("assignee") } else if p.has("mine") { kb_profile(c) } else { "" }
+            let all = kb_list(who, p.get("status"), p.get("tenant"), p.get("session"), p.has("archived"), p.get("sort"), 10_000)?
+            if json {
+                let rows: Vec<str> = []
+                for t in all { rows.push(t.done()) }
+                return KbOut { text: json_array(rows) }
+            }
+            let boards = board_slugs(c).len()
+            if boards > 1 { out.push("Board: ${b.slug} (${boards - 1} other board${if boards == 2 { "" } else { "s" }} — `bhermes kanban boards list`)\n") }
+            for t in all { out.push(kanban_line(t)) }
+            if all.is_empty() { out.push("(no matching tasks)") }
+        }
+        "show" => {
+            if json {
+                let full = Rec.parse(kb_shown(z, id, 1_000_000_000, now)?) ?? Rec.new()
+                full.drop("worker_context")
+                full.put_raw("task", kb_need(id)?.done())
+                return KbOut { text: full.done() }
+            }
+            kanban_show(c, z, id, now, mut out)?
+        }
+        "context" => return KbOut { text: kb_context(z, id, false, now)?.trim_end() }
+        "assign" => {
+            let who = kanban_who(c, p.at(2))?
+            kb_assign(id, who, now)?
+            out.push("Assigned $id to ${if who.is_empty() { "(unassigned)" } else { who }}")
+        }
+        "set-model" => {
+            let m = p.at(2)
+            if ["none", "-", "null"].to_vec().contains(m.lower()) { m = "" }
+            kb_set_model(id, m, if m.is_empty() { "" } else { p.get("provider") }, now)?
+            out.push(if m.is_empty() { "Cleared model override on $id (worker uses its profile default)" } else { "Set model override on $id: ${if p.has("provider") { "${p.get("provider")}:" } else { "" }}$m (applies on next dispatch)" })
+        }
+        "reclaim" => {
+            let e = Rec.new()
+            e.put_bool("manual", true)
+            if !kb_release(id, "reclaimed", if p.has("reason") { p.get("reason") } else { "reclaimed by $me" }, e, now)? { fail cron_bad("cannot reclaim $id (not running or unknown id)") }
+            out.push("Reclaimed $id")
+        }
+        "reassign" => {
+            let who = kanban_who(c, p.at(2))?
+            let freed = p.has("reclaim") && kb_release(id, "reclaimed", if p.has("reason") { p.get("reason") } else { "reassigned by $me" }, Rec.new(), now)?
+            if kb_need(id)?.str("status") == "running" { fail cron_bad("cannot reassign $id (still running — pass --reclaim to release first)") }
+            kb_assign(id, who, now)?
+            if kb_need(id)?.str("status") == "blocked" && p.has("reclaim") { let _ = kb_unblock(id, false, now)? }
+            out.push("Reassigned $id to ${if who.is_empty() { "(unassigned)" } else { who }}${if freed { " (claim reclaimed)" } else { "" }}")
+        }
+        "link" => {
+            let child = p.at(2)
+            if child.is_empty() { fail cron_bad("link needs a parent and a child id") }
+            let waits = kb_link(id, child, if child == c.secret("HERMES_KANBAN_TASK") { kb_mine(c, child)? } else { 0 }, now)?
+            out.push("Linked $id -> $child")
+            if waits { out.push("Note: $child was ready and is now todo — parent $id is not done yet. Use `bhermes kanban unlink $id $child` to run it now.") }
+        }
+        "unlink" => {
+            if !kb_unlink(id, p.at(2), now)? { fail cron_bad("No such link: $id -> ${p.at(2)}") }
+            out.push("Unlinked $id -> ${p.at(2)}")
+        }
+        "comment" => {
+            let text = p.rest(2).trim()
+            let most = parsed_u64(p.get("max-len")) ?? 0
+            if p.has("max-len") && most == 0 { fail cron_bad("--max-len must be positive") }
+            if most > 0 && text.len() > most { text = "${clip(text, most)}\n\n[trimmed to $most chars by --max-len]" }
+            let _ = kb_comment(id, me, text, now)?
+            out.push("Comment added to $id")
+        }
+        "attachments" => {
+            let all = kb_files(id)?
+            if json { return KbOut { text: kb_picked(all, KB_SHOWN_FILE) } }
+            out.push(if all.is_empty() { "No attachments on $id" } else { "Attachments on $id:" })
+            for f in all { out.push("  [${f.int("id", 0)}] ${f.str("filename")}  (${f.int("size", 0)} bytes, ${if f.has("content_type") { f.str("content_type") } else { "-" }}, by ${f.str("uploaded_by")})\n        ${f.str("stored_path")}") }
+        }
+        "attach-rm" => {
+            let n = parsed_i64(p.at(1)) ?? 0
+            let rows = kb_rows(sql"SELECT json_object('t', task_id) FROM task_attachments WHERE id = ${n}")?
+            if !rows.is_empty() { let _ = kb_mine(c, rows[0].str("t"))? }
+            let .Some(f) = kb_detach(b, n, now)? else { fail cron_bad("no such attachment: ${p.at(1)}") }
+            out.push("Deleted attachment $n (${f.str("filename")}) from ${f.str("task_id")}")
+        }
+        "complete" => {
+            if kb_complete(b, id, p.get("result"), p.get("summary"), kanban_meta(p)?, [], me, run, p.has("force"), now)? is .Some(why) { fail cron_bad("cannot complete $id: $why") }
+            out.push("Completed $id")
+        }
+        "edit" => {
+            let w = kanban_meta(p)?
+            let w = if p.has("metadata") { let r = Rec.new(); r.put_raw("metadata", w.done()); r } else { w }
+            for k in ["title", "body", "result", "summary"] { if p.has(k) { w.put(k, p.get(k)) } }
+            if p.has("priority") { w.put_int("priority", parsed_i64(p.get("priority")) ?? 0) }
+            if !p.has("result") && (p.has("summary") || p.has("metadata")) { fail cron_bad("edit: --summary and --metadata require --result") }
+            kb_edit(id, w, now)?
+            out.push("Edited $id")
+        }
+        "block" => {
+            let why = p.rest(2).trim()
+            if !why.is_empty() { let _ = kb_comment(id, me, "BLOCKED: $why", now)? }
+            if !kb_block(id, why, p.get("kind"), run, now)? { fail cron_bad("cannot block $id") }
+            let t = kb_need(id)?
+            let more = if why.is_empty() { "" } else { ": $why" }
+            out.push(match t.str("status") {
+                "todo" => "$id → todo (dependency wait)$more"
+                "triage" => "$id → triage (unblock loop detected — ${if t.str("block_kind") == "needs_input" { "needs a human decision" } else { "orchestration attention needed" }})$more"
+                _ => if p.get("kind") == "dependency" { "Blocked $id as needs_input (no open parent to wait on)$more" } else { "Blocked $id$more" }
+            })
+        }
+        "schedule" => {
+            let why = p.rest(2).trim()
+            if !kb_schedule(z, id, why, p.get("until"), run, now)? { fail cron_bad("cannot schedule $id") }
+            if !why.is_empty() { let _ = kb_comment(id, me, "SCHEDULED: $why", now)? }
+            out.push("Scheduled $id${if why.is_empty() { "" } else { ": $why" }}")
+        }
+        "unblock" => {
+            let why = p.get("reason").trim()
+            if !why.is_empty() { let _ = kb_comment(id, me, "UNBLOCK: $why", now)? }
+            let person = kanban_ids(p).len() == 1 && c.secret("HERMES_CRON_SESSION").is_empty()
+            if !kb_unblock(id, person, now)? { fail cron_bad("cannot unblock $id (${if kb_parked(id)? { "held for a person: unblock it alone" } else { "not blocked/scheduled?" }})") }
+            out.push("Unblocked $id${if why.is_empty() { "" } else { ": $why" }}")
+        }
+        "request-review" => {
+            let who = p.get("reviewer")
+            if !who.is_empty() && profile_home(c, who) is .None { fail cron_bad("reviewer profile '$who' is not installed. Installed profiles: ${std.text.join(profile_names(c), ", ")}") }
+            if kb_request_review(b, id, p.get("summary").trim(), kanban_meta(p)?, who, run, p.has("force"), now)? is .Some(why) { fail cron_bad("cannot request review for $id: $why") }
+            out.push("Requested review for $id${if p.get("summary").trim().is_empty() { "" } else { ": ${p.get("summary").trim()}" }}")
+        }
+        "request-changes" => {
+            if p.rest(2).trim().is_empty() { fail cron_bad("request-changes needs a reason") }
+            let who = kb_request_changes(id, p.rest(2).trim(), run, now)?
+            out.push("Requested changes for $id${if who.is_empty() { "" } else { "; routed to $who" }}")
+        }
+        "reopen-review" => {
+            if !kb_reopen_review(id, now)? { fail cron_bad("cannot reopen $id (not in review?)") }
+            let why = p.get("reason").trim()
+            if !why.is_empty() { let _ = kb_comment(id, me, "CHANGES REQUESTED: $why", now)? }
+            out.push("Reopened $id${if why.is_empty() { "" } else { ": $why" }}")
+        }
+        "promote" => {
+            let dry = p.has("dry-run")
+            let why = p.rest(2).trim()
+            let no = kb_promote(id, me, why, dry, now)?
+            if json {
+                let r = Rec.new()
+                r.put("task_id", id)
+                r.put_bool("promoted", no.is_empty())
+                r.put_bool("dry_run", dry)
+                r.put_opt("reason", why)
+                r.put_opt("error", no)
+                return KbOut { text: r.done(), code: if no.is_empty() { 0 } else { 1 } }
+            }
+            if !no.is_empty() { fail cron_bad("cannot promote $id: $no") }
+            out.push("${if dry { "Would promote" } else { "Promoted" }} $id -> ready${if dry { " (dry)" } else { "" }}${if why.is_empty() { "" } else { ": $why" }}")
+        }
+        "archive" => {
+            if p.has("rm") {
+                if !kb_delete(b, id)? { fail cron_bad("cannot delete $id (must already be archived)") }
+                out.push("Deleted $id")
+            } else {
+                if !kb_archive(b, id, now)? { fail cron_bad("cannot archive $id") }
+                out.push("Archived $id")
+            }
+        }
+        "claim" => {
+            let t = kb_need(id)?
+            let lane = if t.str("status") == "review" { "review" } else { "ready" }
+            let n = kb_claim(id, lane, "${kb_host()}:${std.sys.Process.pid()}", std.num.max(parsed_i64(p.get("ttl")) ?? KB_CLAIM_TTL, 1), now)?
+            if n == 0 { fail cron_bad("cannot claim $id: status=${t.str("status")} lock=${if t.has("claim_lock") { t.str("claim_lock") } else { "(none)" }}") }
+            let (dir, branch) = kb_workspace(c, b, t)?
+            let _ = kb_do(sql"UPDATE tasks SET workspace_path = ${dir}, branch_name = coalesce(nullif(${branch}, ''), branch_name) WHERE id = ${id}")?
+            out.push("Claimed $id\nWorkspace: $dir")
+        }
+        "heartbeat" => {
+            if !kb_heartbeat(id, run, p.get("note"), true, now)? { fail cron_bad("cannot heartbeat $id (not running?)") }
+            out.push("Heartbeat recorded for $id")
+        }
+        "runs" => {
+            let all = kb_runs(id)?
+            if json { return KbOut { text: kb_picked(all, "id profile status outcome summary error metadata started_at ended_at") } }
+            if all.is_empty() { out.push("(no runs yet for $id)") }
+            kanban_runs(z, all, mut out)
+        }
+        "swarm" => return kanban_swarm(b, p, if p.has("created-by") { p.get("created-by") } else { me }, now)?
+        "stats" | "assignees" => return kanban_stats(c, p, now)?
+        "diagnostics" | "diag" => return kanban_diag(c, p, now)?
+        "notify-subscribe" | "notify-unsubscribe" => {
+            let to = p.get("platform").trim().lower()
+            let chat = p.get("chat-id").trim()
+            if to.is_empty() || chat.is_empty() { fail cron_bad("$what needs --platform and --chat-id") }
+            let mode = if p.has("delivery-mode") { p.get("delivery-mode") } else { "notify" }
+            if !["notify", "notify+wake", "wake"].to_vec().contains(mode) { fail cron_bad("--delivery-mode must be notify, notify+wake or wake") }
+            if what == "notify-subscribe" {
+                kb_subscribe(id, to, chat, p.get("thread-id"), p.get("user-id"), mode, now)?
+                out.push("Subscribed $to:$chat${if p.has("thread-id") { ":${p.get("thread-id")}" } else { "" }} to $id")
+            } else {
+                if !kb_unsubscribe(id, to, chat, p.get("thread-id"))? { fail cron_bad("(no such subscription)") }
+                out.push("Unsubscribed from $id")
+            }
+        }
+        "notify-list" => {
+            let all = kb_subs(id)?
+            if json {
+                let rows: Vec<str> = []
+                for s in all { rows.push(s.done()) }
+                return KbOut { text: json_array(rows) }
+            }
+            if all.is_empty() { out.push("(no subscriptions)") }
+            for s in all { out.push("  ${cli_pad(s.str("task_id"), 10)}  ${s.str("platform")}:${s.str("chat_id")}${if s.str("thread_id").is_empty() { "" } else { ":${s.str("thread_id")}" }} (since event ${s.int("last_event_id", 0)}, ${s.str("delivery_mode")})") }
+        }
+        "gc" => {
+            let days = parsed_i64(if p.has("event-retention-days") { p.get("event-retention-days") } else { "30" }) ?? -1
+            let logs = parsed_i64(if p.has("log-retention-days") { p.get("log-retention-days") } else { "30" }) ?? -1
+            if days < 0 || logs < 0 { fail cron_bad("gc: retention days must be >= 0 (0 disables that sweep)") }
+            let dirs: i64 = 0
+            for t in kb_list("", "archived", "", "", true, "", 100_000)? {
+                let at = kb_scratch(b, t)
+                if !at.is_empty() { if (try std.sys.Fs.remove_tree(at)).ok() is .Some(_) { dirs += 1 } }
+            }
+            let rows = if days > 0 { kb_do(sql"DELETE FROM task_events WHERE created_at < ${now - days * 86_400} AND task_id IN (SELECT id FROM tasks WHERE status IN ('done', 'archived'))")? } else { 0 }
+            let gone: i64 = 0
+            if logs > 0 {
+                let all: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${b.dir}/logs")
+                for e in all ?? [] {
+                    let at = "${b.dir}/logs/${e.name}"
+                    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(at)
+                    if st is .Some(s) { if s.kind == .File && s.modified.ns / SEC < now - logs * 86_400 && (try std.sys.Fs.remove(at)).ok() is .Some(_) { gone += 1 } }
+                }
+            }
+            out.push("GC complete: $dirs workspace(s), $rows event row(s), $gone log file(s) removed")
+        }
+        _ => fail cron_bad("unknown command '$what'\n\n$KANBAN_USAGE")
+    }
+    KbOut { text: std.text.join(out, "\n") }
+}
+
+priv fn kanban_who(c: Config, name: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { CronError } {
+    let n = name.trim()
+    if n.is_empty() { fail cron_bad("name a profile, or 'none'") }
+    if ["none", "-", "null"].to_vec().contains(n.lower()) { return "" }
+    if profile_home(c, n) is .None { std.sys.Stdio.eprintln("⚠  There is no profile '${safe_line(n)}' here, so the dispatcher will not start it.") }
+    n
+}
+
+priv fn kanban_runs(z: time.TimeZone, all: Vec<Rec>, mut out: Vec<str>) {
+    for r in all {
+        let spent = if r.has("ended_at") { "${std.num.max(r.int("ended_at", 0) - r.int("started_at", 0), 0)}s" } else { "active" }
+        out.push("  #${cli_pad(r.raw("id"), 3)} ${cli_pad(if r.has("outcome") { r.str("outcome") } else { r.str("status") }, 12)} @${if r.has("profile") { r.str("profile") } else { "-" }}  $spent  ${kb_stamp(z, r.int("started_at", 0))}")
+        if r.has("summary") { out.push("        → ${kb_first(r.str("summary"), 160)}") }
+        if r.has("error") { out.push("        ! ${kb_first(r.str("error"), 160)}") }
+    }
+}
+
+priv fn kanban_show(c: Config, z: time.TimeZone, id: str, now: i64, mut out: Vec<str>) needs { Sys, sql.Db } fails { CronError } {
+    let t = kb_need(id)?
+    out.push("Task $id: ${t.str("title")}")
+    let rows: Vec<(str, str)> = [("status", t.str("status")), ("assignee", if t.has("assignee") { t.str("assignee") } else { "-" }), ("tenant", t.str("tenant"))]
+    rows.push(("workspace", "${t.str("workspace_kind")}${if t.has("workspace_path") { " @ ${t.str("workspace_path")}" } else { "" }}"))
+    rows.push(("branch", t.str("branch_name")))
+    rows.push(("skills", std.text.join(t.strs("skills"), ", ")))
+    rows.push(("model", if t.has("model_override") { "${t.str("model_override")}${if t.has("provider_override") { " (provider: ${t.str("provider_override")})" } else { "" }}" } else { "" }))
+    rows.push(("max-retries", if t.has("max_retries") { "${t.int("max_retries", 0)} (task)" } else { "${kb_says(c, "failure_limit", KB_FAILURE_LIMIT)}" }))
+    rows.push(("created", "${kb_stamp(z, t.int("created_at", 0))} by ${if t.has("created_by") { t.str("created_by") } else { "-" }}"))
+    rows.push(("started", if t.has("started_at") { kb_stamp(z, t.int("started_at", 0)) } else { "" }))
+    rows.push(("until", if t.has("scheduled_until") { kb_stamp(z, t.int("scheduled_until", 0)) } else { "" }))
+    rows.push(("completed", if t.has("completed_at") { kb_stamp(z, t.int("completed_at", 0)) } else { "" }))
+    rows.push(("parents", std.text.join(kb_parents(id)?, ", ")))
+    rows.push(("children", std.text.join(kb_children(id)?, ", ")))
+    for r in rows { if !r.1.is_empty() { out.push("  ${cli_pad("${r.0}:", 13)}${r.1}") } }
+    let odd = kanban_troubles(c, t, now)?
+    if !odd.is_empty() {
+        out.push("\n  Diagnostics (${odd.len()}):")
+        for d in odd { out.push("    ${kanban_mark(d.str("severity"))} [${d.str("severity")}] ${d.str("title")}\n       → ${d.str("action")}") }
+    }
+    if t.has("body") { out.push("\nBody:\n${t.str("body")}") }
+    let runs = kb_runs(id)?
+    if t.has("result") { out.push("\nResult:\n${t.str("result")}") } else if !runs.is_empty() && runs[runs.len() - 1].has("summary") { out.push("\nLatest summary:\n${runs[runs.len() - 1].str("summary")}") }
+    let files = kb_files(id)?
+    if !files.is_empty() {
+        out.push("\nAttachments (${files.len()}):")
+        for f in files { out.push("  [${f.int("id", 0)}] ${f.str("filename")}  ${f.str("stored_path")}") }
+    }
+    let talk = kb_comments(id)?
+    if !talk.is_empty() {
+        out.push("\nComments (${talk.len()}):")
+        for m in talk { out.push("  [${kb_stamp(z, m.int("created_at", 0))}] ${m.str("author")}: ${m.str("body")}") }
+    }
+    let news = kb_events(id)?
+    if !news.is_empty() {
+        out.push("\nEvents (${news.len()}):")
+        for i in (if news.len() > 20 { news.len() - 20 } else { 0 })..news.len() { out.push("  ${kanban_event(z, news[i])}") }
+    }
+    if !runs.is_empty() {
+        out.push("\nRuns (${runs.len()}):")
+        kanban_runs(z, runs, mut out)
+    }
+}
+
+priv fn kanban_event(z: time.TimeZone, e: Rec) -> str { "[${kb_stamp(z, e.int("created_at", 0))}]${if e.has("run_id") { " [run ${e.int("run_id", 0)}]" } else { "" }} ${e.str("kind")}${if e.has("payload") { " ${e.raw("payload")}" } else { "" }}" }
+
+/// Workers that all start at once, one that checks what they did, and one that puts it together.
+priv fn kanban_swarm(b: Board, p: CliArgs, by: str, now: i64) -> KbOut needs { Sys, sql.Db } fails { CronError } {
+    let goal = p.rest(1).trim()
+    let verifier = p.get("verifier").trim()
+    let writer = p.get("synthesizer").trim()
+    if goal.is_empty() || verifier.is_empty() || writer.is_empty() || p.all("worker").is_empty() { fail cron_bad("swarm needs a goal, --worker PROFILE:TITLE, --verifier and --synthesizer") }
+    let common = Rec.new()
+    if p.has("tenant") { common.put("tenant", p.get("tenant")) }
+    common.put_int("priority", parsed_i64(p.get("priority")) ?? 0)
+    let w = common.clone()
+    w.put("title", "Swarm: ${kb_first(goal, 80)}")
+    w.put("body", "Kanban Swarm v1 planning/root card. This card is completed immediately so parallel workers can start while it remains the shared blackboard and audit anchor.\n\nGoal:\n$goal")
+    w.put("assignee", by)
+    w.put("initial_status", "blocked")
+    if p.has("idempotency-key") { w.put("idempotency_key", p.get("idempotency-key")) }
+    let root = kb_create(b, w, by, "", now)?
+    let plan = Rec.new()
+    plan.put("root_id", root)
+    for m in kb_comments(root)? {
+        if !m.str("body").starts_with("[swarm:blackboard] ") { continue }
+        let old = (Rec.parse(m.str("body")[19..]) ?? Rec.new()).rec("value")
+        if old.has("worker_ids") { plan = old }
+    }
+    if !plan.has("worker_ids") {
+        let more = "\n\n## Swarm protocol\n- Swarm root / shared blackboard: `$root`.\n- Read sibling/parent handoffs from Kanban context before working.\n- Put machine-readable facts in completion metadata.\n- Put cross-worker notes on the root task using structured comments.\n- Goal: $goal\n"
+        let ids: Vec<str> = []
+        for raw in p.all("worker") {
+            let f = raw.split(":")
+            if f.len() < 2 || f[0].trim().is_empty() || f[1].trim().is_empty() { fail cron_bad("worker must be profile:title or profile:title:skill,skill") }
+            let w = common.clone()
+            w.put("title", f[1].trim())
+            w.put("body", "${f[1].trim()}$more")
+            w.put("assignee", f[0].trim())
+            w.put_strs("parents", [root.clone()])
+            if f.len() > 2 {
+                let skills: Vec<str> = []
+                for s in f[2].split(",") { if !s.trim().is_empty() { skills.push(s.trim()) } }
+                w.put_strs("skills", skills)
+            }
+            ids.push(kb_create(b, w, by, "", now)?)
+        }
+        let v = common.clone()
+        v.put("title", "Verify swarm outputs")
+        v.put("body", "Review every worker handoff and blackboard update. Gate the swarm: complete only with metadata {\"gate\": \"pass\"} when evidence is sufficient; otherwise block with exact missing work.$more")
+        v.put("assignee", verifier)
+        v.put_strs("parents", ids)
+        let check = kb_create(b, v, by, "", now)?
+        let s = common.clone()
+        s.put("title", "Synthesize swarm outputs")
+        s.put("body", "Synthesize the verified worker outputs into the final deliverable. Do not start until the verifier has passed the gate.$more")
+        s.put("assignee", writer)
+        s.put_strs("parents", [check.clone()])
+        plan.put_strs("worker_ids", ids)
+        plan.put("verifier_id", check)
+        plan.put("synthesizer_id", kb_create(b, s, by, "", now)?)
+        let note = Rec.new()
+        note.put("key", "topology")
+        note.put_raw("value", plan.done())
+        let _ = kb_comment(root, by, "[swarm:blackboard] ${note.done()}", now)?
+        let meta = Rec.new()
+        meta.put("kind", "kanban_swarm_v1")
+        meta.put("goal", goal)
+        meta.put_int("worker_count", ids.len().to_i64())
+        if kb_complete(b, root, "", "Swarm topology planned; root remains the shared blackboard.", meta, [], by, 0, false, now)? is .Some(why) { fail cron_bad(why) }
+    }
+    if p.has("json") { return KbOut { text: plan.done() } }
+    KbOut { text: "Swarm root: $root\nWorkers: ${std.text.join(plan.strs("worker_ids"), ", ")}\nVerifier: ${plan.str("verifier_id")}\nSynthesizer: ${plan.str("synthesizer_id")}" }
+}
+
+priv fn kanban_count(who: str) -> Vec<Rec> needs { sql.Db } fails { CronError } {
+    kb_rows(sql"SELECT json_object('status', status, 'n', count(*)) FROM tasks WHERE (${who} = '*' OR assignee = ${who}) AND status <> 'archived' GROUP BY status ORDER BY status")?
+}
+
+priv fn kanban_stats(c: Config, p: CliArgs, now: i64) -> KbOut needs { Sys, sql.Db } fails { CronError } {
+    let out: Vec<str> = []
+    let all = kanban_count("*")?
+    let people = kb_strs(sql"SELECT DISTINCT assignee FROM tasks WHERE assignee IS NOT NULL AND status <> 'archived' ORDER BY assignee")?
+    let o = Rec.new()
+    let as_rec = Rec.new()
+    for r in all { as_rec.put_int(r.str("status"), r.int("n", 0)) }
+    o.put_raw("by_status", as_rec.done())
+    if p.at(0) == "assignees" {
+        let here = profile_names(c)
+        for n in here { if !people.contains(n) { people.push(n.clone()) } }
+        let rows: Vec<str> = []
+        out.push("${cli_pad("NAME", 20)}  ${cli_pad("ON DISK", 8)}  COUNTS")
+        for n in people {
+            let r = Rec.new()
+            r.put("name", n)
+            r.put_bool("on_disk", here.contains(n))
+            let k = Rec.new()
+            let rs = kanban_count(n)?
+            for x in rs { k.put_int(x.str("status"), x.int("n", 0)) }
+            r.put_raw("counts", k.done())
+            rows.push(r.done())
+            out.push("${cli_pad(n, 20)}  ${cli_pad(if here.contains(n) { "yes" } else { "no" }, 8)}  ${kanban_counts(rs, "(idle)")}")
+        }
+        return KbOut { text: if p.has("json") { json_array(rows) } else { std.text.join(out, "\n") } }
+    }
+    out.push("By status:")
+    for s in KB_STATUSES.split(" ") { if s != "archived" { out.push("  ${cli_pad(s, 9)}  ${as_rec.int(s, 0)}") } }
+    let by = Rec.new()
+    if !people.is_empty() { out.push("\nBy assignee:") }
+    for n in people {
+        let k = Rec.new()
+        let rs = kanban_count(n)?
+        for x in rs { k.put_int(x.str("status"), x.int("n", 0)) }
+        by.put_raw(n, k.done())
+        out.push("  ${cli_pad(n, 20)}  ${kanban_counts(rs, "")}")
+    }
+    o.put_raw("by_assignee", by.done())
+    let oldest = kb_num(sql"SELECT coalesce(min(created_at), 0) FROM tasks WHERE status = 'ready'")?
+    if oldest > 0 {
+        o.put_int("oldest_ready_age_seconds", now - oldest)
+        out.push("\nOldest ready task age: ${now - oldest}s")
+    } else { o.put_raw("oldest_ready_age_seconds", "null") }
+    o.put_int("now", now)
+    KbOut { text: if p.has("json") { o.done() } else { std.text.join(out, "\n") } }
+}
+
+priv fn kanban_mark(severity: str) -> str { match severity { "critical" => "!!!", "error" => "!!", _ => "⚠" } }
+
+/// What looks wrong with a task, with the command that helps.
+priv fn kanban_troubles(c: Config, t: Rec, now: i64) -> Vec<Rec> needs { Sys, sql.Db } fails { CronError } {
+    let out: Vec<Rec> = []
+    let id = t.str("id")
+    let was = t.str("status")
+    let failures = t.int("consecutive_failures", 0)
+    if failures >= kb_says(c, "failure_limit", KB_FAILURE_LIMIT) && was != "done" && was != "archived" {
+        out.push(kanban_trouble("repeated_failures", if failures >= 5 { "critical" } else { "error" }, "Failed $failures times in a row: ${clip(t.str("last_failure_error"), 160)}", "bhermes kanban log $id, then bhermes kanban unblock $id"))
+    }
+    if was == "running" {
+        let open = kb_open_parents(id)?.len()
+        if open > 0 { out.push(kanban_trouble("running_with_open_parents", "warning", "Running while $open parent(s) are not done", "bhermes kanban reclaim $id")) }
+        let pid = t.int("worker_pid", 0)
+        if t.int("claim_expires", 0) < now && (pid == 0 || !kb_running(pid, t.int("worker_started_at", 0))) { out.push(kanban_trouble("stale_running", "error", "Running past its expired claim with no live worker", "bhermes kanban reclaim $id")) }
+    }
+    let since = kb_num(sql"SELECT coalesce(max(created_at), 0) FROM task_events WHERE task_id = ${id} AND kind NOT IN ('commented', 'attached')")?
+    let hours = (now - since) / 3600
+    if was == "blocked" && hours >= 24 { out.push(kanban_trouble("stuck_in_blocked", "warning", "Task has been blocked for ${hours}h", "bhermes kanban unblock $id --reason \"...\"")) }
+    if was == "ready" {
+        let who = t.str("assignee")
+        if who.is_empty() && c.at("kanban.default_assignee", "").is_empty() { out.push(kanban_trouble("unassigned", "warning", "Ready, but nobody is assigned", "bhermes kanban assign $id PROFILE")) }
+        else if !who.is_empty() && profile_home(c, who) is .None { out.push(kanban_trouble("unknown_assignee", "error", "There is no profile '$who' here, so no worker will start", "bhermes kanban assign $id PROFILE")) }
+        else if now - since > 1800 { out.push(kanban_trouble("stranded_in_ready", "warning", "Ready for ${kb_age(since, now)} with no worker", "bhermes gateway run, or bhermes kanban daemon")) }
+    }
+    let loops = kb_num(sql"SELECT count(*) FROM task_events WHERE task_id = ${id} AND kind = 'blocked' AND created_at > ${now - 86_400}")?
+    if loops >= 3 { out.push(kanban_trouble("block_unblock_cycling", "warning", "Blocked $loops times within a day", "bhermes kanban show $id")) }
+    out
+}
+
+priv fn kanban_trouble(kind: str, severity: str, title: str, action: str) -> Rec {
+    let r = Rec.new()
+    r.put("kind", kind)
+    r.put("severity", severity)
+    r.put("title", title)
+    r.put("action", action)
+    r
+}
+
+priv fn kanban_diag(c: Config, p: CliArgs, now: i64) -> KbOut needs { Sys, sql.Db } fails { CronError } {
+    let levels = ["warning", "error", "critical"].to_vec()
+    let floor = match p.get("severity") { "" | "warning" => 0, "error" => 1, "critical" => 2, _ => fail cron_bad("--severity must be warning, error or critical") }
+    let out: Vec<str> = []
+    let rows: Vec<str> = []
+    let n: u64 = 0
+    for t in if p.has("task") { [kb_need(p.get("task"))?].to_vec() } else { kb_list("", "", "", "", false, "", 10_000)? } {
+        let found: Vec<str> = []
+        let lines: Vec<str> = []
+        for d in kanban_troubles(c, t, now)? {
+            if levels[floor..].to_vec().contains(d.str("severity")) {
+                found.push(d.done())
+                lines.push("    ${kanban_mark(d.str("severity"))} [${d.str("severity")}] ${d.str("kind")}: ${d.str("title")}\n       → ${d.str("action")}")
+            }
+        }
+        if found.is_empty() { continue }
+        n += found.len()
+        let r = kb_pick(t, "title status assignee")
+        r.put("task_id", t.str("id"))
+        r.put_raw("diagnostics", json_array(found))
+        rows.push(r.done())
+        out.push("  ${t.str("id")}  ${cli_pad(t.str("status"), 8)}  @${cli_pad(if t.has("assignee") { t.str("assignee") } else { "(unassigned)" }, 18)}  ${t.str("title")}\n${std.text.join(lines, "\n")}\n")
+    }
+    let only = c.names("kanban.dispatch_profiles")
+    let who = if !only.is_empty() { std.text.join(only, ", ") } else if c.at("kanban.dispatch_profiles", "-") != "-" { "none" } else { "any" }
+    if p.has("json") { return KbOut { text: json_array(rows) } }
+    KbOut { text: "kanban.dispatch_profiles: $who\n${if rows.is_empty() { "No active diagnostics on this board." } else { "$n active diagnostic(s) across ${rows.len()} task(s):\n\n${std.text.join(out, "\n")}" }}" }
+}
+
+priv fn kanban_dispatched(c: Config, r: Rec, dry: bool) needs { std.sys.Stdio } {
+    let out: Vec<str> = []
+    out.push("Reclaimed:    ${r.int("reclaimed", 0)}")
+    for k in [("Crashed:     ", "crashed"), ("Timed out:   ", "timed_out"), ("Stale:       ", "stale"), ("Auto-blocked:", "auto_blocked")] {
+        let ids = r.strs(k.1)
+        out.push("${k.0} ${ids.len()}")
+        if !ids.is_empty() { out.push("  ${std.text.join(ids, ", ")}") }
+    }
+    out.push("Promoted:     ${r.int("promoted", 0)}")
+    let all = recs_of(r.raw("spawned"))
+    out.push("Spawned:      ${all.len()}")
+    for s in all { out.push("  - ${s.str("task_id")}  ->  ${s.str("assignee")}  @ ${if s.str("workspace").is_empty() { "-" } else { s.str("workspace") }}${if dry { " (dry)" } else { "" }}${if s.has("error") { "  FAILED: ${s.str("error")}" } else { "" }}") }
+    if !r.strs("auto_assigned_default").is_empty() { out.push("Auto-assigned to kanban.default_assignee='${c.at("kanban.default_assignee", "")}': ${std.text.join(r.strs("auto_assigned_default"), ", ")}") }
+    if !r.strs("skipped_unassigned").is_empty() { out.push("Skipped (unassigned): ${std.text.join(r.strs("skipped_unassigned"), ", ")}") }
+    for s in recs_of(r.raw("skipped_per_profile_capped")) { out.push("Deferred (${s.str("assignee")} at per-profile cap, ${s.int("current", 0)} running): ${s.str("task_id")}") }
+    if !r.strs("skipped_nonspawnable").is_empty() { out.push("Skipped (no such profile here): ${std.text.join(r.strs("skipped_nonspawnable"), ", ")}") }
+    for s in recs_of(r.raw("respawn_guarded")) { out.push("Guarded (${s.str("reason")}): ${s.str("task_id")}") }
+    cli_say(safe_text(std.text.join(out, "\n")))
+}
+
+/// `specify` and `decompose`: a model works out triage tasks.
+priv fn kanban_plan(c: Config, b: Board, p: CliArgs) -> u8 needs { Sys, Llm } fails { CronError } {
+    let what = p.at(0)
+    let r: std.Result<Vec<(str, KbPlan)>, CronError> = .Err(CronError { why: "the board did not open" })
+    let _: Option<()> = try { provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { r = try kanban_plans(c, b, p) } }
+    let all = match move r { .Ok(v) => v, .Err(e) => fail e }
+    let code: u8 = 0
+    if all.is_empty() { cli_say("No triage tasks.") }
+    for x in all {
+        if !x.1.ok { code = 1 }
+        if p.has("json") {
+            let o = Rec.new()
+            o.put("task_id", x.0)
+            o.put_bool("ok", x.1.ok)
+            o.put("reason", x.1.reason)
+            if what == "decompose" {
+                o.put_bool("fanout", x.1.fanout)
+                o.put_strs("child_ids", x.1.ids)
+            }
+            o.put_opt("new_title", x.1.title)
+            cli_say(o.done())
+        } else if !x.1.ok { std.sys.Stdio.eprintln("bhermes kanban: $what ${x.0}: ${safe_line(x.1.reason)}") }
+        else if x.1.fanout { cli_say("Decomposed ${x.0} → ${x.1.ids.len()} children: ${std.text.join(x.1.ids, ", ")}") }
+        else { cli_say("Specified ${x.0} → todo${if x.1.title.is_empty() { "" } else { "  (retitled: ${safe_line(x.1.title)})" }}") }
+    }
+    code
+}
+priv fn kanban_plans(c: Config, b: Board, p: CliArgs) -> Vec<(str, KbPlan)> needs { Sys, sql.Db, Llm } fails { CronError } {
+    kb_tables()?
+    let ids: Vec<str> = []
+    if p.has("all") { for t in kb_list("", "triage", p.get("tenant"), "", false, "", 1000)? { if !kb_parked(t.str("id"))? { ids.push(t.str("id")) } } } else if p.at(1).is_empty() { fail cron_bad("${p.at(0)} needs a task id or --all") } else { ids.push(p.at(1)) }
+    let out: Vec<(str, KbPlan)> = []
+    for id in ids {
+        let by = kanban_author(c, p)
+        let r = if p.at(0) == "specify" { kb_specify(c, id, by)? } else { kb_decompose(c, b, id, by)? }
+        out.push((id.clone(), r))
+    }
+    out
+}
+
+/// Prints events as they happen, until Ctrl-C.
+priv fn kanban_watch(c: Config, b: Board, p: CliArgs, sig: i32) -> u8 needs { Sys } fails { CronError } {
+    let one = if p.at(0) == "tail" { p.at(1) } else { "" }
+    if p.at(0) == "tail" && kb_peek(b, one) is .None { fail cron_bad("no such task: $one") }
+    let kinds: Vec<str> = []
+    for k in p.get("kinds").split(",") { if !k.trim().is_empty() { kinds.push(k.trim()) } }
+    let given: Option<f64> = try std.num.parse_f64(p.get("interval"))
+    let wait = (std.num.clamp(given ?? 0.5, 0.1, 3600.0) * 1000.0).to_u64()
+    let z = zone_for(c, "")
+    cli_say(if one.is_empty() { "Watching kanban events on board '${b.slug}'. Ctrl-C to stop." } else { "Following $one. Ctrl-C to stop." })
+    let at: i64 = if one.is_empty() { -1 } else { 0 }
+    loop {
+        let news: Option<Vec<(Rec, Rec)>> = try { provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { kanban_news(mut at)? } }
+        for x in news ?? [] {
+            let e = x.0
+            let t = x.1
+            if (!one.is_empty() && e.str("task_id") != one) || (!kinds.is_empty() && !kinds.contains(e.str("kind"))) || (p.has("assignee") && t.str("assignee") != p.get("assignee")) || (p.has("tenant") && t.str("tenant") != p.get("tenant")) { continue }
+            cli_say(safe_text("[${kb_stamp(z, e.int("created_at", 0))}] ${cli_pad(e.str("task_id"), 10)} ${cli_pad(e.str("kind"), 18)} (@${if t.has("assignee") { t.str("assignee") } else { "-" }})${if e.has("payload") { " ${e.raw("payload")}" } else { "" }}"))
+        }
+        if readable_within(sig, wait) { return 0 }
+    }
+}
+priv fn kanban_news(mut at: i64) -> Vec<(Rec, Rec)> needs { sql.Db } fails { CronError } {
+    kb_tables()?
+    let out: Vec<(Rec, Rec)> = []
+    if at < 0 { at = kb_num(sql"SELECT coalesce(max(id), 0) FROM task_events")? }
+    for e in kb_events_after(at)? {
+        at = e.int("id", at)
+        out.push((e.clone(), kb_task(e.str("task_id"))? ?? Rec.new()))
+    }
+    out
+}
+
+// ---- Boards ----
+
+priv fn kanban_boards(c: Config, p: CliArgs) -> u8 needs { Sys } fails { CronError } {
+    let what = if p.at(1).is_empty() { "list" } else { p.at(1) }
+    let now = board_for(c, "")?.slug
+    let slug = p.at(2).trim().lower()
+    if ["create", "new", "rm", "remove", "delete", "switch", "use", "rename", "set-default-workdir"].to_vec().contains(what) {
+        if !kb_slug_ok(slug) { fail cron_bad("boards $what: give a board name of 1-64 lowercase letters, digits, '-' or '_'") }
+        if what != "create" && what != "new" && !board_exists(c, slug) { fail cron_bad("boards $what: board '$slug' does not exist") }
+    }
+    let b = board_of(c, slug)
+    match what {
+        "list" | "ls" => {
+            let rows: Vec<str> = []
+            if !p.has("json") { cli_say("    ${cli_pad("SLUG", 24)}  ${cli_pad("NAME", 28)}  COUNTS") }
+            for s in board_slugs(c) {
+                let b = board_of(c, s)
+                let counts: Option<Vec<Rec>> = if (try std.sys.Fs.exists(b.db)).ok() is .Some(true) { try { provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { kb_tables()?; kanban_count("*")? } } } else { .None }
+                let r = board_meta(b)
+                r.put("slug", s)
+                r.put("name", board_name(b))
+                r.put_bool("is_current", s == now)
+                r.put("db_path", b.db)
+                let k = Rec.new()
+                for x in counts ?? [] { k.put_int(x.str("status"), x.int("n", 0)) }
+                r.put_raw("counts", k.done())
+                rows.push(r.done())
+                if !p.has("json") { cli_say("${if s == now { "● " } else { "  " }}  ${cli_pad(s, 24)}  ${cli_pad(safe_line(board_name(b)), 28)}  ${kanban_counts(counts ?? [], "(empty)")}") }
+            }
+            if p.has("json") { cli_say(json_array(rows)) } else {
+                cli_say("\nCurrent board: $now")
+                if rows.len() > 1 { cli_say("Switch boards with `bhermes kanban boards switch <slug>`.") }
+            }
+        }
+        "create" | "new" => {
+            let old = board_exists(c, slug)
+            let m = board_meta(b)
+            for k in [("name", "name"), ("description", "description"), ("icon", "icon"), ("color", "color"), ("default-workdir", "default_workdir")] { if p.has(k.0) { m.put(k.1, p.get(k.0)) } }
+            if m.has("default_workdir") && !m.str("default_workdir").starts_with("/") { fail cron_bad("--default-workdir must be an absolute path") }
+            if !m.has("name") { m.put("name", board_name(b)) }
+            board_ready(b)?
+            board_save(b, m)?
+            kanban_open(b)?
+            cli_say("Board '$slug' ${if old { "already exists" } else { "created" }}.\n  DB path: ${b.db}")
+            if p.has("switch") { kanban_switch(c, slug)? } else { cli_say("  Use `bhermes kanban boards switch $slug` to make it current.") }
+        }
+        "switch" | "use" => kanban_switch(c, slug)?
+        "show" | "current" => cli_say("Current board: $now\n  Display name: ${safe_line(board_name(board_of(c, now)))}\n  DB path:      ${board_of(c, now).db}")
+        "rename" => {
+            let name = p.rest(3).trim()
+            if name.is_empty() { fail cron_bad("boards rename: give the new name") }
+            let m = board_meta(b)
+            m.put("name", name)
+            board_save(b, m)?
+            cli_say("Board '$slug' renamed to '${safe_line(name)}'.")
+        }
+        "set-default-workdir" => {
+            let at = p.at(3)
+            if !at.is_empty() && !at.starts_with("/") { fail cron_bad("boards set-default-workdir: use an absolute path") }
+            let m = board_meta(b)
+            if at.is_empty() { m.drop("default_workdir") } else { m.put("default_workdir", std.path.normalize(at)) }
+            board_save(b, m)?
+            cli_say("Board '$slug' default workdir ${if at.is_empty() { "cleared" } else { "set to '$at'" }}.")
+        }
+        "rm" | "remove" | "delete" => {
+            if slug == "default" { fail cron_bad("boards rm: the default board cannot be removed") }
+            kanban_idle(b)?
+            if slug == now { kanban_switch(c, "default")? }
+            if p.has("delete") {
+                let r: std.Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(b.dir)
+                if r is .Err(e) { fail cron_bad("boards rm: $e") }
+                cli_say("Board '$slug' deleted.")
+            } else {
+                let to = "${kb_root(c)}/kanban/boards/_archived/$slug-${kb_now()}"
+                let r: std.Result<(), std.sys.IoError> = try { make_private_dir("${kb_root(c)}/kanban/boards/_archived")?; std.sys.Fs.rename(b.dir, to)? }
+                if r is .Err(e) { fail cron_bad("boards rm: $e") }
+                cli_say("Board '$slug' archived → $to")
+            }
+        }
+        "export" => {
+            let from = board_for(c, p.at(2))?
+            let cwd = (try std.sys.Fs.resolve(".")).ok() ?? "/"
+            let to = full_path(c, cwd, if p.has("output") { p.get("output") } else { "${from.slug}.tar.gz" })
+            kanban_export(from, to, !p.has("no-attachments"), p.has("include-logs"))?
+            if p.has("json") {
+                let r = Rec.new()
+                r.put("board", from.slug)
+                r.put("archive", to)
+                cli_say(r.done())
+            } else { cli_say("Exported board '${from.slug}' → $to") }
+        }
+        "import" => {
+            let cwd = (try std.sys.Fs.resolve(".")).ok() ?? "/"
+            let b = kanban_import(c, full_path(c, cwd, p.at(2)), p.get("as").trim().lower())?
+            if p.has("json") {
+                let r = Rec.new()
+                r.put("board", b.slug)
+                r.put("path", b.dir)
+                cli_say(r.done())
+            } else { cli_say("Imported board '${b.slug}' (${safe_line(board_name(b))}).\n  Path:  ${b.dir}") }
+            if p.has("switch") { kanban_switch(c, b.slug)? }
+        }
+        _ => fail cron_bad("boards: unknown action '$what'")
+    }
+    0
+}
+
+priv fn kanban_switch(c: Config, slug: str) needs { std.sys.Fs, std.sys.Stdio } fails { CronError } {
+    let r: std.Result<(), std.sys.IoError> = try { make_private_dir("${kb_root(c)}/kanban")?; std.sys.Fs.write_atomic("${kb_root(c)}/kanban/current", "$slug\n")? }
+    if r is .Err(e) { fail cron_bad("Could not switch the board: $e") }
+    cli_say("Active board is now '$slug'.")
+}
+
+priv fn kanban_open(b: Board) needs { Sys } fails { CronError } {
+    let r: Option<()> = try { provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { kb_tables()? } }
+    if r is .None { fail cron_bad("Could not open the board ${b.db}") }
+}
+
+/// Fails while a worker of the board runs.
+priv fn kanban_idle(b: Board) needs { Sys } fails { CronError } {
+    let n: Option<i64> = try { provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { kb_tables()?; kb_num(sql"SELECT count(*) FROM tasks WHERE status = 'running'")? } }
+    if (n ?? 0) > 0 { fail cron_bad("board '${b.slug}' has ${n ?? 0} running task(s). Wait for them or reclaim them first.") }
+}
+
+priv fn kanban_tar(args: Vec<str>) -> str needs { Sys } fails { CronError } {
+    let cmd = std.sys.command("tar")
+    for a in args { cmd.args.push(a.clone()) }
+    let r = match try run_bounded(cmd, 600 * 1_000_000_000) { .Ok(r) => r, .Err(e) => fail cron_bad("tar did not run: $e") }
+    if r.code != 0 { fail cron_bad("tar failed: ${clip(r.out.trim(), 300)}") }
+    r.out.clone()
+}
+
+/// One file with the board, without what only means something on this machine.
+priv fn kanban_export(b: Board, to: str, files: bool, logs: bool) needs { Sys } fails { CronError } {
+    kanban_open(b)?
+    let tmp = "${b.root}/kanban/.export-${new_id()}"
+    defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
+    let made: Option<()> = try {
+        make_private_dir("${b.root}/kanban")?
+        make_private_dir(tmp)?
+        provide { sql.sqlite.Open(b.db, .{ trusted: true }) } { std.sys.Fs.write("$tmp/kanban.db", sql.sqlite.Sqlite.export_bytes()?)? }
+        provide { sql.sqlite.Open("$tmp/kanban.db", .{ trusted: true }) } {
+            sql.exec_script("UPDATE tasks SET claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, current_run_id = NULL, status = CASE WHEN status = 'running' THEN 'ready' ELSE status END, workspace_path = CASE WHEN workspace_kind = 'scratch' THEN NULL ELSE workspace_path END, session_id = NULL; UPDATE task_runs SET claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, ended_at = coalesce(ended_at, started_at), outcome = coalesce(outcome, 'reclaimed'), status = CASE WHEN status = 'running' THEN 'reclaimed' ELSE status END; DELETE FROM kanban_notify_subs; PRAGMA journal_mode = DELETE;")?
+        }
+        let m = board_meta(b)
+        m.put("slug", b.slug)
+        m.put("name", board_name(b))
+        m.drop("default_workdir")
+        std.sys.Fs.write_atomic("$tmp/board.json", m.done())?
+    }
+    if made is .None { fail cron_bad("Could not write the board's copy in $tmp") }
+    let args = ["-czf", to.clone(), "-C", tmp.clone(), "kanban.db", "board.json"].to_vec()
+    for k in [("attachments", files), ("logs", logs)] { if k.1 && (try std.sys.Fs.exists("${b.dir}/${k.0}")).ok() is .Some(true) { args.append_cloned(["-C", b.dir.clone(), k.0.clone()].to_vec()) } }
+    let _ = kanban_tar(args)?
+}
+
+/// Makes a new board from an archive. The archive may come from anywhere, so only plain files and
+/// folders with the expected names are taken.
+priv fn kanban_import(c: Config, from: str, wanted: str) -> Board needs { Sys } fails { CronError } {
+    for l in kanban_tar(["-tvzf", from.clone()].to_vec())?.lines() { if !l.is_empty() && !l.starts_with("-") && !l.starts_with("d") { fail cron_bad("this is not a board archive: it holds something else than files and folders") } }
+    for l in kanban_tar(["-tzf", from.clone()].to_vec())?.lines() {
+        let top = (l.split("/")[0]).clone()
+        if !["kanban.db", "board.json", "attachments", "logs"].to_vec().contains(top) || l.split("/").contains("..") { fail cron_bad("this is not a board archive: unexpected entry '$l'") }
+    }
+    let tmp = "${kb_root(c)}/kanban/.import-${new_id()}"
+    defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
+    let made: Option<()> = try { make_private_dir("${kb_root(c)}/kanban")?; make_private_dir(tmp)? }
+    if made is .None { fail cron_bad("Could not make $tmp") }
+    let _ = kanban_tar(["-xzf", from.clone(), "-C", tmp.clone(), "--no-same-owner"].to_vec())?
+    let text: Option<str> = try std.sys.Fs.read_text("$tmp/board.json")
+    let m = Rec.parse(text ?? "") ?? Rec.new()
+    let base = if wanted.is_empty() { m.str("slug").lower() } else { wanted }
+    if !kb_slug_ok(base) { base = "imported" }
+    let slug = base.clone()
+    let n: u64 = 2
+    while slug == "default" || board_exists(c, slug) {
+        slug = "${clip(base, 58)}-$n"
+        n += 1
+    }
+    let b = board_of(c, slug)
+    let opened: Option<()> = try {
+        provide { sql.sqlite.Open("$tmp/kanban.db", .{}) } {
+            kb_tables()?
+            // The archive says where its files were; they are ours now.
+            let _ = sql"DELETE FROM task_attachments WHERE instr(filename, '/') > 0 OR instr(task_id, '/') > 0 OR task_id LIKE '.%' OR filename LIKE '.%'".exec()?
+            let _ = sql"UPDATE task_attachments SET stored_path = ${b.dir} || '/attachments/' || task_id || '/' || filename".exec()?
+            let _ = sql"DELETE FROM kanban_notify_subs".exec()?
+            let _ = sql"UPDATE tasks SET workspace_path = NULL, session_id = NULL, claim_lock = NULL, worker_pid = NULL, current_run_id = NULL, status = CASE WHEN status = 'running' THEN 'ready' ELSE status END".exec()?
+        }
+    }
+    if opened is .None { fail cron_bad("this is not a board archive: its database cannot be read") }
+    let moved: std.Result<(), std.sys.IoError> = try { make_private_dir("${kb_root(c)}/kanban/boards")?; std.sys.Fs.rename(tmp, b.dir)? }
+    if moved is .Err(e) { fail cron_bad("Could not put the board in place: $e") }
+    if !m.has("name") { m.put("name", board_name(b)) }
+    m.drop("default_workdir")
+    board_save(b, m)?
+    b
+}

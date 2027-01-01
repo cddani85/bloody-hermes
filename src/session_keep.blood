@@ -1,0 +1,346 @@
+/// `bhermes sessions` verbs that keep, hide, mend and bring in sessions: pin, archive, repair and import.
+/// Importing reads what Claude Code and Codex CLI have stored, and never writes there.
+namespace bhermes
+
+/// Sets the flag `name` of a session: "pinned" or "archived".
+pub fn mark_session(sid: str, name: str, on: bool) needs { sql.Db } fails { sql.Error } {
+    let v: i64 = if on { 1 } else { 0 }
+    let _ = sql"INSERT OR IGNORE INTO srv_meta(id) VALUES(${sid})".exec()?
+    if name == "pinned" { let _ = sql"UPDATE srv_meta SET pinned = ${v} WHERE id = ${sid}".exec()? } else { let _ = sql"UPDATE srv_meta SET archived = ${v} WHERE id = ${sid}".exec()? }
+}
+
+/// One line per session, for lists and questions.
+pub fn keep_rows(all: Vec<SessionInfo>) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let out = ""
+    for s in all {
+        let name = if s.title.is_empty() { s.preview.clone() } else { s.title.clone() }
+        out.push("  ${pad_cell(time_ago(now - s.last), 10)}${pad_cell("${s.messages}", 6)}${pad_cell(s.id, 24)}${if s.pinned != 0 { "★ " } else { "" }}${shown_text_tui(quoted_start(name))}\n")
+    }
+    out
+}
+
+// ---- Repair -------------------------------------------------------------------------------------
+
+/// What is wrong with the database, or "".
+pub fn keep_trouble() -> str needs { sql.Db } {
+    let r: std.Result<str, sql.Error> = try {
+        for name in ["sessions", "messages", "compactions", "messages_by_session", "messages_fts", "messages_ai", "messages_ad", "srv_meta"] {
+            if sql"SELECT count(*) FROM sqlite_master WHERE name = ${name}".scalar<i64>()? == 0 { return "$name is missing" }
+        }
+        // Reads every message, and so every page that holds one.
+        let n = sql"SELECT count(length(json)) + count(length(content)) - count(*) FROM messages".scalar<i64>()?
+        let _ = sql"SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'a'".scalar<i64>()?
+        let words = sql"SELECT count(*) FROM messages_fts_docsize".scalar<i64>()?
+        // The smaller tables, each by a column that no index answers for.
+        let _ = sql"SELECT count(length(title)) + count(length(cwd)) FROM sessions".scalar<i64>()?
+        let _ = sql"SELECT count(length(json)) FROM compactions".scalar<i64>()?
+        let _ = sql"SELECT count(*) FROM srv_meta WHERE source <> ''".scalar<i64>()?
+        if sql"SELECT count(*) FROM sqlite_master WHERE name = 'usage_log'".scalar<i64>()? > 0 { let _ = sql"SELECT sum(tokens_in) FROM usage_log WHERE model <> ''".scalar<Option<i64>>()? }
+        if words == n { "" } else { "the search index knows $words of $n messages" }
+    }
+    match r { .Ok(s) => s, .Err(e) => "$e" }
+}
+
+/// Builds the search index and what else is missing anew. Sessions and messages stay as they are.
+pub fn keep_repair() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TRIGGER IF EXISTS messages_ai; DROP TRIGGER IF EXISTS messages_ad; DROP TABLE IF EXISTS messages_fts; DROP INDEX IF EXISTS messages_by_session;")?
+    sql.exec_script(SCHEMA)?
+    // Blood's SQLite has no 'rebuild' command.
+    let _ = sql"INSERT INTO messages_fts(rowid, content) SELECT id, content FROM messages".exec()?
+}
+
+// ---- Import -------------------------------------------------------------------------------------
+
+/// A conversation another program stored.
+pub struct Foreign { pub from: str, pub path: str, pub at: i64, pub cwd: str = "", pub title: str = "", pub turns: Vec<(str, str)> = [] }
+
+pub fn foreign_name(from: str) -> str { if from == "codex" { "Codex CLI" } else { "Claude Code" } }
+
+priv fn foreign_text(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s.trim() }
+    let out: Vec<str> = []
+    for b in json_items(v) {
+        let t = match arg_str(b, "type", "") {
+            "text" | "input_text" | "output_text" => arg_str(b, "text", "").trim()
+            "tool_use" => "[ran tool: ${arg_str(b, "name", "tool")}]"
+            "image" => "[image]"
+            _ => b.as_str() ?? ""
+        }
+        if !t.is_empty() { out.push(t) }
+    }
+    std.text.join(out, "\n\n")
+}
+
+/// Text that the other program put in the user's name.
+priv fn foreign_wrapper(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text.trim_start())
+    for t in ["user_instructions", "environment_context", "recommended_plugins", "skills_instructions", "permissions_instructions", "permissions-instructions", "turn_context", "command-name", "command-message", "local-command-stdout", "system-reminder"] { if low.starts_with("<$t") { return true } }
+    false
+}
+
+/// Reads the lines of a stored conversation. Lines that are not JSON are left out.
+pub fn foreign_read(from: str, path: str, text: str) -> Foreign {
+    let f = Foreign { from: from.clone(), path: path.clone(), at: 0 }
+    let add: Vec<(str, str)> = []
+    let codex = from == "codex"
+    for line in text.lines() {
+        let v: Option<std.json.Value> = try std.json.Value.parse(line)
+        let .Some(v) = v else { continue }
+        let kind = arg_str(v, "type", "")
+        let m = if codex { json_member(v, "payload") } else { json_member(v, "message") }
+        if codex && kind == "session_meta" {
+            f.cwd = arg_str(m, "cwd", "")
+            continue
+        }
+        if !codex && kind == "summary" {
+            f.title = arg_str(v, "summary", "").trim()
+            continue
+        }
+        if codex && kind == "response_item" {
+            match arg_str(m, "type", "") {
+                "message" => {}
+                "custom_tool_call" | "function_call" | "local_shell_call" => {
+                    add.push(("assistant", "[ran tool: ${arg_str(m, "name", "tool")}]"))
+                    continue
+                }
+                _ => continue
+            }
+        } else if codex || kind != "user" && kind != "assistant" || arg_bool(v, "isSidechain", false) || arg_bool(v, "isMeta", false) { continue }
+        if !codex && f.cwd.is_empty() { f.cwd = arg_str(v, "cwd", "") }
+        let role = arg_str(m, "role", "")
+        let t = foreign_text(json_member(m, "content"))
+        if t.is_empty() || role != "user" && role != "assistant" || role == "user" && foreign_wrapper(t) { continue }
+        add.push((role, t))
+    }
+    // Providers want the roles to take turns, and the user to begin.
+    for t in add {
+        let n = f.turns.len()
+        if n == 0 && t.0 == "assistant" { f.turns.push(("user", "(imported conversation begins with an assistant reply)")) }
+        let n = f.turns.len()
+        if n > 0 && f.turns[n - 1].0 == t.0 { f.turns[n - 1].1.push("\n\n${t.1}") } else { f.turns.push((t.0.clone(), t.1.clone())) }
+        if f.title.is_empty() && t.0 == "user" { f.title = clip(t.1.split("\n")[0].trim(), 120) }
+    }
+    f
+}
+
+priv fn foreign_walk(dir: str, deep: u64, mut out: Vec<(i64, str)>) needs { std.sys.Fs } {
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for r in rows ?? [] {
+        let at = "$dir/${r.name}"
+        // `list` does not follow links, so nothing outside the folder is reached.
+        if r.kind is .Dir { if deep > 0 { foreign_walk(at, deep - 1, mut out) } } else if r.kind is .File && r.name.ends_with(".jsonl") {
+            let st: Option<std.sys.Stat> = try std.sys.Fs.stat(at)
+            if st is .Some(s) { out.push((s.modified.ns / 1_000_000_000, at)) }
+        }
+    }
+}
+
+/// Every log the other programs have stored on this machine, newest first: time, program and path.
+pub fn foreign_found(c: Config, from: str) -> Vec<(i64, str, str)> needs { std.sys.Fs } {
+    let found: Vec<(i64, str, str)> = []
+    for k in [("claude", "CLAUDE_CONFIG_DIR", ".claude", "projects"), ("codex", "CODEX_HOME", ".codex", "sessions")] {
+        if !from.is_empty() && from != k.0 { continue }
+        let set = c.secret(k.1).trim()
+        let root = "${if set.is_empty() { "${c.user_home}/${k.2}" } else { full_path(c, "/", set) }}/${k.3}"
+        let files: Vec<(i64, str)> = []
+        foreign_walk(root, if k.0 == "codex" { 3 } else { 1 }, mut files)
+        for f in files { if k.0 == "claude" || f.1.contains("/rollout-") { found.push((f.0, k.0.clone(), f.1.clone())) } }
+    }
+    found.sort_by({ a, b => b.0.cmp(a.0) })
+    found
+}
+
+/// What the other programs have stored on this machine, newest first. `from` is "" for both.
+pub fn foreign_list(c: Config, from: str, limit: u64) -> Vec<Foreign> needs { std.sys.Fs } {
+    let found = foreign_found(c, from)
+    let out: Vec<Foreign> = []
+    for f in found {
+        if out.len() >= limit { break }
+        let x = foreign_read(f.1, f.2, std.sys.Fs.read_text(f.2) ?? "")
+        x.at = f.0
+        if !x.turns.is_empty() { out.push(x) }
+    }
+    out
+}
+
+/// Stores a conversation as a session of this program. Answers its id.
+pub fn foreign_import(c: Config, f: Foreign, here: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let id = new_session_id()
+    let cwd = if f.cwd.starts_with("/") && (std.sys.Fs.exists(f.cwd) ?? false) { f.cwd.clone() } else { here.clone() }
+    let title = "Imported from ${foreign_name(f.from)}: ${std.text.join(std.text.split_whitespace(clip(f.title, 60)), " ")}"
+    add_session(id, cwd, c.model, next_free_title(title), "")?
+    for t in f.turns { let _ = add_message(id, t.0, t.1, text_message(t.0, t.1))? }
+    id
+}
+
+/// `title`, or the next free "title #2".
+pub fn next_free_title(title: str) -> str needs { sql.Db } {
+    let have: Option<i64> = try sql"SELECT count(*) FROM sessions WHERE title = ${title}".scalar<i64>()
+    if (have ?? 0) == 0 { title.clone() } else { next_title(title) }
+}
+
+// ---- The verbs ----------------------------------------------------------------------------------
+
+/// The sessions that `prune` and `archive` mean, or why not.
+priv fn keep_matches(a: Vec<str>, prune: bool) -> std.Result<Vec<SessionInfo>, str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let older = cli_flag(a, ["--older-than"])
+    let newer = cli_flag(a, ["--newer-than"])
+    let title = std.text.ascii_lower_str(cli_flag(a, ["--title"]))
+    let model = std.text.ascii_lower_str(cli_flag(a, ["--model"]))
+    let cwd = cli_flag(a, ["--cwd"])
+    let least = cli_flag(a, ["--min-messages"])
+    let most = cli_flag(a, ["--max-messages"])
+    let any = !(older.is_empty() && newer.is_empty() && title.is_empty() && model.is_empty() && cwd.is_empty() && least.is_empty() && most.is_empty())
+    if !any {
+        if !prune { return .Err("Say which sessions: give an id, or --older-than 30d, --newer-than 5h, --title TEXT, --model TEXT, --cwd PATH, --min-messages N or --max-messages N.") }
+        older = "90"
+    }
+    let before = now
+    if !older.is_empty() { match span_secs(older) { .Some(s) => before = now - s, .None => return .Err("--older-than takes days, or a span such as 12h or 2w.") } }
+    let after: i64 = 0
+    if !newer.is_empty() { match span_secs(newer) { .Some(s) => after = now - s, .None => return .Err("--newer-than takes days, or a span such as 12h or 2w.") } }
+    if !least.is_empty() && parsed_i64(least) is .None || !most.is_empty() && parsed_i64(most) is .None { return .Err("--min-messages and --max-messages take a number.") }
+    let out: Vec<SessionInfo> = []
+    for s in all_sessions(1_000_000, "")? {
+        if s.pinned != 0 && !has_flag(a, ["--include-pinned"]) || s.archived != 0 && !(prune && has_flag(a, ["--include-archived"])) { continue }
+        if !older.is_empty() && s.last >= before || s.last < after { continue }
+        if !std.text.ascii_lower_str(s.title).contains(title) || !std.text.ascii_lower_str(s.model).contains(model) { continue }
+        if !cwd.is_empty() && s.cwd != cwd && !s.cwd.starts_with("${without_tail(cwd, "/")}/") { continue }
+        if s.messages < (parsed_i64(least) ?? 0) || s.messages > (parsed_i64(most) ?? 1_000_000_000) { continue }
+        out.push(s.clone())
+    }
+    .Ok(out)
+}
+
+/// Runs `verb`, or answers `.None` for one that is not here.
+pub fn keep_command(c: Config, verb: str, words: Vec<str>, a: Vec<str>) -> Option<u8> needs { Sys, sql.Db } fails { sql.Error } {
+    let yes = has_flag(a, ["--yes", "-y"])
+    let ids = words[std.num.min(1, words.len())..].to_vec()
+    match verb {
+        "pin" | "unpin" | "unarchive" | "archive" if !ids.is_empty() => {
+            let bad: u8 = 0
+            for w in ids { match session_named(w) {
+                .Ok(s) => {
+                    mark_session(s.id, if verb.ends_with("pin") { "pinned" } else { "archived" }, verb == "pin" || verb == "archive")?
+                    say("${match verb { "pin" => "Pinned", "unpin" => "Unpinned", "archive" => "Archived", _ => "Brought back" }} ${s.id}${if s.title.is_empty() { "" } else { "  ${shown_text_tui(s.title)}" }}\n")
+                }
+                .Err(why) => bad = refused(why)
+            } }
+            .Some(bad)
+        }
+        "pin" | "unpin" | "unarchive" => .Some(refused("Usage: bhermes sessions $verb ID..."))
+        "pinned" | "archived" => {
+            let kept: Vec<SessionInfo> = []
+            for s in all_sessions(1_000_000, "")? { if (if verb == "pinned" { s.pinned } else { s.archived }) != 0 { kept.push(s.clone()) } }
+            if has_flag(a, ["--json"]) {
+                let rows: Vec<str> = []
+                for s in kept {
+                    let o = Obj.new()
+                    o.text("id", s.id)
+                    o.text("title", s.title)
+                    o.num("last_active", s.last)
+                    o.num("message_count", s.messages)
+                    rows.push(o.done())
+                }
+                return .Some(cli_ok(json_array(rows)))
+            }
+            .Some(cli_ok(if kept.is_empty() { "No $verb sessions." } else { keep_rows(kept) }))
+        }
+        "archive" | "prune" => {
+            let prune = verb == "prune"
+            let all = match keep_matches(a, prune)? { .Ok(r) => r, .Err(why) => return .Some(refused(why)) }
+            if all.is_empty() { return .Some(cli_ok("No session matches.")) }
+            let dry = has_flag(a, ["--dry-run"])
+            if dry || !yes { say(keep_rows(if dry { all } else { all[..std.num.min(15, all.len())].to_vec() })) }
+            if dry { return .Some(cli_ok("${all.len()} sessions would be ${if prune { "deleted" } else { "archived" }}.")) }
+            if !sure("${if prune { "Delete" } else { "Archive" }} ${all.len()} sessions?", yes) { return .Some(1) }
+            for s in all { if prune { drop_session(c, s.id)? } else { mark_session(s.id, "archived", true)? } }
+            .Some(cli_ok(if prune { "Deleted ${all.len()} sessions." } else { "Archived ${all.len()} sessions. Lists leave them out; `bhermes sessions unarchive ID` brings one back." }))
+        }
+        "repair" => {
+            let why = keep_trouble()
+            if why.is_empty() { return .Some(cli_ok("✓ ${db_path(c)} is in order.")) }
+            say("✗ ${db_path(c)}: ${shown_text_tui(why)}\n")
+            if has_flag(a, ["--check-only"]) { return .Some(1) }
+            if !has_flag(a, ["--no-backup"]) {
+                let to = "${db_path(c)}.before-repair-${std.sys.Clock.wall().ns / 1_000_000_000}"
+                let _: Option<i64> = try sql"PRAGMA wal_checkpoint(TRUNCATE)".exec()
+                match try std.sys.Fs.copy_file(db_path(c), to) {
+                    .Ok(_) => say("  A copy is in $to\n")
+                    .Err(e) => return .Some(refused("No copy could be made ($e), so nothing was changed. --no-backup goes on without one."))
+                }
+            }
+            let r: std.Result<(), sql.Error> = try keep_repair()
+            if r is .Err(e) { return .Some(refused("Repair failed: $e")) }
+            let left = keep_trouble()
+            if !left.is_empty() { return .Some(refused("Still not in order: $left\nKeep the file and its copy; `bhermes import` puts back an earlier backup.")) }
+            .Some(cli_ok("✓ Repaired: ${sql"SELECT count(*) FROM sessions WHERE parent = ''".scalar<i64>()?} sessions, ${sql"SELECT count(*) FROM messages".scalar<i64>()?} messages."))
+        }
+        "import" => .Some(keep_import(c, ids, cli_flag(a, ["--from"]))?)
+        _ => .None
+    }
+}
+
+priv fn keep_import(c: Config, ids: Vec<str>, from: str) -> u8 needs { Sys, sql.Db } fails { sql.Error } {
+    if !from.is_empty() && from != "claude" && from != "codex" { return refused("--from is claude or codex.") }
+    let here = std.sys.Fs.resolve(".") ?? "/"
+    let pick = Foreign { from: "", path: "", at: 0 }
+    if !ids.is_empty() {
+        let path = full_path(c, here, ids[0])
+        let kind = if !from.is_empty() { from.clone() } else if path.contains("/.codex/") || path.contains("/rollout-") { "codex" } else if path.contains("claude") { "claude" } else { return refused("The path does not say whose file it is: add --from claude or --from codex.") }
+        match try std.sys.Fs.read(path) { .Ok(b) => pick = foreign_read(kind, path, std.text.from_utf8_lossy(b.view_of())), .Err(e) => return refused("$e") }
+        if pick.turns.is_empty() { return refused("$path holds no conversation.") }
+    } else {
+        let all = foreign_list(c, from, 25)
+        if all.is_empty() { return cli_ok("No ${if from.is_empty() { "Claude Code or Codex CLI" } else { foreign_name(from) }} sessions on this machine.") }
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        for i in 0..all.len() { say("  ${pad_cell("${i + 1}", 4)}${pad_cell(time_ago(now - all[i].at), 10)}${pad_cell(foreign_name(all[i].from), 13)}${pad_cell("${all[i].turns.len()}", 5)}${shown_text_tui(quoted_start(all[i].title))}\n") }
+        let .Some(who) = typed("Number of the session to import (empty leaves): ") else { return cli_ok("Name the file to import one without a terminal: bhermes sessions import --from claude|codex PATH") }
+        if who.is_empty() { return 0 }
+        let .Some(n) = parsed_u64(who) else { return refused("'$who' is not a number.") }
+        if n == 0 || n > all.len() { return refused("There is no session $n.") }
+        pick = all[n - 1].clone()
+    }
+    let id = foreign_import(c, pick, here)?
+    cli_ok("✓ Imported a ${foreign_name(pick.from)} session with ${pick.turns.len()} messages as $id\n  Go on with it: bhermes --resume $id")
+}
+
+test "sessions of Claude Code and Codex become turns of user and assistant" {
+    let f = foreign_read("claude", "/x", r#"{"type":"assistant","cwd":"/w","message":{"role":"assistant","content":[{"type":"text","text":"hello"},{"type":"tool_use","name":"Bash"}]}}
+not json
+{"type":"user","message":{"role":"user","content":"<system-reminder>no</system-reminder>"}}
+{"type":"user","isMeta":true,"message":{"role":"user","content":"meta"}}
+{"type":"user","message":{"role":"user","content":"do it\nnow"}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"x"}]}}
+{"type":"assistant","message":{"role":"assistant","content":"done"}}"#)
+    assert f.turns.len() == 4 && f.turns[0].0 == "user" && f.turns[1].1 == "hello\n\n[ran tool: Bash]" && f.turns[2].1 == "do it\nnow" && f.title == "do it" && f.cwd == "/w"
+    let g = foreign_read("codex", "/x", r#"{"type":"session_meta","payload":{"cwd":"/c"}}
+{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"rules"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}
+{"type":"response_item","payload":{"type":"function_call","name":"shell"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"yo"}]}}"#)
+    assert g.cwd == "/c" && g.turns == [("user", "hi"), ("assistant", "[ran tool: shell]\n\nyo")]
+}
+
+test "archived sessions leave the lists, pinned ones are not pruned, and a broken index is rebuilt" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_store()?
+        for id in ["s1", "s2", "s3"] {
+            add_session(id, "/w", "m", "title $id", "")?
+            let _ = add_message(id, "user", "fox $id", text_message("user", "fox $id"))?
+        }
+        mark_session("s1", "archived", true)?
+        mark_session("s2", "pinned", true)?
+        assert list_sessions(10, "")?.len() == 2 && all_sessions(10, "")?.len() == 3 && session_named("s1") is .Ok(_)
+        let .Ok(old) = keep_matches(["--title", "title"], true)? else { assert false; return }
+        assert old.len() == 1 && old[0].id == "s3" && keep_matches([], false)? is .Err(_)
+        assert keep_trouble() == ""
+        sql.exec_script("DROP TABLE messages_fts")?
+        assert keep_trouble() != ""
+        let r: std.Result<(), sql.Error> = try keep_repair()
+        if r is .Err(e) { assert "$e" == "" }
+        assert keep_trouble() == "" && sql"SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'fox'".scalar<i64>()? == 3
+    }
+}

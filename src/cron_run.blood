@@ -1,0 +1,805 @@
+/// The scheduler: finds due jobs, runs each one once, keeps the record and delivers the answer. The
+/// rules for late runs, retries and notices are Hermes Agent's `cron/scheduler*.py` (MIT, Nous Research).
+namespace bhermes
+
+/// One run of a job that this process has claimed.
+pub struct CronRun { pub job: Rec, pub exec: str, pub source: str, pub slot: str, pub extra: str }
+
+/// How a run ended. `text` is what to deliver and `doc` the rest of the saved output.
+pub struct CronEnd {
+    pub ok: bool = true
+    pub text: str = ""
+    pub error: str = ""
+    pub silent: bool = false
+    pub prompt: str = ""
+    pub mode: str = ""
+    pub status: str = ""
+    /// The model could not be reached before it did anything, so the same run may be tried again.
+    pub unreachable: bool = false
+    pub monitor_state: str = ""
+    pub monitor_output: str = ""
+}
+
+/// A database error as a cron error.
+pub fn cron_ok<T>(move r: std.Result<T, sql.Error>) -> T fails { CronError } {
+    match move r { .Ok(x) => x, .Err(e) => fail CronError { why: "Database: $e" } }
+}
+
+/// A claim without a sign of life for this long belongs to a run that is gone.
+const CRON_CLAIM_TTL: i64 = 300
+
+@derive(sql.Row) priv struct ClaimRow { job_id: str, exec: str, pid: i64, beat: i64, cancel: i64, why: str }
+@derive(sql.Row) pub struct ExecRow { pub id: str, pub job_id: str, pub source: str, pub pid: i64, pub status: str, pub scheduled_instant: str, pub claimed_at: str, pub started_at: str, pub finished_at: str, pub error: str, pub delivery_outcome: str }
+
+priv fn cron_claim_rows() -> Vec<ClaimRow> needs { sql.Db } fails { CronError } {
+    cron_ok(try sql"SELECT job_id, exec, pid, beat, cancel, why FROM cron_claims".query_as<ClaimRow>())?
+}
+
+pub fn cron_alive(pid: i64) -> bool needs { std.sys.Process } { pid > 0 && (try std.sys.Process.kill(pid.to_u64(), 0)).ok() is .Some(_) }
+
+priv fn cron_book(id: str, job: str, source: str, status: str, slot: str, at: str) needs { sql.Db, std.sys.Process } fails { CronError } {
+    let pid = std.sys.Process.pid().to_i64()
+    let done = if status == "missed" { at.clone() } else { "" }
+    let _ = cron_ok(try sql"INSERT OR REPLACE INTO cron_executions(id, job_id, source, pid, status, scheduled_instant, claimed_at, finished_at) VALUES(${id}, ${job}, ${source}, ${pid}, ${status}, ${slot}, ${at}, ${done})".exec())?
+    let _ = cron_ok(try sql"DELETE FROM cron_executions WHERE rowid < (SELECT max(rowid) - 1000 FROM cron_executions)".exec())?
+}
+
+/// A fixed delay within `jitter_seconds` for one slot of one job, so that jobs which share a
+/// schedule do not all start at once.
+priv fn cron_jitter(j: Rec) -> i64 {
+    let most = j.int("jitter_seconds", 0)
+    if most <= 0 || j.rec("schedule").str("kind") != "cron" { return 0 }
+    let h = std.crypto.sha256(std.bytes.of_str("${j.str("id")}|${j.str("next_run_at")}").view_of())
+    let n: i64 = 0
+    for i in 0..6 { n = n * 256 + h[i].to_i64() }
+    n % (most + 1)
+}
+
+/// Ends the runs of processes that died: their claims would block the job for good.
+priv fn cron_reap(c: Config, mut jobs: Vec<Rec>, now: i64) -> Vec<str> needs { sql.Db, std.sys.Process, std.sys.Fs } fails { CronError } {
+    let held: Vec<str> = []
+    for r in cron_claim_rows()? {
+        if cron_alive(r.pid) && now / SEC - r.beat < CRON_CLAIM_TTL {
+            held.push(r.job_id.clone())
+            continue
+        }
+        let at = iso_at(zone_for(c, ""), now)
+        let why = "The scheduler stopped while this run was going on"
+        let _ = cron_ok(try sql"DELETE FROM cron_claims WHERE job_id = ${r.job_id} AND exec = ${r.exec}".exec())?
+        let _ = cron_ok(try sql"UPDATE cron_executions SET status = 'unknown', finished_at = ${at}, error = ${why} WHERE id = ${r.exec}".exec())?
+        for i in 0..jobs.len() {
+            if jobs[i].str("id") != r.job_id { continue }
+            jobs[i].put("last_status", "error")
+            jobs[i].put("last_error", why)
+            // It may have done its work already, so a one-shot does not get a second try.
+            if !jobs[i].has("next_run_at") && cron_state(jobs[i]) == "scheduled" {
+                jobs[i].put("state", "completed")
+                jobs[i].put_bool("enabled", false)
+            }
+        }
+    }
+    held
+}
+
+/// Claims every due job, at most `room` of them. The next slot is saved before a job starts, so a
+/// crash can lose a run but never repeat one.
+pub fn cron_claim_due(c: Config, room: u64, now: i64) -> Vec<CronRun> needs { Sys, sql.Db } fails { CronError } {
+    cron_ok(try sql.exec_script(CRON_TABLES))?
+    let lock = cron_lock(c)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let jobs = cron_load(c)?
+    let before: Vec<str> = []
+    for j in jobs { before.push(j.done()) }
+    let held = cron_reap(c, mut jobs, now)?
+    let out: Vec<CronRun> = []
+    let keep_days = parsed_i64(c.at("cron.completed_retention_days", "")) ?? 7
+    let left: Vec<Rec> = []
+    for i in 0..jobs.len() {
+        let j = jobs[i].clone()
+        let id = j.str("id")
+        let z = zone_for(c, j.str("timezone"))
+        let free = !held.contains(id)
+        if free && j.str("state") == "completed" && keep_days >= 0 && !j.has("manual_run_at") {
+            let ended = iso_ns(z, j.str("last_run_at")) ?? now
+            if now - ended > keep_days * 86_400 * SEC { continue }
+        }
+        if free && out.len() < room {
+            if j.has("manual_run_at") {
+                let run = CronRun { job: j.clone(), exec: new_id(), source: "manual", slot: j.str("manual_run_at"), extra: j.str("manual_run_prompt") }
+                j.drop("manual_run_at")
+                j.drop("manual_run_prompt")
+                out.push(run)
+            } else if cron_runnable(j) && j.has("next_run_at") {
+                if cron_due_slot(c, mut j, z, now)? is .Some(kind) { out.push(CronRun { job: j.clone(), exec: new_id(), source: kind, slot: j.rec("last_dispatch").str("scheduled_at"), extra: "" }) }
+            }
+        }
+        left.push(j)
+    }
+    for i in 0..out.len() {
+        let r = out[i]
+        let id = r.job.str("id")
+        let pid = std.sys.Process.pid().to_i64()
+        let _ = cron_ok(try sql"INSERT OR REPLACE INTO cron_claims(job_id, exec, pid, beat) VALUES(${id}, ${r.exec}, ${pid}, ${now / SEC})".exec())?
+        cron_book(r.exec, id, r.source, "claimed", r.slot, iso_at(zone_for(c, ""), now))?
+    }
+    let same = left.len() == before.len()
+    if same { for i in 0..left.len() { if left[i].done() != before[i] { same = false } } }
+    if !same { cron_save(c, left, now)? }
+    out
+}
+
+/// Whether the slot of `j` runs now. Moves `j` on to its next slot when the old one is used up.
+priv fn cron_due_slot(c: Config, mut j: Rec, z: time.TimeZone, now: i64) -> Option<str> needs { Sys, sql.Db } fails { CronError } {
+    let s = Sched.of(j.rec("schedule"))
+    let once = s.kind == "once"
+    let .Some(slot) = iso_ns(z, j.str("next_run_at")) else {
+        // A slot nobody can read: take the next one from the schedule.
+        match next_run(z, s, .None, now) { .Some(t) => j.put("next_run_at", iso_at(z, t)), .None => j.put("state", "error") }
+        return .None
+    }
+    let wait = cron_jitter(j)
+    if slot + wait * SEC > now { return .None }
+    let late = (now - slot) / SEC - wait
+    let grace = if j.has("grace_minutes") { std.num.max(j.int("grace_minutes", 0) * 60, 120) } else if once { ONESHOT_GRACE } else { std.num.clamp(cadence_secs(z, s, now) / 2, 120, 7200) }
+    let catches = if j.has("catch_up") { j.bool("catch_up", true) } else if once || j.has("grace_minutes") { false } else { c.at("cron.catch_up_missed", "true") != "false" }
+    let retry = j.has("unreachable_retry")
+    let run = retry || late <= grace || catches
+    let stamp = iso_at(z, slot)
+    if once {
+        j.put_raw("next_run_at", "null")
+        if !run {
+            j.put("state", "completed")
+            j.put_bool("enabled", false)
+            j.put("last_status", "missed")
+            j.put("last_error", "Missed: the scheduler was not running at $stamp")
+        }
+    } else {
+        match next_run(z, s, .Some(std.num.max(now, slot)), now) {
+            .Some(t) => j.put("next_run_at", iso_at(z, t))
+            .None => {
+                j.put_raw("next_run_at", "null")
+                j.put("state", "error")
+            }
+        }
+    }
+    if !run {
+        cron_book(new_id(), j.str("id"), "scheduled", "missed", stamp, iso_at(zone_for(c, ""), now))?
+        return .None
+    }
+    let d = Rec.new()
+    d.put("scheduled_at", stamp)
+    d.put("dispatched_at", iso_at(z, now))
+    d.put_int("lateness_seconds", std.num.max(late, 0))
+    let kind = if late > grace && !retry { "catch_up" } else if late > 300 { "late" } else { "on_time" }
+    d.put("kind", kind)
+    j.put_raw("last_dispatch", d.done())
+    .Some(if kind == "catch_up" { "catch_up" } else { "scheduled" })
+}
+
+/// Claims one job for a run right now, whatever its schedule says.
+pub fn cron_claim_one(c: Config, wanted: str, extra: str, now: i64) -> CronRun needs { Sys, sql.Db } fails { CronError } {
+    cron_ok(try sql.exec_script(CRON_TABLES))?
+    let lock = cron_lock(c)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let jobs = cron_load(c)?
+    let held = cron_reap(c, mut jobs, now)?
+    let j = jobs[cron_find(jobs, wanted)?].clone()
+    let id = j.str("id")
+    if held.contains(id) { fail cron_bad("Job '${j.str("name")}' is already running. Wait for it, or stop it with cron cancel.") }
+    let r = CronRun { job: j, exec: new_id(), source: "manual", slot: iso_at(zone_for(c, ""), now), extra: extra.clone() }
+    let pid = std.sys.Process.pid().to_i64()
+    let _ = cron_ok(try sql"INSERT OR REPLACE INTO cron_claims(job_id, exec, pid, beat) VALUES(${id}, ${r.exec}, ${pid}, ${now / SEC})".exec())?
+    cron_book(r.exec, id, "manual", "claimed", r.slot, r.slot)?
+    r
+}
+
+/// Asks a running job to stop. False when it is not running.
+pub fn cron_cancel(c: Config, wanted: str, reason: str) -> bool needs { Sys, sql.Db } fails { CronError } {
+    cron_ok(try sql.exec_script(CRON_TABLES))?
+    let jobs = cron_load(c)?
+    let id = jobs[cron_find(jobs, wanted)?].str("id")
+    for r in cron_claim_rows()? {
+        if r.job_id == id && cron_alive(r.pid) {
+            let _ = cron_ok(try sql"UPDATE cron_claims SET cancel = 1, why = ${reason} WHERE job_id = ${id}".exec())?
+            return true
+        }
+    }
+    false
+}
+
+/// Keeps the claim alive, and stops the run when someone asks or when nothing moved for too long.
+priv fn cron_guard(c: Config, run: CronRun, limit: i64, turn: std.tasks.CancelToken) needs { Sys, CronPulse } {
+    let n: u64 = 0
+    loop {
+        let slept: Option<()> = try std.tasks.sleep(std.time.seconds(1))
+        if slept is .None || std.tasks.scope_cancelled() { return }
+        n += 1
+        let now = cron_now() / SEC
+        if limit > 0 && CronPulse.idle() > limit {
+            CronPulse.stop(1)
+            turn.cancel()
+            return
+        }
+        let stop = try {
+            provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+                if n % 30 == 0 { let _ = sql"UPDATE cron_claims SET beat = ${now} WHERE exec = ${run.exec}".exec()? }
+                let rows = sql"SELECT job_id, exec, pid, beat, cancel, why FROM cron_claims WHERE exec = ${run.exec}".query_as<ClaimRow>()?
+                !rows.is_empty() && rows[0].cancel == 1
+            }
+        } catch { _ => false }
+        if stop {
+            CronPulse.stop(2)
+            turn.cancel()
+            return
+        }
+    }
+}
+
+/// What the run and its guard tell each other: the last sign of life, and why the guard ended it.
+shareable service CronPulse {
+    fn beat();
+    fn idle() -> i64;
+    fn stop(why: i64);
+    fn stopped() -> i64;
+}
+layer CronPulse.Live(seen: std.sync.Atomic<i64>, why: std.sync.Atomic<i64>): CronPulse needs { std.sys.Clock } {
+    fn beat() { seen.store(cron_now() / SEC, .SeqCst) }
+    fn idle() -> i64 { cron_now() / SEC - seen.load(.SeqCst) }
+    fn stop(x: i64) { why.store(x, .SeqCst) }
+    fn stopped() -> i64 { why.load(.SeqCst) }
+}
+
+/// Notes every sign of life: a request to a model, text, a tool call.
+layer Llm.Noted: Llm needs { Llm, CronPulse } {
+    fn send(body: str, _live: bool) -> Reply fails { LlmError } {
+        CronPulse.beat()
+        // The text goes into the saved answer, not to this process's own front end.
+        let r = Llm.send(body, false)?
+        CronPulse.beat()
+        r
+    }
+}
+priv layer Front.Noted: Front needs { CronPulse } {
+    fn text(_delta: str) { CronPulse.beat() }
+    fn tool(_name: str, _args: str) { CronPulse.beat() }
+    fn note(_s: str) { CronPulse.beat() }
+    fn agree(_why: str, _command: str) -> bool { false }
+    fn ask(_question: str, _choices: Vec<str>) -> Option<str> { .None }
+}
+
+/// The toolset a tool belongs to, as Hermes groups them. "" for a tool from elsewhere.
+pub fn toolset_of(tool: str) -> str {
+    if tool.starts_with("browser_") { return "browser" }
+    if tool.starts_with("kanban_") { return "kanban" }
+    if tool.starts_with("ha_") { return "homeassistant" }
+    match tool {
+        "web_search" | "web_extract" => "web"
+        "terminal" | "process_manage" => "terminal"
+        "read_file" | "write_file" | "patch" | "search_files" => "file"
+        "skills_list" | "skill_view" | "skill_manage" => "skills"
+        "todo_list" => "todo"
+        "execute_code" => "code_execution"
+        "delegate_task" => "delegation"
+        "cronjob_manage" => "cronjob"
+        "send_message" => "messaging"
+        "memory" | "session_search" | "clarify" | "x_search" | "computer_use" => tool.clone()
+        "vision_analyze" => "vision"
+        "image_generate" => "image_gen"
+        "video_generate" => "video_gen"
+        "text_to_speech" => "tts"
+        _ => ""
+    }
+}
+
+/// The tools of `list` (a JSON array of tools) that a job may use.
+priv fn cron_tools(c: Config, j: Rec, list: str) -> str {
+    let off = c.names("agent.disabled_toolsets")
+    off.push("messaging")
+    off.push("clarify")
+    if c.at("cron.allow_agent_scheduling", "false") != "true" { off.push("cronjob") }
+    let only: Vec<str> = if j.has("enabled_toolsets") { j.strs("enabled_toolsets") } else { c.names("platform_toolsets.cron") }
+    let limited = j.has("enabled_toolsets") || !only.is_empty()
+    let .Some(v) = (try std.json.Value.parse(list)).ok() else { return "[]" }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(t) = v.at_view(i) else { continue }
+        let name = match t.get_view("function") { .Some(f) => arg_str(f, "name", ""), .None => "" }
+        let set = toolset_of(name)
+        if off.contains(set) || off.contains(name) { continue }
+        // An MCP tool is called mcp_SERVER_TOOL and its toolset is SERVER.
+        let mcp = name.starts_with("mcp_")
+        let named = false
+        for s in only { if s == set || s == name || s == "search" && name == "web_search" || mcp && name.starts_with("mcp_${s}_") || s == "all" { named = true } }
+        let mcp_free = mcp && !only.is_empty() && !only.contains("no_mcp")
+        if limited && !named && !mcp_free { continue }
+        out.push(t.encode())
+    }
+    json_array(out)
+}
+
+/// The configuration a job runs with, but for its model (`cron_pin`).
+priv fn cron_config(c: Config, j: Rec) -> Config {
+    let k = c.clone()
+    k.platform = "cron"
+    if j.has("enabled_toolsets") {
+        let only = j.strs("enabled_toolsets")
+        k.toolsets = if only.is_empty() { "no_mcp" } else { std.text.join(only, ",") }
+    }
+    k
+}
+
+/// Gives `k` the provider, model, address and effort that a job or a card asks for. Answers why not.
+pub fn pin_route(mut k: Config, provider: str, model: str, base: str, effort: str) -> str {
+    match pinned_model(k, provider, model, base) { .Ok(m) => if !m.is_empty() { k.model = m }, .Err(why) => return why }
+    if !base.is_empty() { k.put("agent.job_base_url", base) }
+    if !effort.is_empty() { k.put("agent.reasoning_effort", effort) }
+    ""
+}
+
+/// The same for a job: its own wishes, then `cron.model` and `cron.model_provider`.
+pub fn cron_pin(mut k: Config, j: Rec) -> str {
+    let model = if j.str("model").is_empty() { k.at("cron.model", "") } else { j.str("model") }
+    let provider = if j.str("provider").is_empty() { k.at("cron.model_provider", "") } else { j.str("provider") }
+    pin_route(mut k, provider, model, j.str("base_url"), j.str("reasoning_effort"))
+}
+
+/// One run of a job up to its answer. Fails never: every trouble is part of the end.
+priv fn cron_perform(c: Config, run: CronRun) -> CronEnd needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let j = run.job
+    let dir = j.str("workdir")
+    if !dir.is_empty() && !(std.sys.Fs.exists(dir) ?? false) { dir = "" }
+    let now = cron_now()
+    if j.bool("no_agent", false) {
+        let r = cron_run_script(c, j, j.str("script"), dir)
+        if r.ok { return CronEnd { text: r.text, silent: r.text.is_empty() || !cron_wakes(r.text), mode: "no_agent (script)", status: if r.text.is_empty() { "silent (empty output)" } else { "ok" } } }
+        return CronEnd { ok: false, error: r.text, mode: "no_agent (script)", status: "script failed" }
+    }
+    let watched = ""
+    let mark = CronEnd {}
+    if !j.str("monitor_script").is_empty() || !j.str("monitor_url").is_empty() {
+        let w = cron_look(c, j, dir, now)
+        if !w.ok { return CronEnd { ok: false, error: w.block, mode: "monitor", status: "source failed" } }
+        if !w.changed && run.source != "manual" { return CronEnd { silent: true, mode: "monitor", status: "no_change" } }
+        watched = w.block
+        mark.monitor_state = w.state
+        mark.monitor_output = w.output
+    }
+    let gathered: Option<CronRan> = .None
+    if !j.str("script").is_empty() {
+        let r = cron_run_script(c, j, j.str("script"), dir)
+        if r.ok && r.text.is_empty() { return CronEnd { silent: true, mode: "agent", status: "silent (script printed nothing)" } }
+        if r.ok && !cron_wakes(r.text) { return CronEnd { silent: true, mode: "agent", status: "silent (wakeAgent=false)" } }
+        gathered = .Some(r)
+    }
+    let prompt = match try cron_prompt(c, j, gathered, watched, run.extra, now) { .Ok(p) => p, .Err(e) => return CronEnd { ok: false, error: e.why, mode: "agent", status: "blocked" } }
+    let k = cron_config(c, j)
+    let wrong = cron_pin(mut k, j)
+    if !wrong.is_empty() { return CronEnd { ok: false, error: wrong, prompt, mode: "agent", status: "blocked_config" } }
+    if k.model.is_empty() { return CronEnd { ok: false, error: "No model is set. Add model.default to ${c.home}/config.yaml.", prompt, status: "blocked_config" } }
+    let cwd = if dir.is_empty() { c.user_home.clone() } else { dir }
+    let mode: Approval = if c.at("approvals.cron_mode", "deny") == "approve" { .Yolo } else { .Deny }
+    let ag = Agent.new(k, "cron_${j.str("id")}_${run.exec}", cwd, mode, "${system_prompt(k, cwd)}\n\n$CRON_SYSTEM")
+    ag.tools = cron_tools(c, j, ag.tools)
+    ag.live = true
+    ag.start("Cron: ${j.str("name")}")
+    let r = try ag.turn(prompt)
+    close_shell(c, ag.sid)
+    match r {
+        .Err(e) => CronEnd { ok: false, error: e.why, prompt, unreachable: e.retry && ag.api_calls == 0 }
+        .Ok(said) => {
+            let t = said.trim()
+            let first = (t.split("\n")[0]).trim()
+            if first == "[CRON_FAILURE]" { return CronEnd { ok: false, error: t[14..].trim(), text: t, prompt } }
+            CronEnd { text: t, silent: cron_is_silent(t), prompt, monitor_state: mark.monitor_state, monitor_output: mark.monitor_output, status: if t.is_empty() { "empty" } else { "ok" } }
+        }
+    }
+}
+
+/// The home chat of a platform as a target, with the thread that the settings name for it.
+pub fn home_channel(c: Config, platform: str) -> str {
+    let id = home_chat(c, platform)
+    if id.is_empty() { return "" }
+    let thread = if platform == "telegram" { c.secret("TELEGRAM_CRON_THREAD_ID") } else { "" }
+    for v in [c.secret("${home_var(platform)}_THREAD_ID"), c.at("platforms.$platform.home_channel.thread_id", "")] { if thread.is_empty() { thread = v.clone() } }
+    if thread.is_empty() { "$platform:$id" } else { "$platform:$id:$thread" }
+}
+
+/// Where the answer of a job goes, and what could not be resolved.
+pub fn cron_targets(c: Config, j: Rec, failure: bool) -> (Vec<str>, str) {
+    let want = if failure && !j.str("failure_deliver").is_empty() { j.str("failure_deliver") } else { j.str("deliver") }
+    let out: Vec<str> = []
+    let bad = ""
+    for raw in want.split(",") {
+        let t = raw.trim()
+        let low = std.text.ascii_lower_str(t)
+        if t.is_empty() || low == "local" { continue }
+        let found: Vec<str> = []
+        if low == "origin" {
+            let o = j.rec("origin")
+            if !o.str("platform").is_empty() { found.push(Origin { platform: o.str("platform"), chat_id: o.str("chat_id"), thread_id: o.str("thread_id"), chat_name: "", user_id: "" }.target()) } else {
+                for p in chat_platforms() { if found.is_empty() && !home_channel(c, p).is_empty() { found.push(home_channel(c, p)) } }
+                // Made in a terminal and no chat is set up: the saved output is the delivery.
+                if found.is_empty() { continue }
+            }
+        } else if low == "all" { for p in chat_platforms() { if !home_channel(c, p).is_empty() { found.push(home_channel(c, p)) } } } else if t.contains(":") { found.push(t.clone()) } else if !home_channel(c, low).is_empty() { found.push(home_channel(c, low)) }
+        if found.is_empty() { bad = "no delivery target resolved for deliver=$t" }
+        for f in found { if !out.contains(f) { out.push(f.clone()) } }
+    }
+    (out, bad)
+}
+
+/// Splits `MEDIA:/path` lines off an answer. Only files that exist and hold no secrets are sent.
+pub fn cron_media(c: Config, text: str) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let keep: Vec<str> = []
+    let files: Vec<str> = []
+    for l in text.split("\n") {
+        let t = l.trim()
+        if !t.starts_with("MEDIA:") {
+            keep.push(l.clone())
+            continue
+        }
+        let p = full_path(c, "/", t[6..].trim())
+        if (std.sys.Fs.exists(p) ?? false) && read_refusal(c, p).is_empty() { files.push(p) } else { keep.push("[File not sent: ${std.path.normalize(p)}]") }
+    }
+    (std.text.join(keep, "\n").trim(), files)
+}
+
+/// Sends `text` to every target. "" when all took it.
+priv fn cron_send(c: Config, j: Rec, text: str, failure: bool) -> str needs { Deliver, std.sys.Fs, std.sys.Clock, sql.Db } {
+    let (targets, bad) = cron_targets(c, j, failure)
+    if targets.is_empty() { return bad }
+    let (said, files) = cron_media(c, text)
+    // What leaves this machine on its own never carries a key, whatever the settings say.
+    let strict = c.clone()
+    strict.redact_secrets = true
+    said = redact(strict, said)
+    let plain = said.clone()
+    let wrap = if j.has("wrap_response") { j.bool("wrap_response", true) } else { c.at("cron.wrap_response", "true") != "false" }
+    let name = j.str("name")
+    if wrap && !failure { said = "Cronjob Response: $name\n(job_id: ${j.str("id")})\n-------------\n\n$said\n\nTo stop or manage this job, send me a new message (e.g. \"stop reminder $name\")." }
+    for t in targets {
+        match try Deliver.deliver(t, said, files) {
+            .Ok(_) => if !failure && cron_mirrors(c, j, t) { note_for_chat(t, "[Cron delivery: $name]\n$plain") }
+            .Err(e) => bad = "${if bad.is_empty() { "" } else { "$bad; " }}$t: ${e.why}"
+        }
+    }
+    bad
+}
+
+/// Whether the chat's own session also gets what was sent, so that a reply there makes sense:
+/// `attach_to_session` of the job, or `cron.mirror_delivery` for chats the job did not pick by id.
+priv fn cron_mirrors(c: Config, j: Rec, target: str) -> bool {
+    let want = j.str("deliver").split(",").map({ x => x.trim() })
+    if want.contains("all") { return false }
+    if j.has("attach_to_session") { j.bool("attach_to_session", false) } else { c.at("cron.mirror_delivery", "false") == "true" && !want.contains(target) }
+}
+
+/// The notice a person gets for a failed run. Printed script output stays on this machine.
+priv fn cron_notice(c: Config, j: Rec, error: str) -> str {
+    let name = j.str("name")
+    let id = j.str("id")
+    let where_to = "${cron_dir(c)}/output/$id"
+    let text = ""
+    if error.starts_with("Script timed out") { text = "⚠️ Cron '$name' failed: its script timed out. No model was invoked. Check the script's output under $where_to or `bhermes cron runs $id`, then run it again with `bhermes cron run $id`." }
+    else if error.starts_with("Script ") || error.starts_with("monitor_url ") { text = "⚠️ Cron '$name' failed: ${cron_first_line(error)}. No model was invoked. The captured output is in $where_to (`bhermes cron runs $id`) and may contain credentials the script printed — read it there, then fix the script or source and retry with `bhermes cron run $id` (or pause it: `bhermes cron pause $id`)." }
+    else if error.starts_with("The job stalled") { text = "⚠️ Cron '$name' failed: the job stalled — it stopped doing anything for too long and was cut off. Check what it was doing in the saved output under $where_to (`bhermes cron runs $id`), then run it again with `bhermes cron run $id`." }
+    else { text = "⚠️ Cron '$name' failed: ${clip(std.text.join(std.text.split_whitespace(error), " "), 180)}. See the full run with `bhermes cron runs $id` (output saved under $where_to); run it again with `bhermes cron run $id`, edit it with `bhermes cron edit $id`, or pause it with `bhermes cron pause $id`." }
+    let most = parsed_i64(c.at("cron.failure_nudge_threshold", "")) ?? 3
+    let streak = j.int("failure_streak", 0) + 1
+    if most > 0 && streak >= most && j.rec("schedule").str("kind") != "once" { text.push("\nThis job has failed $streak runs in a row — worth a review. Fix its prompt/config, or pause it with `bhermes cron pause $id` (resume/remove also available) to stop the noise.") }
+    text
+}
+
+priv fn cron_save_output(c: Config, run: CronRun, e: CronEnd, now: i64) needs { Sys } {
+    let j = run.job
+    let id = j.str("id")
+    let dir = "${cron_dir(c)}/output/$id"
+    let z = zone_for(c, "")
+    let doc = "# Cron Job: ${j.str("name")}${if e.ok { "" } else { " (FAILED)" }}\n\n**Job ID:** $id\n**Run Time:** ${civil(z, now, "%Y-%m-%d %H:%M:%S")}\n**Schedule:** ${j.str("schedule_display")}\n"
+    if !e.mode.is_empty() { doc.push("**Mode:** ${e.mode}\n") }
+    if !e.status.is_empty() { doc.push("**Status:** ${e.status}\n") }
+    if !e.prompt.is_empty() { doc.push("**Prompt Characters:** ${std.text.char_count(e.prompt)}\n\n## Prompt\n\n${e.prompt}\n") }
+    if !e.ok { doc.push("\n## Error\n\n```\n${e.error}\n```\n") }
+    if e.ok || !e.text.is_empty() { doc.push("\n**Response Characters:** ${std.text.char_count(e.text)}\n\n## Response\n\n${if e.text.is_empty() { "(No response generated)" } else { e.text }}\n") }
+    let _: Option<()> = try {
+        make_private_dir("${cron_dir(c)}/output")?
+        make_private_dir(dir)?
+        let base = "$dir/${civil(z, now, "%Y-%m-%d_%H-%M-%S")}"
+        // Two runs can end in the same second.
+        let path = if std.sys.Fs.exists("$base.md")? { "$base-${clip(run.exec, 4)}.md" } else { "$base.md" }
+        std.sys.Fs.write_atomic(path, doc)?
+        if !e.monitor_state.is_empty() { std.sys.Fs.write_atomic("$dir/monitor_last_output.txt", e.monitor_output)? }
+    }
+    let keep = parsed_u64(c.at("cron.output_retention", "")) ?? 50
+    let all = cron_outputs(c, id)
+    if keep > 0 && all.len() > keep { for p in all[keep..] { let _: Option<()> = try std.sys.Fs.remove(p) } }
+}
+
+const CRON_RETRY_MINUTES: [i64; 3] = [5, 15, 30]
+
+/// Writes the end of a run into the job, unless another run has taken the job over.
+priv fn cron_finish(c: Config, run: CronRun, e: CronEnd, sent: str, retry: i64, ending: str, now: i64) needs { Sys, sql.Db } fails { CronError } {
+    let lock = cron_lock(c)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let id = run.job.str("id")
+    let at = iso_at(zone_for(c, ""), now)
+    let status = if ending == "cancelled" { "cancelled" } else if e.ok { "completed" } else { "failed" }
+    let outcome = if ending == "cancelled" { "" } else if e.silent { "silent" } else if !sent.is_empty() { "failed: $sent" } else { "ok" }
+    let _ = cron_ok(try sql"UPDATE cron_executions SET status = ${status}, finished_at = ${at}, error = ${clip(e.error, 4000)}, delivery_outcome = ${outcome} WHERE id = ${run.exec}".exec())?
+    let gone = cron_ok(try sql"DELETE FROM cron_claims WHERE job_id = ${id} AND exec = ${run.exec}".exec())?
+    let jobs = cron_load(c)?
+    let found: Option<u64> = .None
+    for i in 0..jobs.len() { if jobs[i].str("id") == id { found = .Some(i) } }
+    let .Some(i) = found else { return }
+    let j = jobs[i].clone()
+    j.put("last_run_at", at)
+    j.put_bool("last_run_silent", e.silent)
+    j.put("last_status", if ending == "cancelled" { "cancelled" } else if !e.ok { if e.status == "blocked_config" { "blocked_config" } else { "error" } } else if !sent.is_empty() { "delivery_failed" } else { "ok" })
+    j.put_opt("last_error", clip(e.error, 2000))
+    j.put_opt("last_delivery_error", sent)
+    if e.ok {
+        j.put_int("failure_streak", 0)
+        j.drop("last_alert")
+        if !e.monitor_state.is_empty() { j.put_raw("monitor_state", e.monitor_state) }
+    } else if ending != "cancelled" {
+        j.put_int("failure_streak", j.int("failure_streak", 0) + 1)
+        let f = Rec.new()
+        f.put("at", at)
+        f.put("detail", clip(e.error, 500))
+        j.put_raw("last_failure", f.done())
+        if run.job.has("last_alert") { j.put_raw("last_alert", run.job.raw("last_alert")) }
+    }
+    let z = zone_for(c, j.str("timezone"))
+    let s = Sched.of(j.rec("schedule"))
+    if retry > 0 {
+        let r = Rec.new()
+        r.put_int("attempt", j.rec("unreachable_retry").int("attempt", 0) + 1)
+        r.put("at", at)
+        j.put_raw("unreachable_retry", r.done())
+        let t = now + retry * 60 * SEC
+        // Its regular slot comes first when that is sooner.
+        let next = iso_ns(z, j.str("next_run_at")) ?? t
+        if cron_state(j) == "scheduled" { j.put("next_run_at", iso_at(z, std.num.min(t, next))) }
+    } else {
+        j.drop("unreachable_retry")
+        // A run somebody asked for is an extra one: the schedule and its count stay as they are.
+        if run.source != "manual" {
+            let r = j.rec("repeat")
+            r.put_int("completed", r.int("completed", 0) + 1)
+            j.put_raw("repeat", r.done())
+            let times = r.int("times", 0)
+            if times > 0 && r.int("completed", 0) >= times || s.kind == "once" {
+                // A one-shot that was moved to a new time while it ran keeps that time.
+                if s.kind != "once" || !j.has("next_run_at") {
+                    j.put("state", "completed")
+                    j.put_bool("enabled", false)
+                    j.put_raw("next_run_at", "null")
+                }
+            } else if cron_state(j) == "scheduled" {
+                match next_run(z, s, .Some(now), now) { .Some(t) => j.put("next_run_at", iso_at(z, t)), .None => {} }
+            }
+        }
+    }
+    jobs[i] = j
+    cron_save(c, jobs, now)?
+}
+
+/// Runs a claimed job to its end: work, saved output, delivery, record. Answers how it ended.
+pub fn cron_execute(c: Config, run: CronRun) -> CronEnd needs { Sys, sql.Db, Llm, Web, Api, Deliver } {
+    let started = iso_at(zone_for(c, ""), cron_now())
+    let _: Option<()> = try { let _ = sql"UPDATE cron_executions SET status = 'running', started_at = ${started} WHERE id = ${run.exec}".exec()? }
+    let limit = parsed_i64(c.secret("HERMES_CRON_TIMEOUT")) ?? 600
+    // A script has its own time limit and shows no sign of life.
+    if !run.job.str("script").is_empty() || !run.job.str("monitor_script").is_empty() { if limit > 0 { limit = std.num.max(limit, (parsed_i64(c.at("cron.script_timeout_seconds", "")) ?? 3600) + 60) } }
+    let e = CronEnd { ok: false, error: "The run was stopped" }
+    let end: i64 = 0
+    provide { CronPulse.Live(std.sync.Atomic.new<i64>(cron_now() / SEC), std.sync.Atomic.new<i64>(0)) } {
+        scope {
+            let turn = std.tasks.scope_token()
+            scope {
+                let g = fork { cron_guard(c, run, limit, turn) }
+                provide { Llm.Noted, Front.Noted } { e = cron_perform(c, run) }
+                g.cancel()
+            }
+        }
+        end = CronPulse.stopped()
+    }
+    let ending = if end == 2 { "cancelled" } else { "" }
+    if end == 1 { e = CronEnd { ok: false, error: "The job stalled: idle for more than ${limit}s", prompt: e.prompt.clone() } }
+    if end == 2 { e = CronEnd { ok: false, error: "Cancelled", prompt: e.prompt.clone() } }
+    cron_wrap_up(c, mut run.clone(), e, ending)
+    e
+}
+
+priv fn cron_wrap_up(c: Config, mut run: CronRun, e: CronEnd, ending: str) needs { Sys, sql.Db, Deliver } {
+    let now = cron_now()
+    cron_save_output(c, run, e, now)
+    let tried = run.job.rec("unreachable_retry").int("attempt", 0)
+    let again = !e.ok && e.unreachable && run.source != "manual" && tried < 3 && run.job.rec("schedule").str("kind") != "once" && c.at("cron.retry_unreachable", "true") != "false"
+    let sent = ""
+    if ending == "cancelled" || again || e.silent && e.ok { sent = "" } else if e.ok {
+        if !e.text.is_empty() { sent = cron_send(c, run.job, e.text, false) }
+    } else {
+        // The same trouble again within some hours is not worth another message.
+        let hours = parsed_i64(c.at("cron.failure_repeat_alert_hours", "")) ?? 6
+        let last = run.job.rec("last_alert")
+        let what = clip(e.error, 200)
+        let z = zone_for(c, "")
+        let quiet = last.str("error") == what && hours > 0 && now - (iso_ns(z, last.str("at")) ?? 0) < hours * 3600 * SEC
+        if !quiet {
+            sent = cron_send(c, run.job, cron_notice(c, run.job, e.error), true)
+            let a = Rec.new()
+            a.put("error", what)
+            a.put("at", iso_at(z, now))
+            run.job.put_raw("last_alert", a.done())
+        }
+    }
+    try { cron_finish(c, run, e, sent, if again { CRON_RETRY_MINUTES[tried.to_u64()] } else { 0 }, ending, now)? } catch { x => std.sys.Stdio.eprintln("bhermes cron: could not record the run of ${run.job.str("id")}: $x") }
+}
+
+/// Runs a claimed job on a database connection of its own, as a task must.
+priv fn cron_execute_apart(c: Config, run: CronRun) -> CronEnd needs { Sys, Llm, Web, Api, Deliver } {
+    try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { cron_execute(c, run) } } catch { e => CronEnd { ok: false, error: "Could not open the database: $e" } }
+}
+
+priv fn cron_due_apart(c: Config, room: u64) -> Vec<CronRun> needs { Sys } {
+    if is_paused(c) { return [] }
+    try {
+        provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+            match try cron_claim_due(c, room, cron_now()) {
+                .Ok(r) => r
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("bhermes cron: ${e.why}")
+                    []
+                }
+            }
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bhermes cron: $e")
+            []
+        }
+    }
+}
+
+/// The gateway's hook: runs what is due now and waits for it. Answers how many jobs ran.
+pub fn cron_tick(c: Config) -> u64 needs { Sys, Llm, Web, Api, Deliver } {
+    cron_beat(c)
+    let runs = cron_due_apart(c, cron_room(c))
+    if runs.is_empty() { return 0 }
+    let _ = std.tasks.for_n_bounded<bool>(runs.len(), runs.len(), { i => cron_execute_apart(c, runs[i]).ok })
+    runs.len()
+}
+
+priv fn cron_room(c: Config) -> u64 { std.num.clamp(parsed_u64(c.at("cron.max_parallel_jobs", "")) ?? 4, 1, 32) }
+
+priv fn cron_beat(c: Config) needs { Sys } {
+    let _: Option<()> = try {
+        make_private_dir(cron_dir(c))?
+        std.sys.Fs.write_atomic("${cron_dir(c)}/ticker_heartbeat", "{\"pid\":${std.sys.Process.pid()},\"at\":${cron_now() / SEC}}")?
+    }
+}
+
+/// The pid of a scheduler that showed a sign of life in the last three minutes.
+pub fn cron_ticker(c: Config) -> Option<i64> needs { Sys } {
+    let r = Rec.parse(std.sys.Fs.read_text("${cron_dir(c)}/ticker_heartbeat") ?? "") ?? Rec.new()
+    let pid = r.int("pid", 0)
+    if cron_alive(pid) && cron_now() / SEC - r.int("at", 0) < 180 { .Some(pid) } else { .None }
+}
+
+/// The scheduler, until its scope is cancelled. Some workers take one due job each, so a long job
+/// does not hold up the others. The gateway can fork this in place of calling `cron_tick`.
+pub fn cron_serve(c: Config, every_secs: i64) needs { Sys, Llm, Web, Api, Deliver } {
+    let _ = std.tasks.run_workers<bool>(cron_room(c) + 1, { w => cron_worker(c, w, every_secs) })
+}
+
+priv fn cron_worker(c: Config, w: u64, every_secs: i64) -> bool needs { Sys, Llm, Web, Api, Deliver } {
+    loop {
+        if std.tasks.scope_cancelled() { return true }
+        if w == 0 { cron_beat(c) } else {
+            let runs = cron_due_apart(c, 1)
+            if !runs.is_empty() {
+                let _ = cron_execute_apart(c, runs[0])
+                continue
+            }
+        }
+        let slept: Option<()> = try std.tasks.sleep(std.time.seconds(every_secs))
+        if slept is .None { return true }
+    }
+}
+
+/// Keeps what was delivered, for tests.
+layer Deliver.Kept(dir: str): Deliver needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn deliver(target: str, text: str, files: Vec<str>) -> () fails { DeliverError } {
+        if target == "slack:down" { fail DeliverError { why: "offline" } }
+        deliver_to_file(dir, target, text, files)?
+    }
+}
+priv fn cron_sent(c: Config, target: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (std.sys.Fs.list("${c.home}/sent/$target") ?? []) { out.push(std.sys.Fs.read_text("${c.home}/sent/$target/${e.name}") ?? "") }
+    out
+}
+
+test "a due job is claimed once, missed runs follow the rules" {
+    provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let c = cron_test_home("crondue")
+        let z = time.TimeZone.utc()
+        let now = iso_ns(z, "2026-06-01T10:00:00") ?? 0
+        let min = 60 * SEC
+        let hourly = cron_create(c, cron_want(r#"{"prompt":"a","schedule":"0 * * * *"}"#), .None, now)?
+        let once = cron_create(c, cron_want(r#"{"prompt":"b","schedule":"in 30m"}"#), .None, now)?
+        let skips = cron_create(c, cron_want(r#"{"prompt":"c","schedule":"0 12 * * *","catch_up":false}"#), .None, now)?
+        assert cron_claim_due(c, 9, now + 29 * min)?.is_empty()
+        let a = cron_claim_due(c, 9, now + 31 * min)?
+        assert a.len() == 1 && a[0].job.str("id") == once.str("id") && a[0].source == "scheduled" && cron_claim_due(c, 9, now + 32 * min)?.is_empty()
+        cron_finish(c, a[0], CronEnd { text: "x" }, "", 0, "", now + 33 * min)?
+        // Five hours later: one run for all the missed hours, and the noon job stays out.
+        let b = cron_claim_due(c, 9, now + 300 * min + 40 * min)?
+        assert b.len() == 1 && b[0].source == "catch_up" && b[0].job.str("next_run_at").starts_with("2026-06-01T16:00")
+        // Still running at the next slot: it waits.
+        let _ = sql"UPDATE cron_claims SET beat = ${(now + 360 * min) / SEC}".exec()?
+        assert cron_claim_due(c, 9, now + 361 * min)?.is_empty()
+        cron_finish(c, b[0], CronEnd { ok: false, error: "no" }, "", 0, "", now + 361 * min)?
+        let jobs = cron_load(c)?
+        assert jobs[0].int("failure_streak", 0) == 1 && jobs[0].str("last_status") == "error" && jobs[1].str("state") == "completed"
+        assert jobs[2].str("next_run_at").starts_with("2026-06-02T12:00") && sql"SELECT count(*) FROM cron_executions WHERE status = 'missed'".scalar<i64>()? == 1
+        // A dead owner's claim does not hold the job.
+        cron_trigger(c, hourly.str("id"), "extra", now + 362 * min)?
+        let m = cron_claim_due(c, 9, now + 362 * min)?
+        assert m.len() == 1 && m[0].source == "manual" && m[0].extra == "extra"
+        let _ = sql"UPDATE cron_claims SET pid = 999999999".exec()?
+        assert cron_claim_due(c, 9, now + 421 * min)?.len() == 1 && sql"SELECT count(*) FROM cron_executions WHERE status = 'unknown'".scalar<i64>()? == 1
+        let _ = skips
+    }
+}
+
+test "targets: chats, home channels, everywhere" {
+    let c = test_config("crontargets")
+    c.env_text = "TELEGRAM_HOME_CHANNEL=7\nTELEGRAM_CRON_THREAD_ID=3\n"
+    c.yaml_text = "platforms:\n  slack:\n    home_channel: {chat_id: C9}\n"
+    let j = cron_want(r#"{"deliver":"origin, telegram ,all,discord:1:2,local","origin":{"platform":"slack","chat_id":"C1","thread_id":null}}"#)
+    assert cron_targets(c, j, false).0 == ["slack:C1", "telegram:7:3", "slack:C9", "discord:1:2"]
+    j.put("failure_deliver", "local")
+    assert cron_targets(c, j, true).0.is_empty() && cron_targets(c, j, true).1.is_empty()
+    assert cron_targets(c, cron_want(r#"{"deliver":"matrix"}"#), false).1.contains("deliver=matrix")
+}
+
+test "a job runs its tools, and only those it may" {
+    let c = test_config("crontools")
+    let all = tool_list(c, false)
+    let none = cron_tools(c, cron_want(r#"{"enabled_toolsets":[]}"#), all)
+    let some = cron_tools(c, cron_want(r#"{"enabled_toolsets":["file"]}"#), all)
+    assert none == "[]" && some.contains("\"name\":\"read_file\"") && !some.contains("\"name\":\"terminal\"")
+}
+
+test "a whole run: answer, silence, script, failure, no connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Web.Fake, Api.Off, Llm.Script([r#"{"content":"All good\nMEDIA:/etc/hostname"}"#]), Deliver.Kept("/tmp/bhermes-test-cronwhole/sent") } {
+        let c = cron_test_home("cronwhole")
+        c.model = "m"
+        provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+            open_store()?
+            let now = cron_now()
+            let a = cron_create(c, cron_want(r#"{"name":"hello","prompt":"hi","schedule":"1h","deliver":"slack:C1"}"#), .None, now)?
+            let e = cron_execute(c, cron_claim_one(c, "hello", "", now)?)
+            assert e.ok && !e.silent
+            let sent = cron_sent(c, "slack_C1")
+            assert sent.len() == 1 && sent[0].contains("Cronjob Response: hello") && sent[0].contains("All good") && sent[0].contains("File: /etc/hostname")
+            let saved = cron_outputs(c, a.str("id"))
+            assert saved.len() == 1 && std.sys.Fs.read_text(saved[0])?.contains("## Response\n\nAll good")
+            let b = cron_create(c, cron_want(r#"{"name":"w","script":"w.sh","no_agent":true,"schedule":"1h","deliver":"slack:down","wrap_response":false}"#), .None, now)?
+            assert cron_execute(c, cron_claim_one(c, b.str("id"), "", now)?).text == "hi"
+            assert cron_load(c)?[1].str("last_status") == "delivery_failed"
+            std.sys.Fs.write_atomic("${c.home}/scripts/w.sh", "echo password=x; exit 2\n")?
+            let _ = cron_update(c, "w", cron_want(r#"{"deliver":"slack:C2"}"#), now)?
+            assert !cron_execute(c, cron_claim_one(c, "w", "", now)?).ok
+            let bad = cron_sent(c, "slack_C2")
+            assert bad.len() == 1 && bad[0].contains("Script exited with code 2") && !bad[0].contains("password")
+            let _ = cron_execute(c, cron_claim_one(c, "w", "", now)?)
+            assert cron_sent(c, "slack_C2").len() == 1
+            let d = cron_create(c, cron_want(r#"{"name":"d","prompt":"x","schedule":"1h","model":"down","deliver":"slack:C3"}"#), .None, now)?
+            assert !cron_execute(c, cron_claim_one(c, d.str("id"), "", now)?).ok && cron_sent(c, "slack_C3")[0].contains("no model")
+            assert cron_load(c)?[0].rec("repeat").int("completed", 9) == 0
+        }
+    }
+}

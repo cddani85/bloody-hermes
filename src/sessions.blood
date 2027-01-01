@@ -1,0 +1,402 @@
+/// Work on stored sessions: find, rename, rewind, branch, export, delete and count them, and the log of
+/// what every model call used.
+namespace bhermes
+
+const USAGE_SCHEMA: str = "CREATE TABLE IF NOT EXISTS usage_log(id INTEGER PRIMARY KEY, session TEXT NOT NULL, at INTEGER NOT NULL, model TEXT NOT NULL, tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL, cached INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT -1); CREATE INDEX IF NOT EXISTS usage_by_session ON usage_log(session);"
+
+pub fn open_usage() needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM sqlite_master WHERE name = 'usage_by_session'".scalar<i64>()? == 0 { sql.exec_script(USAGE_SCHEMA)? }
+}
+
+/// Notes what one model call used. A failure here must not stop the agent.
+pub fn note_usage(session: str, model: str, r: Reply) needs { sql.Db, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let _: std.Result<(), sql.Error> = try {
+        open_usage()?
+        let _ = sql"INSERT INTO usage_log(session, at, model, tokens_in, tokens_out, cached, cost) VALUES(${session}, ${now}, ${model}, ${r.tokens_in}, ${r.tokens_out}, ${r.cached}, ${r.cost})".exec()?
+    }
+}
+
+@derive(sql.Row) pub struct UsageSum { pub name: str, pub calls: i64, pub tokens_in: i64, pub tokens_out: i64, pub cost: f64 }
+
+/// What a session used, by model.
+pub fn session_usage(sid: str) -> Vec<UsageSum> needs { sql.Db } fails { sql.Error } {
+    open_usage()?
+    sql"SELECT model AS name, count(*) AS calls, sum(tokens_in) AS tokens_in, sum(tokens_out) AS tokens_out, total(max(cost, 0)) AS cost FROM usage_log WHERE session = ${sid} GROUP BY model ORDER BY 3 DESC".query_as<UsageSum>()?
+}
+
+@derive(sql.Row) pub struct SessionInfo { pub id: str, pub started: i64, pub cwd: str, pub title: str, pub model: str, pub parent: str, pub messages: i64, pub last: i64, pub preview: str, pub archived: i64, pub pinned: i64 }
+
+/// Sessions with their message counts, the most recently used first. Subagents and archived sessions
+/// are left out. `text` keeps those whose title or id contains it.
+pub fn list_sessions(limit: i64, text: str) -> Vec<SessionInfo> needs { sql.Db } fails { sql.Error } {
+    sessions_like(limit, text, 0)?
+}
+
+/// The same with the archived sessions.
+pub fn all_sessions(limit: i64, text: str) -> Vec<SessionInfo> needs { sql.Db } fails { sql.Error } {
+    sessions_like(limit, text, 1)?
+}
+
+/// Picks the sessions first and reads their counts and first words after that: with a long history,
+/// looking at every message to find the last session takes longer than everything else at the start.
+priv fn sessions_like(limit: i64, text: str, archived: i64) -> Vec<SessionInfo> needs { sql.Db } fails { sql.Error } {
+    let like = "%${text.replace("%", "")}%"
+    sql"SELECT p.id AS id, p.started AS started, p.cwd AS cwd, p.title AS title, p.model AS model, '' AS parent, (SELECT count(*) FROM messages WHERE session = p.id) AS messages, p.last AS last, coalesce((SELECT substr(content, 1, 120) FROM messages WHERE session = p.id AND role = 'user' AND content <> '' ORDER BY id LIMIT 1), '') AS preview, p.archived AS archived, p.pinned AS pinned FROM (SELECT s.rowid AS n, s.id AS id, s.started AS started, s.cwd AS cwd, s.title AS title, s.model AS model, coalesce(m.archived, 0) AS archived, coalesce(m.pinned, 0) AS pinned, coalesce((SELECT at FROM messages WHERE session = s.id ORDER BY id DESC LIMIT 1), s.started) AS last FROM sessions s LEFT JOIN srv_meta m ON m.id = s.id WHERE s.parent = '' AND coalesce(m.archived, 0) <= ${archived} AND (s.title LIKE ${like} OR s.id LIKE ${like}) ORDER BY last DESC, s.rowid DESC LIMIT ${limit}) p ORDER BY p.last DESC, p.n DESC".query_as<SessionInfo>()?
+}
+
+/// The session a person means: a number from the list, an id, the start of one, or a title.
+pub fn session_named(who: str) -> std.Result<SessionInfo, str> needs { sql.Db } {
+    let w = who.trim()
+    if w.is_empty() { return .Err("Say which session: its number, id or title.") }
+    // A number counts in the list that people see, which has no archived sessions.
+    if w.len() < 5 && parsed_i64(w) is .Some(n) && n >= 1 {
+        let shown: Option<Vec<SessionInfo>> = try list_sessions(n, "")
+        if shown is .Some(l) && l.len().to_i64() == n { return .Ok(l[l.len() - 1].clone()) }
+    }
+    let got: std.Result<Vec<SessionInfo>, sql.Error> = try all_sessions(100_000, w)
+    let all = match got { .Ok(r) => r, .Err(e) => return .Err("$e") }
+    for s in all { if s.id == w { return .Ok(s.clone()) } }
+    let low = std.text.ascii_lower_str(w)
+    for s in all { if std.text.ascii_lower_str(s.title) == low { return .Ok(s.clone()) } }
+    let near: Vec<SessionInfo> = []
+    for s in all { if s.id.starts_with(w) || w.len() > 2 && std.text.ascii_lower_str(s.title).contains(low) { near.push(s.clone()) } }
+    if near.len() == 1 { return .Ok(near[0].clone()) }
+    if near.is_empty() { return .Err("No session matches '$w'.") }
+    let names: Vec<str> = []
+    for i in 0..std.num.min(near.len(), 5) { names.push("${near[i].id} (${near[i].title})") }
+    .Err("'$w' matches ${near.len()} sessions: ${std.text.join(names, ", ")}")
+}
+
+/// Gives a session a title. Answers "" or why not.
+pub fn retitle(sid: str, title: str) -> str needs { sql.Db } {
+    let t = std.text.join(std.text.split_whitespace(title), " ")
+    if t.is_empty() { return "A title needs text." }
+    if t.len() > 200 { return "A title can have at most 200 bytes." }
+    let r: std.Result<str, sql.Error> = try {
+        let taken = sql"SELECT coalesce(max(id), '') FROM sessions WHERE title = ${t} AND id <> ${sid} AND parent = ''".scalar<str>()?
+        if !taken.is_empty() { "The title '$t' is already used by session $taken." } else {
+            let _ = sql"UPDATE sessions SET title = ${t} WHERE id = ${sid}".exec()?
+            ""
+        }
+    }
+    match r { .Ok(why) => why, .Err(e) => "$e" }
+}
+
+pub fn title_of(sid: str) -> str needs { sql.Db } {
+    let t: Option<str> = try sql"SELECT coalesce(max(title), '') FROM sessions WHERE id = ${sid}".scalar<str>()
+    t ?? ""
+}
+
+/// What the user said, oldest first: the ids and texts of the messages they wrote.
+pub fn user_turns(sid: str) -> Vec<(i64, str)> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<(i64, str)> = []
+    for m in session_messages(sid)? { if m.role == "user" && !m.content.is_empty() { out.push((m.id, typed_part(m.content))) } }
+    out
+}
+
+/// A message without what its `@` references attached.
+pub fn typed_part(text: str) -> str {
+    for mark in ["\n\n--- Context Warnings ---", "\n\n--- Attached Context ---"] {
+        let at: Option<u64> = try text.find(mark)
+        if at is .Some(n) { return text[0..n].clone() }
+    }
+    text.clone()
+}
+
+/// Removes message `from` and everything after it. A summary that covers a removed message goes too.
+pub fn cut_session(sid: str, from: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM compactions WHERE session = ${sid} AND upto >= ${from}".exec()?
+    let _ = sql"DELETE FROM messages WHERE session = ${sid} AND id >= ${from}".exec()?
+}
+
+/// Copies session `from` to the new session `to`, up to but without message `before` (0 for all).
+pub fn copy_session(from: str, to: str, title: str, before: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let _ = sql"INSERT INTO sessions(id, started, cwd, model, title, parent) SELECT ${to}, ${now}, cwd, model, ${title}, '' FROM sessions WHERE id = ${from}".exec()?
+    let kept = last_compaction(from)?
+    let upto: i64 = 0
+    for m in session_messages(from)? {
+        if before > 0 && m.id >= before { break }
+        let id = add_message(to, m.role, m.content, m.json)?
+        if kept is .Some(k) && m.id <= k.upto { upto = id }
+    }
+    if kept is .Some(k) && (before == 0 || k.upto < before) && upto > 0 { add_compaction(to, upto, k.json)? }
+}
+
+/// "title #2", "title #3" and so on, whatever is free.
+pub fn next_title(title: str) -> str needs { sql.Db } {
+    let base = title.clone()
+    let at: Option<u64> = try title.rfind(" #")
+    if at is .Some(n) && parsed_u64(title[n + 2..]) is .Some(_) { base = title[0..n].clone() }
+    for n in 2..1000 {
+        let t = "$base #$n"
+        let have: Option<i64> = try sql"SELECT count(*) FROM sessions WHERE title = ${t}".scalar<i64>()
+        if (have ?? 1) == 0 { return t }
+    }
+    base
+}
+
+/// Removes a session, its subagents' sessions and their shell state.
+pub fn drop_session(c: Config, sid: str) needs { sql.Db, Sys } fails { sql.Error } {
+    let gone = drop_rows(sid)?
+    tell_deleted(c, gone, "delete")
+    for id in gone { if skin_name_ok(id) { let _: Option<()> = try std.sys.Fs.remove_tree(shell_dir(c, id)) } }
+}
+
+/// Removes everything the database holds of a session and its subagents' sessions, whose ids it
+/// answers. Only the count of used tokens stays, for the statistics.
+pub fn drop_rows(sid: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = [sid.clone()]
+    let at: u64 = 0
+    while at < ids.len() {
+        for k in sql"SELECT id, started, cwd, title FROM sessions WHERE parent = ${ids[at]}".query_as<SessionRow>()? { if !ids.contains(k.id) { ids.push(k.id.clone()) } }
+        at += 1
+    }
+    for id in ids {
+        let _ = sql"DELETE FROM messages WHERE session = ${id}".exec()?
+        let _ = sql"DELETE FROM compactions WHERE session = ${id}".exec()?
+        let _ = sql"DELETE FROM srv_meta WHERE id = ${id}".exec()?
+        // These exist only after their feature was used.
+        let _: Option<i64> = try sql"DELETE FROM delegations WHERE session = ${id}".exec()
+        let _: Option<i64> = try sql"DELETE FROM inbox WHERE session = ${id}".exec()
+        let _: Option<i64> = try sql"DELETE FROM reviews WHERE session = ${id}".exec()
+        let _: Option<i64> = try sql"DELETE FROM notices WHERE session = ${id}".exec()
+        let _: Option<i64> = try sql"DELETE FROM approvals WHERE session = ${id}".exec()
+        let _ = sql"DELETE FROM sessions WHERE id = ${id}".exec()?
+    }
+    ids
+}
+
+// ---- Export ------------------------------------------------------------------------------------
+
+/// Every match of `pattern` in `text`, as byte ranges.
+pub fn matches_of(pattern: str, text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let m: Option<regex.Matcher> = try regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })
+    let .Some(m) = m else { return out }
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(s) = m.find_bytes_at(std.bytes.of_str(text), at) else { break }
+        if s.hi > s.lo { out.push((s.lo, s.hi)) }
+        at = if s.hi > s.lo { s.hi } else { s.hi + 1 }
+    }
+    out
+}
+
+/// Text with what looks like a key, token or password replaced.
+pub fn hide_secrets(text: str) -> str {
+    let out = text.clone()
+    for rule in [
+        r#"\b(sk|pk|rk)-[A-Za-z0-9_-]{16,}"#,
+        r#"\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}"#,
+        r#"\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}"#,
+        r#"-----BEGIN [A-Z ]*PRIVATE KEY-----(.|\n)*?-----END [A-Z ]*PRIVATE KEY-----"#,
+        r#"(?i)\bbearer +[A-Za-z0-9._~+/=-]{12,}"#,
+        // NAME_KEY=value and "password": "value".
+        r#"(?i)[A-Za-z0-9_]*(api_?key|token|secret|password|passwd)\\?["']?\s*[=:]\s*\\?["']?[^\s"'\\,;]{6,}"#,
+    ] {
+        let next = ""
+        let done: u64 = 0
+        for m in matches_of(rule, out) {
+            let from = m.0
+            if rule.contains("password") {
+                while from < m.1 && out.byte(from) != '=' && out.byte(from) != ':' { from += 1 }
+                while from < m.1 && is_gap(out.byte(from)) { from += 1 }
+            }
+            next.push(out[done..from])
+            next.push("[REDACTED]")
+            done = m.1
+        }
+        next.push(out[done..])
+        out = next
+    }
+    out
+}
+
+priv fn html_escaped(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+/// A whole session as `json`, `jsonl`, `md` or `html`. "" for another format.
+pub fn export_session(s: SessionInfo, format: str, redact: bool) -> str needs { sql.Db } fails { sql.Error } {
+    let rows = session_messages(s.id)?
+    let text = ""
+    match format {
+        "json" | "jsonl" => {
+            let o = Obj.new()
+            o.text("id", s.id)
+            o.text("title", s.title)
+            o.text("model", s.model)
+            o.text("cwd", s.cwd)
+            o.text("started_at", day_text(s.started))
+            let ms: Vec<str> = []
+            for m in rows { ms.push(m.json.clone()) }
+            o.raw("messages", json_array(ms))
+            text = if format == "jsonl" { "${o.done()}\n" } else { "${std.json.format_pretty(o.done()) ?? o.done()}\n" }
+        }
+        "md" => {
+            text = "# ${if s.title.is_empty() { s.id.clone() } else { s.title.clone() }}\n\n- Session: `${s.id}`\n- Model: ${s.model}\n- Started: ${day_text(s.started)}\n"
+            for m in rows { text.push(export_md(m.json)) }
+        }
+        "html" => {
+            text = "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>${html_escaped(s.title)}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:50em;margin:2em auto;padding:0 1em}section{border-left:3px solid #ccc;padding:.2em 1em;margin:1em 0}.user{border-color:#cd7f32}.assistant{border-color:#4169e1}.tool{border-color:#999;font-size:.85em}pre{white-space:pre-wrap;overflow-wrap:anywhere}h2{font-size:1em;margin:.3em 0}</style></head><body><h1>${html_escaped(s.title)}</h1><p>${html_escaped(s.model)}, ${day_text(s.started)}, <code>${html_escaped(s.id)}</code></p>\n"
+            for m in rows {
+                let v = std.json.Value.parse(m.json) ?? std.json.Value.Null
+                let body = message_words(v)
+                for c in calls_of(v) { body.push("\n[${c.name}] ${c.args}") }
+                if body.trim().is_empty() { continue }
+                text.push("<section class=\"${html_escaped(m.role)}\"><h2>${html_escaped(m.role)}</h2><pre>${html_escaped(body.trim())}</pre></section>\n")
+            }
+            text.push("</body></html>\n")
+        }
+        _ => return ""
+    }
+    if redact { hide_secrets(text) } else { text }
+}
+
+/// The text of a message, also when its content is a list of parts.
+pub fn message_words(v: std.json.Value) -> str {
+    let .Some(c) = v.get_view("content") else { return "" }
+    if c.as_str() is .Some(s) { return s }
+    let out = ""
+    for i in 0..c.len() {
+        if c.at_view(i) is .Some(p) {
+            let t = arg_str(p, "text", "")
+            out.push(if t.is_empty() && has_arg(p, "image_url") { "[image]\n" } else { t })
+        }
+    }
+    out
+}
+
+priv fn calls_of(v: std.json.Value) -> Vec<Call> {
+    let out: Vec<Call> = []
+    if v.get_view("tool_calls") is .Some(calls) {
+        for i in 0..calls.len() {
+            if calls.at_view(i) is .Some(k) && k.get_view("function") is .Some(f) { out.push(Call { id: arg_str(k, "id", ""), name: arg_str(f, "name", ""), args: arg_str(f, "arguments", "") }) }
+        }
+    }
+    out
+}
+
+priv fn export_md(json: str) -> str {
+    let v = std.json.Value.parse(json) ?? std.json.Value.Null
+    let role = arg_str(v, "role", "")
+    let text = message_words(v)
+    let out = ""
+    if role == "tool" { return "\n<details><summary>Result of ${arg_str(v, "name", "a tool")}</summary>\n\n~~~~\n${clip_middle(text, 20_000, "")}\n~~~~\n\n</details>\n" }
+    if !text.trim().is_empty() { out.push("\n## ${if role == "user" { "User" } else { "Assistant" }}\n\n${text.trim()}\n") }
+    for c in calls_of(v) { out.push("\n**Tool call** `${c.name}`\n\n~~~~json\n${c.args}\n~~~~\n") }
+    out
+}
+
+// ---- Insights ----------------------------------------------------------------------------------
+
+@derive(sql.Row) pub struct Tally { pub name: str, pub n: i64 }
+
+/// 1234567 as "1,234,567".
+pub fn with_commas(n: i64) -> str {
+    let s = "${if n < 0 { -n } else { n }}"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    if n < 0 { "-$out" } else { out }
+}
+
+pub fn money(x: f64) -> str { if x > 0.0 && x < 0.01 { "<$$0.01" } else { "$$${std.text.fmt_f64_fixed(x, 2)}" } }
+
+priv fn bar(n: i64, most: i64, width: i64) -> str { std.text.repeat("█", (if most <= 0 { 0 } else { std.num.max(n * width / most, if n > 0 { 1 } else { 0 }) }).to_u64()) }
+
+/// Usage over the last `days` days.
+pub fn insights(days: i64) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    open_usage()?
+    let from = std.sys.Clock.wall().ns / 1_000_000_000 - days * 86_400
+    let sessions = sql"SELECT count(*) FROM sessions WHERE started >= ${from} AND parent = ''".scalar<i64>()?
+    let messages = sql"SELECT count(*) FROM messages WHERE at >= ${from}".scalar<i64>()?
+    if sessions == 0 && messages == 0 { return "No sessions in the last $days days." }
+    let asked = sql"SELECT count(*) FROM messages WHERE at >= ${from} AND role = 'user' AND content <> ''".scalar<i64>()?
+    let calls = sql"SELECT count(*) FROM messages WHERE at >= ${from} AND role = 'tool'".scalar<i64>()?
+    let models = sql"SELECT model AS name, count(*) AS calls, sum(tokens_in) AS tokens_in, sum(tokens_out) AS tokens_out, total(max(cost, 0)) AS cost FROM usage_log WHERE at >= ${from} GROUP BY model ORDER BY 3 DESC LIMIT 10".query_as<UsageSum>()?
+    let tools = sql"SELECT coalesce(json_extract(json, '$$.name'), '?') AS name, count(*) AS n FROM messages WHERE at >= ${from} AND role = 'tool' AND json_valid(json) GROUP BY 1 ORDER BY 2 DESC LIMIT 15".query_as<Tally>()?
+    let by_day = sql"SELECT strftime('%w', started, 'unixepoch') AS name, count(*) AS n FROM sessions WHERE started >= ${from} AND parent = '' GROUP BY 1".query_as<Tally>()?
+    let active = sql"SELECT count(DISTINCT at / 86400) FROM messages WHERE at >= ${from}".scalar<i64>()?
+    let most_used = sql"SELECT title AS name, (SELECT count(*) FROM messages WHERE session = s.id) AS n FROM sessions s WHERE started >= ${from} AND parent = '' ORDER BY 2 DESC LIMIT 3".query_as<Tally>()?
+    let tin: i64 = 0
+    let tout: i64 = 0
+    let cost: f64 = 0.0
+    for m in models {
+        tin += m.tokens_in
+        tout += m.tokens_out
+        cost += m.cost
+    }
+    let out = "Insights: last $days days\n\n"
+    out.push("  ${pad_cell("Sessions:", 18)}${pad_cell(with_commas(sessions), 14)}${pad_cell("Messages:", 18)}${with_commas(messages)}\n")
+    out.push("  ${pad_cell("Your messages:", 18)}${pad_cell(with_commas(asked), 14)}${pad_cell("Tool calls:", 18)}${with_commas(calls)}\n")
+    out.push("  ${pad_cell("Input tokens:", 18)}${pad_cell(with_commas(tin), 14)}${pad_cell("Output tokens:", 18)}${with_commas(tout)}\n")
+    out.push("  ${pad_cell("Active days:", 18)}${pad_cell("$active", 14)}${if cost > 0.0 { "${pad_cell("Cost:", 18)}${money(cost)}" } else { "" }}\n")
+    if !models.is_empty() {
+        out.push("\nModels\n")
+        for m in models { out.push("  ${pad_cell(clip(m.name, 32), 34)}${pad_cell("${with_commas(m.calls)} calls", 14)}${with_commas(m.tokens_in + m.tokens_out)} tokens\n") }
+    }
+    if !tools.is_empty() {
+        out.push("\nTools\n")
+        for t in tools { out.push("  ${pad_cell(clip(t.name, 24), 26)}${pad_cell(with_commas(t.n), 8)}${bar(t.n, tools[0].n, 24)}\n") }
+    }
+    if !by_day.is_empty() {
+        out.push("\nSessions by weekday (UTC)\n")
+        let most: i64 = 0
+        for d in by_day { most = std.num.max(most, d.n) }
+        let days_of: Vec<str> = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        for i in 0..7 {
+            let n: i64 = 0
+            for d in by_day { if d.name == "$i" { n = d.n } }
+            out.push("  ${days_of[i]}  ${pad_cell(bar(n, most, 24), 25)}$n\n")
+        }
+    }
+    if !most_used.is_empty() {
+        out.push("\nLongest sessions\n")
+        for s in most_used { out.push("  ${pad_cell("${s.n} messages", 16)}${clip(s.name, 70)}\n") }
+    }
+    out
+}
+
+test "sessions are found, cut, copied, exported and deleted" {
+    provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        open_store()?
+        let c = test_config("sessions")
+        add_session("20270101_a", "/w", "m", "Fox hunt", "")?
+        for i in 0..3 {
+            let _ = add_message("20270101_a", "user", "q$i", "{\"role\":\"user\",\"content\":\"q$i token=abcdefgh\"}")?
+            let _ = add_message("20270101_a", "assistant", "a$i", "{\"role\":\"assistant\",\"content\":\"<a$i>\"}")?
+        }
+        add_compaction("20270101_a", 2, "{\"role\":\"user\",\"content\":\"sum\"}")?
+        assert session_named("fox hunt") is .Ok(a) && a.messages == 6 && a.preview == "q0"
+        assert session_named("1") is .Ok(b) && b.id == "20270101_a" && session_named("2027") is .Ok(_) && session_named("zebra") is .Err(_)
+        assert next_title("Fox hunt") == "Fox hunt #2"
+        copy_session("20270101_a", "b", "Fox hunt #2", 5)?
+        assert session_messages("b")?.len() == 4 && last_compaction("b")? is .Some(k) && k.upto == 8
+        assert next_title("Fox hunt #2") == "Fox hunt #3" && retitle("b", "Fox hunt").contains("already used") && retitle("b", " new  name ") == "" && title_of("b") == "new name"
+        let t = user_turns("20270101_a")?
+        assert t.len() == 3 && t[1].1 == "q1"
+        cut_session("20270101_a", t[1].0)?
+        assert session_messages("20270101_a")?.len() == 2 && last_compaction("20270101_a")? is .Some(_)
+        cut_session("20270101_a", 1)?
+        assert last_compaction("20270101_a")? is .None
+        let .Ok(s) = session_named("b") else { assert false; return }
+        let md = export_session(s, "md", true)?
+        assert md.contains("## User\n\nq0 token=[REDACTED]") && md.contains("## Assistant\n\n<a0>")
+        assert export_session(s, "html", false)?.contains("&lt;a0&gt;") && std.json.Value.parse(export_session(s, "json", false)?)?.get_view("messages") is .Some(ms) && ms.len() == 4
+        note_usage("b", "m", Reply { tokens_in: 1200, tokens_out: 5 })
+        assert session_usage("b")?[0].tokens_in == 1200 && insights(30)?.contains("1,200")
+        drop_session(c, "b")?
+        assert session_named("b") is .Err(_)
+    }
+}
+
+test "secrets are taken out of text" {
+    let s = hide_secrets("key sk-abcdefghijklmnopqrstu and OPENAI_API_KEY=verysecret1 \"password\": \"hunter22\" Authorization: Bearer abcdefghijklmnop max_tokens: 5")
+    assert !s.contains("abcdefghijklmn") && !s.contains("verysecret1") && !s.contains("hunter22") && s.contains("max_tokens: 5")
+    assert with_commas(1234567) == "1,234,567" && with_commas(-12) == "-12" && money(0.001) == "<$$0.01"
+}
+
+priv fn is_gap(b: u8) -> bool { b == '=' || b == ':' || b == ' ' || b == '\n' || b == '\t' || b == '\\' || b == '"' || b == '\'' }

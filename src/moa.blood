@@ -1,0 +1,101 @@
+/// `/moa PROMPT`: several models give advice on the state of the task, and the acting model goes on with
+/// it. The prompts are Hermes Agent's (MIT, Nous Research). Presets come from `moa.presets`.
+namespace bhermes
+
+priv struct Advisor { model: str, url: str, key: str }
+
+priv fn advisors(c: Config, preset: str) -> Vec<Advisor> {
+    let out: Vec<Advisor> = []
+    let parsed: Option<yaml.Doc> = try yaml.Doc.parse(c.yaml_text)
+    let .Some(d) = parsed else { return out }
+    let at = d.root_id()
+    for k in ["moa", "presets", preset.clone(), "reference_models"] { if at is .Some(x) { at = d.get(x, k) } }
+    let .Some(list) = at else { return out }
+    for i in 0..d.child_count(list) {
+        let .Some(x) = d.at(list, i) else { continue }
+        let get = [("model", ""), ("base_url", ""), ("api_key", ""), ("key_env", "")]
+        for j in 0..4 { if d.get(x, get[j].0) is .Some(v) { get[j] = (get[j].0.clone(), d.as_str(v) ?? "") } }
+        let model = if get[0].1.is_empty() { d.as_str(x) ?? "" } else { get[0].1.clone() }
+        if !model.is_empty() { out.push(Advisor { model, url: get[1].1.clone(), key: if get[2].1.is_empty() && !get[3].1.is_empty() { c.secret(get[3].1) } else { get[2].1.clone() } }) }
+    }
+    out
+}
+
+/// The conversation without tool calls, as an adviser reads it.
+priv fn advice_view(msgs: Vec<Msg>, prompt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = ""
+    for m in msgs {
+        let v = std.json.Value.parse(m.json) ?? std.json.Value.Null
+        let text = arg_str(v, "content", "").trim()
+        if m.role == "user" {
+            if !open.is_empty() { out.push(text_message("assistant", open)) }
+            open = ""
+            if !text.is_empty() { out.push(text_message("user", text)) }
+            continue
+        }
+        let part = text.clone()
+        if m.role == "tool" { part = "[tool result: ${clip_middle(text, 4000, "")}]" }
+        let calls = v.get("tool_calls") ?? std.json.Value.Null
+        for i in 0..calls.len() { if calls.at_view(i) is .Some(k) && k.get_view("function") is .Some(f) { part.push("\n[called tool: ${arg_str(f, "name", "")}(${clip_middle(arg_str(f, "arguments", ""), 2000, "")})]") } }
+        if !part.trim().is_empty() { open.push("${if open.is_empty() { "" } else { "\n" }}$part") }
+    }
+    if !open.is_empty() { out.push(text_message("assistant", open)) }
+    out.push(text_message("user", if prompt.is_empty() { MOA_ASK.clone() } else { prompt }))
+    out
+}
+
+priv fn advise(c: Config, a: Advisor, view_: Vec<str>) -> std.Result<str, str> needs { Llm, Api, Front, std.sys.Clock, std.tasks.Tasks } {
+    let b = Obj.new()
+    b.text("model", a.model)
+    b.raw("messages", "[${text_message("system", MOA_SYSTEM)},${std.text.join(view_, ",")}]")
+    b.raw("stream", "true")
+    b.raw("stream_options", "{\"include_usage\":true}")
+    let r = if a.url.is_empty() { try send_with_retry(b.done(), false) } else {
+        provide { Llm.OverApi("${without_tail(a.url, "/")}/chat/completions", if a.key.is_empty() { c.api_key.clone() } else { a.key }) } { try send_with_retry(b.done(), false) }
+    }
+    match r {
+        .Ok(x) => if x.content.trim().is_empty() { .Err("empty answer") } else { .Ok(x.content.trim()) }
+        .Err(e) => .Err(e.why)
+    }
+}
+
+/// The prompt together with what the advisers said, or a reason why there is none.
+pub fn moa_message(ag: Agent, prompt: str) -> std.Result<str, str> needs { Llm, Api, Front, std.sys.Clock, std.tasks.Tasks } {
+    let c = ag.cfg.clone()
+    let preset = c.at("moa.active_preset", "")
+    if preset.is_empty() { preset = c.at("moa.default_preset", "default") }
+    let all = advisors(c, preset)
+    if all.is_empty() { return .Err("No advisers are set. Add them to ${c.home}/config.yaml:\n\nmoa:\n  presets:\n    $preset:\n      reference_models:\n        - model: NAME\n        - {model: OTHER, base_url: https://..., key_env: OTHER_API_KEY}") }
+    let view_ = advice_view(ag.msgs, prompt)
+    let said = std.tasks.for_n_bounded<std.Result<str, str>>(all.len(), 8, { i => advise(c, all[i], view_) })
+    let out = "[Mixture of Agents reference context]\nPreset: $preset\nAggregator/acting model: ${c.model}\nUse the reference responses below as private context. You are the aggregator and acting model: answer the user directly or call tools as needed.\n"
+    let good: u64 = 0
+    let lost: Vec<str> = []
+    for i in 0..said.len() {
+        match said[i] {
+            .Ok(t) => {
+                good += 1
+                out.push("\nReference $good — ${all[i].model}:\n$t\n")
+            }
+            .Err(e) => {
+                lost.push(all[i].model.clone())
+                Front.note("[adviser ${all[i].model} did not answer: ${clip(e, 200)}]")
+            }
+        }
+    }
+    if good == 0 { return .Err("None of the advisers answered.") }
+    if !lost.is_empty() && c.at("moa.presets.$preset.degraded_reference_policy", "loud") != "silent" { out.push("\n[Reference models unavailable: ${std.text.join(lost, ", ")}]\n") }
+    .Ok("$prompt\n\n$out")
+}
+
+test "advisers see calls and results as text" {
+    let r = Reply { content: "Looking", calls: [Call { id: "1", name: "terminal", args: "{}" }] }
+    let v = advice_view([Msg { id: 1, role: "user", json: text_message("user", "fix it") }, Msg { id: 2, role: "assistant", json: assistant_message(r) }, Msg { id: 3, role: "tool", json: tool_message("1", "terminal", "boom") }], "")
+    assert v.len() == 3 && v[1].contains("[called tool: terminal({})]") && v[1].contains("[tool result: boom]") && v[2].contains("current state of the task")
+    let c = test_config("moa")
+    c.yaml_text = "moa:\n  presets:\n    default:\n      reference_models:\n        - model: a\n        - {model: b, base_url: http://x, key_env: BK}\n"
+    c.env_text = "BK=kk\n"
+    let a = advisors(c, "default")
+    assert a.len() == 2 && a[1].url == "http://x" && a[1].key == "kk"
+}

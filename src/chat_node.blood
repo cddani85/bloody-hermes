@@ -1,0 +1,188 @@
+/// Small Node programs beside the gateway, for protocols that only have a library there: WhatsApp on
+/// a linked phone, encrypted Matrix rooms, Discord voice. Hermes Agent does the same for WhatsApp. The
+/// program is part of this file's users; its packages are fetched once by the user's own npm. It talks
+/// JSON lines over its standard input and output, so there is no port, and it ends when we do.
+namespace bhermes
+
+/// `opts` is one JSON object, which the program gets as its only argument. It must hold no secret.
+pub struct NodeJob { pub name: str, pub script: str, pub package: str, pub opts: str, pub secret: str = ""
+    /// A script of the package itself that has to run once, and the package that must load after it.
+    pub after: str = "", pub loads: str = "" }
+
+pub fn node_dir(c: Config, name: str) -> str { "${c.home}/platforms/$name-bridge" }
+
+fn node_env(c: Config) -> Vec<(str, str)> {
+    let more: Vec<(str, str)> = []
+    for k in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "npm_config_registry", "NPM_CONFIG_REGISTRY", "npm_config_cafile"] { if !c.secret(k).is_empty() { more.push((k.clone(), c.secret(k))) } }
+    // Newer versions of Node then use the proxy by themselves.
+    if !more.is_empty() { more.push(("NODE_USE_ENV_PROXY", "1")) }
+    mcp_child_env(c, more)
+}
+
+fn node_program(c: Config, name: str) -> Option<str> needs { std.sys.Fs } { find_program(c, name, node_env(c)) }
+
+fn node_vars(c: Config) -> Vec<str> { node_env(c).map({ e => "${e.0}=${e.1}" }) }
+
+/// "" when the packages are there, or what has to be done first.
+pub fn node_missing(c: Config, j: NodeJob) -> str needs { std.sys.Fs } {
+    if node_program(c, "node") is .None { return "Node.js is not installed (version 20 or newer, https://nodejs.org)" }
+    if (std.sys.Fs.read_text("${node_dir(c, j.name)}/installed") ?? "") == j.package { "" } else { "the packages are not installed yet" }
+}
+
+/// Writes the program and fetches its packages when they are missing or the list has changed.
+pub fn node_ready(c: Config, j: NodeJob) needs { Chat } fails { ChatError } {
+    let dir = node_dir(c, j.name)
+    let .Some(node) = node_program(c, "node") else { fail ChatError { why: node_missing(c, j), wait_ms: 300_000 } }
+    let wrote: std.Result<(), std.sys.IoError> = try {
+        make_private_dir(dir)?
+        if (std.sys.Fs.read_text("$dir/bridge.mjs") ?? "") != j.script { gw_write_private("$dir/bridge.mjs", std.bytes.of_str(j.script))? }
+        if (std.sys.Fs.read_text("$dir/package.json") ?? "") != j.package { gw_write_private("$dir/package.json", std.bytes.of_str(j.package))? }
+    }
+    if wrote is .Err(e) { fail ChatError { why: "$e" } }
+    if node_missing(c, j).is_empty() { return }
+    let .Some(npm) = node_program(c, "npm") else { fail ChatError { why: "npm is not installed, and ${j.name} needs its packages", wait_ms: 300_000 } }
+    gw_log("${j.name}: npm fetches the packages that the bridge needs, once")
+    let cmd = std.sys.command(npm)
+    // No package may run a program of its own while it is installed.
+    cmd.args = ["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel=error"]
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(node_vars(c))
+    match try run_bounded(cmd, 600_000_000_000) {
+        .Err(e) => fail ChatError { why: "npm did not start: $e", wait_ms: 300_000 }
+        .Ok(r) => if r.code != 0 || r.timed_out { fail ChatError { why: "npm install failed: ${clip(r.out.trim(), 400)}", wait_ms: 300_000 } }
+    }
+    if !j.after.is_empty() {
+        let more = std.sys.command(node)
+        more.args = [j.after.clone()]
+        more.cwd = dir.clone()
+        more.env = .Some(node_vars(c))
+        let _ = try run_bounded(more, 600_000_000_000)
+        let probe = std.sys.command(node)
+        probe.args = ["-e", "require(process.argv[1])", j.loads.clone()]
+        probe.cwd = dir.clone()
+        probe.env = .Some(node_vars(c))
+        match try run_bounded(probe, 60_000_000_000) {
+            .Err(e) => fail ChatError { why: "node did not start: $e", wait_ms: 300_000 }
+            .Ok(r) => if r.code != 0 { fail ChatError { why: "${j.loads} does not load here: ${clip(r.out.trim(), 300)}", wait_ms: 300_000 } }
+        }
+    }
+    if (try gw_write_private("$dir/installed", std.bytes.of_str(j.package))) is .Err(e) { fail ChatError { why: "$e" } }
+}
+
+priv struct NodeProc { child: std.sys.IoChild, rx: std.bytes.Bytes }
+
+/// Runs the program until it ends or the task is cancelled. What it tells goes to the queue `queue`;
+/// what `node_ask` asks goes to it. Always fails in the end, for the reconnect loop.
+pub fn node_serve(c: Config, j: NodeJob, queue: str) needs { Chat, GwHub } fails { ChatError } {
+    node_ready(c, j)?
+    let dir = node_dir(c, j.name)
+    let cmd = std.sys.command(node_program(c, "node") ?? "node")
+    cmd.args = ["bridge.mjs", j.opts.clone()]
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(node_vars(c))
+    for d in ["ask", "log"] { let _: Option<()> = try make_private_dir("$dir/$d") }
+    let log = "$dir/log/bridge.log"
+    let size: Option<std.sys.Stat> = try std.sys.Fs.stat(log)
+    if size is .Some(s) && s.len > 2_000_000 { let _: Option<()> = try std.sys.Fs.rename(log, "$log.1") }
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: log }, own_group: true, reset_sigpipe: true }) {
+        .Ok(x) => x
+        .Err(e) => fail ChatError { why: "node did not start: $e" }
+    }
+    let p = NodeProc { child: move child, rx: std.bytes.Bytes.new() }
+    // Passwords go through the pipe, where no list of processes shows them.
+    if !j.secret.is_empty() { let _: Option<()> = try p.child.write_all(std.bytes.of_str("${j.secret}\n").view_of()) }
+    GwHub.set("node:${j.name}:on", "1")
+    let why = node_loop(c, j, queue, mut p)
+    let _ = GwHub.take("node:${j.name}:on")
+    GwHub.forget("node:${j.name}:re:")
+    while GwHub.hook_take("node:${j.name}", 0) is .Some(_) {}
+    let NodeProc { child, rx: _ } = move p
+    child.close_stdin()
+    let end: Option<Option<std.sys.Exit>> = try child.wait_within(3_000_000_000)
+    std.sys.IoChild.abort(move child)
+    let _ = end
+    fail ChatError { why, retry: true }
+}
+
+/// Moves lines in both directions. Answers why it ended.
+priv fn node_loop(c: Config, j: NodeJob, queue: str, mut p: NodeProc) -> str needs { Chat, GwHub } {
+    let said = ""
+    let looked: i64 = 0
+    while !std.tasks.scope_cancelled() {
+        loop {
+            let end = std.bytes.find_byte(p.rx.view_of(), 0, p.rx.len(), '\n')
+            if end >= p.rx.len() { break }
+            let line = std.text.from_utf8_lossy(p.rx.view_of()[0..end])
+            p.rx.consume(end + 1)
+            let v = json_value(line)
+            let re = json_text(v, "re")
+            if re.starts_with("file-") { node_file_answer(c, j, re, line) } else if !re.is_empty() {
+                // Nobody waits any more for an answer that comes too late.
+                if GwHub.take("node:${j.name}:wait:$re") == "1" { GwHub.set("node:${j.name}:re:$re", line) }
+            } else if json_text(v, "event") == "exit" { said = json_text(v, "why") } else if !v.is_null() && !GwHub.hook_put(queue, line) { gw_log("${j.name}: too many events wait, one was dropped") }
+        }
+        if p.rx.len() > 64_000_000 { return "the bridge sends a line without end" }
+        loop {
+            let got = GwHub.hook_take("node:${j.name}", 0)
+            let .Some(body) = got else { break }
+            if (try p.child.write_all(std.bytes.of_str("$body\n").view_of())) is .Err(_) { return if said.is_empty() { "the bridge has ended" } else { said } }
+        }
+        if now_ms() - looked > 500 {
+            looked = now_ms()
+            node_files(c, j)
+        }
+        match try p.child.read_stdout_within(mut p.rx, 40_000_000) {
+            .Ok(0) => return if said.is_empty() { "the bridge has ended, see ${node_dir(c, j.name)}/log/bridge.log" } else { said }
+            .Ok(_) => {}
+            .Err(e) => if !(e.kind is .TimedOut) { return "$e" }
+        }
+    }
+    "stopped"
+}
+
+/// Questions of other processes of this user, such as `bhermes send`, come as files.
+priv fn node_files(c: Config, j: NodeJob) needs { Chat, GwHub } {
+    let dir = "${node_dir(c, j.name)}/ask"
+    for f in std.sys.Fs.list(dir) ?? [] {
+        if !f.name.ends_with(".json") { continue }
+        let text = std.sys.Fs.read_text("$dir/${f.name}") ?? ""
+        let _: Option<()> = try std.sys.Fs.remove("$dir/${f.name}")
+        let v = json_value(text)
+        if v.is_object() && json_text(v, "id") == f.name[..f.name.len() - 5] { let _ = GwHub.hook_put("node:${j.name}", v.encode()) }
+    }
+}
+
+priv fn node_file_answer(c: Config, j: NodeJob, re: str, line: str) needs { Chat } { let _: Option<()> = try gw_write_private("${node_dir(c, j.name)}/ask/${safe_leaf(re)}.out", std.bytes.of_str(line)) }
+
+/// Asks the program for `op` and waits for its answer, in the gateway or from another process.
+pub fn node_ask(c: Config, name: str, op: str, args: Obj, wait_ms: u64) -> std.json.Value needs { Chat, GwHub } fails { ChatError } {
+    let here = GwHub.get("node:$name:on") == "1"
+    let id = "${if here { "" } else { "file-" }}${clip(new_id().replace("-", ""), 16)}"
+    let o = args.clone()
+    o.text("id", id)
+    o.text("op", op)
+    let dir = "${node_dir(c, name)}/ask"
+    if here {
+        GwHub.set("node:$name:wait:$id", "1")
+        if !GwHub.hook_put("node:$name", o.done()) { fail ChatError { why: "the $name bridge is too busy", retry: true } }
+    } else {
+        if gateway_pid(c).is_empty() || gateway_pid(c) == GwHub.get("pid") { fail ChatError { why: "the $name bridge is not running", retry: !GwHub.get("pid").is_empty() } }
+        if (try gw_write_private("$dir/$id.json", std.bytes.of_str(o.done()))) is .Err(e) { fail ChatError { why: "$e" } }
+    }
+    let end = now_ms() + wait_ms.to_i64()
+    let got = ""
+    while got.is_empty() && now_ms() < end && !std.tasks.scope_cancelled() {
+        gw_nap(20)
+        if here {
+            got = GwHub.take("node:$name:re:$id")
+            if got.is_empty() && GwHub.get("node:$name:on").is_empty() { fail ChatError { why: "the $name bridge has ended", retry: true } }
+        } else { got = std.sys.Fs.read_text("$dir/$id.out") ?? "" }
+    }
+    let _ = GwHub.take("node:$name:wait:$id")
+    if !here { for x in ["json", "out"] { let _: Option<()> = try std.sys.Fs.remove("$dir/$id.$x") } }
+    // A message that may have gone out is not sent twice.
+    if got.is_empty() { fail ChatError { why: "the $name bridge did not answer in time" } }
+    let v = json_value(got)
+    if arg_bool(v, "ok", false) { return json_member(v, "result") }
+    fail ChatError { why: clip(json_text(v, "error"), 400), retry: arg_bool(v, "retry", false) }
+}
