@@ -61,17 +61,30 @@ pub struct Agent {
     /// The hooks of this session, and the files this turn wrote.
     pub hooks: Vec<Hook> = []
     pub edited: Vec<str> = []
+    /// 0 for a session of the user's, 1 for its subagents, and so on.
+    pub depth: i64 = 0
+    /// The front end shows `delegation_news`, so subagents may run in the background.
+    pub later: bool = false
+    /// Nobody watches, so a tool that keeps failing may end the turn.
+    pub unattended: bool = false
+    /// "background_review" when the program itself wrote the request.
+    pub origin: str = "foreground"
+    pub guard: LoopGuard = LoopGuard {}
+    pub notes: FolderNotes = FolderNotes {}
+    /// Skills this run has read, by name and name/file.
+    pub viewed: Vec<str> = []
+    /// What external memory adds to the current message, on the wire only.
+    priv recall: str = ""
 }
 
 /// What a tool may answer a script with.
 const SCRIPT_RESULT: u64 = 5_000_000
-const MAX_CHILDREN: u64 = 10
 const KEEP_RECENT: u64 = 20
 /// Each needs at least this many new messages before the history is shortened again.
 const COMPACT_GAP: u64 = 6
 
 pub fn Agent.new(c: Config, sid: str, cwd: str, mode: Approval, system: str) -> Agent {
-    Agent { cfg: c.clone(), sid: sid.clone(), cwd: start_cwd(c, cwd), mode, system: system.clone(), tools: tool_list(c, false) }
+    Agent { cfg: c.clone(), sid: sid.clone(), cwd: start_cwd(c, cwd), mode, system: system.clone(), tools: delegation_tools(c, tool_list(c, false), false) }
 }
 
 priv fn warn_db(r: std.Result<(), sql.Error>) needs { Front } {
@@ -138,9 +151,11 @@ priv fn request_body(ag: Agent, with_tools: bool) -> str {
     b.push_str(std.json.encode<str>(ag.cfg.model))
     b.push_str(",\"messages\":[")
     b.push_str(text_message("system", ag.system))
-    for m in ag.msgs {
+    let last = ag.msgs.len()
+    if !ag.recall.is_empty() { for i in 0..ag.msgs.len() { if ag.msgs[i].role == "user" && message_text(ag.msgs[i].json).starts_with(ag.request) { last = i } } }
+    for i in 0..ag.msgs.len() {
         b.push_byte(',')
-        b.push_str(m.json)
+        if i == last { b.push_str(text_message("user", "${message_text(ag.msgs[i].json)}\n\n${ag.recall}")) } else { b.push_str(ag.msgs[i].json) }
     }
     b.push_str("]")
     if with_tools && ag.tools != "[]" {
@@ -170,13 +185,13 @@ priv struct Done { text: str, files: Vec<(str, str)> = [], shown: Option<Shown> 
 /// Every tool it has as a JSON array, also those that tool search keeps out of the request.
 pub fn Agent.known_tools(ag: Agent) -> str {
     if ag.set.json.is_empty() { return ag.tools.clone() }
-    let all: Vec<str> = []
-    for d in ag.set.direct { all.push(d.json.clone()) }
-    for d in ag.set.held { all.push(d.json.clone()) }
-    json_array(all)
+    if ag.set.held.is_empty() || ag.tools.len() <= 2 { return ag.tools.clone() }
+    let held: Vec<str> = []
+    for d in ag.set.held { held.push(d.json.clone()) }
+    "${ag.tools[0..ag.tools.len() - 1]},${std.text.join(held, ",")}]"
 }
 
-priv fn Agent.may_use(ag: Agent, name: str) -> bool {
+pub fn Agent.may_use(ag: Agent, name: str) -> bool {
     if ag.set.json.is_empty() || is_bridge_tool(name) { return ag.tools.contains("\"name\":${std.json.encode<str>(name)}") }
     ag.set.direct.any({ d => d.name == name }) || ag.set.held.any({ d => d.name == name })
 }
@@ -290,77 +305,6 @@ priv fn run_todo(mut ag: Agent, a: std.json.Value) -> str {
     "{\"todos\":${json_array(rows)}}"
 }
 
-/// One subagent, on its own database connection: a connection cannot be shared between tasks.
-priv fn run_child(ag: Agent, n: u64, goal: str, context: str) -> str
-    needs { Sys, Llm, Web, Api, Front } {
-    try {
-        provide { sql.sqlite.Open(db_path(ag.cfg), .{ trusted: true }) } { child_result(ag, n, goal, context) }
-    } catch { e => "{\"task_index\":$n,\"status\":\"failed\",\"error\":${std.json.encode<str>("Could not open the session store: $e")}}" }
-}
-
-priv fn child_result(ag: Agent, n: u64, goal: str, context: str) -> str
-    needs { Sys, sql.Db, Llm, Web, Api, Front } {
-    let begun = std.sys.Clock.now()
-    let kid = Agent.new(ag.cfg, "${ag.sid}-c${new_id()}", ag.cwd, if ag.mode == .Yolo { .Yolo } else { .Deny }, child_prompt(ag.cwd, goal, context))
-    kid.parent = ag.sid.clone()
-    kid.alone = ag.alone.clone()
-    kid.tools = tools_within(tool_list(ag.cfg, true), ag.known_tools())
-    kid.start(goal)
-    if has_hook(ag, "subagent_start") {
-        let o = Obj.new()
-        o.text("parent_session_id", ag.sid)
-        o.text("child_session_id", kid.sid)
-        o.raw("child_role", "null")
-        o.text("child_goal", goal)
-        let _ = fire_hooks(ag.cfg, ag.hooks, "subagent_start", o.done(), ag.cwd)
-    }
-    let end = try kid.turn(goal)
-    if has_hook(ag, "subagent_stop") {
-        let o = Obj.new()
-        o.text("parent_session_id", ag.sid)
-        o.text("child_session_id", kid.sid)
-        o.raw("child_role", "null")
-        o.text("child_summary", match end { .Ok(t) => clip_middle(t, 24_000, ""), .Err(e) => e.why.clone() })
-        o.text("child_status", if end is .Ok(_) { "completed" } else { "failed" })
-        o.num("duration_ms", ((std.sys.Clock.now() - begun) / 1_000_000).to_i64())
-        let _ = fire_hooks(ag.cfg, ag.hooks, "subagent_stop", o.done(), ag.cwd)
-    }
-    close_shell(kid.cfg, kid.sid)
-    close_browsers(kid.cfg, kid.sid)
-    let o = Obj.new()
-    o.num("task_index", n.to_i64())
-    match end {
-        .Ok(text) => {
-            o.text("status", "completed")
-            o.text("summary", clip_middle(text, 24_000, ""))
-        }
-        .Err(e) => {
-            o.text("status", "failed")
-            o.text("error", e.why)
-        }
-    }
-    o.num("api_calls", kid.api_calls)
-    o.raw("duration_seconds", std.text.fmt_f64_fixed((std.sys.Clock.now() - begun).to_f64() / 1e9, 2))
-    o.raw("tokens", "{\"input\":${kid.tokens_in},\"output\":${kid.tokens_out}}")
-    o.raw("tool_trace", std.json.encode<Vec<str>>(kid.tools_used))
-    o.done()
-}
-
-priv fn run_delegate(ag: Agent, a: std.json.Value) -> str
-    needs { Sys, Llm, Web, Api, Front } {
-    let jobs: Vec<(str, str)> = []
-    if a.get_view("tasks") is .Some(list) {
-        for i in 0..list.len() {
-            if list.at_view(i) is .Some(t) { jobs.push((arg_str(t, "goal", ""), arg_str(t, "context", ""))) }
-        }
-    }
-    if jobs.is_empty() { return tool_error("delegate_task needs tasks") }
-    if jobs.len() > MAX_CHILDREN { return tool_error("At most $MAX_CHILDREN tasks can run in one call; you sent ${jobs.len()}") }
-    for j in jobs { if j.0.trim().is_empty() { return tool_error("Every task needs a goal") } }
-    let rows = std.tasks.for_n_bounded<str>(jobs.len(), jobs.len(), { i => run_child(ag, i, jobs[i].0, jobs[i].1) })
-    "{\"results\":${json_array(rows)}}"
-}
-
 priv fn run_edit(mut ag: Agent, name: str, a: std.json.Value) -> Done needs { Sys, sql.Db, Front } {
     let whole = arg_str(a, "patch", "")
     let text = if !whole.is_empty() { whole.clone() } else if name == "patch" { "- ${arg_str(a, "old_string", "")}\n+ ${arg_str(a, "new_string", "")}" } else { arg_str(a, "content", "") }
@@ -435,6 +379,8 @@ priv fn run_tool(mut ag: Agent, call: Call) -> Done
     let parsed: Option<std.json.Value> = try std.json.Value.parse(if call.args.trim().is_empty() { "{}" } else { call.args })
     let .Some(a) = parsed else { return Done { text: tool_error("The arguments are not valid JSON") } }
     if !ag.may_use(call.name) { return Done { text: tool_error("Unknown tool '${call.name}'") } }
+    let no = guidance_refusal(ag.cfg, call.name, a)
+    if !no.is_empty() { return Done { text: no } }
     let is_child = !ag.parent.is_empty()
     let forbidden = tool_refusal(ag, call.name, call.args)
     if !forbidden.is_empty() { return Done { text: forbidden } }
@@ -469,9 +415,16 @@ priv fn run_tool(mut ag: Agent, call: Call) -> Done
             Done { text: run_process(ag.cfg, ag.sid, ag.parent, a) }
         }
         "todo_list" => Done { text: run_todo(mut ag, a) }
-        "skill_manage" => Done { text: run_skill_manage(ag.cfg, a) }
-        "memory" if !is_child => Done { text: run_memory(ag.cfg, a) }
-        "delegate_task" if !is_child => Done { text: run_delegate(ag, a) }
+        "skill_manage" => {
+            let no = unread_skill(ag, a)
+            Done { text: if no.is_empty() { run_skill_manage(ag.cfg, a, ag.origin) } else { no } }
+        }
+        "memory" if ag.depth == 0 => {
+            let text = run_memory_as(ag.cfg, a, ag.origin)
+            mirror_memory(ag.cfg, ag.sid, a, text)
+            Done { text }
+        }
+        "delegate_task" => Done { text: run_delegate(ag, a) }
         "tool_search" => Done { text: run_tool_search(ag.cfg, ag.set, a, mut ag.search_shown, mut ag.search_misses) }
         "tool_describe" => Done { text: run_tool_describe(ag.cfg, ag.set, a) }
         _ if is_read_only(call.name) => run_read_only(ag, call)
@@ -500,8 +453,10 @@ priv fn is_from_outside(name: str) -> bool {
 /// The results of one step may fill this much together.
 const STEP_BYTES: u64 = 200_000
 
-/// `k` is the call as the model wrote it, `name` the tool that ran.
-priv fn finish_call(mut ag: Agent, k: Call, name: str, d: Done) needs { Sys, sql.Db, Front } {
+/// Files the result of a call: checks it for loops and secrets, and adds what belongs to it.
+priv fn finish_call(mut ag: Agent, p: Planned, d: Done) needs { Sys, sql.Db, Front } {
+    let k = p.call.clone()
+    let name = k.name.clone()
     if name == "write_file" || name == "patch" { for f in d.files { if !ag.edited.contains(f.0) { ag.edited.push(f.0.clone()) } } }
     for f in d.files { ag.seen.insert(f.0.clone(), f.1.clone()) }
     if d.shown is .Some(r) {
@@ -513,8 +468,14 @@ priv fn finish_call(mut ag: Agent, k: Call, name: str, d: Done) needs { Sys, sql
     let full = ag.step_bytes + clean.len() > result_cap(ag.cfg, STEP_BYTES)
     let text = stored_result(ag.cfg, ag.sid, name, clean, if full { 4000 } else { result_limit(ag.cfg, name) })
     if is_from_outside(name) && text.len() >= 32 { text = untrusted(name, text) }
+    if !p.refused {
+        // The guard may answer a repeated result with a reference to the first, or add a note to it.
+        let heard = ag.guard.after(ag.cfg, k, clean, ag.unattended)
+        if heard.len() > clean.len() && heard.starts_with(clean) { text.push(heard[clean.len()..]) } else if heard != clean { text = heard }
+        text.push(call_notes(mut ag, k, clean))
+    }
     ag.step_bytes += text.len()
-    add(mut ag, "tool", text, tool_message(k.id, k.name, text))
+    add(mut ag, "tool", text, tool_message(p.shown.id, p.shown.name, text))
 }
 
 /// The tools for the next requests: toolsets, MCP servers and plugins can change between turns.
@@ -539,7 +500,45 @@ priv fn refresh_tools(mut ag: Agent) needs { Sys, Front } {
 }
 
 /// A call, the tool it means, and the answer if that is already known.
-priv struct Planned { shown: Call, call: Call, answer: str = "" }
+/// `refused` marks an answer that stands for a call which never ran.
+priv struct Planned { shown: Call, call: Call, answer: str = "", refused: bool = false }
+
+/// The hooks and the loop guard may answer a call before it runs.
+priv fn ready_call(mut ag: Agent, mut p: Planned) needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    if p.answer.is_empty() {
+        let no = ag.guard.before(ag.cfg, p.call)
+        if !no.is_empty() {
+            p.answer = no
+            p.refused = true
+        }
+    }
+    before_call(ag, mut p)
+}
+
+/// Runs a call and remembers the files that it made.
+priv fn run_tracked(mut ag: Agent, k: Call) -> Done needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let absent = absent_paths(ag.cfg, ag.cwd, k.name, k.args)
+    let d = run_tool(mut ag, k)
+    track_new(ag.cfg, absent)
+    d
+}
+
+/// What goes below a result: coding advice, and the notes of folders that the call has touched.
+priv fn call_notes(mut ag: Agent, k: Call, result: str) -> str needs { Sys } {
+    let a = std.json.Value.parse(k.args) ?? std.json.Value.Null
+    if k.name == "skill_view" && !result.starts_with("{\"error\"") {
+        let file = arg_str(a, "file_path", "")
+        if file.is_empty() {
+            note_skill(ag.cfg, arg_str(a, "name", ""), "view")
+            lend_skill_env(ag.cfg, ag.sid, arg_str(a, "name", ""))
+        }
+        ag.viewed.push("${arg_str(a, "name", "")}/${if file.is_empty() { "SKILL.md" } else { file }}")
+    }
+    let out = ""
+    if k.name == "write_file" || k.name == "patch" || k.name == "skill_manage" { out.push(guidance_note(ag.cfg, k.name, a, result)) }
+    if !is_sandboxed(ag.cfg) { out.push(redact(ag.cfg, ag.notes.for_call(ag.cfg, ag.cwd, k))) }
+    out
+}
 
 priv fn plan_call(ag: Agent, k: Call) -> Planned needs { Mcp } {
     if ag.set.json.is_empty() { return Planned { shown: k.clone(), call: k.clone() } }
@@ -617,38 +616,70 @@ priv fn after_call(ag: Agent, p: Planned, mut d: Done) needs { Sys } {
     } }
 }
 
-/// Runs the calls in order. A run of read-only calls goes out in parallel.
-priv fn run_calls(mut ag: Agent, calls: Vec<Call>)
+/// Runs the calls in order. A run of read-only calls goes out in parallel. `bad` holds the answers
+/// of calls that cannot run as they are, and "" for the others.
+priv fn run_calls(mut ag: Agent, calls: Vec<Call>, bad: Vec<str>)
     needs { Sys, sql.Db, Llm, Web, Api, Front } {
     ag.step_bytes = 0
     ag.snapped = []
     let plan: Vec<Planned> = []
     for k in calls { plan.push(plan_call(ag, k)) }
     let i: u64 = 0
+    for j in 0..plan.len() { if !bad[j].is_empty() {
+        plan[j].answer = bad[j].clone()
+        plan[j].refused = true
+    } }
     while i < plan.len() {
         let end = i
         while end < plan.len() && may_overlap(ag, plan[end]) { end += 1 }
         if end - i > 1 {
-            for j in i..end { before_call(ag, mut plan[j]) }
+            for j in i..end { ready_call(mut ag, mut plan[j]) }
             for j in i..end { announce(ag, plan[j].call) }
             let from = i
             let all_done = std.tasks.for_n_bounded<Done>(end - i, 8, { n => run_overlapping(ag, plan[from + n]) })
             for n in 0..all_done.len() {
                 after_call(ag, plan[from + n], mut all_done[n])
-                finish_call(mut ag, plan[from + n].shown, plan[from + n].call.name, all_done[n])
+                finish_call(mut ag, plan[from + n], all_done[n])
             }
             i = end
             continue
         }
-        before_call(ag, mut plan[i])
+        ready_call(mut ag, mut plan[i])
         announce(ag, plan[i].call)
         let begun = std.sys.Clock.now()
-        let d = if end > i || !plan[i].answer.is_empty() { run_overlapping(ag, plan[i]) } else { run_tool(mut ag, plan[i].call) }
+        let d = if end > i || !plan[i].answer.is_empty() { run_overlapping(ag, plan[i]) } else { run_tracked(mut ag, plan[i].call) }
         d.ms = ((std.sys.Clock.now() - begun) / 1_000_000).to_i64()
         after_call(ag, plan[i], mut d)
-        finish_call(mut ag, plan[i].shown, plan[i].call.name, d)
+        finish_call(mut ag, plan[i], d)
         i += 1
     }
+}
+
+/// Puts one line in the place of each large tool result before message `cut`. Answers the bytes saved.
+priv fn prune_results(mut ag: Agent, cut: u64) -> u64 {
+    let calls: Map<str, (str, str)> = Map.new()
+    let saved: u64 = 0
+    for i in 0..cut {
+        let role = ag.msgs[i].role.clone()
+        if role == "assistant" && ag.msgs[i].json.contains("\"tool_calls\"") {
+            let v = std.json.Value.parse(ag.msgs[i].json) ?? std.json.Value.Null
+            let list = v.get("tool_calls") ?? std.json.Value.Null
+            for n in 0..list.len() {
+                if list.at_view(n) is .Some(k) && k.get_view("function") is .Some(f) { calls.insert(arg_str(k, "id", ""), (arg_str(f, "name", ""), arg_str(f, "arguments", ""))) }
+            }
+        }
+        if role == "tool" && ag.msgs[i].json.len() > 600 {
+            let v = std.json.Value.parse(ag.msgs[i].json) ?? std.json.Value.Null
+            let id = arg_str(v, "tool_call_id", "")
+            let k = calls.lookup(id) ?? (arg_str(v, "name", "tool"), "{}")
+            let next = tool_message(id, k.0, result_stub(k.0, k.1, arg_str(v, "content", "")))
+            if next.len() < ag.msgs[i].json.len() {
+                saved += ag.msgs[i].json.len() - next.len()
+                ag.msgs[i].json = next
+            }
+        }
+    }
+    saved
 }
 
 /// The first message to keep: as many recent messages as fit in `budget` bytes, 20 at most, and
@@ -778,7 +809,12 @@ pub fn Agent.mend(mut ag: Agent) {
 
 /// One model answer. Shortens the history once if the server says that it is too long.
 priv fn ask_fitting(mut ag: Agent) -> Reply needs { Llm, sql.Db, std.sys.Clock, Front, std.tasks.Tasks } fails { LlmError } {
-    if ag.msgs.len() >= ag.compact_after && estimated_tokens(ag) > ag.cfg.context_length / 2 { let _ = ag.compact(ag.cfg.context_length / 2) }
+    if ag.msgs.len() >= ag.compact_after && estimated_tokens(ag) > ag.cfg.context_length / 2 {
+        // Old results go first. When that frees a good part, the conversation itself can stay.
+        let saved = prune_results(mut ag, keep_from(ag.msgs, ag.cfg.context_length / 2))
+        if saved > 0 { ag.last_prompt = 0 }
+        if saved < ag.cfg.context_length / 2 || estimated_tokens(ag) > ag.cfg.context_length * 2 / 5 { let _ = ag.compact(ag.cfg.context_length / 2) }
+    }
     match try ask(mut ag, true) {
         .Ok(r) => r
         .Err(e) => {
@@ -811,6 +847,8 @@ priv fn tell(mut ag: Agent, news: Vec<str>) needs { sql.Db, std.sys.Clock, Front
 pub fn Agent.turn(mut ag: Agent, text: str) -> str
     needs { Sys, sql.Db, Llm, Web, Api, Front } fails { LlmError } {
     ag.request = text.clone()
+    ag.guard = LoopGuard.new()
+    ag.recall = if ag.depth == 0 && ag.origin == "foreground" { recall_for(ag.cfg, ag.sid, text) } else { "" }
     ag.edited = []
     let fresh = ag.msgs.is_empty()
     refresh_tools(mut ag)
@@ -889,6 +927,13 @@ priv fn steps(mut ag: Agent) -> str
             add(mut ag, "user", "", text_message("user", "Your last answer was empty. Use the tool results above and go on with the task, or give your final answer."))
             continue
         }
+        let bad: Vec<str> = []
+        let all_tools = if r.calls.is_empty() { "" } else { ag.known_tools() }
+        for i in 0..r.calls.len() {
+            let k = r.calls[i].clone()
+            bad.push(mend_call(all_tools, mut k, r.finish == "length"))
+            r.calls[i] = k
+        }
         add(mut ag, "assistant", r.content, assistant_message(r))
         if r.calls.is_empty() {
             said.push(r.content)
@@ -905,7 +950,11 @@ priv fn steps(mut ag: Agent) -> str
                 continue
             }
             let more = unfinished(ag, said, checks)
-            if more.is_empty() { return said }
+            if more.is_empty() {
+                if ag.depth == 0 && ag.origin == "foreground" { hand_over(ag.cfg, ag.sid) }
+                if ag.depth == 0 { sweep_scratch(ag.cfg) }
+                return said
+            }
             checks += 1
             said = ""
             add(mut ag, "user", "", text_message("user", more))
@@ -913,11 +962,16 @@ priv fn steps(mut ag: Agent) -> str
         }
         said = ""
         if ag.live && !r.content.is_empty() { Front.text("\n") }
-        run_calls(mut ag, r.calls)
+        run_calls(mut ag, r.calls, bad)
         if std.tasks.scope_cancelled() { fail LlmError { why: "Interrupted", retry: false } }
         if ag.parent.is_empty() { tell(mut ag, process_news(ag.cfg, ag.sid).notices) }
+        if !ag.parent.is_empty() { for m in take_inbox(ag.sid) {
+            if m.kind == "stop" { fail LlmError { why: "Stopped", retry: false } }
+            add(mut ag, "user", m.text, text_message("user", m.text))
+        } }
+        if !ag.guard.halt.is_empty() { break }
     }
-    add(mut ag, "user", "", text_message("user", "You've reached the maximum number of tool-calling iterations allowed. Please provide a final response summarizing what you've found and accomplished so far, without calling any more tools."))
+    add(mut ag, "user", "", text_message("user", if !ag.guard.halt.is_empty() { "${ag.guard.halt} Tell the user what you found and what stopped you, without calling any more tools." } else { "You've reached the maximum number of tool-calling iterations allowed. Please provide a final response summarizing what you've found and accomplished so far, without calling any more tools." }))
     let r = ask(mut ag, false)?
     add(mut ag, "assistant", r.content, text_message("assistant", r.content))
     r.content
@@ -1031,6 +1085,7 @@ test "a few huge messages are shortened too, and the request survives" {
     provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, sql.sqlite.Memory, Front.Nobody, Llm.Script([]) } {
         open_store()?
         let ag = test_agent("huge")
+        ag.tools = "[]"
         ag.cfg.context_length = 20_000
         ag.start("x")
         ag.request = "count the beans in /b"

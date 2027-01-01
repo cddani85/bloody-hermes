@@ -1,0 +1,137 @@
+/// The background review: after a turn, a separate process reads the conversation again and keeps what
+/// was worth learning in memory or in a skill. The prompts are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const REVIEW_TABLES: str = """
+CREATE TABLE IF NOT EXISTS reviews(session TEXT PRIMARY KEY, turns INTEGER NOT NULL DEFAULT 0, steps INTEGER NOT NULL DEFAULT 0, pid INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, session TEXT NOT NULL, text TEXT NOT NULL);
+"""
+
+pub fn add_notice(sid: str, text: str) needs { sql.Db } {
+    let _: Option<()> = try sql.exec_script(REVIEW_TABLES)
+    let _: Option<i64> = try sql"INSERT INTO notices(session, text) VALUES(${sid}, ${text})".exec()
+}
+
+@derive(sql.Row) priv struct NoticeRow { id: i64, text: str }
+
+/// What background work wants to tell the user of this session.
+pub fn take_notices(sid: str) -> Vec<str> needs { sql.Db } {
+    let rows: Option<Vec<NoticeRow>> = try sql"SELECT id, text FROM notices WHERE session = ${sid} ORDER BY id".query_as<NoticeRow>()
+    let out: Vec<str> = []
+    for r in rows ?? [] {
+        out.push(r.text.clone())
+        let _: Option<i64> = try sql"DELETE FROM notices WHERE id = ${r.id}".exec()
+    }
+    out
+}
+
+@derive(sql.Row) priv struct ReviewRow { turns: i64, steps: i64, pid: i64 }
+
+/// Counts the turn that just ended and starts a review when one is due. For front ends, after
+/// `Agent.turn` of a session with a person in it. `steps` is how many model calls the turn took.
+pub fn review_after_turn(ag: Agent, steps: i64) needs { Sys, sql.Db } {
+    let c = ag.cfg.clone()
+    if ag.depth > 0 || ag.origin != "foreground" || c.at("auxiliary.background_review.enabled", "true") == "false" { return }
+    let _: Option<()> = try sql.exec_script(REVIEW_TABLES)
+    let _: Option<i64> = try sql"INSERT INTO reviews(session, turns, steps) VALUES(${ag.sid}, 1, ${steps}) ON CONFLICT(session) DO UPDATE SET turns = turns + 1, steps = steps + ${steps}".exec()
+    let rows: Option<Vec<ReviewRow>> = try sql"SELECT turns, steps, pid FROM reviews WHERE session = ${ag.sid}".query_as<ReviewRow>()
+    let .Some(r) = rows else { return }
+    if r.is_empty() || child_alive(r[0].pid) { return }
+    let every = parsed_i64(c.at("memory.nudge_interval", "10")) ?? 10
+    let each = parsed_i64(c.at("skills.creation_nudge_interval", "10")) ?? 10
+    // In a long conversation most of the history has been looked at before.
+    if ag.msgs.len() > 80 { each *= 4 }
+    let for_memory = every > 0 && r[0].turns >= every && (memory_enabled(c, "memory") || memory_enabled(c, "user"))
+    let for_skills = each > 0 && r[0].steps >= each
+    if !for_memory && !for_skills { return }
+    let what = if for_memory && for_skills { "both" } else if for_memory { "memory" } else { "skills" }
+    let _: Option<()> = try make_private_dir("${c.home}/logs")
+    let pid = start_self(c, ["review-run", ag.sid.clone(), what, ag.cwd.clone()], "${c.home}/logs/review.log").to_i64()
+    if for_memory { let _: Option<i64> = try sql"UPDATE reviews SET turns = 0 WHERE session = ${ag.sid}".exec() }
+    if for_skills { let _: Option<i64> = try sql"UPDATE reviews SET steps = 0 WHERE session = ${ag.sid}".exec() }
+    let _: Option<i64> = try sql"UPDATE reviews SET pid = ${pid} WHERE session = ${ag.sid}".exec()
+}
+
+/// What the review saved, as short lines for the user.
+priv fn review_actions(msgs: Vec<Msg>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let calls: Map<str, (str, str)> = Map.new()
+    for i in from..msgs.len() {
+        let v = std.json.Value.parse(msgs[i].json) ?? std.json.Value.Null
+        let list = v.get("tool_calls") ?? std.json.Value.Null
+        for n in 0..list.len() { if list.at_view(n) is .Some(k) && k.get_view("function") is .Some(f) { calls.insert(arg_str(k, "id", ""), (arg_str(f, "name", ""), arg_str(f, "arguments", ""))) } }
+        if msgs[i].role != "tool" { continue }
+        let text = arg_str(v, "content", "")
+        if !text.contains("\"success\":true") { continue }
+        let (name, args) = calls.lookup(arg_str(v, "tool_call_id", "")) ?? ("", "")
+        let a = std.json.Value.parse(args) ?? std.json.Value.Null
+        let staged = if text.contains("\"staged\":true") { " (waits for your approval: /${if name == "memory" { "memory" } else { "skills" }} pending)" } else { "" }
+        let line = ""
+        if name == "memory" { line = "${if arg_str(a, "target", "") == "user" { "User profile" } else { "Memory" }} updated$staged" }
+        if name == "skill_manage" && a.get_view("operations") is .Some(ops) {
+            for n in 0..ops.len() {
+                if ops.at_view(n) is .Some(op) {
+                    let did = match arg_str(op, "action", "") { "create" => "created", "delete" => "archived", _ => "updated" }
+                    line = "Skill '${arg_str(op, "name", "")}' $did$staged"
+                }
+            }
+        }
+        if !line.is_empty() && !out.contains(line) { out.push(line) }
+    }
+    out
+}
+
+/// The older part of a conversation in short lines, and the rest as it was.
+priv fn digest(msgs: Vec<Msg>) -> Vec<Msg> {
+    let from = keep_from(msgs, 200_000)
+    if from == 0 { return msgs.clone() }
+    let text = "[Earlier conversation digest — older turns summarised. Recent turns follow verbatim below.]"
+    for i in 0..from {
+        let v = std.json.Value.parse(msgs[i].json) ?? std.json.Value.Null
+        let said = arg_str(v, "content", "").replace("\n", " ")
+        if msgs[i].role == "user" && !said.is_empty() { text.push("\nUSER: ${clip(said, 300)}") }
+        if msgs[i].role == "assistant" && !said.is_empty() { text.push("\nASSISTANT: ${clip(said, 200)}") }
+    }
+    let out: Vec<Msg> = [Msg { id: 0, role: "user", json: text_message("user", text) }]
+    for i in from..msgs.len() { out.push(msgs[i].clone()) }
+    out
+}
+
+/// An agent for work the program starts by itself: few tools, no questions, and marked as such.
+pub fn background_agent(c: Config, sid: str, cwd: str, prompt: str) -> Agent {
+    let mine = c.clone()
+    let model = c.at("auxiliary.background_review.model", "")
+    if !model.is_empty() && model != "auto" { mine.model = model }
+    mine.max_turns = 16
+    let ag = Agent.new(mine, sid, cwd, .Deny, prompt)
+    ag.origin = "background_review"
+    ag.unattended = true
+    ag.tools = only_tools(ag.tools, ["read_file", "search_files", "memory"], ["skills"])
+    ag
+}
+
+/// `bhermes review-run SESSION memory|skills|both CWD`
+pub fn review_run(c: Config, args: Vec<str>) -> u8 needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    if args.len() < 3 { return 2 }
+    let sid = args[0].clone()
+    let past = Agent.new(c, sid, args[2], .Deny, "")
+    let loaded: std.Result<(), sql.Error> = try past.load()
+    if loaded is .Err(_) || past.msgs.is_empty() { return 1 }
+    let ag = background_agent(c, "$sid-r${new_id()}", args[2], system_prompt(c, args[2]))
+    ag.parent = sid.clone()
+    ag.start("background review")
+    ag.msgs = digest(past.msgs)
+    let from = ag.msgs.len()
+    let said = try ag.turn(match args[1] { "memory" => REVIEW_MEMORY, "skills" => REVIEW_SKILLS, _ => REVIEW_BOTH })
+    close_shell(c, ag.sid)
+    let did = review_actions(ag.msgs, from)
+    if !did.is_empty() && c.at("display.memory_notifications", "on") != "off" { add_notice(sid, "💾 Self-improvement review: ${std.text.join(did, " · ")}") }
+    if said is .Ok(_) { 0 } else { 1 }
+}
+
+test "a review tells what it saved" {
+    let call = text_message("user", "x")
+    let r = Reply { calls: [Call { id: "1", name: "memory", args: "{\"target\":\"user\",\"operations\":[]}" }, Call { id: "2", name: "skill_manage", args: "{\"operations\":[{\"name\":\"a\",\"action\":\"patch\"}]}" }] }
+    let msgs = [Msg { id: 1, role: "user", json: call }, Msg { id: 2, role: "assistant", json: assistant_message(r) }, Msg { id: 3, role: "tool", json: tool_message("1", "memory", "{\"success\":true}") }, Msg { id: 4, role: "tool", json: tool_message("2", "skill_manage", "{\"success\":true}") }]
+    assert review_actions(msgs.to_vec(), 0) == ["User profile updated", "Skill 'a' updated"]
+}

@@ -1,0 +1,243 @@
+/// The disk-cleanup plugin: remembers scratch files that tool calls made and removes them when they are
+/// old enough, test files at the end of the turn. On with `plugins.enabled: [disk-cleanup]`. Only files
+/// below the program's own folder and `/tmp/bhermes-*` or `/tmp/hermes-*` are ever touched. The rules
+/// and the command's wording are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+priv const SCRATCH_KINDS: [str; 7] = ["chrome-profile", "cron-output", "download", "other", "research", "temp", "test"]
+
+/// Parts of the home folder where nothing counts as scratch, whatever its name.
+priv const NO_SCRATCH: [str; 24] = ["disk-cleanup", "logs", "memories", "sessions", "config.yaml", "skills", "plugins", ".env", "USER.md", "MEMORY.md", "SOUL.md", "auth.json", "patches", "projects", "skins", "themes", "profiles", "backups", "optional-skills", "workspace", "plans", "home", "kanban", "migration"]
+
+priv fn scratch_listed(list: [str], x: str) -> bool {
+    for l in list { if l == x { return true } }
+    false
+}
+
+priv struct Scratch { path: str, kind: str, at: i64, size: u64 }
+
+priv fn scratch_load(c: Config) -> Vec<Scratch> needs { std.sys.Fs } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text("${c.home}/disk-cleanup/tracked.json") ?? "") ?? std.json.Value.Null
+    let out: Vec<Scratch> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) && !arg_str(x, "path", "").is_empty() { out.push(Scratch { path: arg_str(x, "path", ""), kind: arg_str(x, "category", "other"), at: arg_i64(x, "at", 0), size: parsed_u64("${arg_i64(x, "size", 0)}") ?? 0 }) } }
+    out
+}
+
+priv fn scratch_save(c: Config, list: Vec<Scratch>) needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    for s in list { rows.push("{\"path\":${std.json.encode<str>(s.path)},\"category\":\"${s.kind}\",\"at\":${s.at},\"size\":${s.size}}") }
+    let _: Option<()> = try std.sys.Fs.make_dir_all("${c.home}/disk-cleanup")
+    let _: Option<()> = try std.sys.Fs.write_atomic("${c.home}/disk-cleanup/tracked.json", "[${std.text.join(rows, ",\n")}]\n")
+}
+
+priv fn scratch_log(c: Config, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    let path = "${c.home}/disk-cleanup/cleanup.log"
+    let old = std.sys.Fs.read_text(path) ?? ""
+    let _: Option<()> = try store(path, "${if old.len() > 400_000 { "" } else { old }}[${now_text()}] ${text.replace("\n", " ")}\n")
+}
+
+/// The path below the home folder as parts; `.None` outside. `path` must be resolved.
+priv fn below_home(c: Config, path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let home = std.sys.Fs.resolve(c.home) ?? c.home
+    if path.starts_with("$home/") { .Some(path[home.len() + 1..].clone().split("/")) } else { .None }
+}
+
+priv fn scratch_place(c: Config, path: str) -> bool needs { std.sys.Fs } {
+    if below_home(c, path) is .Some(_) { return true }
+    let tmp = std.sys.Fs.resolve("/tmp") ?? "/tmp"
+    (path.starts_with("$tmp/bhermes-") || path.starts_with("$tmp/hermes-")) && path != "$tmp/bhermes-" && path != "$tmp/hermes-"
+}
+
+/// What kind of scratch file `path` is; "" when it is none.
+priv fn scratch_kind(c: Config, path: str) -> str needs { std.sys.Fs } {
+    if !scratch_place(c, path) { return "" }
+    if below_home(c, path) is .Some(p) {
+        if scratch_listed(NO_SCRATCH, p[0]) || p[0].starts_with("bhermes.db") { return "" }
+        if p[0] == "cron" || p[0] == "cronjobs" { return if p.len() >= 3 && p[1] == "output" { "cron-output" } else { "" } }
+        if p[0] == "cache" && p.len() > 1 { return "temp" }
+    }
+    let name = ends_part(path)
+    let odd = name.starts_with("test_") || name.starts_with("tmp_")
+    for e in [".test.py", ".test.js", ".test.ts", ".test.md"] { if name.ends_with(e) { odd = true } }
+    if !odd { return "" }
+    // A repository looks after its own test files.
+    let dir = path.clone()
+    while (try std.path.parent(dir)).ok() is .Some(up) && up != dir {
+        if std.sys.Fs.exists("$up/.git") ?? false { return "" }
+        dir = up
+    }
+    "test"
+}
+
+/// The files a call names that do not exist yet. To be asked before the call runs.
+pub fn absent_paths(c: Config, cwd: str, tool: str, args: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !plugin_enabled(c, "disk-cleanup") { return out }
+    let a = std.json.Value.parse(args) ?? std.json.Value.Null
+    let words: Vec<str> = []
+    if tool == "write_file" || tool == "patch" { words.push(arg_str(a, "path", "")) }
+    if tool == "terminal" {
+        for w in std.text.split_whitespace(arg_str(a, "command", "").replace(">", " ").replace(";", " ").replace("\"", " ").replace("'", " ")) { if w.starts_with("/") || w.starts_with("~/") { words.push(w.clone()) } }
+    }
+    for w in words {
+        if w.is_empty() || out.len() >= 50 { continue }
+        let p = full_path(c, cwd, w)
+        if !(std.sys.Fs.exists(p) ?? true) && !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+/// Remembers those of `absent` that the call made.
+pub fn track_new(c: Config, absent: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    for p in absent {
+        let real: Option<str> = try std.sys.Fs.resolve(p)
+        if real is .Some(r) {
+            let kind = scratch_kind(c, r)
+            if !kind.is_empty() { let _ = scratch_track(c, r, kind) }
+        }
+    }
+}
+
+priv fn scratch_track(c: Config, given: str, kind: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let real: Option<str> = try std.sys.Fs.resolve(given)
+    let .Some(path) = real else { return false }
+    if !scratch_place(c, path) { return false }
+    let list = scratch_load(c)
+    for s in list { if s.path == path { return false } }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(s) = st else { return false }
+    let size: u64 = if s.kind is .File { s.len } else { 0 }
+    list.push(Scratch { path: path.clone(), kind: kind.clone(), at: std.sys.Clock.wall().ns / 1_000_000_000, size })
+    scratch_save(c, list)
+    scratch_log(c, "TRACKED: $path ($kind, ${scratch_size(size)})")
+    true
+}
+
+priv fn scratch_size(n: u64) -> str {
+    if n < 1024 { "$n B" } else if n < 1024 * 1024 { "${n / 1024} KB" } else if n < 1024 * 1024 * 1024 { "${n / 1024 / 1024} MB" } else { "${n / 1024 / 1024 / 1024} GB" }
+}
+
+/// "auto", "ask" or "" (stays), and "gone" for an entry that is no longer what was tracked.
+priv fn scratch_due(c: Config, s: Scratch, now: i64) -> str needs { std.sys.Fs } {
+    let real: Option<str> = try std.sys.Fs.resolve(s.path)
+    // A folder replaced by a link since then would lead the removal somewhere else.
+    if (real ?? "") != s.path || !scratch_place(c, s.path) { return "gone" }
+    if (s.kind == "test" || s.kind == "cron-output") && scratch_kind(c, s.path) != s.kind { return "gone" }
+    if below_home(c, s.path) is .Some(p) {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(s.path)
+        let folder = st is .Some(x) && x.kind is .Dir
+        if scratch_listed(NO_SCRATCH, p[0]) || p[0].starts_with("bhermes.db") || folder && (p[0] == "cache" || p[0] == "cron") || p[0] == "cron" && p.len() < 3 { return "gone" }
+    }
+    let days = (now - s.at) / 86_400
+    if s.kind == "test" || s.kind == "temp" && days > 7 || s.kind == "cron-output" && days > 14 { return "auto" }
+    if s.kind == "research" && days > 30 || s.kind == "chrome-profile" && days > 14 || s.size > 500 * 1024 * 1024 { return "ask" }
+    ""
+}
+
+priv struct Swept { files: u64 = 0, dirs: u64 = 0, freed: u64 = 0, bad: u64 = 0 }
+
+priv fn scratch_sweep(c: Config) -> Swept needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let out = Swept {}
+    let keep: Vec<Scratch> = []
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    for s in scratch_load(c) {
+        let due = scratch_due(c, s, now)
+        if due == "gone" { scratch_log(c, "STALE: ${s.path} (removed from tracking)") } else if due != "auto" { keep.push(s.clone()) } else {
+            let st: Option<std.sys.Stat> = try std.sys.Fs.stat(s.path)
+            let gone: Option<()> = if st is .Some(x) && x.kind is .Dir { try std.sys.Fs.remove_tree(s.path) } else { try std.sys.Fs.remove(s.path) }
+            if gone is .None {
+                out.bad += 1
+                keep.push(s.clone())
+                scratch_log(c, "ERROR deleting ${s.path}")
+                continue
+            }
+            out.files += 1
+            out.freed += s.size
+            scratch_log(c, "DELETED: ${s.path} (${s.kind}, ${scratch_size(s.size)})")
+            out.dirs += empty_parents(c, s.path)
+        }
+    }
+    scratch_save(c, keep)
+    out
+}
+
+/// Removes the folders above a removed file that are empty now. `rmdir` refuses any other.
+priv fn empty_parents(c: Config, path: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let n: u64 = 0
+    let .Some(parts) = below_home(c, path) else { return 0 }
+    if parts[0] == "cache" || parts[0] == "cron" || parts.len() < 2 { return 0 }
+    let dir = path.clone()
+    for _ in 1..parts.len() {
+        let .Some(up) = (try std.path.parent(dir)).ok() else { break }
+        dir = up
+        let cmd = std.sys.command("rmdir")
+        cmd.args = ["--", dir.clone()]
+        let r: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+        if r is .Some(x) && x.status == std.sys.Exit.Code(0) { n += 1 } else { break }
+    }
+    n
+}
+
+/// At the end of a turn: removes the test files that were tracked.
+pub fn sweep_scratch(c: Config) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !plugin_enabled(c, "disk-cleanup") { return }
+    for s in scratch_load(c) { if s.kind == "test" { let _ = scratch_sweep(c); return } }
+}
+
+priv fn scratch_rows(list: Vec<Scratch>, head: str) -> str {
+    let total: u64 = 0
+    for s in list { total += s.size }
+    let out = "$head${list.len()} files (${scratch_size(total)})"
+    for s in list { out.push("\n    [${s.kind}] ${s.path}") }
+    out
+}
+
+pub fn cleanup_command(c: Config, cwd: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !plugin_enabled(c, "disk-cleanup") { return "The disk-cleanup plugin is off. Turn it on in config.yaml with plugins.enabled: [disk-cleanup]" }
+    let what = if args.is_empty() { "help" } else { args[0].clone() }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let asks: Vec<Scratch> = []
+    match what {
+        "status" => {
+            let list = scratch_load(c)
+            let out = "Category  Files  Size"
+            if list.is_empty() { out.push("\n(nothing tracked yet)") }
+            for k in SCRATCH_KINDS {
+                let n: u64 = 0
+                let size: u64 = 0
+                for s in list { if s.kind == k { n += 1; size += s.size } }
+                if n > 0 { out.push("\n$k  $n  ${scratch_size(size)}") }
+            }
+            list.sort_by({ a, b => b.size.cmp(a.size) })
+            out.push("\n\nTop 10 largest tracked files:")
+            for i in 0..std.num.min(10, list.len()) { out.push("\n  ${i + 1}. ${scratch_size(list[i].size)}  [${list[i].kind}]  ${list[i].path}") }
+            out
+        }
+        "dry-run" | "quick" | "deep" => {
+            let auto: Vec<Scratch> = []
+            for s in scratch_load(c) { match scratch_due(c, s, now) { "auto" => auto.push(s.clone()), "ask" => asks.push(s.clone()), _ => {} } }
+            if what == "dry-run" { return "Dry-run preview (nothing deleted):\n${scratch_rows(auto, "  Auto-delete : ")}\n${scratch_rows(asks, "  Needs prompt: ")}" }
+            let r = scratch_sweep(c)
+            let out = "[disk-cleanup] Cleaned ${r.files} files + ${r.dirs} empty dirs, freed ${scratch_size(r.freed)}.${if r.bad > 0 { "\n  ${r.bad} error(s); see cleanup.log." } else { "" }}"
+            if what == "deep" && !asks.is_empty() { out.push("\n\n${scratch_rows(asks, "Need confirmation: ")}\n\nRun `/disk-cleanup forget <path>` to skip, or delete manually via terminal.") }
+            out
+        }
+        "track" => {
+            if args.len() < 3 { return "Usage: /disk-cleanup track <path> <category>" }
+            if !scratch_listed(SCRATCH_KINDS, args[2]) { return "Unknown category '${args[2]}'. Allowed: ${std.text.join(SCRATCH_KINDS.to_vec(), ", ")}" }
+            if scratch_track(c, full_path(c, cwd, args[1]), args[2]) { "Tracked ${args[1]} as '${args[2]}'." } else { "Not tracked (already present, missing, or outside ${c.home}): ${args[1]}" }
+        }
+        "forget" => {
+            if args.len() < 2 { return "Usage: /disk-cleanup forget <path>" }
+            let full = full_path(c, cwd, args[1])
+            let path = std.sys.Fs.resolve(full) ?? full
+            let keep: Vec<Scratch> = []
+            let n: u64 = 0
+            for s in scratch_load(c) { if s.path == path || s.path == full { n += 1 } else { keep.push(s.clone()) } }
+            if n == 0 { return "Not found in tracking: ${args[1]}" }
+            scratch_save(c, keep)
+            "Removed $n tracking ${if n == 1 { "entry" } else { "entries" }} for ${args[1]}."
+        }
+        _ => "/disk-cleanup — ephemeral-file cleanup\n\nSubcommands:\n  status                     Per-category breakdown + top-10 largest\n  dry-run                    Preview what quick/deep would delete\n  quick                      Run safe cleanup now (no prompts)\n  deep                       Run quick, then list items that need prompts\n  track <path> <category>    Manually add a path to tracking\n  forget <path>              Stop tracking a path (does not delete)\n\nCategories: temp | test | research | download | chrome-profile | cron-output | other"
+    }
+}

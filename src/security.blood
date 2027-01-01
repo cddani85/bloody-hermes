@@ -1,0 +1,237 @@
+/// Notes about risky code after a write (`plugins.enabled: [security-guidance]`), and `bhermes security audit`. The wording follows Hermes
+/// Agent's plugin and command (MIT, Nous Research).
+namespace bhermes
+
+priv fn guidance_fits(kind: str, path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    match kind {
+        "js" => ends_in(p, [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"])
+        "py" => ends_in(p, [".py", ".pyi", ".ipynb"])
+        "code" => !ends_in(p, [".md", ".mdx", ".txt", ".rst", ".json", ".yaml", ".yml"])
+        "workflow" => p.contains(".github/workflows/") && ends_in(p, [".yml", ".yaml"])
+        _ => true
+    }
+}
+
+/// The rules a piece of code breaks, as name and advice.
+pub fn guidance_for(path: str, text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if text.is_empty() { return out }
+    let rows = std.json.Value.parse(GUIDANCE_RULES) ?? std.json.Value.Null
+    for i in 0..rows.len() {
+        let .Some(r) = rows.at_view(i) else { continue }
+        let kind = text_at(r, 1)
+        if !guidance_fits(kind, path) { continue }
+        let hit = kind == "workflow"
+        for s in text_at(r, 2).split("\n") { if !s.is_empty() && text.contains(s) { hit = true } }
+        if !hit && !text_at(r, 3).is_empty() {
+            let m: Option<regex.PcreMatcher> = try regex.compile_pcre_with(text_at(r, 3), regex.PcreOptions { need_captures: false })
+            if m is .Some(re) { hit = (try re.try_is_match(std.bytes.of_str(clip(text, 1_000_000)))).ok() ?? false }
+        }
+        if hit { out.push((text_at(r, 0), text_at(r, 4))) }
+    }
+    out
+}
+
+priv fn guidance_block(found: Vec<(str, str)>) -> str {
+    let names: Vec<str> = []
+    let body = ""
+    for f in found {
+        names.push(f.0.clone())
+        body.push("\n${f.1}\n")
+    }
+    "\n---\n⚠️ Security guidance — ${found.len()} pattern${if found.len() == 1 { "" } else { "s" }} matched (${std.text.join(names, ", ")})\n$body\nPattern matches can be false positives. If the construct is safe in this context, briefly document why in a code comment and continue. Otherwise, fix the code before moving on."
+}
+
+/// Plugins of the original that are built in here are switched on the same way: `plugins.enabled`.
+pub fn plugin_enabled(c: Config, name: str) -> bool { c.names("plugins.enabled").contains(name) && !c.names("plugins.disabled").contains(name) }
+
+priv fn guidance_found(name: str, a: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match name {
+        "write_file" => out = guidance_for(arg_str(a, "path", ""), arg_str(a, "content", ""))
+        "patch" => out = guidance_for(arg_str(a, "path", ""), arg_str(a, "new_string", ""))
+        "skill_manage" => if a.get_view("operations") is .Some(ops) {
+            for i in 0..ops.len() {
+                if ops.at_view(i) is .Some(op) { for f in guidance_for(arg_str(op, "file_path", "SKILL.md"), "${arg_str(op, "file_content", "")}${arg_str(op, "new_string", "")}") { out.push(f.clone()) } }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// "" or why a write is refused, when `SECURITY_GUIDANCE_BLOCK` is set.
+pub fn guidance_refusal(c: Config, name: str, a: std.json.Value) -> str {
+    if !plugin_enabled(c, "security-guidance") || !is_on(c.secret("SECURITY_GUIDANCE_BLOCK")) || is_on(c.secret("SECURITY_GUIDANCE_DISABLE")) { return "" }
+    let found = guidance_found(name, a)
+    if found.is_empty() { "" } else { tool_error("security-guidance refused this write: ${guidance_block(found)}\n\nTo override, unset SECURITY_GUIDANCE_BLOCK and retry.") }
+}
+
+/// What to add to the result of a write, or "".
+pub fn guidance_note(c: Config, name: str, a: std.json.Value, result: str) -> str {
+    if !plugin_enabled(c, "security-guidance") || is_on(c.secret("SECURITY_GUIDANCE_DISABLE")) || result.starts_with("{\"error\"") || result.starts_with("{\"success\":false") { return "" }
+    let found = guidance_found(name, a)
+    if found.is_empty() { "" } else { "\n\n${guidance_block(found)}" }
+}
+
+priv struct AuditPart { name: str, version: str, eco: str, source: str }
+priv struct Hole { part: AuditPart, id: str, level: str, about: str, fixed: Vec<str> }
+
+/// `name==1.2` lines.
+priv fn pins_in(text: str, source: str, mut out: Vec<AuditPart>) {
+    for raw in text.lines() {
+        let l = raw.trim()
+        if l.starts_with("#") || l.starts_with("-") { continue }
+        l = l.split("#")[0].split(";")[0].trim().replace("\"", "").replace("'", "").replace(",", "")
+        let two = l.split("==")
+        if two.len() != 2 { continue }
+        let name = two[0].split("[")[0].trim()
+        let version = two[1].trim()
+        if name.is_empty() || version.is_empty() || name.contains(" ") || version.contains(" ") || version.contains("*") { continue }
+        out.push(AuditPart { name, version, eco: "PyPI", source: source.clone() })
+    }
+}
+
+priv fn audit_parts(c: Config, args: Vec<str>) -> Vec<AuditPart> needs { std.sys.Fs } {
+    let out: Vec<AuditPart> = []
+    if !args.contains("--skip-plugins") {
+        let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${c.home}/plugins")
+        for e in rows ?? [] {
+            if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+            for f in ["requirements.txt", "requirements-dev.txt", "pyproject.toml"] { pins_in(std.sys.Fs.read_text("${c.home}/plugins/${e.name}/$f") ?? "", "plugin:${e.name}", mut out) }
+            let pack = std.json.Value.parse(std.sys.Fs.read_text("${c.home}/plugins/${e.name}/package.json") ?? "") ?? std.json.Value.Null
+            match pack.get("dependencies") ?? std.json.Value.Null {
+                .Object { keys, values } => for i in 0..keys.len() {
+                    let v = values[i].as_str() ?? ""
+                    if !v.is_empty() && std.text.is_ascii_digit(std.bytes.of_str(v)[0]) { out.push(AuditPart { name: keys[i].clone(), version: v, eco: "npm", source: "plugin:${e.name}" }) }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !args.contains("--skip-mcp") {
+        for s in c.names("mcp_servers") {
+            let cmd = c.at("mcp_servers.$s.command", "")
+            let first = ""
+            for a in c.names("mcp_servers.$s.args") { if first.is_empty() && !a.starts_with("-") { first = a.clone() } }
+            if cmd.ends_with("npx") {
+                let at: Option<u64> = try first.rfind("@")
+                if at is .Some(i) && i > 0 && i + 1 < first.len() { out.push(AuditPart { name: first[0..i].clone(), version: first[i + 1..].clone(), eco: "npm", source: "mcp:$s" }) }
+            }
+            if cmd.ends_with("uvx") { pins_in(first, "mcp:$s", mut out) }
+        }
+    }
+    out
+}
+
+priv fn level_of(s: str) -> i64 { match std.text.ascii_upper_str(s) { "LOW" => 1, "MODERATE" | "MEDIUM" => 2, "HIGH" => 3, "CRITICAL" => 4, _ => 0 } }
+
+priv fn osv_detail(base: str, p: AuditPart, id: str) -> Hole needs { Api } {
+    let h = Hole { part: p.clone(), id: id.clone(), level: "UNKNOWN", about: "", fixed: [] }
+    let r: Option<ApiReply> = try Api.call(ApiCall { url: "$base/v1/vulns/$id", timeout_ms: 20_000 })
+    let .Some(reply) = r else { return h }
+    let v = reply.json()
+    h.about = arg_str(v, "summary", "").trim()
+    let level = match v.get_view("database_specific") { .Some(d) => arg_str(d, "severity", ""), .None => "" }
+    let hit = v.get("affected") ?? std.json.Value.Null
+    for i in 0..hit.len() {
+        let .Some(a) = hit.at_view(i) else { continue }
+        if level.is_empty() && a.get_view("ecosystem_specific") is .Some(d) { level = arg_str(d, "severity", "") }
+        let ranges = a.get("ranges") ?? std.json.Value.Null
+        for j in 0..ranges.len() {
+            let events = match ranges.at_view(j) { .Some(x) => x.get("events") ?? std.json.Value.Null, .None => std.json.Value.Null }
+            for k in 0..events.len() { if events.at_view(k) is .Some(e) && !arg_str(e, "fixed", "").is_empty() && !h.fixed.contains(arg_str(e, "fixed", "")) { h.fixed.push(arg_str(e, "fixed", "")) } }
+        }
+    }
+    if level_of(level) > 0 { h.level = std.text.ascii_upper_str(level) }
+    h
+}
+
+/// `bhermes security audit [--json] [--fail-on LEVEL] [--skip-plugins] [--skip-mcp]`: asks OSV.dev about
+/// the pinned packages of plugins and MCP servers.
+pub fn security_command(c: Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, Api, std.tasks.Tasks } {
+    if args.is_empty() || args[0] != "audit" {
+        say_line("usage: bhermes security audit [--json] [--fail-on low|moderate|high|critical] [--skip-plugins] [--skip-mcp]")
+        return 2
+    }
+    let fail_on = level_of(flag_or(args, "--fail-on", "critical"))
+    if fail_on == 0 {
+        say_line("unknown --fail-on value (choose from: low, moderate, high, critical)")
+        return 2
+    }
+    let parts = audit_parts(c, args)
+    let as_json = args.contains("--json")
+    let base = without_tail(c.at("security.osv_url", "https://api.osv.dev"), "/")
+    let holes: Vec<Hole> = []
+    let from: u64 = 0
+    while from < parts.len() {
+        let to = std.num.min(from + 1000, parts.len())
+        let rows: Vec<str> = []
+        for i in from..to { rows.push("{\"package\":{\"name\":${std.json.encode<str>(parts[i].name)},\"ecosystem\":\"${parts[i].eco}\"},\"version\":${std.json.encode<str>(parts[i].version)}}") }
+        let r = match try Api.call(json_call("POST", "$base/v1/querybatch", "", "{\"queries\":${json_array(rows)}}")) {
+            .Ok(r) => r
+            .Err(e) => {
+                std.sys.Stdio.eprintln("audit failed: ${e.why}")
+                return 2
+            }
+        }
+        if r.status != 200 {
+            std.sys.Stdio.eprintln("audit failed: HTTP ${r.status} from OSV.dev")
+            return 2
+        }
+        let v = r.json()
+        let ids: Vec<(AuditPart, str)> = []
+        let list = v.get("results") ?? std.json.Value.Null
+        for i in 0..list.len() {
+            let vulns = match list.at_view(i) { .Some(x) => x.get("vulns") ?? std.json.Value.Null, .None => std.json.Value.Null }
+            for k in 0..vulns.len() { if vulns.at_view(k) is .Some(x) && from + i < to { ids.push((parts[from + i].clone(), arg_str(x, "id", ""))) } }
+        }
+        for h in std.tasks.for_n_bounded<Hole>(ids.len(), 8, { n => osv_detail(base, ids[n].0, ids[n].1) }) { holes.push(h.clone()) }
+        from = to
+    }
+    holes.sort_by { a, b => level_of(b.level).cmp(level_of(a.level)) }
+    let bad = false
+    for h in holes { if level_of(h.level) >= fail_on { bad = true } }
+    if as_json {
+        let rows: Vec<str> = []
+        for h in holes {
+            let o = Obj.new()
+            o.text("package", h.part.name)
+            o.text("version", h.part.version)
+            o.text("ecosystem", h.part.eco)
+            o.text("source", h.part.source)
+            o.text("vuln_id", h.id)
+            o.text("severity", h.level)
+            o.text("summary", h.about)
+            o.raw("fixed_versions", std.json.encode<Vec<str>>(h.fixed))
+            rows.push(o.done())
+        }
+        say_line("{\"total_components_scanned\":${parts.len()},\"finding_count\":${holes.len()},\"findings\":${json_array(rows)}}")
+    } else if parts.is_empty() {
+        say_line("No components discovered (everything skipped, or nothing pinned).")
+    } else if holes.is_empty() {
+        say_line("No known vulnerabilities found across ${parts.len()} component(s).")
+    } else {
+        say_line("Found ${holes.len()} known vulnerability finding(s) across ${parts.len()} component(s):\n")
+        for h in holes { say_line("  ${h.level}  ${h.part.name}==${h.part.version}  ${h.id}  [${h.part.source}]\n           ${std.text.escape_term_hazards(clip(h.about, 100))}${if h.fixed.is_empty() { "" } else { "\n           fixed in: ${std.text.join(h.fixed, ", ")}" }}") }
+    }
+    if bad { 1 } else { 0 }
+}
+
+test "risky code gets a note and plain code does not" {
+    let c = test_config("guide")
+    c.yaml_text = "plugins:\n  enabled: [security-guidance]\n"
+    let w = cmd_arg(r#"{"path":"a.py","content":"import os\nos.system(cmd)\n"}"#)
+    assert guidance_note(c, "write_file", w, "{\"bytes_written\":3}").contains("⚠️ Security guidance — 1 pattern matched")
+    assert guidance_note(c, "write_file", w, "{\"error\":\"no\"}").is_empty() && guidance_refusal(c, "write_file", w).is_empty()
+    assert guidance_note(c, "write_file", cmd_arg(r#"{"path":"a.py","content":"print(1)\n"}"#), "{}").is_empty()
+    c.env_text = "SECURITY_GUIDANCE_BLOCK=1\n"
+    assert guidance_refusal(c, "write_file", w).contains("refused this write")
+}
+
+test "pins are read from requirement files" {
+    let out: Vec<AuditPart> = []
+    pins_in("# x\nrequests[socks]==2.1.0 ; python_version>'3'\nflask>=1\n  \"rich==13.0\",\n", "p", mut out)
+    assert out.len() == 2 && out[0].name == "requests" && out[0].version == "2.1.0" && out[1].name == "rich"
+}
