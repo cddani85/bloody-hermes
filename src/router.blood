@@ -1,0 +1,568 @@
+/// Sends each request where its model lives: picks the route and key, translates the protocol,
+/// repairs what a provider refuses, changes keys and falls back to other models. The order of these
+/// steps and the error texts they react to follow Hermes Agent (MIT, Nous Research).
+namespace bhermes
+
+/// What the router remembers between requests.
+pub struct RouterState {
+    /// Routes that rest after a failure, and until when (Unix seconds).
+    rest: Map<str, i64>
+    /// What a route refused once: "think", "image" or "effort".
+    wont: Map<str, str>
+    /// Keys from `key_cmd`, and until when they hold.
+    minted: Map<str, (str, i64)>
+    turns: u64
+    told: str
+}
+
+pub struct RouterMemo { priv state: std.sync.Shared<std.sync.Mutex<RouterState>> }
+
+pub fn RouterMemo.new() -> RouterMemo { RouterMemo { state: std.sync.Shared.new_mutex<RouterState>(RouterState { rest: Map.new(), wont: Map.new(), minted: Map.new(), turns: 0, told: "" }) } }
+
+pub fn RouterMemo.release(move m: RouterMemo) {
+    let RouterMemo { state } = move m
+    std.sync.Shared.release_mutex<RouterState>(move state)
+}
+
+/// Runs `f` on what the router remembers, one caller at a time.
+priv fn memo<R>(m: RouterMemo, f: |mut RouterState| -> R from { f }) -> R { std.sync.Shared.with_mutex<RouterState, R>(m.state, f) }
+
+/// Answers every model request according to the settings. The `model` in the body is a route as
+/// `resolve_route` reads it; `bhermes_task` right after it names a side job.
+pub layer Llm.Router(c: Config): Llm needs { http.Client, Front, Api, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let conf: std.json.Value = conf_value(c)
+    let state: RouterMemo = RouterMemo.new()
+    defer RouterMemo.release(move state)
+    fn send(body: str, live: bool) -> Reply fails { LlmError } { route_send(c, conf, state, body, live)? }
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// The model, the side job and where the rest of the body starts.
+priv struct Head { model: str, task: str, rest: u64 }
+
+priv fn read_head(body: str) -> Option<Head> {
+    if !body.starts_with("{\"model\":\"") { return .None }
+    let h = Head { model: "", task: "", rest: 0 }
+    let end = string_end(body, 9)
+    h.model = json_of(body[9..end].clone()).as_str() ?? ""
+    h.rest = end
+    if body[end..].starts_with(",\"bhermes_task\":\"") {
+        let to = string_end(body, end + 16)
+        h.task = json_of(body[end + 16..to].clone()).as_str() ?? ""
+        h.rest = to
+    }
+    .Some(h)
+}
+
+/// The end of the JSON string that starts at `at`.
+priv fn string_end(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && s.byte(i) != '"' { i += if s.byte(i) == '\\' { 2 } else { 1 } }
+    std.num.min(i + 1, s.len())
+}
+
+priv fn route_send(c: Config, conf: std.json.Value, state: RouterMemo, body: str, live: bool) -> Reply
+    needs { http.Client, Front, Api, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { LlmError } {
+    let .Some(h) = read_head(body) else { fail LlmError { why: "The request names no model", retry: false } }
+    let routes: Vec<Route> = []
+    if !h.task.is_empty() && task_route(c, conf, h.task, h.model) is .Some(r) { routes.push(r) }
+    routes.push(resolve_route(c, conf, h.model))
+    if routes.len() == 1 { routes[0].task = h.task.clone() }
+    if !h.task.is_empty() { routes[0].task_conf = at_path(conf, "auxiliary.${h.task}") }
+    for r in fallback_routes(c, conf) {
+        let known = false
+        for o in routes { if o.stamp() == r.stamp() { known = true } }
+        if !known { routes.push(r.clone()) }
+    }
+    let last = LlmError { why: routes[0].problem.clone(), retry: false }
+    let parsed: Option<std.json.Value> = .None
+    let now = unix_now()
+    for i in 0..routes.len() {
+        let r = routes[i].clone()
+        let more = i + 1 < routes.len()
+        if !r.problem.is_empty() {
+            if !more && last.why.is_empty() { last = LlmError { why: r.problem.clone(), retry: false } }
+            continue
+        }
+        let stamp = r.stamp()
+        let rests = memo<i64>(state, |mut s: RouterState| s.rest.lookup(stamp) ?? 0)
+        if rests > now && more { continue }
+        if i > 0 {
+            let fresh = memo<bool>(state, |mut s: RouterState| {
+                let new = s.told != stamp
+                s.told = stamp.clone()
+                new
+            })
+            if fresh { Front.note("[now using ${r.model} via ${r.id}${if last.why.is_empty() { "" } else { ": ${clip(last.why, 160)}" }}]") }
+        }
+        match try one_route(c, conf, state, r, h, body, mut parsed, live, more) {
+            .Ok(x) => {
+                if i == 0 { memo<()>(state, |mut s: RouterState| { s.told = "" }) }
+                return x
+            }
+            .Err(e) => {
+                last = e
+                let kind = error_kind(last)
+                // Nobody else may answer once the user has seen text, and a shorter history helps everywhere.
+                if last.why == "Interrupted" || last.why.ends_with(SHOWN) || kind == "long" || std.tasks.scope_cancelled() { fail last }
+                if more {
+                    let secs: i64 = if last.wait_ms > 0 { (last.wait_ms / 1000).to_i64() } else { 60 }
+                    memo<()>(state, |mut s: RouterState| { s.rest.insert(stamp.clone(), now + secs) })
+                }
+            }
+        }
+    }
+    fail last
+}
+
+/// Ends the message of an error that came after text was shown.
+const SHOWN: str = " (after part of the answer)"
+
+/// The route the settings give a side job, or `.None` for the main model.
+pub fn task_route(c: Config, conf: std.json.Value, task: str, main_model: str) -> Option<Route> {
+    let b = at_path(conf, "auxiliary.$task")
+    let provider = first_of(b, ["provider"])
+    let model = first_of(b, ["model"])
+    let base = first_of(b, ["base_url"])
+    if provider == "auto" || provider == "main" { provider = "" }
+    if provider.is_empty() && base.is_empty() && model.is_empty() { return .None }
+    let r = if provider.is_empty() && base.is_empty() { resolve_route(c, conf, model) } else {
+        let p = if provider.is_empty() { "custom" } else { provider }
+        if model.is_empty() { model = match find_provider(p) { .Some(x) if !x.small.is_empty() => x.small.clone(), _ => resolve_route(c, conf, main_model).model } }
+        provider_route(c, conf, p, model, b)
+    }
+    r.task = task.clone()
+    .Some(r)
+}
+
+/// "long", "image", "think", "effort", "auth", "billing", "rate", "model", "soft" or "bad".
+pub fn error_kind(e: LlmError) -> str {
+    let w = std.text.ascii_lower_str(e.why)
+    let s = e.status
+    if s == 413 || (s == 400 || s == 0 || s == 422) && has_any(w, ["context length", "context_length", "context window", "prompt is too long", "maximum context", "too many tokens", "input is too long", "exceeds the maximum number of tokens", "input token count"]) { return "long" }
+    if s == 402 || has_any(w, ["insufficient_quota", "insufficient credit", "credit balance", "payment required", "exceeded your current quota", "billing_hard_limit", "out of extra usage"]) { return "billing" }
+    if s == 429 || has_any(w, ["rate_limit", "rate limit", "too many requests", "throttlingexception"]) { return "rate" }
+    if s == 401 || s == 403 || w.contains("no api key for") { return "auth" }
+    if s == 404 || (s == 400 || s == 0) && has_any(w, ["model_not_found", "model not found", "does not exist", "is not a valid model", "no endpoints found"]) { return "model" }
+    if s == 400 || s == 422 || s == 0 && !e.retry {
+        if has_any(w, ["signature", "thinking block", "thinking_block", "encrypted_content", "encrypted content", "reasoning_details", "must start with a thinking"]) { return "think" }
+        if w.contains("image") && has_any(w, ["support", "invalid", "modal", "vision", "unknown variant", "could not process", "expected"]) { return "image" }
+        if has_any(w, ["reasoning_effort", "reasoning effort", "reasoning.effort", "enable_thinking", "thinking", "output_config", "unsupported parameter: 'reasoning"]) { return "effort" }
+    }
+    if s == 408 || s == 409 || s >= 500 || e.retry { return "soft" }
+    "bad"
+}
+
+/// Tries one route with each of its keys.
+priv fn one_route(c: Config, conf: std.json.Value, state: RouterMemo, r: Route, h: Head, body: str, mut parsed: Option<std.json.Value>, live: bool, more: bool) -> Reply
+    needs { http.Client, Front, Api, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { LlmError } {
+    let now = unix_now()
+    let stamp = r.stamp()
+    let turn = memo<u64>(state, |mut s: RouterState| {
+        s.turns += 1
+        s.turns
+    })
+    let keys = route_keys(c, conf, state, r, turn, now)?
+    if keys.is_empty() {
+        if needs_key(c, r) { fail LlmError { why: no_key_text(c, r), retry: false, status: 401 } }
+        keys.push(Key { id: "", value: "", label: "" })
+    }
+    let a = build_ask(c, conf, r)
+    let wont = memo<str>(state, |mut s: RouterState| s.wont.lookup(stamp) ?? "")
+    if wont.contains("think") { a.replay = false }
+    if wont.contains("image") { a.sees = false }
+    if wont.contains("effort") { a.effort = "" }
+    let last = LlmError { why: "No key worked", retry: false }
+    for n in 0..keys.len() {
+        let k = keys[n].clone()
+        let resting = memo<i64>(state, |mut s: RouterState| s.rest.lookup("key:${sha_hex(k.value)}") ?? 0)
+        if resting > now && n + 1 < keys.len() { continue }
+        if !k.base.is_empty() { a.route.base = k.base.clone() } else { a.route.base = r.base.clone() }
+        let tries: u64 = 0
+        let repairs: u64 = 0
+        let reminted = false
+        loop {
+            let e = match try send_ask(c, mut a, k.value, h, body, mut parsed, live) {
+                .Ok(x) => {
+                    if !k.id.is_empty() && (resting > 0 || k.label.ends_with(WAS_TIRED) || plain(at_path(conf, "credential_pool_strategies").get(r.id) ?? std.json.Value.Null) == "least_used") { mark_key(c, r.id, k.id, 0, "", 0, now) }
+                    return x
+                }
+                .Err(e) => e
+            }
+            last = e
+            last.why = told_error(last.why, k.value)
+            if last.why.ends_with(SHOWN) || std.tasks.scope_cancelled() { fail last }
+            let kind = error_kind(last)
+            // Three things a provider may refuse can be left out.
+            if is_one(kind, ["think", "image", "effort"]) && repairs < 3 {
+                let changed = match kind { "think" => a.replay, "image" => a.sees && body.contains("image_url"), _ => !a.effort.is_empty() }
+                if changed {
+                    repairs += 1
+                    match kind { "think" => a.replay = false, "image" => a.sees = false, _ => a.effort = "" }
+                    // Old thinking goes bad once; the other two are what the model is like.
+                    if kind != "think" { memo<()>(state, |mut s: RouterState| { s.wont.insert(stamp.clone(), "${s.wont.lookup(stamp) ?? ""} $kind") }) }
+                    Front.note("[${r.model} refused ${match kind { "think" => "its earlier thinking", "image" => "the images", _ => "the reasoning setting" }}; trying without]")
+                    continue
+                }
+            }
+            // A minted key may have gone stale early: mint once more.
+            if kind == "auth" && !r.key_cmd.is_empty() && !reminted {
+                reminted = true
+                memo<()>(state, |mut s: RouterState| { let _ = s.minted.remove(r.key_cmd) })
+                let again = route_keys(c, conf, state, r, turn, unix_now())?
+                if !again.is_empty() && again[0].value != k.value {
+                    k = again[0].clone()
+                    continue
+                }
+            }
+            if is_one(kind, ["auth", "billing", "rate"]) {
+                let alone = keys.len() == 1
+                let secs = if last.wait_ms > 0 { (last.wait_ms / 1000).to_i64() } else { rest_secs(last.status, alone) }
+                if !alone { memo<()>(state, |mut s: RouterState| { s.rest.insert("key:${sha_hex(k.value)}", now + secs) }) }
+                mark_key(c, r.id, k.id, if last.status == 0 { 429 } else { last.status }, last.why, if last.wait_ms > 0 { now + secs } else { 0 }, now)
+                if n + 1 < keys.len() { Front.note("[key ${n + 1} of ${keys.len()} for ${r.id}: ${match kind { "auth" => "refused", "billing" => "out of credit", _ => "rate limited" }}; using the next]") }
+                break
+            }
+            // Another model is waiting, so only two short tries here. Otherwise the caller repeats.
+            if kind == "soft" && more && tries < 2 {
+                tries += 1
+                if !nap(500 << tries) { fail LlmError { why: "Interrupted", retry: false } }
+                continue
+            }
+            fail last
+        }
+    }
+    if error_kind(last) == "auth" && keys[0].value.is_empty() { last.why = no_key_text(c, r) }
+    fail last
+}
+
+/// A server's words made safe to print and to store: without the key, and without terminal codes.
+priv fn told_error(why: str, key: str) -> str {
+    std.text.escape_term_hazards(if key.len() >= 8 { why.replace(key, "[key]") } else { why })
+}
+
+const WAS_TIRED: str = "\u{1}"
+
+/// Waits, but not past a cancelled turn.
+priv fn nap(ms: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    for _i in 0..ms / 100 {
+        if std.tasks.scope_cancelled() { return false }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    !std.tasks.scope_cancelled()
+}
+
+priv fn no_key_text(c: Config, r: Route) -> str {
+    let names = if r.vars.is_empty() { "" } else { "Set ${r.vars[0]} in ${c.home}/.env, or run" }
+    "No API key for ${r.id}. ${if names.is_empty() { "Run" } else { names }} 'bhermes auth add ${r.id}'."
+}
+
+/// Known providers need a key. A server the user named may not.
+priv fn needs_key(_c: Config, r: Route) -> bool {
+    if r.api == "bedrock" || r.id == "lmstudio" || r.id == "custom" { return false }
+    match find_provider(r.id) { .Some(p) => url_host(p.base) == url_host(r.base), .None => false }
+}
+
+/// The keys for a route in the order to try them: the settings', the variables', then the stored ones.
+pub fn route_keys(c: Config, conf: std.json.Value, state: RouterMemo, r: Route, turn: u64, now: i64) -> Vec<Key>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { LlmError } {
+    let out: Vec<Key> = []
+    if !r.key.is_empty() { return [Key { id: "", value: r.key.clone(), label: "config.yaml" }] }
+    if !r.key_cmd.is_empty() {
+        let held = memo<(str, i64)>(state, |mut s: RouterState| s.minted.lookup(r.key_cmd) ?? ("", 0))
+        if held.1 <= now {
+            held = key_from_command(c, r.key_cmd, now)?
+            memo<()>(state, |mut s: RouterState| { s.minted.insert(r.key_cmd.clone(), held.clone()) })
+        }
+        return [Key { id: "", value: held.0.clone(), label: "key_cmd" }]
+    }
+    for v in r.vars {
+        let x = c.secret(v)
+        let known = false
+        for k in out { if k.value == x { known = true } }
+        if !x.is_empty() && !known { out.push(Key { id: "", value: x, label: v.clone() }) }
+    }
+    let auth = match try read_auth(c) {
+        .Ok(v) => v
+        .Err(e) => fail LlmError { why: e.why, retry: false }
+    }
+    let luck: u64 = 0
+    if (try std.sys.Random.bytes(2)).ok() is .Some(b) { luck = b[0].to_u64() * 256 + b[1].to_u64() }
+    let strategy = plain(at_path(conf, "credential_pool_strategies").get(r.id) ?? std.json.Value.Null)
+    for k in pool_keys(auth, r.id, strategy, turn, luck, now) {
+        let x = k.clone()
+        for e in pool_of(auth, r.id) { if arg_str(e, "id", "") == k.id && arg_str(e, "last_status", "ok") == "exhausted" { x.label.push(WAS_TIRED) } }
+        // A key belongs to the address it was stored for, or to the provider's own.
+        if x.base.is_empty() && find_provider(r.id) is .Some(p) && !p.base.is_empty() && url_host(p.base) != url_host(r.base) && !(r.main && !plain(at_path(conf, "model.provider")).is_empty()) { continue }
+        out.push(x)
+    }
+    out
+}
+
+/// Runs the user's own `key_cmd`. It prints a key, or JSON with `access_token` and `expires_in`.
+priv fn key_from_command(c: Config, cmd: str, now: i64) -> (str, i64) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
+    let sh = std.sys.command("/bin/sh")
+    sh.args = ["-c", "cd -- \"$$0\" && $cmd", c.user_home.clone()]
+    let ran: Option<Ran> = try run_bounded(sh, 30_000_000_000)
+    let .Some(x) = ran else { fail LlmError { why: "key_cmd could not be run", retry: false } }
+    if x.code != 0 { fail LlmError { why: "key_cmd ended with code ${x.code}", retry: false } }
+    let text = x.out.trim()
+    let v = json_of(text)
+    if v.is_object() {
+        let token = arg_str(v, "access_token", arg_str(v, "token", ""))
+        if token.is_empty() { fail LlmError { why: "key_cmd printed JSON without an access_token", retry: false } }
+        return (token, now + std.num.max(arg_i64(v, "expires_in", 300) - 60, 30))
+    }
+    if text.is_empty() || text.contains("\n") { fail LlmError { why: "key_cmd must print one key and nothing else", retry: false } }
+    (text, now + 300)
+}
+
+/// The settings that go with a route, before the messages are added.
+pub fn build_ask(c: Config, conf: std.json.Value, r: Route) -> Ask needs { std.sys.Fs } {
+    let a = Ask { route: r.clone(), effort: effort_for(conf, r), sees: sees_images(c, conf, r) }
+    // Whoever picks a vision model, or says `native`, knows that it sees.
+    if r.task == "vision" || plain(at_path(conf, "agent.image_input_mode")) == "native" { a.sees = true }
+    let blocks: Vec<std.json.Value> = [r.conf.clone(), model_conf(r), r.task_conf.clone()]
+    if r.main && r.task.is_empty() { blocks.insert(0, at_path(conf, "model")) ?? {} }
+    for b in blocks {
+        let n = at_path(b, "max_tokens").as_i64() ?? 0
+        if n > 0 { a.max_tokens = n }
+        let t = plain(at_path(b, "temperature"))
+        if at_path(b, "temperature").as_f64() is .Some(_) { a.temperature = t }
+        let x = at_path(b, "extra_body")
+        for k in json_keys_providers(x) { a.extra = with_field(a.extra, k, std.json.encode<std.json.Value>(x.get(k) ?? std.json.Value.Null)) }
+    }
+    if a.temperature.is_empty() && r.task == "vision" { a.temperature = "0.1" }
+    if a.max_tokens == 0 { a.max_tokens = if r.id == "nvidia" || r.id == "meta-ai" { 16_384 } else { if r.id.starts_with("kimi") && r.api == "chat" { 32_000 } else { 0 } } }
+    if r.task.is_empty() {
+        let tier = std.text.ascii_lower_str(plain(at_path(conf, "agent.service_tier")))
+        a.tier = match tier { "fast" | "priority" => "fast", "normal" | "standard" | "default" | "off" | "false" | "none" | "auto" => "", _ => tier }
+    }
+    let ttl = std.text.ascii_lower_str(plain(at_path(conf, "prompt_caching.cache_ttl")))
+    a.cache = match ttl { "1h" => "1h", "off" | "false" | "none" => "", _ => "5m" }
+    a.window = configured_window(conf, r)
+    if a.window == 0 { a.window = known_window(r.model) ?? 0 }
+    let routing = at_path(conf, "provider_routing")
+    if host_is(r.base, "openrouter.ai") && !json_keys_providers(routing).is_empty() {
+        let o = Obj.new()
+        for k in ["sort", "only", "ignore", "order", "require_parameters", "data_collection"] { if has_arg(routing, k) { o.raw(k, std.json.encode<std.json.Value>(at_path(routing, k))) } }
+        if !has_arg(a.extra, "provider") { a.extra = with_field(a.extra, "provider", o.done()) }
+    }
+    let ctx = at_path(conf, "model.ollama_num_ctx").as_i64() ?? 0
+    if r.main && ctx > 0 { a.extra = with_field(a.extra, "options", "{\"num_ctx\":$ctx}") }
+    a
+}
+
+/// The headers a route needs, with the user's own last.
+pub fn route_headers(a: Ask, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = match a.route.api {
+        "anthropic" => claude_headers(a, key)
+        "gemini" => if key.is_empty() { [] } else { [("x-goog-api-key", key.clone())] }
+        _ => if key.is_empty() { [] } else { if host_is(a.route.base, "azure.com") { [("api-key", key.clone())] } else { [("authorization", "Bearer $key")] } }
+    }
+    for path in ["default_headers", "extra_headers", "headers"] {
+        let h = at_path(a.route.conf, path)
+        for k in json_keys_providers(h) { out.push((k.clone(), plain(h.get(k) ?? std.json.Value.Null))) }
+    }
+    out
+}
+
+/// One request and its answer.
+pub struct Wire { pub url: str, pub headers: Vec<(str, str)>, pub body: str, pub api: str, pub timeout: http.ClientTimeout }
+
+priv fn send_ask(c: Config, mut a: Ask, key: str, h: Head, body: str, mut parsed: Option<std.json.Value>, live: bool) -> Reply
+    needs { http.Client, Front, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let w = Wire { url: "", headers: route_headers(a, key), body: "", api: a.route.api.clone(), timeout: THINKING }
+    let secs = at_path(a.route.task_conf, "timeout").as_i64() ?? (at_path(a.route.conf, "request_timeout_seconds").as_i64() ?? (match a.route.task { "" => 0, "vision" => 120, "title_generation" => 30, _ => 0 }))
+    if secs > 0 { w.timeout = http.ClientTimeout { connect_ms: 15_000, headers_ms: secs.to_u64() * 1000, total_ms: secs.to_u64() * 1000, idle_ms: secs.to_u64() * 1000 } }
+    if w.api == "chat" && !chat_needs_work(a, body) {
+        // The common case: the agent's own body with a few fields put in front.
+        let f = chat_fields(a)
+        f.set("model", quoted(a.route.model))
+        let front = f.done()
+        w.body = "${front[0..front.len() - 1]}${body[h.rest..]}"
+    } else {
+        if parsed is .None { parsed = .Some(json_of(body)) }
+        fill_ask(mut a, parsed ?? std.json.Value.Null)
+        w.body = match w.api { "anthropic" => claude_body(a), "responses" => responses_body(a), "gemini" => gemini_body(a), "bedrock" => bedrock_body(a), _ => chat_body(a) }
+    }
+    w.url = match w.api {
+        "anthropic" => claude_url(a.route)
+        "responses" => "${a.route.base}/responses"
+        "gemini" => gemini_url(a.route)
+        "bedrock" => "${a.route.base}${bedrock_path(a.route.model)}"
+        _ => "${a.route.base}/chat/completions"
+    }
+    if w.api == "bedrock" && key.is_empty() {
+        let k = aws_keys(c)
+        if k.id.is_empty() || k.secret.is_empty() { fail LlmError { why: "No API key for bedrock. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, AWS_BEARER_TOKEN_BEDROCK, or a profile in ~/.aws/credentials.", retry: false, status: 401 } }
+        let host = url_host(a.route.base)
+        let parts = host.split(".")
+        let t = std.time.format_rfc3339(std.sys.Clock.wall())
+        let stamp = "${t[0..19].clone().replace("-", "").replace(":", "")}Z"
+        let area = if parts.len() > 1 && parts[0] == "bedrock-runtime" { parts[1].clone() } else { let x = aws_region(c, conf_value(c)); if x.is_empty() { "us-east-1" } else { x } }
+        for x in aws_sign(k, area, "bedrock", authority_of(a.route.base), bedrock_path(a.route.model), w.body, stamp) { w.headers.push(x.clone()) }
+    }
+    let r = wire_send(w, live)?
+    r.route = a.route.stamp()
+    if r.cost < 0.0 { r.cost = cost_of(a.route, find_row(cached_models(c, a.route), a.route.model), r) }
+    r
+}
+
+/// Host and port as the `Host` header has them.
+priv fn authority_of(base: str) -> str {
+    let s = match (try base.find("://")).ok() { .Some(i) => base[i + 3..].clone(), .None => base.clone() }
+    s.split("/")[0].clone()
+}
+
+priv fn fill_ask(mut a: Ask, v: std.json.Value) {
+    a.msgs = []
+    a.tools = []
+    for m in json_items_providers(at_path(v, "messages")) {
+        if arg_str(m, "role", "") == "system" && a.msgs.is_empty() { a.system = content_text(m) } else { a.msgs.push(m.clone()) }
+    }
+    for t in json_items_providers(at_path(v, "tools")) { a.tools.push(at_path(t, "function")) }
+}
+
+priv fn shown_error(e: LlmError, shown: bool) -> LlmError {
+    if !shown { return e.clone() }
+    LlmError { why: "${e.why}$SHOWN", retry: false, status: e.status }
+}
+
+/// Folds one event in, whatever the protocol.
+priv fn fold_event(mut f: Fold, api: str, kind: str, v: std.json.Value) -> str {
+    match api {
+        "anthropic" => claude_event(mut f, v)
+        "responses" => responses_event(mut f, v)
+        "gemini" => gemini_event(mut f, v)
+        "bedrock" => bedrock_event(mut f, kind, v)
+        _ => chat_event(mut f, v)
+    }
+}
+
+/// Sends a request and puts the streamed answer together. Text goes to the user as it comes.
+pub fn wire_send(w: Wire, live: bool) -> Reply needs { http.Client, Front } fails { LlmError } {
+    let req = http.ClientRequest.post(w.url).with_json_body(w.body).with_timeout(w.timeout)
+    for h in w.headers {
+        req = match try req.with_header(h.0, h.1) {
+            .Ok(r) => r
+            .Err(_) => fail LlmError { why: "The API key or a header has characters that cannot go in a header", retry: false }
+        }
+    }
+    let opened = match try http.Client.open(req) {
+        .Ok(o) => o
+        .Err(e) => fail net_error(e, false)
+    }
+    let wait = opened.retry_after_secs() ?? 0
+    let (status, headers, stream) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move stream)
+    let kind = headers.get("content-type") ?? ""
+    let sse = status == 200 && kind.contains("event-stream")
+    let framed = status == 200 && kind.contains("amazon.eventstream")
+    let p = http.SseParser.new()
+    let f = Fold.new()
+    let raw = std.bytes.Bytes.new()
+    let finished = false
+    while !finished {
+        let chunk = match try http.Client.read_body(mut stream, 65536) {
+            .Ok(c) => c
+            .Err(e) => {
+                // A finished answer is not lost to a bad goodbye.
+                if (sse || framed) && !f.r.finish.is_empty() { break }
+                fail shown_error(net_error(e, false), live && !f.r.content.is_empty())
+            }
+        }
+        let bytes = chunk.data.view_of()
+        if !sse {
+            if raw.len() < 24_000_000 { raw.push_bytes(bytes) }
+            while framed {
+                let .Some(x) = take_frame(mut raw)? else { break }
+                let text = bedrock_event(mut f, x.kind, json_of(x.body))
+                if live && !text.is_empty() { Front.text(text) }
+                if !f.error.is_empty() { fail shown_error(stream_error(f.error), live && !f.r.content.is_empty()) }
+            }
+            if chunk.done { break }
+            continue
+        }
+        let at: u64 = 0
+        while at < bytes.len() {
+            let got = match try p.step(bytes, mut at) {
+                .Ok(x) => x
+                .Err(_) => fail shown_error(LlmError { why: "The model server sent a broken event stream", retry: true }, live && !f.r.content.is_empty())
+            }
+            let .Some(ev) = got else { break }
+            if ev.data == "[DONE]" {
+                finished = true
+                break
+            }
+            let v: Option<std.json.Value> = try std.json.Value.parse(ev.data)
+            let .Some(v) = v else { continue }
+            if v.get_view("error") is .Some(e) && !e.is_null() { fail shown_error(stream_error(std.json.encode<std.json.Value>(e.to_owned())), live && !f.r.content.is_empty()) }
+            let text = fold_event(mut f, w.api, "", v)
+            if live && !text.is_empty() { Front.text(text) }
+            if !f.error.is_empty() { fail shown_error(stream_error(f.error), live && !f.r.content.is_empty()) }
+        }
+        if chunk.done { break }
+    }
+    if sse || framed {
+        if w.api == "chat" {
+            let before = f.r.content.len()
+            chat_finish(mut f)
+            if live && f.r.content.len() > before { Front.text(f.r.content[before..].clone()) }
+        }
+        if f.r.finish.is_empty() && !finished { fail shown_error(LlmError { why: "The model's answer was cut off", retry: true }, live && !f.r.content.is_empty()) }
+        return f.finish()
+    }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    if status != 200 {
+        fail LlmError {
+            why: "HTTP $status from the model server: ${clip(text, 600)}"
+            retry: status == 408 || status == 409 || status == 429 || status >= 500
+            wait_ms: std.num.min(wait, 3600) * 1000
+            status: status.to_i64()
+        }
+    }
+    let v: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(v) = v else { fail LlmError { why: "The model server answered with something that is not JSON", retry: true } }
+    if v.get_view("error") is .Some(e) && !e.is_null() { fail stream_error(std.json.encode<std.json.Value>(e.to_owned())) }
+    match w.api {
+        "anthropic" => claude_whole(mut f, v)
+        "responses" => responses_whole(mut f, v)
+        "gemini" => { let _ = gemini_event(mut f, v) }
+        "chat" => {
+            chat_whole(mut f, v)
+            chat_finish(mut f)
+        }
+        _ => fail LlmError { why: "The model server did not stream", retry: false }
+    }
+    if live && !f.r.content.is_empty() { Front.text(f.r.content) }
+    f.finish()
+}
+
+/// An error inside a stream that began with status 200.
+priv fn stream_error(json: str) -> LlmError {
+    let w = std.text.ascii_lower_str(json)
+    let fixed = has_any(w, ["invalid_request", "authentication", "permission", "not_found", "validationexception", "accessdenied", "blocked"])
+    let code = arg_i64(json_of(json), "code", 0)
+    LlmError { why: "Model error: ${clip(json, 500)}", retry: !fixed, status: if code >= 400 && code < 600 { code } else { 0 } }
+}
+
+test "the head of a body is read without parsing the rest" {
+    let h = read_head(r#"{"model":"a\"b","bhermes_task":"vision","messages":[]}"#) ?? Head { model: "", task: "", rest: 0 }
+    assert h.model == "a\"b" && h.task == "vision" && h.rest > 30
+    let h = read_head(r#"{"model":"m","messages":[]}"#) ?? Head { model: "", task: "", rest: 0 }
+    assert h.model == "m" && h.task.is_empty() && h.rest == 12
+}
+
+priv fn kind_of(why: str, s: i64) -> str { error_kind(LlmError { why: why.clone(), retry: s >= 500 || s == 429, status: s }) }
+
+test "a server's error shows neither the key nor terminal codes" {
+    assert told_error("bad key sk-12345678 \u{1b}[2J", "sk-12345678") == "bad key [key] \\x1b[2J"
+}
+
+test "errors are told apart" {
+    assert kind_of("prompt is too long: 250000 tokens", 400) == "long" && kind_of("messages.1: Invalid signature in thinking block", 400) == "think"
+    assert kind_of("Your credit balance is too low", 400) == "billing" && kind_of("x", 429) == "rate" && kind_of("No endpoints found that support image input", 404) == "model"
+    assert kind_of("this model does not support image input", 400) == "image" && kind_of("Unsupported parameter: 'reasoning_effort'", 400) == "effort" && kind_of("x", 503) == "soft" && kind_of("bad json", 400) == "bad"
+}

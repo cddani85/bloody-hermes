@@ -1,0 +1,422 @@
+/// `bhermes model`, `bhermes auth` and `bhermes fallback`. Commands and wording follow Hermes Agent
+/// (MIT, Nous Research).
+namespace bhermes
+
+pub const PROVIDER_USAGE: str = """
+  bhermes model               show the model in use; 'model list', 'model providers', 'model set NAME'
+  bhermes auth                stored API keys: list, add PROVIDER, remove PROVIDER N, reset PROVIDER
+  bhermes fallback            models to use when the first one fails: list, add MODEL, remove N, clear
+"""
+
+priv fn put(s: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of()) }
+priv fn refuse(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bhermes: ${safe(s)}")
+    1
+}
+priv fn safe(s: str) -> str { std.text.escape_term_hazards(s) }
+
+priv fn padded(s: str, n: u64) -> str { if s.len() >= n { s.clone() } else { "$s${std.text.repeat(" ", n - s.len())}" } }
+
+/// Takes `--name value` out of `args`. "" when it is not there.
+priv fn option_of_providers(mut args: Vec<str>, name: str) -> str {
+    let out: Vec<str> = []
+    let got = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            got = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if args[i].starts_with("$name=") { got = args[i][name.len() + 1..].clone() } else { out.push(args[i].clone()) }
+        i += 1
+    }
+    args = move out
+    got
+}
+
+priv fn api_title(api: str) -> str {
+    match api { "chat" => "chat_completions", "responses" => "codex_responses", "anthropic" => "anthropic_messages", "bedrock" => "bedrock_converse", _ => api.clone() }
+}
+
+/// Where the keys of a route come from, without showing them.
+priv fn key_source(c: Config, r: Route) -> str needs { std.sys.Fs } {
+    if !r.key.is_empty() { return "config.yaml" }
+    if !r.key_cmd.is_empty() { return "key_cmd" }
+    let from: Vec<str> = []
+    for v in r.vars { if !c.secret(v).is_empty() { from.push(v.clone()) } }
+    let n = pool_of(json_of(c.auth_text), r.id).len()
+    if n > 0 { from.push("$n stored") }
+    if r.api == "bedrock" && !aws_keys(c).id.is_empty() { from.push("AWS credentials") }
+    if from.is_empty() { if needs_key(c, r) || r.api == "bedrock" { "missing" } else { "none" } } else { std.text.join(from, ", ") }
+}
+
+/// The best key at hand, for a command that makes one request.
+pub fn first_key(c: Config, conf: std.json.Value, r: Route) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let m = RouterMemo.new()
+    defer RouterMemo.release(move m)
+    let got = try route_keys(c, conf, m, r, 0, unix_now())
+    match got { .Ok(k) if !k.is_empty() => k[0].value.clone(), _ => "" }
+}
+
+priv fn grouped(n: i64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+pub fn run_model_command(c: Config, args: Vec<str>) -> u8 needs { Sys, Api } {
+    let conf = conf_value(c)
+    let rest = args.clone()
+    let provider = option_of_providers(mut rest, "--provider")
+    let base = option_of_providers(mut rest, "--base-url")
+    let mode = option_of_providers(mut rest, "--api-mode")
+    let window = option_of_providers(mut rest, "--context")
+    let what = if rest.is_empty() { if provider.is_empty() { "show" } else { "set" } } else { rest[0].clone() }
+    for a in rest { if a.starts_with("-") { return refuse("Unknown option $a") } }
+    match what {
+        "show" => {
+            let r = resolve_route(c, conf, c.model)
+            if r.model.is_empty() {
+                put("No model is set. 'bhermes model set NAME --provider PROVIDER' sets one; 'bhermes model providers' lists the providers.")
+                return 0
+            }
+            put("Model:      ${safe(r.model)}")
+            put("Provider:   ${safe(r.id)}")
+            if !r.problem.is_empty() { return refuse(r.problem) }
+            put("Address:    ${safe(r.base)}")
+            put("Protocol:   ${api_title(r.api)}")
+            put("Key:        ${key_source(c, r)}")
+            put("Context:    ${grouped(window_of(c, conf, r, first_key(c, conf, r)))} tokens")
+            put("Images:     ${if native_vision(c, conf) { "yes" } else { if vision_ready(c) { "described by another model" } else { "no" } }}")
+            let e = effort_for(conf, r)
+            put("Reasoning:  ${if e.is_empty() { "the model's default" } else { e }}")
+            let chain = fallback_routes(c, conf)
+            if !chain.is_empty() {
+                let names: Vec<str> = []
+                for f in chain { names.push("${safe(f.model)} (${safe(f.id)})") }
+                put("Fallbacks:  ${std.text.join(names, ", ")}")
+            }
+            0
+        }
+        "providers" => {
+            for p in all_providers() {
+                if p.id == "custom" { continue }
+                let r = provider_route(c, conf, p.id, "", .Null)
+                let key = key_source(c, r)
+                put("${padded(p.id, 24)} ${if key == "missing" { "needs ${if p.vars.is_empty() { "a key" } else { p.vars[0].clone() }}" } else { "ready: $key" }}")
+            }
+            for n in custom_names(conf) { put("${padded(safe(n), 24)} ${safe(provider_route(c, conf, n, "", .Null).base)}") }
+            0
+        }
+        "list" => {
+            let name = if rest.len() > 1 { rest[1].clone() } else { provider }
+            let r = if name.is_empty() { resolve_route(c, conf, c.model) } else { provider_route(c, conf, name, "", .Null) }
+            if !r.problem.is_empty() { return refuse(r.problem) }
+            let rows = match try fetch_models(c, r, first_key(c, conf, r), 30_000) { .Ok(x) => x, .Err(e) => return refuse(safe(e.why)) }
+            rows.sort_by { a, b => a.id.cmp(b.id) }
+            for m in rows {
+                let line = safe(m.id)
+                let more: Vec<str> = []
+                if m.window > 0 { more.push("${grouped(m.window)} tokens") }
+                if m.sees == "yes" { more.push("images") }
+                if m.price_in > 0.0 { more.push("$$${std.text.fmt_f64_fixed(m.price_in, 2)} in, $$${std.text.fmt_f64_fixed(m.price_out, 2)} out per million") }
+                put(if more.is_empty() { line } else { "${padded(line, 44)} ${std.text.join(more, ", ")}" })
+            }
+            if rows.is_empty() { put("${safe(r.id)} lists no models.") }
+            0
+        }
+        _ => {
+            let name = if what == "set" { if rest.len() > 1 { rest[1].clone() } else { "" } } else { what.clone() }
+            if name.is_empty() && provider.is_empty() { return refuse("Usage: bhermes model set NAME [--provider PROVIDER] [--base-url URL] [--api-mode MODE] [--context TOKENS]") }
+            set_model_setting(c, conf, name, provider, base, mode, window)
+        }
+    }
+}
+
+/// Writes the `model:` section. Settings that belong to the old provider go.
+priv fn set_model_setting(c: Config, conf: std.json.Value, name: str, provider: str, base: str, mode: str, window: str) -> u8 needs { Sys, Api } {
+    let old = at_path(conf, "model")
+    if old.as_str() is .Some(s) { old = json_of("{\"default\":${quoted(s)}}") }
+    let now = resolve_route(c, conf, "")
+    let r = if !provider.is_empty() || !base.is_empty() {
+        let block = if base.is_empty() { json_of("{}") } else { json_of("{\"base_url\":${quoted(base)}}") }
+        provider_route(c, conf, if provider.is_empty() { "custom" } else { provider }, name, block)
+    } else { resolve_route(c, conf, name) }
+    if !r.problem.is_empty() { return refuse(r.problem) }
+    if !mode.is_empty() && api_name(mode).is_empty() { return refuse("Unknown --api-mode '$mode'. Use chat_completions, codex_responses, anthropic_messages, gemini or bedrock_converse.") }
+    if !window.is_empty() && parsed_u64(window) is .None { return refuse("--context needs a number of tokens") }
+    // `sonnet`, `opus` and the like mean the newest model of that family.
+    let rows = cached_models(c, r)
+    if is_short_name(r.model) {
+        if rows.is_empty() { rows = (try fetch_models(c, r, first_key(c, conf, r), 15_000)).ok() ?? [] }
+        if find_row(rows, r.model) is .None && family_model(rows, r.model) is .Some(m) { r.model = m }
+    }
+    if r.model.is_empty() { return refuse("Name a model: bhermes model set NAME --provider ${r.id}") }
+    let same = now.id == r.id && (base.is_empty() || no_slash(base) == now.base)
+    let m = old.clone()
+    if !same { for k in ["base_url", "url", "api", "api_key", "key_env", "key_cmd", "api_mode", "context_length", "supports_vision", "model"] { m = without_key(m, k) } }
+    m = with_field(without_key(m, "model"), "default", quoted(r.model))
+    if !(same && first_of(old, ["provider"]).is_empty()) { m = with_field(m, "provider", quoted(r.id)) }
+    if !base.is_empty() { m = with_field(m, "base_url", quoted(no_slash(base))) }
+    if !mode.is_empty() { m = with_field(m, "api_mode", quoted(mode)) }
+    if !window.is_empty() { m = with_field(m, "context_length", window) } else if now.model != r.model { m = without_key(m, "context_length") }
+    match try save_setting(c, "model", m) {
+        .Ok(_) => {}
+        .Err(e) => return refuse(e.why)
+    }
+    put("Model set to ${safe(r.model)} via ${safe(r.id)}.")
+    if key_source(c, r) == "missing" { put(no_key_text(c, r)) }
+    0
+}
+
+/// Switches a running session to another model, for `/model` in any front end. Answers the route,
+/// whose `problem` says why nothing changed.
+pub fn switch_model(mut c: Config, spec: str) -> Route needs { Api, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let conf = conf_value(c)
+    let r = resolve_route(c, conf, spec)
+    if !r.problem.is_empty() { return r }
+    let name = spec.trim()
+    if is_short_name(r.model) {
+        let key = first_key(c, conf, r)
+        if family_model(models_of(c, r, key, 10_000), r.model) is .Some(m) {
+            name = "${r.id}:$m"
+            r.model = m
+        }
+    }
+    c.model = name
+    settle_window(mut c)
+    r
+}
+
+/// Sets the size of the model's window.
+pub fn settle_window(mut c: Config) needs { Api, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let conf = conf_value(c)
+    let r = resolve_route(c, conf, c.model)
+    if !r.problem.is_empty() || r.model.is_empty() { return }
+    let n = configured_window(conf, r)
+    if n <= 0 { n = window_of(c, conf, r, first_key(c, conf, r)) }
+    if n > 0 { c.context_length = n.to_u64() }
+}
+
+/// The entries of a provider with their place, sorted the way they are used.
+priv fn ordered_pool(rows: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out = rows.clone()
+    out.sort_by { a, b => arg_i64(a, "priority", 0).cmp(arg_i64(b, "priority", 0)) }
+    out
+}
+
+/// Which stored key `word` means: its number, id or label. Counts from 0.
+priv fn pool_index(rows: Vec<std.json.Value>, word: str) -> Option<u64> {
+    if parsed_u64(word) is .Some(n) && n >= 1 && n <= rows.len() { return .Some(n - 1) }
+    for i in 0..rows.len() { if arg_str(rows[i], "id", "") == word || arg_str(rows[i], "label", "") == word { return .Some(i) } }
+    .None
+}
+
+priv fn pool_name(conf: std.json.Value, name: str) -> Option<str> {
+    if find_provider(name) is .Some(p) { return .Some(p.id.clone()) }
+    for n in custom_names(conf) { if std.text.ascii_lower_str(n) == std.text.ascii_lower_str(name) { return .Some(std.text.ascii_lower_str(n)) } }
+    .None
+}
+
+/// A key typed without showing it, or one line of standard input.
+priv fn typed_key(provider: str) -> str needs { std.sys.Stdio, std.sys.Tty } {
+    if std.sys.Stdio.is_tty(0) {
+        let got: Option<std.bytes.Bytes> = try std.sys.Tty.prompt_no_echo("API key for $provider: ", 16_384)
+        return match got { .Some(b) => std.text.from_utf8_lossy(b.view_of()).trim(), .None => "" }
+    }
+    let all = std.bytes.Bytes.new()
+    while all.len() < 16_384 {
+        let n: Option<u64> = try std.sys.Stdio.read_in(mut all)
+        if (n ?? 0) == 0 { break }
+    }
+    std.text.from_utf8_lossy(all.view_of()).split("\n")[0].clone().trim()
+}
+
+pub fn run_auth_command(c: Config, args: Vec<str>) -> u8 needs { Sys, std.sys.Tty } {
+    let conf = conf_value(c)
+    let rest = args.clone()
+    let key = option_of_providers(mut rest, "--api-key")
+    let label = option_of_providers(mut rest, "--label")
+    let base = option_of_providers(mut rest, "--base-url")
+    let kind = option_of_providers(mut rest, "--type")
+    let what = if rest.is_empty() { "list" } else { rest[0].clone() }
+    for a in rest { if a.starts_with("-") { return refuse("Unknown option $a") } }
+    let named = if rest.len() > 1 { rest[1].clone() } else { "" }
+    let id = ""
+    if !named.is_empty() {
+        let .Some(p) = pool_name(conf, named) else { return refuse("Unknown provider '$named'. 'bhermes model providers' lists them.") }
+        id = p
+    }
+    let auth = match try read_auth(c) { .Ok(v) => v, .Err(e) => return refuse(e.why) }
+    match what {
+        "list" | "status" => {
+            let shown = false
+            for p in json_keys_providers(at_path(auth, "credential_pool")) {
+                let rows = ordered_pool(pool_of(auth, p))
+                if rows.is_empty() || !id.is_empty() && p != id { continue }
+                shown = true
+                put("${safe(p)} (${rows.len()} credentials):")
+                let now = unix_now()
+                let current = pool_keys(auth, p, "fill_first", 0, 0, now)
+                for i in 0..rows.len() {
+                    let e = rows[i].clone()
+                    let wait = rests_until(e, rows.len() == 1) - now
+                    let state = if wait > 0 { " ${arg_str(e, "last_status", "")} (${arg_i64(e, "last_error_code", 0)}) ${(wait + 59) / 60}m left" } else { "" }
+                    let mark = if !current.is_empty() && current[0].id == arg_str(e, "id", "") { " ←" } else { "" }
+                    put("  #${i + 1}  ${padded(safe(arg_str(e, "label", "")), 20)} ${arg_str(e, "auth_type", "api_key")} id=${safe(arg_str(e, "id", ""))} priority=${arg_i64(e, "priority", 0)} ${safe(arg_str(e, "source", "manual"))}$state$mark")
+                }
+            }
+            for p in all_providers() {
+                if !id.is_empty() && p.id != id { continue }
+                for v in p.vars { if !c.secret(v).is_empty() {
+                    shown = true
+                    put("${p.id}: $v (from the environment or .env)")
+                } }
+            }
+            if !shown { put("No API keys yet. 'bhermes auth add PROVIDER' stores one.") }
+            0
+        }
+        "add" => {
+            if id.is_empty() { return refuse("Usage: bhermes auth add PROVIDER [--label NAME] [--base-url URL]; the key is asked for or read from standard input") }
+            if !kind.is_empty() && kind != "api-key" && kind != "api_key" { return refuse("Only API keys can be stored; OAuth logins are not part of bhermes.") }
+            let value = if key.is_empty() { typed_key(id) } else { key.trim() }
+            if value.is_empty() { return refuse("No key was given.") }
+            for i in 0..value.len() { if value.byte(i) <= 32 || value.byte(i) > 126 { return refuse("That does not look like an API key: it has spaces or unusual characters.") } }
+            if id == "anthropic" && value.starts_with("sk-ant-oat") { return refuse("This is a Claude subscription token. Only API keys (sk-ant-api...) can be used here.") }
+            for e in pool_of(auth, id) { if arg_str(e, "access_token", "") == value { return refuse("This key is stored already, as '${safe(arg_str(e, "label", ""))}'.") } }
+            let n = pool_of(auth, id).len() + 1
+            let name = if label.is_empty() { "api-key-$n" } else { label }
+            let fresh = Obj.new()
+            fresh.text("id", clip(new_id(), 6))
+            fresh.text("label", name)
+            fresh.text("auth_type", "api_key")
+            fresh.num("priority", n.to_i64() - 1)
+            fresh.text("source", "manual")
+            fresh.text("access_token", value)
+            if !base.is_empty() { fresh.text("base_url", no_slash(base)) }
+            fresh.text("last_status", "ok")
+            fresh.num("request_count", 0)
+            let json = fresh.done()
+            match try edit_pool(c, id, |rows| {
+                let out = rows.clone()
+                out.push(json_of(json))
+                out
+            }) {
+                .Ok(_) => put("Added $id credential #$n: \"${safe(name)}\"")
+                .Err(e) => return refuse(e.why)
+            }
+            0
+        }
+        "remove" | "rm" => {
+            let rows = ordered_pool(pool_of(auth, id))
+            let word = if rest.len() > 2 { rest[2].clone() } else { if rows.len() == 1 { "1" } else { "" } }
+            if id.is_empty() || word.is_empty() { return refuse("Usage: bhermes auth remove PROVIDER NUMBER (see 'bhermes auth list')") }
+            let .Some(at) = pool_index(rows, word) else { return refuse("No credential '$word' for $id.") }
+            let gone = arg_str(rows[at], "id", "")
+            match try edit_pool(c, id, |all| {
+                let out: Vec<std.json.Value> = []
+                for e in all { if arg_str(e, "id", "") != gone { out.push(e.clone()) } }
+                out
+            }) {
+                .Ok(_) => put("Removed $id credential #${at + 1} (${safe(arg_str(rows[at], "label", ""))})")
+                .Err(e) => return refuse(e.why)
+            }
+            0
+        }
+        "reset" => {
+            if id.is_empty() { return refuse("Usage: bhermes auth reset PROVIDER") }
+            let n = pool_of(auth, id).len()
+            match try edit_pool(c, id, |all| {
+                let out: Vec<std.json.Value> = []
+                for e in all {
+                    let x = with_field(e, "last_status", "\"ok\"")
+                    for k in ["last_error_code", "last_error_message", "last_error_reset_at"] { x = with_field(x, k, "null") }
+                    out.push(x)
+                }
+                out
+            }) {
+                .Ok(_) => put("Reset status on $n $id credentials")
+                .Err(e) => return refuse(e.why)
+            }
+            0
+        }
+        _ => refuse("Unknown auth subcommand '$what'. Use list, add, remove or reset.")
+    }
+}
+
+priv fn chain_entry(e: std.json.Value) -> str {
+    let base = first_of(e, ["base_url"])
+    "${safe(first_of(e, ["model"]))}  (via ${safe(first_of(e, ["provider"]))})${if base.is_empty() { "" } else { "  [${safe(base)}]" }}"
+}
+
+priv fn entries_word(n: u64) -> str { if n == 1 { "1 entry" } else { "$n entries" } }
+
+pub fn run_fallback_command(c: Config, args: Vec<str>) -> u8 needs { Sys } {
+    let conf = conf_value(c)
+    let rest = args.clone()
+    let provider = option_of_providers(mut rest, "--provider")
+    let base = option_of_providers(mut rest, "--base-url")
+    let what = if rest.is_empty() { "list" } else { rest[0].clone() }
+    let chain = json_items_providers(at_path(conf, "fallback_providers"))
+    let legacy = at_path(conf, "fallback_model")
+    if chain.is_empty() && legacy.is_object() { chain.push(legacy.clone()) }
+    let save = false
+    match what {
+        "list" => {
+            if chain.is_empty() {
+                put("No fallback providers configured.\nAdd one with:  bhermes fallback add MODEL --provider PROVIDER")
+                return 0
+            }
+            let r = resolve_route(c, conf, c.model)
+            if !r.model.is_empty() { put("Primary:   ${safe(r.model)}  (via ${safe(r.id)})\n") }
+            put("Fallback chain (${entries_word(chain.len())}):")
+            for i in 0..chain.len() { put("  ${i + 1}. ${chain_entry(chain[i])}") }
+            put("\nTried in order when the primary fails (rate-limit, 5xx, connection errors).")
+            return 0
+        }
+        "add" => {
+            let spec = if rest.len() > 1 { rest[1].clone() } else { "" }
+            if spec.is_empty() { return refuse("Usage: bhermes fallback add MODEL --provider PROVIDER, or PROVIDER:MODEL") }
+            let r = if provider.is_empty() { resolve_route(c, conf, spec) } else { provider_route(c, conf, provider, spec, .Null) }
+            if !r.problem.is_empty() { return refuse(r.problem) }
+            if r.model.is_empty() { return refuse("Name a model") }
+            let e = json_of("{\"provider\":${quoted(r.id)},\"model\":${quoted(r.model)}}")
+            if !base.is_empty() { e = with_field(e, "base_url", quoted(no_slash(base))) }
+            let first = resolve_route(c, conf, "")
+            if first.id == r.id && first.model == r.model && base.is_empty() { return refuse("A provider cannot be a fallback for itself.") }
+            for x in chain { if chain_entry(x) == chain_entry(e) { return refuse("${chain_entry(e)} is already in the fallback chain.") } }
+            chain.push(e.clone())
+            put("Added fallback: ${chain_entry(e)}")
+        }
+        "remove" | "rm" => {
+            let n = if rest.len() > 1 { parsed_u64(rest[1]) ?? 0 } else { 0 }
+            if n < 1 || n > chain.len() { return refuse("Usage: bhermes fallback remove NUMBER (see 'bhermes fallback list')") }
+            put("Removed fallback: ${chain_entry(chain[n - 1])}")
+            let left: Vec<std.json.Value> = []
+            for i in 0..chain.len() { if i + 1 != n { left.push(chain[i].clone()) } }
+            chain = move left
+        }
+        "clear" => {
+            chain = []
+            put("Fallback chain cleared.")
+        }
+        _ => return refuse("Unknown fallback subcommand '$what'. Use list, add, remove or clear.")
+    }
+    let rows: Vec<str> = []
+    for e in chain { rows.push(std.json.encode<std.json.Value>(e)) }
+    if (try save_setting(c, "fallback_providers", if rows.is_empty() { std.json.Value.Null } else { json_of(json_array(rows)) })) is .Err(e) { return refuse(e.why) }
+    if legacy.is_object() && (try save_setting(c, "fallback_model", .Null)) is .Err(e) { return refuse(e.why) }
+    if what != "clear" { put("Chain is now ${entries_word(chain.len())} long.") }
+    0
+}
+
+test "options are taken out of the arguments" {
+    let a: Vec<str> = ["set", "m", "--provider", "zai", "--context=5"]
+    assert option_of_providers(mut a, "--provider") == "zai" && option_of_providers(mut a, "--context") == "5" && a == ["set", "m"] && option_of_providers(mut a, "--x").is_empty()
+    assert grouped(1_048_576) == "1,048,576" && grouped(12) == "12"
+}

@@ -1,0 +1,269 @@
+/// What the protocol translators share: the parsed request, message parts and the folding of a
+/// streamed answer. The agent always speaks chat completions; each translator turns that into one
+/// provider protocol and the answer back into a `Reply`.
+namespace bhermes
+
+/// One request, ready to be written in any protocol.
+pub struct Ask {
+    pub route: Route
+    pub system: str = ""
+    /// Everything but the system message, as chat completions messages.
+    pub msgs: Vec<std.json.Value> = []
+    /// The `function` objects of the tools.
+    pub tools: Vec<std.json.Value> = []
+    /// "" for the model's default, "none", or a level.
+    pub effort: str = ""
+    /// 0 for the model's own limit.
+    pub max_tokens: i64 = 0
+    pub temperature: str = ""
+    /// Fast mode or a service tier, or "".
+    pub tier: str = ""
+    /// More body fields from the settings, as an object.
+    pub extra: std.json.Value = .Null
+    pub sees: bool = true
+    /// Send thinking back. Off for the second try after a provider refused it.
+    pub replay: bool = true
+    /// "" for no prompt caching, else `5m` or `1h`.
+    pub cache: str = ""
+    pub window: i64 = 0
+}
+
+/// Body fields where a later value replaces an earlier one.
+pub struct Fields { priv keys: Vec<str>, priv vals: Vec<str> }
+
+pub fn Fields.new() -> Fields { Fields { keys: [], vals: [] } }
+
+pub fn Fields.set(mut f: Fields, k: str, json: str) {
+    for i in 0..f.keys.len() {
+        if f.keys[i] == k {
+            f.vals[i] = json.clone()
+            return
+        }
+    }
+    f.keys.push(k.clone())
+    f.vals.push(json.clone())
+}
+
+/// Adds the settings' own fields. Objects are merged with what is there already.
+pub fn Fields.merge(mut f: Fields, extra: std.json.Value) {
+    for k in json_keys_providers(extra) {
+        if is_one(k, ["messages", "tools", "stream", "input", "contents"]) { continue }
+        let v = extra.get(k) ?? std.json.Value.Null
+        for i in 0..f.keys.len() {
+            if f.keys[i] == k && v is .Object { .. } {
+                let old = json_of(f.vals[i])
+                for x in json_keys_providers(v) { old = with_field(old, x, std.json.encode<std.json.Value>(v.get(x) ?? std.json.Value.Null)) }
+                v = old
+                break
+            }
+        }
+        f.set(k, std.json.encode<std.json.Value>(v))
+    }
+}
+
+pub fn Fields.done(f: Fields) -> str {
+    let size: u64 = 16
+    for v in f.vals { size += v.len() + 24 }
+    let b = std.bytes.Bytes.with_capacity(size)
+    b.push_byte('{')
+    for i in 0..f.keys.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(quoted(f.keys[i]))
+        b.push_byte(':')
+        b.push_str(f.vals[i])
+    }
+    b.push_byte('}')
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// A piece of user or tool content.
+pub enum Bit { Words { s: str }, Pic { mime: str, data: str, url: str } }
+
+const NO_SIGHT: str = "[An image was here. This model cannot see images.]"
+
+/// `data:image/png;base64,AAAA` as its type and data, or `.None` for a web address.
+pub fn data_url(url: str) -> Option<(str, str)> {
+    if !url.starts_with("data:") { return .None }
+    let .Some(i) = (try url.find(",")).ok() else { return .None }
+    let head = url[5..i].clone()
+    if !head.ends_with(";base64") { return .None }
+    .Some((head.split(";")[0].clone(), url[i + 1..].clone()))
+}
+
+/// Content as text and pictures. Empty text is left out.
+pub fn content_bits(m: std.json.Value, sees: bool) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let .Some(c) = m.get_view("content") else { return out }
+    if c.as_str() is .Some(s) {
+        if !s.is_empty() { out.push(.Words { s }) }
+        return out
+    }
+    for p in json_items_providers(c.to_owned()) {
+        if p.get_view("image_url") is .Some(u) {
+            let url = if u.as_str() is .Some(s) { s } else { arg_str(u, "url", "") }
+            if !sees {
+                out.push(.Words { s: NO_SIGHT })
+                continue
+            }
+            match data_url(url) {
+                .Some(d) => out.push(.Pic { mime: d.0.clone(), data: d.1.clone(), url: "" })
+                .None => out.push(.Pic { mime: "", data: "", url })
+            }
+            continue
+        }
+        let s = arg_str(p, "text", "")
+        if !s.is_empty() { out.push(.Words { s }) }
+    }
+    out
+}
+
+/// The text of a message, with a note where a picture was.
+pub fn content_text(m: std.json.Value) -> str {
+    let out = ""
+    for b in content_bits(m, true) {
+        if !out.is_empty() { out.push("\n") }
+        match b { .Words { s } => out.push(s), .Pic { .. } => out.push("[image]") }
+    }
+    out
+}
+
+/// A piece of an earlier answer, in the order the model wrote it.
+pub enum Part { Think { v: std.json.Value }, Words { s: str, sig: str }, Use { id: str, name: str, args: str, sig: str } }
+
+priv fn call_part(k: std.json.Value, sig: str) -> Part {
+    let f = match k.get_view("function") { .Some(f) => f.to_owned(), .None => std.json.Value.Null }
+    Part.Use { id: arg_str(k, "id", ""), name: arg_str(f, "name", ""), args: arg_str(f, "arguments", "{}"), sig: sig.clone() }
+}
+
+/// Takes an assistant message apart. Its thinking is included only when it came from `stamp`.
+pub fn answer_parts(m: std.json.Value, stamp: str, replay: bool) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let text = at_path(m, "content").as_str() ?? content_text(m)
+    let calls = json_items_providers(at_path(m, "tool_calls"))
+    let used: u64 = 0
+    let done: u64 = 0
+    if replay && arg_str(m, "reasoning_route", "") == stamp {
+        for b in json_items_providers(at_path(m, "reasoning_details")) {
+            match arg_str(b, "type", "") {
+                "text" => {
+                    let n = arg_i64(b, "n", 0).to_u64()
+                    let end = text.floor_char_boundary(std.num.min(used + n, text.len()))
+                    if end > used { out.push(.Words { s: text[used..end].clone(), sig: arg_str(b, "sig", "") }) }
+                    used = std.num.max(end, used)
+                }
+                "tool_use" => if done < calls.len() {
+                    out.push(call_part(calls[done], arg_str(b, "sig", "")))
+                    done += 1
+                }
+                _ => out.push(.Think { v: b.clone() })
+            }
+        }
+    }
+    if used < text.len() && !text[used..].clone().trim().is_empty() { out.push(.Words { s: text[used..].clone(), sig: "" }) }
+    while done < calls.len() {
+        out.push(call_part(calls[done], ""))
+        done += 1
+    }
+    out
+}
+
+/// Arguments as a JSON object, also when the model wrote something broken.
+pub fn args_object(s: str) -> str {
+    let v: Option<std.json.Value> = try std.json.Value.parse(s)
+    match v { .Some(v) if v.is_object() => s.clone(), _ => "{}" }
+}
+
+/// An id or name cut down to what every provider accepts.
+pub fn safe_id(s: str, cap: u64) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push(if std.text.is_ascii_alnum(b) || b == '_' || b == '-' { b } else { '_' })
+    }
+    if out.len() > cap {
+        // Long ids stay apart through a hash of the whole.
+        let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s).view_of()))
+        return "${std.text.from_utf8_lossy(out.view_of()[0..cap - 17])}_${h[0..16]}"
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A streamed answer while it is being put together.
+pub struct Fold {
+    pub r: Reply
+    pub error: str = ""
+    priv think: str = ""
+    priv sig: str = ""
+    priv kind: str = ""
+    /// How much of the text has its place in `r.blocks`.
+    priv placed: u64 = 0
+    priv deep: bool = false
+    /// Text that may still turn out to be a tag, and the thinking block being collected.
+    priv hold: str = ""
+    priv tag: str = ""
+    priv part: std.json.Value = .Null
+}
+
+pub fn Fold.new() -> Fold { Fold { r: Reply {} } }
+
+/// Notes the place of the text so far among the blocks.
+pub fn Fold.place_text(mut f: Fold, sig: str) {
+    let n = f.r.content.len() - f.placed
+    if n == 0 && sig.is_empty() { return }
+    let o = Obj.new()
+    o.text("type", "text")
+    o.num("n", n.to_i64())
+    if !sig.is_empty() {
+        o.text("sig", sig)
+        f.deep = true
+    }
+    f.r.blocks.push(o.done())
+    f.placed = f.r.content.len()
+}
+
+/// Starts a call and notes its place.
+pub fn Fold.place_call(mut f: Fold, id: str, name: str, args: str, sig: str) {
+    f.place_text("")
+    let o = Obj.new()
+    o.text("type", "tool_use")
+    if !sig.is_empty() {
+        o.text("sig", sig)
+        f.deep = true
+    }
+    f.r.blocks.push(o.done())
+    f.r.calls.push(Call { id: id.clone(), name: name.clone(), args: args.clone() })
+}
+
+pub fn Fold.place_thinking(mut f: Fold, json: str) {
+    f.place_text("")
+    f.deep = true
+    f.r.blocks.push(json.clone())
+}
+
+/// The finished reply. Places are only worth keeping next to thinking.
+pub fn Fold.finish(mut f: Fold) -> Reply {
+    if !f.deep { f.r.blocks = [] } else { f.place_text("") }
+    f.r.clone()
+}
+
+test "an answer comes apart in the order it was written" {
+    let m = json_of(r#"{"role":"assistant","content":"ab","tool_calls":[{"id":"1","function":{"name":"x","arguments":"{}"}},{"id":"2","function":{"name":"y","arguments":"{"}}],"reasoning_route":"s","reasoning_details":[{"type":"thinking","thinking":"t","signature":"g"},{"type":"text","n":1},{"type":"tool_use","sig":"q"}]}"#)
+    let p = answer_parts(m, "s", true)
+    assert p.len() == 5 && p[0] is .Think { .. } && p[1] is .Words { s, .. } && s == "a" && p[2] is .Use { sig, .. } && sig == "q"
+    assert p[3] is .Words { s: s2, .. } && s2 == "b" && p[4] is .Use { name, .. } && name == "y"
+    assert answer_parts(m, "other", true).len() == 3 && answer_parts(m, "s", false).len() == 3
+}
+
+test "ids are cut to what providers accept" {
+    assert safe_id("call.1:x", 64) == "call_1_x"
+    let a = safe_id(std.text.repeat("a", 80), 40)
+    assert a.len() == 40 && a != safe_id(std.text.repeat("a", 81), 40)
+}
+
+test "settings add to the body and merge objects" {
+    let f = Fields.new()
+    f.set("a", "{\"x\":1}")
+    f.set("b", "2")
+    f.merge(json_of(r#"{"a":{"y":2},"b":3,"messages":[]}"#))
+    assert f.done() == r#"{"a":{"x":1,"y":2},"b":3}"#
+}

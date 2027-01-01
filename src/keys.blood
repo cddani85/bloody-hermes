@@ -1,0 +1,135 @@
+/// Stored API keys: `auth.json`, several keys per provider, and which one to use next. File layout,
+/// strategies and waiting times are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// A key ready to use. `id` is "" for one from the settings or a variable.
+pub struct Key { pub id: str, pub value: str, pub label: str, pub base: str = "" }
+
+pub fn auth_path(c: Config) -> str { "${c.home}/auth.json" }
+
+/// Writes a file only its owner can read, in one step.
+pub fn write_private(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let tmp = "$path.${new_id()}.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600)?
+    let wrote: std.Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())
+    let _: Option<()> = try std.sys.Fs.sync(fd, .Stable)
+    let _: Option<()> = try std.sys.Fs.close(move fd)
+    let moved: std.Result<(), std.sys.IoError> = match wrote { .Ok(_) => try std.sys.Fs.rename(tmp, path), .Err(e) => .Err(e) }
+    if moved is .Err(e) {
+        let _: Option<()> = try std.sys.Fs.remove(tmp)
+        fail e
+    }
+}
+
+/// Reads `auth.json`. A file that is there but broken is an error, so that no key gets lost.
+pub fn read_auth(c: Config) -> std.json.Value needs { std.sys.Fs } fails { ApiError } {
+    let p = auth_path(c)
+    match try std.sys.Fs.read(p) {
+        .Ok(b) => {
+            let v: Option<std.json.Value> = try std.json.Value.parse(std.text.from_utf8_lossy(b.view_of()))
+            match v { .Some(v) if v.is_object() => v, _ => fail ApiError { why: "$p is not valid JSON. Fix or move it first." } }
+        }
+        .Err(e) => if (try std.sys.Fs.exists(p)).ok() == .Some(false) { json_of("{\"version\":1}") } else { fail ApiError { why: "$e" } }
+    }
+}
+
+/// Changes one provider's keys under a lock that other processes respect too.
+pub fn edit_pool(c: Config, provider: str, f: |Vec<std.json.Value>| -> Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Random } fails { ApiError } {
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${auth_path(c)}.lock"), .ReadWriteCreateNoFollow, 0o600) { .Ok(x) => x, .Err(e) => fail ApiError { why: "$e" } }
+    defer { let _: Option<()> = try std.sys.Fs.close(move fd) }
+    if (try std.sys.Fs.lock(fd, .Exclusive)) is .Err(e) { fail ApiError { why: "$e" } }
+    let auth = read_auth(c)?
+    let pool = at_path(auth, "credential_pool")
+    let rows: Vec<str> = []
+    for e in f(json_items_providers(pool.get(provider) ?? std.json.Value.Null)) { rows.push(std.json.encode<std.json.Value>(e)) }
+    pool = with_field(pool, provider, json_array(rows))
+    auth = with_field(auth, "credential_pool", std.json.encode<std.json.Value>(pool))
+    if (try write_private(auth_path(c), std.json.encode<std.json.Value>(auth))) is .Err(e) { fail ApiError { why: "$e" } }
+}
+
+pub fn pool_of(auth: std.json.Value, provider: str) -> Vec<std.json.Value> {
+    json_items_providers(at_path(auth, "credential_pool").get(provider) ?? std.json.Value.Null)
+}
+
+/// Unix seconds until which a stored key rests, or 0.
+pub fn rests_until(e: std.json.Value, alone: bool) -> i64 {
+    if arg_str(e, "last_status", "ok") != "exhausted" { return 0 }
+    let set = arg_i64(e, "last_error_reset_at", 0)
+    if set > 0 { return set }
+    let at = (at_path(e, "last_status_at").as_f64() ?? 0.0).to_i64()
+    at + rest_secs(arg_i64(e, "last_error_code", 0), alone)
+}
+
+pub fn rest_secs(code: i64, alone: bool) -> i64 { if alone { 60 } else { if code == 401 || code == 403 { 300 } else { 3600 } } }
+
+/// The stored keys in the order to try them: fit ones by the provider's strategy, then resting ones
+/// by how soon they are back. `turn` counts requests, for `round_robin`.
+pub fn pool_keys(auth: std.json.Value, provider: str, strategy: str, turn: u64, luck: u64, now: i64) -> Vec<Key> {
+    let fit: Vec<std.json.Value> = []
+    let tired: Vec<std.json.Value> = []
+    let all = pool_of(auth, provider)
+    for e in all {
+        if arg_str(e, "access_token", "").is_empty() || arg_str(e, "last_status", "") == "dead" || arg_str(e, "auth_type", "api_key") != "api_key" { continue }
+        if rests_until(e, all.len() == 1) > now { tired.push(e.clone()) } else { fit.push(e.clone()) }
+    }
+    fit.sort_by { a, b => arg_i64(a, "priority", 0).cmp(arg_i64(b, "priority", 0)) }
+    tired.sort_by { a, b => rests_until(a, false).cmp(rests_until(b, false)) }
+    if strategy == "least_used" { fit.sort_by { a, b => arg_i64(a, "request_count", 0).cmp(arg_i64(b, "request_count", 0)) } }
+    let from: u64 = if fit.is_empty() { 0 } else { match strategy { "round_robin" => turn % fit.len(), "random" => luck % fit.len(), _ => 0 } }
+    let out: Vec<Key> = []
+    for i in 0..fit.len() + tired.len() {
+        let e = if i < fit.len() { fit[(from + i) % fit.len()].clone() } else { tired[i - fit.len()].clone() }
+        out.push(Key { id: arg_str(e, "id", ""), value: arg_str(e, "access_token", ""), label: arg_str(e, "label", ""), base: arg_str(e, "base_url", "") })
+    }
+    out
+}
+
+/// Notes what happened to a key. `code` 0 means that it worked.
+pub fn mark_key(c: Config, provider: str, id: str, code: i64, why: str, until: i64, now: i64) needs { std.sys.Fs, std.sys.Random } {
+    if id.is_empty() { return }
+    let done: Option<()> = try edit_pool(c, provider, |rows| {
+        let out: Vec<std.json.Value> = []
+        for e in rows {
+            if arg_str(e, "id", "") != id {
+                out.push(e.clone())
+                continue
+            }
+            let n = with_field(e, "last_status", if code == 0 { "\"ok\"" } else { "\"exhausted\"" })
+            n = with_field(n, "last_status_at", "$now")
+            n = with_field(n, "last_error_code", if code == 0 { "null" } else { "$code" })
+            n = with_field(n, "last_error_message", if code == 0 { "null" } else { quoted(clip(why, 300)) })
+            n = with_field(n, "last_error_reset_at", if until > 0 { "$until" } else { "null" })
+            n = with_field(n, "request_count", "${arg_i64(e, "request_count", 0) + 1}")
+            out.push(n)
+        }
+        out
+    })
+    if done is .None { return }
+}
+
+test "keys are kept privately and used in order" {
+    provide { std.sys.Host, Mcp.Off } {
+        let c = test_config("keys")
+        let _: Option<()> = try std.sys.Fs.remove(auth_path(c))
+        let _: Option<()> = try make_private_dir(c.home)
+        write_private(auth_path(c), "{\"version\":1,\"providers\":{\"x\":1}}")?
+        edit_pool(c, "zai", |rows| {
+            let out = rows.clone()
+            out.push(json_of(r#"{"id":"a","label":"one","auth_type":"api_key","priority":0,"access_token":"k1"}"#))
+            out.push(json_of(r#"{"id":"b","label":"two","auth_type":"api_key","priority":1,"access_token":"k2"}"#))
+            out
+        })?
+        let auth = read_auth(c)?
+        assert arg_i64(at_path(auth, "providers"), "x", 0) == 1
+        let k = pool_keys(auth, "zai", "fill_first", 5, 0, 1000)
+        assert k.len() == 2 && k[0].value == "k1"
+        assert pool_keys(auth, "zai", "round_robin", 1, 0, 1000)[0].value == "k2"
+        mark_key(c, "zai", "a", 429, "slow down", 0, 1000)
+        let auth = read_auth(c)?
+        assert pool_keys(auth, "zai", "fill_first", 0, 0, 2000)[0].value == "k2"
+        assert pool_keys(auth, "zai", "fill_first", 0, 0, 4700)[0].value == "k1"
+        assert (std.sys.Fs.stat(auth_path(c))?.mode & 0o077) == 0
+        write_private(auth_path(c), "{broken")?
+        assert (try read_auth(c)) is .Err(_)
+    }
+}
