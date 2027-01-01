@@ -1,0 +1,147 @@
+/// `video_analyze`: a video goes to a model that can watch it. When the server refuses videos, it
+/// gets sampled frames and the sound instead. The texts are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const VIDEO_ANALYZE_TEXT: str = "Analyze a video from a URL or local file path using a multimodal AI model. Sends the video to a video-capable model (e.g. Gemini) for understanding. Use this for video files — for images, use vision_analyze instead. Supports mp4, webm, mov, avi, mkv, mpeg formats. Note: large videos (>20 MB) may be slow; max ~50 MB."
+
+/// The model that watches, from `auxiliary.video`, then `auxiliary.vision`, then the main model.
+priv struct Watcher { url: str, key: str, model: str }
+
+priv fn watch_model(c: Config) -> str { first_text([c.at("auxiliary.video.model", "").trim(), c.at("auxiliary.vision.model", "").trim(), c.secret("AUXILIARY_VIDEO_MODEL"), c.secret("AUXILIARY_VISION_MODEL")]) }
+
+priv fn watcher(c: Config) -> Watcher {
+    let base = first_text([c.at("auxiliary.video.base_url", ""), c.at("auxiliary.vision.base_url", "")])
+    let key = first_text([c.at("auxiliary.video.api_key", ""), c.at("auxiliary.vision.api_key", "")])
+    let model = first_text([watch_model(c), c.model.clone()])
+    if !base.is_empty() { return Watcher { url: bare_url(base), key, model } }
+    match first_text([c.at("auxiliary.video.provider", ""), c.at("auxiliary.vision.provider", "")]) {
+        "openrouter" => Watcher { url: openrouter_base(c), key: c.secret("OPENROUTER_API_KEY"), model }
+        "openai" => Watcher { url: "https://api.openai.com/v1", key: c.secret("OPENAI_API_KEY"), model }
+        // The key of the main model only ever goes to the main model's server.
+        _ => Watcher { url: c.base_url.clone(), key: c.api_key.clone(), model }
+    }
+}
+
+/// Like the original, off until the user asks for it: here by naming a model for it.
+pub fn video_look_ready(c: Config) -> bool { !first_text([c.at("auxiliary.video.model", ""), c.at("auxiliary.video.provider", ""), c.secret("AUXILIARY_VIDEO_MODEL")]).is_empty() }
+
+pub fn video_look_schema() -> str {
+    tool_schema("video_analyze", VIDEO_ANALYZE_TEXT, "{\"type\":\"object\",\"properties\":{\"video_url\":${described("string", "Video URL (http/https) or local file path to analyze.")},\"question\":${described("string", "Your specific question about the video. The AI will describe what happens in the video and answer your question.")}},\"required\":[\"video_url\",\"question\"]}")
+}
+
+priv fn part_of(kind: str, url: str) -> str { "{\"type\":\"$kind\",\"$kind\":{\"url\":${std.json.encode<str>(url)}}}" }
+
+priv fn watch_clip(c: Config, prompt: str, parts: Vec<str>) -> str needs { Api } fails { MediaError } {
+    let w = watcher(c)
+    let secs = std.num.max(parsed_i64(c.at("auxiliary.vision.timeout", "180")) ?? 180, 180).to_u64()
+    let all: Vec<str> = ["{\"type\":\"text\",\"text\":${std.json.encode<str>(prompt)}}"]
+    for p in parts { all.push(p.clone()) }
+    let b = Obj.new()
+    b.text("model", w.model)
+    b.raw("messages", "[{\"role\":\"user\",\"content\":${json_array(all)}}]")
+    b.raw("temperature", "${std.num.parse_f64(c.at("auxiliary.vision.temperature", "")) ?? 0.1}")
+    let call = json_call("POST", "${w.url}/chat/completions", w.key, b.done())
+    call.timeout_ms = secs * 1000
+    let cut = false
+    // A model that only thought gets a second try.
+    for _n in 0..2 {
+        let v = media_call("the video model", call)?.json()
+        let choice = json_at(v, "choices")
+        let first = if choice is .List(rows) && rows.len() > 0 { rows[0].clone() } else { std.json.Value.Null }
+        let m = json_field(first, "message")
+        cut = arg_str(first, "finish_reason", "") == "length"
+        let said = first_text([arg_str(m, "content", "").trim(), arg_str(m, "reasoning_content", "").trim(), arg_str(m, "reasoning", "").trim()])
+        if !said.is_empty() { return if cut { "$said\n\n[Incomplete: the vision model hit its output limit (finish_reason=length) before finishing, so the analysis above is cut off. Ask a narrower question to get the rest.]" } else { said } }
+    }
+    fail MediaError { why: if cut { "the vision model hit its output limit (finish_reason=length) before writing any visible text. Ask a narrower question" } else { "the vision model returned an empty response" } }
+}
+
+/// 24 frames at most, one per second at most, and the first two minutes of sound.
+priv fn sampled(c: Config, v: Loaded) -> (Vec<str>, str, str) needs { Sys } fails { MediaError } {
+    let .Some(ff) = find_program_media(c, "ffmpeg") else { fail MediaError { why: "FFmpeg is required to analyze video with this model. Install ffmpeg or configure a video-capable vision provider.", kind: "missing_dependency" } }
+    let dir = "${c.home}/cache/video/.look_${media_id()}"
+    let made = try make_private_dir(dir)
+    if made is .Err(e) { fail MediaError { why: "Could not make $dir: $e" } }
+    defer drop_dir(dir)
+    let src = "$dir/in"
+    let put = try std.sys.Fs.write(src, v.data)
+    if put is .Err(e) { fail MediaError { why: "Could not write $src: $e" } }
+    let secs = audio_secs(c, src)
+    let fps = if secs <= 0.0 { 1.0 } else { std.num.max(std.num.min(1.0, 24.0 / secs), 0.000001) }
+    let small = "scale='min(768,iw)':'min(768,ih)':force_original_aspect_ratio=decrease"
+    let parts: Vec<str> = []
+    for run in [("fps=${std.text.fmt_f64_fixed(fps, 6)},$small", "24"), (small.clone(), "1")] {
+        let _: Option<str> = try run_program([ff.clone(), "-v", "error", "-y", "-i", src.clone(), "-vf", run.0.clone(), "-frames:v", run.1.clone(), "-q:v", "4", "$dir/frame_%04d.jpg"], 60)
+        let total: u64 = 0
+        for n in 1..25 {
+            let .Ok(b) = try std.sys.Fs.read("$dir/frame_${std.text.repeat("0", 4 - "$n".len())}$n.jpg") else { break }
+            total += b.len()
+            if !parts.is_empty() && total > 12_000_000 { break }
+            parts.push(part_of("image_url", data_url_media("image/jpeg", b.view_of())))
+        }
+        if !parts.is_empty() { break }
+    }
+    if parts.is_empty() { fail MediaError { why: "Could not extract any decodable video frames with FFmpeg." } }
+    let frames = parts.len()
+    let wav = "$dir/audio.wav"
+    let _: Option<str> = try run_program([ff.clone(), "-v", "error", "-y", "-i", src.clone(), "-vn", "-t", "120", "-ac", "1", "-ar", "16000", "-f", "wav", wav.clone()], 60)
+    let sound = "no audio track"
+    let b: Vec<u8> = std.sys.Fs.read(wav) ?? []
+    if b.len() > 10 * 1024 * 1024 { sound = "audio omitted (exceeded 10 MiB limit)" } else if b.len() >= 1024 {
+        sound = if secs > 120.0 { "audio included (first 120s)" } else { "audio included" }
+        parts.push("{\"type\":\"input_audio\",\"input_audio\":{\"data\":${std.json.encode<str>(std.enc.base64_str(b, .Standard))},\"format\":\"wav\"}}")
+    }
+    (parts, "Video sampled: $frames frames${if secs > 0.0 { " across ${std.text.fmt_f64_fixed(secs, 1)}s" } else { " (first 24s at 1 fps)" }}", sound)
+}
+
+priv fn says_media(why: str, hints: Vec<str>) -> bool {
+    for h in hints { if why.contains(h) { return true } }
+    false
+}
+
+/// The answer, and how the video was cut down when it was.
+priv fn looked(x: ToolCtx, src: str, prompt: str) -> (str, str) needs { Sys, Api } fails { MediaError } {
+    let c = x.cfg
+    if !is_web_url(src) && !src.starts_with("data:") {
+        let ext = path_ext(src)
+        if !text_in(ext, ["mp4", "webm", "mov", "avi", "mkv", "mpeg", "mpg"]) { fail MediaError { why: "Unsupported video format: '${if ext.is_empty() { "" } else { ".$ext" }}'. Supported: .avi, .mkv, .mov, .mp4, .mpeg, .mpg, .webm" } }
+    }
+    let v = load_media(c, x.cwd, src, ["video"], 50 * 1024 * 1024)?
+    let url = data_url_media(v.mime, v.data.view_of())
+    if url.len() > 50 * 1024 * 1024 { fail MediaError { why: "Video too large for API: base64 payload is ${url.len() / 1_048_576} MB (limit 50 MB). Compress or trim the video and retry." } }
+    match try watch_clip(c, prompt, [part_of("video_url", url)]) {
+        .Ok(t) => return (t, "")
+        .Err(e) => if !says_media(std.text.ascii_lower_str(e.why), ["video_url'", "does not support video", "unsupported content type: video", "expected to be either text or image_url", "video input is not supported", "not support video"]) { fail e }
+    }
+    let s = sampled(c, v)?
+    let note = "${s.1}; ${s.2}"
+    match try watch_clip(c, "[$note]\n\n$prompt", s.0) {
+        .Ok(t) => (t, note)
+        .Err(e) => {
+            if !s.2.starts_with("audio included") || !says_media(std.text.ascii_lower_str(e.why), ["audio input is not supported", "input_audio", "expected to be either text or image_url"]) { fail e }
+            note = "${s.1}; audio omitted (model does not support audio)"
+            let seen = s.0.clone()
+            let _: Option<str> = try seen.pop()
+            (watch_clip(c, "[$note]\n\n$prompt", seen)?, note)
+        }
+    }
+}
+
+pub fn run_video_analyze(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Api } {
+    let prompt = "Fully describe and explain everything happening in this video, including visual content, motion, audio cues, text overlays, and scene transitions. Then answer the following question:\n\n${arg_str(a, "question", "")}"
+    let o = Obj.new()
+    match try looked(x, arg_str(a, "video_url", "").trim(), prompt) {
+        .Ok(r) => {
+            o.flag("success", true)
+            o.text("analysis", if r.1.is_empty() { r.0 } else { "[${r.1}] ${r.0}" })
+            if !r.1.is_empty() { o.text("scale_note", r.1) }
+        }
+        .Err(e) => {
+            let low = std.text.ascii_lower_str(e.why)
+            o.flag("success", false)
+            o.text("error", "Error analyzing video: ${e.why}")
+            o.text("analysis", if says_media(low, ["402", "insufficient", "payment required", "credits", "billing"]) { "Insufficient credits or payment required. Please top up your API provider account and try again. Error: ${e.why}" } else if says_media(low, ["does not support", "not support video", "content_policy", "multimodal", "unrecognized request argument", "video input", "video_url"]) { "The model does not support video analysis or the request was rejected. Ensure you're using a video-capable model (e.g. google/gemini-2.5-flash). Error: ${e.why}" } else if says_media(low, ["too large", "payload", "413", "exceeds", "size limit"]) { "The video is too large for the API. Try compressing or trimming the video (max ~50 MB). Error: ${e.why}" } else { "There was a problem with the request and the video could not be analyzed. Error: ${e.why}" })
+        }
+    }
+    o.done()
+}
