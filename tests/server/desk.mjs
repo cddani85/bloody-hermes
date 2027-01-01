@@ -163,6 +163,16 @@ ok('backup: a file is there', bs?.exit_code === 0 && fs.existsSync(bk.archive), 
 ok('actions: unknown one', (await get('/api/actions/nope/status')).http === 404)
 ok('curator: pause', (await put('/api/curator/paused', { paused: true })).paused && (await get('/api/curator')).paused)
 ok('terminal backends', (await get('/api/tools/terminal/backends')).active === 'local' && (await put('/api/tools/terminal/backend', { backend: 'nope' })).http === 400)
+const ts = '/api/tools/toolsets/'
+const webc = await get(ts + 'web/config')
+ok('tool services: listed', webc.providers?.some(p => p.web_backend === 'tavily' && p.status === 'needs_keys') && (await get(ts + 'nope/config')).http === 400, webc)
+const sk = await put(ts + 'web/env', { env: { TAVILY_API_KEY: 'tk-1' } }), blank = await put(ts + 'web/env', { env: { TAVILY_API_KEY: '' } })
+ok('tool services: a key, and an empty field keeps it', sk.saved?.[0] === 'TAVILY_API_KEY' && blank.is_set?.TAVILY_API_KEY === true && blank.skipped.length === 1, [sk, blank])
+ok('tool services: no other variable', (await put(ts + 'web/env', { env: { HERMES_DASHBOARD_SESSION_TOKEN: 'x' } })).http === 400)
+ok('tool services: choose', (await put(ts + 'web/provider', { provider: 'Exa', capability: 'extract' })).ok && (await get(ts + 'web/config')).active_extract_backend === 'exa' && (await put(ts + 'web/provider', { provider: 'xAI Web Search (Grok)', capability: 'extract' })).http === 400)
+ok('tool services: a model', (await put(ts + 'image_gen/model', { model: 'fal-ai/flux-2-pro' })).ok && (await get(ts + 'image_gen/models')).current === 'fal-ai/flux-2-pro' && (await put(ts + 'image_gen/model', { model: 'nope' })).http === 400)
+ok('memory service: its key', (await put('/api/memory/providers/mem0/config', { values: { api_key: 'm-1' } })).ok && (await get('/api/memory/providers/mem0/config')).fields[0].is_set)
+ok('files: a folder', (await post('/api/files/mkdir', { path: h.work + '/x/y' })).ok && fs.statSync(h.work + '/x/y').isDirectory() && (await post('/api/files/mkdir', { path: h.dir + '/.env' })).http >= 400)
 ok('voice: relay', (await get('/api/audio/voice-config')).stt?.mode === 'relay' && (await post('/api/audio/transcribe', { data_url: 'nope' })).http === 400)
 
 c.ws.close(); s.kill(); await s.gone; fs.rmSync(h.dir, { recursive: true, force: true }); done()

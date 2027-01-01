@@ -144,7 +144,7 @@ ok('picture sent', JSON.stringify(seen.at(-1).body.messages.at(-1)).includes('da
 // REST
 for (const p of ['/api/sessions', '/api/config', '/api/config/schema', '/api/env', '/api/model/info', '/api/model/options', '/api/skills', '/api/memory', '/api/logs', '/api/analytics/usage', '/api/profiles', '/api/profiles/projects/tree', '/api/profiles/sessions/sidebar', `/api/sessions/${a.stored_session_id}`, `/api/sessions/${a.stored_session_id}/messages`, '/api/sessions/search?q=first', `/api/fs/list?path=${h.work}`, '/api/tools/toolsets', '/api/sessions/stats']) { const r = await get(p); const b = await r.text(); let v; try { v = JSON.parse(b) } catch { } ; ok('GET ' + p, r.status === 200 && v, [r.status, b.slice(0, 300)]) }
 ok('no secret in config', !(await (await get('/api/config')).text()).includes('upstream-secret'))
-ok('missing part', (await get('/api/cron/jobs')).status === 501)
+ok('missing part', (await get('/api/cloud/status')).status === 501)
 ok('put env', (await get('/api/env', { method: 'PUT', body: JSON.stringify({ key: 'TAVILY_API_KEY', value: 'tv-abcdefghijklmnop' }) })).status === 200 && fs.readFileSync(h.dir + '/.env', 'utf8').includes('tv-abcdefghijklmnop') && (fs.statSync(h.dir + '/.env').mode & 0o77) === 0)
 ok('env is masked', !(await (await get('/api/env')).text()).includes('tv-abcdefghijklmnop'))
 ok('env cannot inject', (await get('/api/env', { method: 'PUT', body: JSON.stringify({ key: 'A B', value: 'x' }) })).status === 400 && (await get('/api/env', { method: 'PUT', body: JSON.stringify({ key: 'OK_X', value: 'x\nEVIL=1' }) })).status === 400 || !/^EVIL=1/m.test(fs.readFileSync(h.dir + '/.env', 'utf8')))
