@@ -1,0 +1,383 @@
+/// The Anthropic Messages protocol. Model limits, thinking rules and cache marks follow Hermes
+/// Agent's `agent/anthropic_adapter.py` and `agent/prompt_caching.py` (MIT, Nous Research).
+namespace bhermes
+
+const CLAUDE_OUTPUT: str = """
+claude-fable 128000
+claude-mythos 128000
+claude-opus-5 128000
+claude-sonnet-5 128000
+claude-haiku-5 64000
+claude-opus-4-8 128000
+claude-opus-4-7 128000
+claude-opus-4-6 128000
+claude-sonnet-4-6 64000
+claude-opus-4-5 64000
+claude-sonnet-4 64000
+claude-haiku-4-5 64000
+claude-opus-4 32000
+claude-3-7-sonnet 128000
+claude-3-5 8192
+claude-3-opus 4096
+claude-3-sonnet 4096
+claude-3-haiku 4096
+minimax 131072
+qwen3 65536
+"""
+
+priv fn claude_name(model: str) -> str { bare_model(model).replace(".", "-").replace("anthropic-", "") }
+
+/// The most tokens a model may write in one answer.
+pub fn claude_output_limit(model: str) -> i64 {
+    let m = claude_name(model)
+    let best: i64 = 128_000
+    let len: u64 = 0
+    for l in CLAUDE_OUTPUT.lines() {
+        let f = l.split(" ")
+        if f.len() == 2 && m.contains(f[0]) && f[0].len() > len {
+            len = f[0].len()
+            best = parsed_i64(f[1]) ?? best
+        }
+    }
+    best
+}
+
+/// Claude models from before adaptive thinking: they take a token budget.
+priv fn has_budget(m: str) -> bool {
+    has_any(m, ["claude-3", "claude-opus-4-0", "claude-opus-4-1", "claude-opus-4-5", "claude-sonnet-4-0", "claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-2025", "claude-sonnet-4-2025"])
+}
+
+/// What switches thinking on, as body fields, and what the answer may hold with it.
+pub fn claude_thinking(a: Ask, room: i64, mut max: i64) -> Vec<(str, str)> {
+    let m = claude_name(a.route.model)
+    if a.effort.is_empty() { return [] }
+    let off = a.effort == "none"
+    if !m.contains("claude") {
+        if off { return [("thinking", "{\"type\":\"disabled\"}")] }
+        return [("thinking", "{\"type\":\"enabled\",\"budget_tokens\":${thinking_budget(a.effort, room, mut max)}}")]
+    }
+    if has_budget(m) {
+        if off || !a.replay || m.contains("claude-3-5") || m.contains("claude-3-opus") || m.contains("claude-3-haiku") || m.contains("claude-3-sonnet") || m.contains("haiku-4-5") { return [] }
+        return [("thinking", "{\"type\":\"enabled\",\"budget_tokens\":${thinking_budget(a.effort, room, mut max)}}")]
+    }
+    if off {
+        // These always think; asking them not to is an error.
+        if has_any(m, ["fable", "mythos", "opus-5-5", "opus-5-6", "sonnet-5-6"]) { return [] }
+        return [("thinking", if m.contains("sonnet-5-5") { "{\"type\":\"between_tools\"}" } else { "{\"type\":\"disabled\"}" })]
+    }
+    let levels: Vec<str> = if has_any(m, ["4-6"]) { ["low", "medium", "high", "max"] } else { ["low", "medium", "high", "xhigh", "max"] }
+    let e = clamp_effort(if a.effort == "xhigh" && m.contains("4-6") { "max" } else { a.effort }, levels)
+    [("thinking", "{\"type\":\"adaptive\",\"display\":\"summarized\"}"), ("output_config", "{\"effort\":${quoted(e)}}")]
+}
+
+priv fn thinking_budget(effort: str, room: i64, mut max: i64) -> i64 {
+    let n: i64 = match effort { "minimal" | "low" => 4000, "medium" => 8000, "high" => 16_000, _ => 32_000 }
+    // The budget counts as output, and the answer itself needs room too.
+    if max < n + 4096 { max = std.num.min(n + 4096, room) }
+    std.num.max(std.num.min(n, max - 4096), 1024)
+}
+
+priv fn cache_mark(ttl: str) -> str { if ttl == "1h" { "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}" } else { "{\"type\":\"ephemeral\"}" } }
+
+priv fn marked(block: str, ttl: str) -> str { "${block[0..block.len() - 1]},\"cache_control\":${cache_mark(ttl)}}" }
+
+priv fn text_block(s: str) -> str {
+    let o = Obj.new()
+    o.text("type", "text")
+    o.text("text", s)
+    o.done()
+}
+
+priv fn bits_to_claude(bits: Vec<Bit>) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in bits {
+        match b {
+            .Words { s } => out.push(text_block(s))
+            .Pic { mime, data, url } => {
+                let src = Obj.new()
+                if url.is_empty() {
+                    src.text("type", "base64")
+                    src.text("media_type", mime)
+                    src.text("data", data)
+                } else {
+                    src.text("type", "url")
+                    src.text("url", url)
+                }
+                out.push("{\"type\":\"image\",\"source\":${src.done()}}")
+            }
+        }
+    }
+    out
+}
+
+/// One message under construction: the role and its blocks.
+pub struct Turn { pub role: str, pub blocks: Vec<str> }
+
+/// Adds blocks to the last turn of the same role, or starts one: roles must alternate.
+pub fn add_turn(mut turns: Vec<Turn>, role: str, blocks: Vec<str>) {
+    if blocks.is_empty() { return }
+    let n = turns.len()
+    if n > 0 && turns[n - 1].role == role {
+        for b in blocks { turns[n - 1].blocks.push(b.clone()) }
+        return
+    }
+    turns.push(Turn { role: role.clone(), blocks: blocks.clone() })
+}
+
+priv fn claude_turns(a: Ask) -> Vec<Turn> {
+    let turns: Vec<Turn> = []
+    let stamp = a.route.stamp()
+    for m in a.msgs {
+        match arg_str(m, "role", "") {
+            "assistant" => {
+                let blocks: Vec<str> = []
+                for p in answer_parts(m, stamp, a.replay) {
+                    match p {
+                        .Think { v } => blocks.push(std.json.encode<std.json.Value>(v))
+                        .Words { s, .. } => blocks.push(text_block(s))
+                        .Use { id, name, args, .. } => {
+                            let o = Obj.new()
+                            o.text("type", "tool_use")
+                            o.text("id", safe_id(id, 64))
+                            o.text("name", safe_id(name, 64))
+                            o.raw("input", args_object(args))
+                            blocks.push(o.done())
+                        }
+                    }
+                }
+                add_turn(mut turns, "assistant", blocks)
+            }
+            "tool" => {
+                let o = Obj.new()
+                o.text("type", "tool_result")
+                o.text("tool_use_id", safe_id(arg_str(m, "tool_call_id", ""), 64))
+                let inner = bits_to_claude(content_bits(m, a.sees))
+                o.raw("content", json_array(if inner.is_empty() { [text_block("(no output)")] } else { inner }))
+                add_turn(mut turns, "user", [o.done()])
+            }
+            _ => add_turn(mut turns, "user", bits_to_claude(content_bits(m, a.sees)))
+        }
+    }
+    if turns.is_empty() || turns[0].role != "user" { let _: Option<()> = try turns.insert(0, Turn { role: "user", blocks: [text_block("(go on)")] }) }
+    turns
+}
+
+/// True when prompt caching pays: an agent's loop, not a single question.
+pub fn worth_caching(a: Ask) -> bool {
+    if a.cache.is_empty() { return false }
+    if !a.tools.is_empty() { return true }
+    for m in a.msgs { if arg_str(m, "role", "") == "assistant" { return true } }
+    false
+}
+
+pub fn claude_body(a: Ask) -> str {
+    let f = Fields.new()
+    let name = bare_model(a.route.model)
+    let native = host_is(a.route.base, "anthropic.com")
+    f.set("model", quoted(if native { claude_name(a.route.model) } else { a.route.model }))
+    let room = claude_output_limit(name)
+    if a.window > 1 { room = std.num.min(room, a.window - 1) }
+    let max = if a.max_tokens > 0 { a.max_tokens } else { room }
+    let think = claude_thinking(a, room, mut max)
+    f.set("max_tokens", "$max")
+    let cache = worth_caching(a)
+    if !a.system.is_empty() {
+        let b = text_block(a.system)
+        f.set("system", "[${if cache { marked(b, a.cache) } else { b }}]")
+    }
+    let turns = claude_turns(a)
+    if cache {
+        let left: u64 = 3
+        let i = turns.len()
+        while i > 0 && left > 0 {
+            i -= 1
+            let j = turns[i].blocks.len()
+            while j > 0 {
+                j -= 1
+                let b = turns[i].blocks[j].clone()
+                if b.starts_with("{\"type\":\"thinking\"") || b.starts_with("{\"type\":\"redacted") { continue }
+                turns[i].blocks[j] = marked(b, a.cache)
+                left -= 1
+                break
+            }
+        }
+    }
+    let rows: Vec<str> = []
+    for t in turns { rows.push("{\"role\":\"${t.role}\",\"content\":${json_array(t.blocks)}}") }
+    f.set("messages", json_array(rows))
+    if !a.tools.is_empty() {
+        let tools: Vec<str> = []
+        for t in a.tools {
+            let o = Obj.new()
+            o.text("name", safe_id(arg_str(t, "name", ""), 64))
+            o.text("description", arg_str(t, "description", ""))
+            let p = at_path(t, "parameters")
+            o.raw("input_schema", if p.is_object() { std.json.encode<std.json.Value>(p) } else { "{\"type\":\"object\",\"properties\":{}}" })
+            tools.push(o.done())
+        }
+        f.set("tools", json_array(tools))
+    }
+    for t in think { f.set(t.0, t.1) }
+    let thinks = !think.is_empty() && !think[0].1.contains("disabled")
+    let old = has_budget(claude_name(name)) || !name.contains("claude") || name.contains("4-6") || name.contains("4.6")
+    if !a.temperature.is_empty() && old && !thinks { f.set("temperature", a.temperature) }
+    if a.tier == "fast" && native && is_fast_claude(name) { f.set("speed", "\"fast\"") }
+    f.merge(a.extra)
+    f.set("stream", "true")
+    f.done()
+}
+
+priv fn is_fast_claude(m: str) -> bool { is_one(claude_name(m), ["claude-opus-4-8", "claude-opus-5", "claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-2"]) }
+
+pub fn claude_url(r: Route) -> str {
+    let b = if r.base.ends_with("/v1") { r.base[0..r.base.len() - 3].clone() } else { r.base.clone() }
+    "$b/v1/messages"
+}
+
+pub fn claude_headers(a: Ask, key: str) -> Vec<(str, str)> {
+    let h: Vec<(str, str)> = [("anthropic-version", "2023-06-01")]
+    let bearer = has_any(url_host(a.route.base), ["minimax", "azure.com", "tencent.com"]) || arg_bool(a.route.conf, "bearer", false)
+    if !key.is_empty() { h.push(if bearer { ("authorization", "Bearer $key") } else { ("x-api-key", key.clone()) }) }
+    let betas: Vec<str> = []
+    if claude_name(a.route.model).contains("claude") { betas = ["interleaved-thinking-2025-05-14", "fine-grained-tool-streaming-2025-05-14"] }
+    if a.tier == "fast" && host_is(a.route.base, "anthropic.com") && is_fast_claude(bare_model(a.route.model)) { betas.push("fast-mode-2026-02-01") }
+    if !betas.is_empty() { h.push(("anthropic-beta", std.text.join(betas, ","))) }
+    h
+}
+
+priv fn claude_usage(mut r: Reply, u: std.json.Value) {
+    let fresh = arg_i64(u, "input_tokens", r.tokens_in - r.cached - r.cache_write)
+    r.cached = arg_i64(u, "cache_read_input_tokens", r.cached)
+    r.cache_write = arg_i64(u, "cache_creation_input_tokens", r.cache_write)
+    r.tokens_in = fresh + r.cached + r.cache_write
+    r.tokens_out = arg_i64(u, "output_tokens", r.tokens_out)
+}
+
+pub fn claude_finish(s: str) -> str {
+    match s {
+        "tool_use" => "tool_calls"
+        "max_tokens" | "model_context_window_exceeded" => "length"
+        "refusal" | "guardrail_intervened" | "content_filtered" => "content_filter"
+        "" => ""
+        _ => "stop"
+    }
+}
+
+/// Folds one event in and answers the text it added.
+pub fn claude_event(mut f: Fold, v: std.json.Value) -> str {
+    match arg_str(v, "type", "") {
+        "message_start" => if v.get_view("message") is .Some(m) && m.get_view("usage") is .Some(u) { claude_usage(mut f.r, u) }
+        "content_block_start" => {
+            let .Some(b) = v.get_view("content_block") else { return "" }
+            f.kind = arg_str(b, "type", "")
+            match f.kind {
+                "thinking" => {
+                    f.think = arg_str(b, "thinking", "")
+                    f.sig = arg_str(b, "signature", "")
+                }
+                "redacted_thinking" => f.place_thinking(std.json.encode<std.json.Value>(b.to_owned()))
+                "tool_use" => {
+                    let args = at_path(b.to_owned(), "input")
+                    f.place_call(arg_str(b, "id", ""), arg_str(b, "name", ""), if args is .Object { keys, .. } && keys.len() > 0 { std.json.encode<std.json.Value>(args) } else { "" }, "")
+                }
+                "text" => {
+                    let s = arg_str(b, "text", "")
+                    f.r.content.push(s)
+                    return s
+                }
+                _ => {}
+            }
+        }
+        "content_block_delta" => {
+            let .Some(d) = v.get_view("delta") else { return "" }
+            match arg_str(d, "type", "") {
+                "text_delta" => {
+                    let s = arg_str(d, "text", "")
+                    f.r.content.push(s)
+                    return s
+                }
+                "thinking_delta" => f.think.push(arg_str(d, "thinking", ""))
+                "signature_delta" => f.sig.push(arg_str(d, "signature", ""))
+                "input_json_delta" => if !f.r.calls.is_empty() { f.r.calls[f.r.calls.len() - 1].args.push(arg_str(d, "partial_json", "")) }
+                _ => {}
+            }
+        }
+        "content_block_stop" => {
+            if f.kind == "thinking" {
+                f.r.reasoning.push(f.think)
+                // An unsigned block is refused when it comes back.
+                if !f.sig.is_empty() {
+                    let o = Obj.new()
+                    o.text("type", "thinking")
+                    o.text("thinking", f.think)
+                    o.text("signature", f.sig)
+                    f.place_thinking(o.done())
+                }
+            }
+            if f.kind == "tool_use" && !f.r.calls.is_empty() && f.r.calls[f.r.calls.len() - 1].args.is_empty() { f.r.calls[f.r.calls.len() - 1].args = "{}" }
+            f.kind = ""
+            f.think = ""
+            f.sig = ""
+        }
+        "message_delta" => {
+            if v.get_view("usage") is .Some(u) { claude_usage(mut f.r, u) }
+            if v.get_view("delta") is .Some(d) {
+                let s = claude_finish(arg_str(d, "stop_reason", ""))
+                if !s.is_empty() { f.r.finish = s }
+            }
+        }
+        _ => {}
+    }
+    ""
+}
+
+/// A whole answer, from a server that does not stream.
+pub fn claude_whole(mut f: Fold, v: std.json.Value) {
+    for b in json_items(at_path(v, "content")) {
+        let _ = claude_event(mut f, with_field(json_of("{\"type\":\"content_block_start\"}"), "content_block", std.json.encode<std.json.Value>(b)))
+        let _ = claude_event(mut f, json_of("{\"type\":\"content_block_stop\"}"))
+    }
+    if v.get_view("usage") is .Some(u) { claude_usage(mut f.r, u) }
+    f.r.finish = claude_finish(arg_str(v, "stop_reason", "end_turn"))
+}
+
+test "a conversation becomes alternating turns with cache marks" {
+    let a = Ask { route: Route { id: "anthropic", base: "https://api.anthropic.com", api: "anthropic", model: "anthropic/claude-opus-4.6" }, system: "S", cache: "5m", effort: "high" }
+    a.msgs = json_items(json_of(r#"[{"role":"user","content":"u"},{"role":"assistant","content":null,"tool_calls":[{"id":"c.1","type":"function","function":{"name":"t","arguments":"{\"a\":1}"}},{"id":"c2","type":"function","function":{"name":"t","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c.1","content":"r1"},{"role":"tool","tool_call_id":"c2","content":[{"type":"text","text":"r2"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]},{"role":"user","content":"more"}]"#))
+    a.tools = [json_of(r#"{"name":"t","description":"d","parameters":{"type":"object"}}"#)]
+    let v = json_of(claude_body(a))
+    assert arg_str(v, "model", "") == "claude-opus-4-6" && arg_i64(v, "max_tokens", 0) == 128_000
+    let m = json_items(at_path(v, "messages"))
+    assert m.len() == 3 && json_items(at_path(m[2], "content")).len() == 3
+    let s = std.json.encode<std.json.Value>(v)
+    assert s.contains(r#""tool_use_id":"c_1""#) && s.contains(r#""media_type":"image/png""#) && s.contains(r#""effort":"high""#)
+    assert s.split("cache_control").len() == 5
+}
+
+test "signed thinking comes back in place, on the same route only" {
+    let f = Fold.new()
+    for e in [
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":90,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIG"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi"}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"go","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"p\":1}"}}"#,
+        r#"{"type":"content_block_stop","index":2}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#,
+    ] { let _ = claude_event(mut f, json_of(e)) }
+    let r = f.finish()
+    assert r.content == "Hi" && r.finish == "tool_calls" && r.calls[0].args == r#"{"p":1}"# && r.tokens_in == 100 && r.cached == 90 && r.tokens_out == 7
+    assert r.blocks.len() == 3 && r.reasoning == "hm"
+    let a = Ask { route: Route { id: "anthropic", base: "https://api.anthropic.com", api: "anthropic", model: "claude-opus-4-6" } }
+    r.route = a.route.stamp()
+    a.msgs = [json_of(r#"{"role":"user","content":"u"}"#), json_of(assistant_message(r))]
+    let s = claude_body(a)
+    assert s.contains(r#"[{"type":"thinking","thinking":"hm","signature":"SIG"},{"type":"text","text":"Hi"},{"type":"tool_use","id":"t1""#)
+    a.route.model = "claude-opus-5"
+    assert !claude_body(a).contains("SIG")
+}

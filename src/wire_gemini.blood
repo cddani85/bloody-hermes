@@ -1,0 +1,243 @@
+/// Google's own Gemini protocol. Thinking levels and output limits follow Hermes Agent's
+/// `agent/gemini_model_family.py` (MIT, Nous Research).
+namespace bhermes
+
+/// A Gemini 3 model refuses a call without its signature; this stands in for a lost one.
+const LOST_SIGNATURE: str = "skip_thought_signature_validator"
+
+priv fn gemini_version(model: str) -> f64 {
+    let m = bare_model(model)
+    if m.starts_with("gemini-helium") { return 4.0 }
+    if !m.starts_with("gemini-") { return 0.0 }
+    let n = m[7..].clone().split("-")[0].clone()
+    if n == "flash" || n == "pro" { return if m.ends_with("-latest") { 3.0 } else { 0.0 } }
+    std.num.parse_f64(n) ?? 0.0
+}
+
+priv fn gemini_thinking(model: str, effort: str) -> str {
+    if effort.is_empty() { return "" }
+    let v = gemini_version(model)
+    let off = effort == "none"
+    if v >= 4.0 {
+        let known: Vec<str> = if model.contains("helium") { ["minimal", "low", "medium", "high"] } else { ["low", "medium", "high"] }
+        return "{\"includeThoughts\":${!off},\"thinkingLevel\":${quoted(if off { known[0].clone() } else { clamp_effort(effort, known) })}}"
+    }
+    if v >= 3.0 {
+        let high = is_one(effort, ["high", "xhigh", "max", "ultra", "persistent"])
+        let level = if off { "low" } else { if high { "high" } else { if effort == "medium" && !model.contains("pro") { "medium" } else { "low" } } }
+        return "{\"includeThoughts\":${!off},\"thinkingLevel\":\"$level\"}"
+    }
+    if v >= 2.5 { return if off { "{\"includeThoughts\":false,\"thinkingBudget\":0}" } else { "{\"includeThoughts\":true}" } }
+    ""
+}
+
+/// A tool's JSON schema with only what Gemini reads. It refuses the rest.
+pub fn gemini_schema(v: std.json.Value, depth: u64) -> str {
+    if !v.is_object() || depth > 24 { return "{\"type\":\"STRING\"}" }
+    let o = Obj.new()
+    let kind = at_path(v, "type")
+    let name = plain(kind)
+    let nullable = arg_bool(v, "nullable", false)
+    for t in json_items(kind) {
+        let s = plain(t)
+        if s == "null" { nullable = true } else if name.is_empty() { name = s }
+    }
+    let choices: Vec<std.json.Value> = []
+    for k in ["anyOf", "oneOf"] {
+        for c in json_items(at_path(v, k)) { if plain(at_path(c, "type")) == "null" { nullable = true } else { choices.push(c.clone()) } }
+    }
+    if choices.len() == 1 && name.is_empty() {
+        let only = with_field(choices[0].clone(), "nullable", if nullable { "true" } else { "false" })
+        if arg_str(only, "description", "").is_empty() && has_arg(v, "description") { only = with_field(only, "description", quoted(arg_str(v, "description", ""))) }
+        return gemini_schema(only, depth + 1)
+    }
+    if name.is_empty() && choices.is_empty() { name = if has_arg(v, "properties") { "object" } else { if has_arg(v, "items") { "array" } else { "string" } } }
+    if !name.is_empty() { o.text("type", std.text.ascii_upper_str(name)) }
+    if nullable { o.flag("nullable", true) }
+    if has_arg(v, "description") { o.text("description", arg_str(v, "description", "")) }
+    if !choices.is_empty() && name.is_empty() {
+        let xs: Vec<str> = []
+        for c in choices { xs.push(gemini_schema(c, depth + 1)) }
+        o.raw("anyOf", json_array(xs))
+        return o.done()
+    }
+    if name == "string" {
+        let xs: Vec<str> = []
+        for e in json_items(at_path(v, "enum")) { if e.as_str() is .Some(s) && !s.is_empty() { xs.push(quoted(s)) } }
+        if !xs.is_empty() { o.raw("enum", json_array(xs)) }
+    }
+    for k in ["minimum", "maximum", "minItems", "maxItems"] { if v.get_view(k) is .Some(x) { o.raw(k, std.json.encode<std.json.Value>(x.to_owned())) } }
+    if name == "array" { o.raw("items", gemini_schema(at_path(v, "items"), depth + 1)) }
+    if name == "object" {
+        let props = at_path(v, "properties")
+        let p = Obj.new()
+        let names = json_keys(props)
+        for k in names { p.raw(quoted_key(k), gemini_schema(props.get(k) ?? std.json.Value.Null, depth + 1)) }
+        if !names.is_empty() { o.raw("properties", p.done()) }
+        let need: Vec<str> = []
+        for r in json_items(at_path(v, "required")) { if names.contains(plain(r)) { need.push(quoted(plain(r))) } }
+        if !need.is_empty() { o.raw("required", json_array(need)) }
+    }
+    o.done()
+}
+
+/// `Obj` writes keys as they are, so one from outside is escaped first.
+priv fn quoted_key(k: str) -> str {
+    let q = quoted(k)
+    q[1..q.len() - 1].clone()
+}
+
+priv fn bits_to_gemini(bits: Vec<Bit>) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in bits {
+        match b {
+            .Words { s } => out.push("{\"text\":${quoted(s)}}")
+            .Pic { mime, data, url } => out.push(if url.is_empty() { "{\"inlineData\":{\"mimeType\":${quoted(mime)},\"data\":${quoted(data)}}}" } else { "{\"fileData\":{\"fileUri\":${quoted(url)}}}" })
+        }
+    }
+    out
+}
+
+pub fn gemini_body(a: Ask) -> str {
+    let v = gemini_version(a.route.model)
+    let ids = v >= 3.0
+    let turns: Vec<Turn> = []
+    let stamp = a.route.stamp()
+    for m in a.msgs {
+        match arg_str(m, "role", "") {
+            "assistant" => {
+                let parts: Vec<str> = []
+                let first = true
+                for p in answer_parts(m, stamp, a.replay) {
+                    match p {
+                        .Think { .. } => {}
+                        .Words { s, sig } => parts.push("{\"text\":${quoted(s)}${if sig.is_empty() { "" } else { ",\"thoughtSignature\":${quoted(sig)}" }}}")
+                        .Use { id, name, args, sig } => {
+                            let c = Obj.new()
+                            if ids { c.text("id", id) }
+                            c.text("name", safe_id(name, 64))
+                            c.raw("args", args_object(args))
+                            let o = Obj.new()
+                            o.raw("functionCall", c.done())
+                            if !sig.is_empty() { o.text("thoughtSignature", sig) } else if ids && first { o.text("thoughtSignature", LOST_SIGNATURE) }
+                            first = false
+                            parts.push(o.done())
+                        }
+                    }
+                }
+                add_turn(mut turns, "model", parts)
+            }
+            "tool" => {
+                let text = ""
+                let pics: Vec<Bit> = []
+                for b in content_bits(m, a.sees) { match b { .Words { s } => text.push(s), .Pic { .. } => pics.push(b.clone()) } }
+                let c = Obj.new()
+                if ids { c.text("id", arg_str(m, "tool_call_id", "")) }
+                c.text("name", safe_id(arg_str(m, "name", "tool"), 64))
+                c.raw("response", if json_of(text) is .Object { .. } { text } else { "{\"output\":${quoted(text)}}" })
+                let parts: Vec<str> = ["{\"functionResponse\":${c.done()}}"]
+                for p in bits_to_gemini(pics) { parts.push(p.clone()) }
+                add_turn(mut turns, "user", parts)
+            }
+            _ => add_turn(mut turns, "user", bits_to_gemini(content_bits(m, a.sees)))
+        }
+    }
+    let rows: Vec<str> = []
+    for t in turns { rows.push("{\"role\":\"${t.role}\",\"parts\":${json_array(t.blocks)}}") }
+    let f = Fields.new()
+    f.set("contents", json_array(rows))
+    if !a.system.is_empty() { f.set("systemInstruction", "{\"parts\":[{\"text\":${quoted(a.system)}}]}") }
+    if !a.tools.is_empty() {
+        let tools: Vec<str> = []
+        for t in a.tools {
+            let o = Obj.new()
+            o.text("name", safe_id(arg_str(t, "name", ""), 64))
+            o.text("description", arg_str(t, "description", ""))
+            let p = at_path(t, "parameters")
+            // An object without properties is an error here, so such a tool has no parameters.
+            if !json_keys(at_path(p, "properties")).is_empty() { o.raw("parameters", gemini_schema(p, 0)) }
+            tools.push(o.done())
+        }
+        f.set("tools", "[{\"functionDeclarations\":${json_array(tools)}}]")
+    }
+    let g = Obj.new()
+    let think = gemini_thinking(a.route.model, a.effort)
+    // Without a limit Gemini stops early, and thinking counts as output.
+    g.num("maxOutputTokens", if a.max_tokens > 0 && !think.contains("true") { a.max_tokens } else { std.num.max(a.max_tokens, 65_535) })
+    if !a.temperature.is_empty() && v < 3.6 { g.raw("temperature", a.temperature) }
+    if !think.is_empty() { g.raw("thinkingConfig", think) }
+    f.set("generationConfig", g.done())
+    f.merge(a.extra)
+    f.done()
+}
+
+pub fn gemini_url(r: Route) -> str {
+    let m = if r.model.starts_with("models/") { r.model[7..].clone() } else { bare_model(r.model) }
+    "${r.base}/models/${std.enc.percent_encode(std.bytes.of_str(m).view_of(), .Component)}:streamGenerateContent?alt=sse"
+}
+
+pub fn gemini_event(mut f: Fold, v: std.json.Value) -> str {
+    let added = ""
+    if v.get_view("usageMetadata") is .Some(u) {
+        f.r.tokens_in = arg_i64(u, "promptTokenCount", f.r.tokens_in)
+        f.r.tokens_out = arg_i64(u, "candidatesTokenCount", 0) + arg_i64(u, "thoughtsTokenCount", 0)
+        f.r.cached = arg_i64(u, "cachedContentTokenCount", f.r.cached)
+    }
+    let blocked = arg_str(at_path(v, "promptFeedback"), "blockReason", "")
+    if !blocked.is_empty() { f.error = "The prompt was blocked: $blocked" }
+    let c = at_path(v, "candidates")
+    let .Some(c) = c.at_view(0) else { return added }
+    for p in json_items(at_path(c.to_owned(), "content.parts")) {
+        let sig = arg_str(p, "thoughtSignature", "")
+        if p.get_view("functionCall") is .Some(k) {
+            let id = arg_str(k, "id", "")
+            f.place_call(if id.is_empty() { "call_${new_call_tag(f.r.calls.len(), v)}" } else { id }, arg_str(k, "name", ""), args_object(std.json.encode<std.json.Value>(at_path(k.to_owned(), "args"))), sig)
+            continue
+        }
+        let s = arg_str(p, "text", "")
+        if arg_bool(p, "thought", false) {
+            f.r.reasoning.push(s)
+            continue
+        }
+        f.r.content.push(s)
+        added.push(s)
+        if !sig.is_empty() { f.place_text(sig) }
+    }
+    let end = arg_str(c, "finishReason", "")
+    if !end.is_empty() {
+        f.r.finish = match end {
+            "MAX_TOKENS" => "length"
+            "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" => "content_filter"
+            _ => if f.r.calls.is_empty() { "stop" } else { "tool_calls" }
+        }
+    }
+    added
+}
+
+/// Gemini 2 gives calls no id; this one is unique within a conversation.
+priv fn new_call_tag(n: u64, v: std.json.Value) -> str {
+    let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.json.encode<std.json.Value>(v)).view_of()))
+    "${h[0..12]}_$n"
+}
+
+test "schemas lose what Gemini refuses" {
+    let s = gemini_schema(json_of(r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":["string","null"],"enum":["x",""],"default":"x"},"b":{"anyOf":[{"type":"integer"},{"type":"null"}],"description":"n"},"c":{"type":"array"}},"required":["a","zz"]}"#), 0)
+    assert s == r#"{"type":"OBJECT","properties":{"a":{"type":"STRING","nullable":true,"enum":["x"]},"b":{"type":"INTEGER","nullable":true,"description":"n"},"c":{"type":"ARRAY","items":{"type":"STRING"}}},"required":["a"]}"#
+}
+
+test "Gemini calls keep their signatures" {
+    let f = Fold.new()
+    let _ = gemini_event(mut f, json_of(r#"{"candidates":[{"content":{"parts":[{"text":"think","thought":true},{"text":"Ok "}]}}]}"#))
+    let _ = gemini_event(mut f, json_of(r#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"k","name":"go","args":{"a":1}},"thoughtSignature":"SG"},{"functionCall":{"id":"k2","name":"go","args":{}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":2,"thoughtsTokenCount":3}}"#))
+    let r = f.finish()
+    assert r.content == "Ok " && r.reasoning == "think" && r.finish == "tool_calls" && r.tokens_out == 5 && r.calls[1].args == "{}"
+    let a = Ask { route: Route { id: "gemini", base: "https://generativelanguage.googleapis.com/v1beta", api: "gemini", model: "gemini-3.5-flash" }, effort: "max" }
+    r.route = a.route.stamp()
+    a.msgs = [json_of(r#"{"role":"user","content":"u"}"#), json_of(assistant_message(r)), json_of(r#"{"role":"tool","tool_call_id":"k","name":"go","content":"{\"x\":1}"}"#), json_of(r#"{"role":"tool","tool_call_id":"k2","name":"go","content":"plain"}"#)]
+    let s = gemini_body(a)
+    assert s.contains(r#"{"role":"model","parts":[{"text":"Ok "},{"functionCall":{"id":"k","name":"go","args":{"a":1}},"thoughtSignature":"SG"},{"functionCall":{"id":"k2","name":"go","args":{}}}]}"#)
+    assert s.contains(r#""response":{"x":1}"#) && s.contains(r#""response":{"output":"plain"}"#) && s.contains(r#""thinkingLevel":"high""#)
+    a.route.model = "gemini-3.1-pro"
+    assert gemini_body(a).contains(LOST_SIGNATURE)
+    assert gemini_url(a.route) == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-pro:streamGenerateContent?alt=sse"
+}

@@ -1,0 +1,193 @@
+/// OpenAI's Responses protocol, also spoken by xAI and others. Request shape and replay rules
+/// follow Hermes Agent's `agent/transports/codex.py` (MIT, Nous Research).
+namespace bhermes
+
+priv fn bits_to_input(bits: Vec<Bit>) -> str {
+    let out: Vec<str> = []
+    for b in bits {
+        match b {
+            .Words { s } => out.push("{\"type\":\"input_text\",\"text\":${quoted(s)}}")
+            .Pic { mime, data, url } => out.push("{\"type\":\"input_image\",\"image_url\":${quoted(if url.is_empty() { "data:$mime;base64,$data" } else { url })}}")
+        }
+    }
+    json_array(out)
+}
+
+priv fn has_picture(bits: Vec<Bit>) -> bool {
+    for b in bits { if b is .Pic { .. } { return true } }
+    false
+}
+
+pub fn responses_body(a: Ask) -> str {
+    let f = Fields.new()
+    f.set("model", quoted(a.route.model))
+    f.set("instructions", quoted(if a.system.is_empty() { "You are a helpful assistant." } else { a.system }))
+    let items: Vec<str> = []
+    let stamp = a.route.stamp()
+    for m in a.msgs {
+        match arg_str(m, "role", "") {
+            "assistant" => for p in answer_parts(m, stamp, a.replay) {
+                match p {
+                    .Think { v } => items.push(std.json.encode<std.json.Value>(v))
+                    .Words { s, sig } => {
+                        let o = Obj.new()
+                        o.text("type", "message")
+                        o.text("role", "assistant")
+                        if !sig.is_empty() { o.text("phase", sig) }
+                        o.raw("content", "[{\"type\":\"output_text\",\"text\":${quoted(s)}}]")
+                        items.push(o.done())
+                    }
+                    .Use { id, name, args, .. } => {
+                        let o = Obj.new()
+                        o.text("type", "function_call")
+                        o.text("call_id", safe_id(id, 64))
+                        o.text("name", safe_id(name, 64))
+                        o.text("arguments", args_object(args))
+                        items.push(o.done())
+                    }
+                }
+            }
+            "tool" => {
+                let bits = content_bits(m, a.sees)
+                let o = Obj.new()
+                o.text("type", "function_call_output")
+                o.text("call_id", safe_id(arg_str(m, "tool_call_id", ""), 64))
+                if has_picture(bits) { o.raw("output", bits_to_input(bits)) } else { o.text("output", content_text(m)) }
+                items.push(o.done())
+            }
+            _ => items.push("{\"role\":\"user\",\"content\":${bits_to_input(content_bits(m, a.sees))}}")
+        }
+    }
+    f.set("input", json_array(items))
+    f.set("store", "false")
+    if !a.tools.is_empty() {
+        let tools: Vec<str> = []
+        for t in a.tools {
+            let o = Obj.new()
+            o.text("type", "function")
+            o.text("name", safe_id(arg_str(t, "name", ""), 64))
+            o.text("description", arg_str(t, "description", ""))
+            o.flag("strict", false)
+            o.raw("parameters", std.json.encode<std.json.Value>(at_path(t, "parameters")))
+            tools.push(o.done())
+        }
+        f.set("tools", json_array(tools))
+        f.set("tool_choice", "\"auto\"")
+        f.set("parallel_tool_calls", "true")
+    }
+    let m = bare_model(a.route.model)
+    let grok = m.starts_with("grok")
+    let levels: Vec<str> = if a.route.id == "meta-ai" { ["minimal", "low", "medium", "high", "xhigh"] } else { if grok { grok_efforts(m) } else { openai_efforts(m) } }
+    if !levels.is_empty() {
+        let want = if a.effort.is_empty() { "medium" } else { a.effort }
+        let e = clamp_effort(want, levels)
+        if !e.is_empty() { f.set("reasoning", if e == "none" || grok { "{\"effort\":${quoted(e)}}" } else { "{\"effort\":${quoted(e)},\"summary\":\"auto\"}" }) }
+        if e != "none" && a.replay { f.set("include", "[\"reasoning.encrypted_content\"]") }
+    }
+    if a.max_tokens > 0 { f.set("max_output_tokens", "${a.max_tokens}") }
+    if !a.temperature.is_empty() && levels.is_empty() { f.set("temperature", a.temperature) }
+    if !a.tier.is_empty() && host_is(a.route.base, "openai.com") { f.set("service_tier", quoted(if a.tier == "fast" { "priority" } else { a.tier })) }
+    // The same instructions and tools land on the same cache.
+    if worth_caching(a) { f.set("prompt_cache_key", quoted("pck_${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(a.system).view_of()))[0..28]}")) }
+    f.merge(a.extra)
+    f.set("stream", "true")
+    f.done()
+}
+
+priv fn responses_usage(mut r: Reply, u: std.json.Value) {
+    r.tokens_in = arg_i64(u, "input_tokens", r.tokens_in)
+    r.tokens_out = arg_i64(u, "output_tokens", r.tokens_out)
+    if u.get_view("input_tokens_details") is .Some(d) {
+        r.cached = arg_i64(d, "cached_tokens", 0)
+        r.cache_write = arg_i64(d, "cache_write_tokens", 0)
+    }
+}
+
+/// One finished output item.
+priv fn responses_item(mut f: Fold, item: std.json.Value) {
+    match arg_str(item, "type", "") {
+        "reasoning" => {
+            let words = ""
+            for s in json_items(at_path(item, "summary")) { words.push(arg_str(s, "text", "")) }
+            if !words.is_empty() { f.r.reasoning.push("${if f.r.reasoning.is_empty() { "" } else { "\n\n" }}$words") }
+            let sealed = arg_str(item, "encrypted_content", "")
+            // With `store: false` the server knows no item ids, so the id stays out.
+            if !sealed.is_empty() {
+                let o = Obj.new()
+                o.text("type", "reasoning")
+                o.text("encrypted_content", sealed)
+                o.raw("summary", std.json.encode<std.json.Value>(at_path(item, "summary")))
+                f.place_thinking(o.done())
+            }
+        }
+        "function_call" => f.place_call(arg_str(item, "call_id", arg_str(item, "id", "")), arg_str(item, "name", ""), arg_str(item, "arguments", "{}"), "")
+        "message" => {
+            let text = ""
+            for p in json_items(at_path(item, "content")) { text.push(arg_str(p, "text", arg_str(p, "refusal", ""))) }
+            // Nothing was streamed for this message: take it from the finished item.
+            if f.r.content.len() == f.placed { f.r.content.push(text) }
+            f.place_text(arg_str(item, "phase", ""))
+        }
+        _ => {}
+    }
+}
+
+priv fn responses_end(mut f: Fold, v: std.json.Value) {
+    if v.get_view("usage") is .Some(u) { responses_usage(mut f.r, u) }
+    let why = arg_str(at_path(v, "incomplete_details"), "reason", "")
+    f.r.finish = if !f.r.calls.is_empty() { "tool_calls" } else { if why == "content_filter" { why } else { if arg_str(v, "status", "") == "incomplete" { "length" } else { "stop" } } }
+}
+
+pub fn responses_event(mut f: Fold, v: std.json.Value) -> str {
+    match arg_str(v, "type", "") {
+        "response.output_text.delta" | "response.refusal.delta" => {
+            let s = arg_str(v, "delta", "")
+            f.r.content.push(s)
+            return s
+        }
+        "response.output_item.done" => {
+            let before = f.r.content.len()
+            responses_item(mut f, at_path(v, "item"))
+            return f.r.content[before..].clone()
+        }
+        "response.completed" | "response.incomplete" | "response.done" => {
+            let whole = at_path(v, "response")
+            if f.r.content.is_empty() && f.r.calls.is_empty() { for i in json_items(at_path(whole, "output")) { responses_item(mut f, i) } }
+            responses_end(mut f, whole)
+        }
+        "response.failed" => {
+            let e = at_path(v, "response.error")
+            f.error = std.json.encode<std.json.Value>(e)
+        }
+        "error" => if f.error.is_empty() { f.error = std.json.encode<std.json.Value>(v) }
+        _ => {}
+    }
+    ""
+}
+
+pub fn responses_whole(mut f: Fold, v: std.json.Value) {
+    for i in json_items(at_path(v, "output")) { responses_item(mut f, i) }
+    responses_end(mut f, v)
+}
+
+test "a Responses conversation keeps encrypted thinking and message phases" {
+    let f = Fold.new()
+    let live = ""
+    for e in [
+        r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","encrypted_content":"ENC","summary":[{"type":"summary_text","text":"why"}]}}"#,
+        r#"{"type":"response.output_text.delta","delta":"Hel"}"#,
+        r#"{"type":"response.output_text.delta","delta":"lo"}"#,
+        r#"{"type":"response.output_item.done","item":{"type":"message","phase":"commentary","content":[{"type":"output_text","text":"Hello"}]}}"#,
+        r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","name":"go","arguments":"{\"a\":1}"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":50,"output_tokens":5,"input_tokens_details":{"cached_tokens":40}}}}"#,
+    ] { live.push(responses_event(mut f, json_of(e))) }
+    let r = f.finish()
+    assert live == "Hello" && r.content == "Hello" && r.finish == "tool_calls" && r.cached == 40 && r.reasoning == "why"
+    let a = Ask { route: Route { id: "openai-api", base: "https://api.openai.com/v1", api: "responses", model: "gpt-5.1" }, system: "S", effort: "xhigh", tier: "fast" }
+    r.route = a.route.stamp()
+    a.msgs = [json_of(r#"{"role":"user","content":[{"type":"text","text":"u"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}"#), json_of(assistant_message(r)), json_of(r#"{"role":"tool","tool_call_id":"c1","content":"ok"}"#)]
+    let s = responses_body(a)
+    assert s.contains(r#"{"type":"reasoning","encrypted_content":"ENC","summary":[{"type":"summary_text","text":"why"}]},{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Hello"}]},{"type":"function_call","call_id":"c1""#)
+    assert s.contains(r#""image_url":"data:image/png;base64,AA==""#) && s.contains(r#""effort":"high""#) && s.contains(r#""service_tier":"priority""#)
+    assert s.contains(r#"{"type":"function_call_output","call_id":"c1","output":"ok"}"#)
+}

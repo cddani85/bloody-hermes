@@ -1,0 +1,281 @@
+/// Amazon Bedrock's Converse protocol: request signing (SigV4), the binary event stream and the
+/// message shapes, after Hermes Agent's `agent/bedrock_adapter.py` (MIT, Nous Research).
+namespace bhermes
+
+pub struct AwsKeys { pub id: str, pub secret: str, pub token: str }
+
+/// Keys from the environment or `.env`, else from `~/.aws/credentials` for `AWS_PROFILE`.
+pub fn aws_keys(c: Config) -> AwsKeys needs { std.sys.Fs } {
+    let k = AwsKeys { id: c.secret("AWS_ACCESS_KEY_ID"), secret: c.secret("AWS_SECRET_ACCESS_KEY"), token: c.secret("AWS_SESSION_TOKEN") }
+    if !k.id.is_empty() && !k.secret.is_empty() { return k }
+    let file = c.secret("AWS_SHARED_CREDENTIALS_FILE")
+    let text = std.sys.Fs.read_text(if file.is_empty() { "${c.user_home}/.aws/credentials" } else { file }) ?? ""
+    aws_profile(text, if c.secret("AWS_PROFILE").is_empty() { "default" } else { c.secret("AWS_PROFILE") })
+}
+
+priv fn aws_profile(text: str, name: str) -> AwsKeys {
+    let k = AwsKeys { id: "", secret: "", token: "" }
+    let inside = false
+    for line in text.lines() {
+        let l = line.trim()
+        if l.starts_with("[") {
+            inside = l == "[$name]"
+            continue
+        }
+        let .Some(i) = (try l.find("=")).ok() else { continue }
+        if !inside { continue }
+        let v = l[i + 1..].clone().trim()
+        match l[0..i].clone().trim() {
+            "aws_access_key_id" => k.id = v
+            "aws_secret_access_key" => k.secret = v
+            "aws_session_token" => k.token = v
+            _ => {}
+        }
+    }
+    k
+}
+
+priv fn sha_hex(s: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s).view_of())) }
+priv fn hmac_of(key: [u8], s: str) -> [u8; 32] { std.crypto.hmac_sha256(key, std.bytes.of_str(s).view_of()) }
+
+/// Keeps what a path may hold as it is and writes everything else as `%XX`.
+priv fn aws_quote(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' || b == '/' { out.push(s[i..i + 1]) } else {
+            out.push("%")
+            out.push(std.text.ascii_upper_str(std.enc.hex_str([b])))
+        }
+    }
+    out
+}
+
+/// The headers that sign a POST of `body` to `path` (as it goes over the wire). `now` is
+/// `20261231T235959Z`.
+pub fn aws_sign(k: AwsKeys, area: str, service_name: str, host: str, path: str, body: str, now: str) -> Vec<(str, str)> {
+    let day = now[0..8].clone()
+    let hash = sha_hex(body)
+    let heads = "content-type:application/json\nhost:$host\nx-amz-content-sha256:$hash\nx-amz-date:$now\n"
+    let names = "content-type;host;x-amz-content-sha256;x-amz-date"
+    if !k.token.is_empty() {
+        heads.push("x-amz-security-token:${k.token}\n")
+        names.push(";x-amz-security-token")
+    }
+    let canon = "POST\n${aws_quote(path)}\n\n$heads\n$names\n$hash"
+    let scope_of = "$day/$area/$service_name/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$now\n$scope_of\n${sha_hex(canon)}"
+    let a = hmac_of(std.bytes.of_str("AWS4${k.secret}").view_of(), day)
+    let b = hmac_of(a, area)
+    let d = hmac_of(b, service_name)
+    let e = hmac_of(d, "aws4_request")
+    let sig = std.enc.hex_str(hmac_of(e, text))
+    let out: Vec<(str, str)> = [("x-amz-date", now.clone()), ("x-amz-content-sha256", hash.clone()), ("authorization", "AWS4-HMAC-SHA256 Credential=${k.id}/$scope_of, SignedHeaders=$names, Signature=$sig")]
+    if !k.token.is_empty() { out.push(("x-amz-security-token", k.token.clone())) }
+    out
+}
+
+pub fn bedrock_path(model: str) -> str { "/model/${aws_quote(model).replace("/", "%2F")}/converse-stream" }
+
+priv fn bits_to_bedrock(bits: Vec<Bit>) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in bits {
+        match b {
+            .Words { s } => if !s.trim().is_empty() { out.push("{\"text\":${quoted(s)}}") }
+            .Pic { mime, data, url } => {
+                // Converse takes no web addresses.
+                if url.is_empty() { out.push("{\"image\":{\"format\":${quoted(mime.replace("image/", "").replace("jpg", "jpeg"))},\"source\":{\"bytes\":${quoted(data)}}}}") } else { out.push("{\"text\":${quoted("[image: $url]")}}") }
+            }
+        }
+    }
+    out
+}
+
+pub fn bedrock_body(a: Ask) -> str {
+    let turns: Vec<Turn> = []
+    let stamp = a.route.stamp()
+    for m in a.msgs {
+        match arg_str(m, "role", "") {
+            "assistant" => {
+                let blocks: Vec<str> = []
+                for p in answer_parts(m, stamp, a.replay) {
+                    match p {
+                        .Think { v } => blocks.push(std.json.encode<std.json.Value>(v))
+                        .Words { s, .. } => blocks.push("{\"text\":${quoted(s)}}")
+                        .Use { id, name, args, .. } => {
+                            let o = Obj.new()
+                            o.text("toolUseId", safe_id(id, 64))
+                            o.text("name", safe_id(name, 64))
+                            o.raw("input", args_object(args))
+                            blocks.push("{\"toolUse\":${o.done()}}")
+                        }
+                    }
+                }
+                add_turn(mut turns, "assistant", blocks)
+            }
+            "tool" => {
+                let inner = bits_to_bedrock(content_bits(m, a.sees))
+                if inner.is_empty() { inner.push("{\"text\":\"(no output)\"}") }
+                add_turn(mut turns, "user", ["{\"toolResult\":{\"toolUseId\":${quoted(safe_id(arg_str(m, "tool_call_id", ""), 64))},\"content\":${json_array(inner)}}}"])
+            }
+            _ => add_turn(mut turns, "user", bits_to_bedrock(content_bits(m, a.sees)))
+        }
+    }
+    if turns.is_empty() || turns[0].role != "user" { let _: Option<()> = try turns.insert(0, Turn { role: "user", blocks: ["{\"text\":\"(go on)\"}"] }) }
+    let name = bare_model(a.route.model)
+    let claude = name.contains("claude")
+    let mark = worth_caching(a) && (claude || name.contains("nova"))
+    let point = "{\"cachePoint\":{\"type\":\"default\"}}"
+    let rows: Vec<str> = []
+    for i in 0..turns.len() {
+        if mark && i + 2 >= turns.len() && turns[i].role == "user" { turns[i].blocks.push(point.clone()) }
+        rows.push("{\"role\":\"${turns[i].role}\",\"content\":${json_array(turns[i].blocks)}}")
+    }
+    let f = Fields.new()
+    f.set("messages", json_array(rows))
+    if !a.system.is_empty() { f.set("system", "[{\"text\":${quoted(a.system)}}${if mark { ",$point" } else { "" }}]") }
+    if !a.tools.is_empty() {
+        let tools: Vec<str> = []
+        for t in a.tools { tools.push("{\"toolSpec\":{\"name\":${quoted(safe_id(arg_str(t, "name", ""), 64))},\"description\":${quoted(clip(arg_str(t, "description", "-"), 10_000))},\"inputSchema\":{\"json\":${std.json.encode<std.json.Value>(at_path(t, "parameters"))}}}}") }
+        f.set("toolConfig", "{\"tools\":${json_array(tools)}}")
+    }
+    let max = if a.max_tokens > 0 { a.max_tokens } else { if claude { claude_output_limit(name) } else { 0 } }
+    let think: Vec<(str, str)> = if claude { claude_thinking(a, claude_output_limit(name), mut max) } else { [] }
+    let c = Obj.new()
+    if max > 0 { c.num("maxTokens", max) }
+    if !a.temperature.is_empty() && think.is_empty() { c.raw("temperature", a.temperature) }
+    f.set("inferenceConfig", c.done())
+    if !think.is_empty() {
+        let o = Obj.new()
+        for t in think { o.raw(t.0, t.1) }
+        f.set("additionalModelRequestFields", o.done())
+    }
+    f.merge(a.extra)
+    f.done()
+}
+
+/// Folds one frame in. `kind` is the frame's event type.
+pub fn bedrock_event(mut f: Fold, kind: str, v: std.json.Value) -> str {
+    match kind {
+        "contentBlockStart" => if at_path(v, "start.toolUse") is .Object { .. } {
+            let u = at_path(v, "start.toolUse")
+            f.place_call(arg_str(u, "toolUseId", ""), arg_str(u, "name", ""), "", "")
+            f.kind = "tool_use"
+        }
+        "contentBlockDelta" => {
+            let d = at_path(v, "delta")
+            if d.get_view("text") is .Some(t) {
+                let s = t.as_str() ?? ""
+                f.r.content.push(s)
+                return s
+            }
+            if d.get_view("toolUse") is .Some(t) { if !f.r.calls.is_empty() { f.r.calls[f.r.calls.len() - 1].args.push(arg_str(t, "input", "")) } }
+            if d.get_view("reasoningContent") is .Some(t) {
+                f.kind = "thinking"
+                f.think.push(arg_str(t, "text", ""))
+                f.sig.push(arg_str(t, "signature", ""))
+                let hidden = arg_str(t, "redactedContent", "")
+                if !hidden.is_empty() { f.place_thinking("{\"reasoningContent\":{\"redactedContent\":${quoted(hidden)}}}") }
+            }
+        }
+        "contentBlockStop" => {
+            if f.kind == "thinking" {
+                f.r.reasoning.push(f.think)
+                if !f.sig.is_empty() { f.place_thinking("{\"reasoningContent\":{\"reasoningText\":{\"text\":${quoted(f.think)},\"signature\":${quoted(f.sig)}}}}") }
+            }
+            if f.kind == "tool_use" && !f.r.calls.is_empty() && f.r.calls[f.r.calls.len() - 1].args.is_empty() { f.r.calls[f.r.calls.len() - 1].args = "{}" }
+            f.kind = ""
+            f.think = ""
+            f.sig = ""
+        }
+        "messageStop" => f.r.finish = claude_finish(arg_str(v, "stopReason", "end_turn"))
+        "metadata" => if v.get_view("usage") is .Some(u) {
+            f.r.cached = arg_i64(u, "cacheReadInputTokens", 0)
+            f.r.cache_write = arg_i64(u, "cacheWriteInputTokens", 0)
+            f.r.tokens_in = arg_i64(u, "inputTokens", 0) + f.r.cached + f.r.cache_write
+            f.r.tokens_out = arg_i64(u, "outputTokens", 0)
+        }
+        _ => if kind.ends_with("Exception") || kind == "error" { f.error = "$kind: ${arg_str(v, "message", "")}" }
+    }
+    ""
+}
+
+/// One frame of Amazon's event stream.
+pub struct Frame { pub kind: str, pub body: str }
+
+priv fn be32(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64() }
+
+/// Takes the next whole frame off `buf`. `.None` until one is there. Length, headers, payload and
+/// checksums follow one another; the connection is encrypted, so only the lengths are checked.
+pub fn take_frame(mut buf: std.bytes.Bytes) -> Option<Frame> fails { LlmError } {
+    if buf.len() < 16 { return .None }
+    let total: u64 = 0
+    let kind = ""
+    let body = ""
+    {
+        let b = buf.view_of()
+        total = be32(b, 0)
+        let heads = be32(b, 4)
+        if total < 16 || total > 24_000_000 || heads + 16 > total { fail LlmError { why: "Bedrock sent a broken event stream", retry: true } }
+        if buf.len() < total { return .None }
+        let at: u64 = 12
+        let end = 12 + heads
+        while at < end {
+            let n = b[at].to_u64()
+            if at + 1 + n + 3 > end { break }
+            let name = std.text.from_utf8_lossy(b[at + 1..at + 1 + n])
+            let t = b[at + 1 + n]
+            at += 2 + n
+            let size: u64 = match t {
+                0 | 1 => 0
+                2 => 1
+                3 => 2
+                4 => 4
+                5 | 8 => 8
+                9 => 16
+                _ => {
+                    let len = (b[at].to_u64() << 8) | b[at + 1].to_u64()
+                    at += 2
+                    len
+                }
+            }
+            if at + size > end { break }
+            if name == ":event-type" || name == ":exception-type" || name == ":error-code" { kind = std.text.from_utf8_lossy(b[at..at + size]) }
+            at += size
+        }
+        body = std.text.from_utf8_lossy(b[end..total - 4])
+    }
+    buf.consume(total)
+    .Some(Frame { kind, body })
+}
+
+test "the signature matches an independent implementation" {
+    let k = AwsKeys { id: "AKIDEXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", token: "" }
+    let h = aws_sign(k, "us-east-1", "bedrock", "bedrock-runtime.us-east-1.amazonaws.com", bedrock_path("anthropic.claude-3-5-sonnet-20241022-v2:0"), "{}", "20150830T123600Z")
+    assert h[2].1.ends_with("61b57ac075b7caad0533b0b33af8178aa44f2918ed07fd1ad322dfa0c5ef9d2e")
+    assert bedrock_path("a:0") == "/model/a%3A0/converse-stream"
+}
+
+test "frames come off the stream whole" {
+    let b = std.bytes.Bytes.new()
+    let head = "\u{b}:event-type\u{7}\u{0}\u{b}messageStop"
+    let body = "{\"stopReason\":\"tool_use\"}"
+    let total = 16 + head.len() + body.len()
+    for n in [0u64, 0, 0, total, 0, 0, 0, head.len(), 0, 0, 0, 0] { b.push_byte(n.to_u8()) }
+    b.push_str(head)
+    assert take_frame(mut b)? is .None
+    b.push_str(body)
+    b.push_str("crcc")
+    let .Some(f) = take_frame(mut b)? else { assert false }
+    assert f.kind == "messageStop" && f.body == body && b.len() == 0
+    let x = Fold.new()
+    let _ = bedrock_event(mut x, "contentBlockStart", json_of(r#"{"start":{"toolUse":{"toolUseId":"t","name":"go"}},"contentBlockIndex":0}"#))
+    let _ = bedrock_event(mut x, "contentBlockDelta", json_of(r#"{"delta":{"toolUse":{"input":"{}"}}}"#))
+    let _ = bedrock_event(mut x, f.kind, json_of(f.body))
+    assert x.r.finish == "tool_calls" && x.r.calls[0].args == "{}"
+}
+
+test "a profile is read from the credentials file" {
+    let k = aws_profile("[default]\naws_access_key_id = A\naws_secret_access_key = B\n[work]\naws_access_key_id=C\naws_secret_access_key=D\naws_session_token=E\n", "work")
+    assert k.id == "C" && k.secret == "D" && k.token == "E"
+}
