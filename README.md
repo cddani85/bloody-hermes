@@ -11,7 +11,7 @@
 > Nous Research or the Blood project.
 
 The core of [Hermes Agent](https://github.com/nousresearch/hermes-agent), written in
-[Blood](https://github.com/anomalyco/blood). One 10 MB program called `bhermes`, about 3,500 lines of source.
+[Blood](https://github.com/anomalyco/blood). One 10 MB program called `bhermes`, about 4,000 lines of source.
 
 It covers the agent core, not all of Hermes. See [What is not ported](#what-is-not-ported).
 
@@ -57,13 +57,14 @@ Put the key in `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or `~/.bhermes/.env`. `SO
 | Sessions | SQLite with full-text search, `--resume`, `--continue` |
 | Subagents | Up to 10 in parallel, each with its own shell and history |
 | Safety | Risky commands ask first, a few never run, credential files are off limits, private network addresses are blocked for `web_extract` |
+| Secrets | Keys, tokens, private key blocks and passwords in tool output are replaced by a mark before the model or the session store sees them. `security.redact_secrets: false` turns it off |
+| Planted instructions | `AGENTS.md`, `CLAUDE.md`, memory, skill descriptions and commit messages are checked before they enter the prompt, and web pages are marked as data. It knows common wordings, not every attack |
 
 ## What is not ported
 
 Messaging gateway (Telegram, Discord and so on), browser control, desktop and full-screen terminal
 apps, scheduled jobs, MCP servers, `execute_code`, `web_search`, images and speech, plugins, kanban,
-sandboxed terminals (Docker, SSH), Anthropic's native API, prompt caching, and the scan of memory and
-project files for injected instructions. Hermes has about 1.36 million lines of Python outside its
+sandboxed terminals (Docker, SSH), Anthropic's native API and prompt caching. Hermes has about 1.36 million lines of Python outside its
 tests, plugins and skills, so a full port is a large project of its own.
 
 ## Benchmark

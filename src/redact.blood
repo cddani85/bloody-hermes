@@ -1,0 +1,330 @@
+/// Hides keys and passwords in what the tools return, before the model or the session store sees it.
+/// The key formats follow Hermes Agent's `agent/redact.py` (MIT, Nous Research).
+namespace bhermes
+
+/// What starts a key and how many letters or digits must follow.
+const PLAIN_KEYS: str = "ghp_:10 gho_:10 ghu_:10 ghs_:10 ghr_:10 pplx-:10 fc-:10 bb_live_:10 r8_:10 npm_:10 dop_v1_:10 doo_v1_:10 exa_:10 gsk_:10 syt_:10 hsk-:10 mem0_:10 brv_:10 xai-:30 ntn_:10 fw-:30 fw_:30 fpk_:30 hf_:10 AKIA:16 sk_live_:10 sk_test_:10 rk_live_:10 sk_:20 am_:20 retaindb_:10"
+
+/// The same for keys that can hold `-` and `_` too.
+const WIDE_KEYS: str = "sk-:16 ctx7sk-:10 github_pat_:10 xapp-:12 xoxa-:10 xoxb-:10 xoxc-:10 xoxd-:10 xoxe-:10 xoxp-:10 xoxr-:10 xoxs-:10 AIza:30 GOCSPX-:8 ya29.:20 AQ.:40 1//0:20 fal_:20 gAAAA:20 SG.:22 pypi-:16 tvly-:10 glpat-:10 gloas-:10 AGE-SECRET-KEY-:20"
+
+/// Parts of a variable name that say its value is a secret.
+const SECRET_WORDS: str = "APIKEY KEY TOKEN SECRET PASSWORD PASSWD PASS PW CREDENTIAL CREDENTIALS AUTH"
+
+/// Commands that print a file or a diff. In source code `NAME=value` is mostly not a secret.
+const PRINTERS: str = "cat head tail less more sed awk grep egrep rg bat nl cut diff git jq"
+
+const SECRET_FILES: str = ".env .netrc .npmrc .pypirc .pgpass .bashrc .zshrc .profile credentials config.yaml /environ"
+
+const ENV_DUMPS: str = "env printenv set export declare"
+
+/// Stand-ins that documentation and tests use where a password goes.
+const SAMPLES: str = "password passwd pass pwd secret user username postgres root admin test example changeme mysql redis guest"
+
+/// The sign that a value was hidden.
+pub const HIDDEN: str = "«redacted"
+
+priv struct Cut { lo: u64, hi: u64, mark: str }
+
+priv fn is_alnum(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' }
+priv fn is_wide(b: u8) -> bool { is_alnum(b) || b == '-' || b == '_' }
+priv fn is_token(b: u8) -> bool { is_wide(b) || b == '.' || b == '+' || b == '/' || b == '=' || b == '~' || b == '%' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether a word can start at `at`. The text may be JSON, where the `n` before a word can be half of
+/// a line break, and a terminal may have coloured the word.
+priv fn starts_word(s: str, at: u64) -> bool {
+    if at == 0 || !is_wide(s.byte(at - 1)) { return true }
+    let p = at - 1
+    let b = s.byte(p)
+    if b == 'n' || b == 't' || b == 'r' || b == 'b' || b == 'f' {
+        let n: u64 = 0
+        while p > n && s.byte(p - 1 - n) == '\\' { n += 1 }
+        if n % 2 == 1 { return true }
+    }
+    if b != 'm' { return false }
+    while p > 0 && (is_digit(s.byte(p - 1)) || s.byte(p - 1) == ';') { p -= 1 }
+    if p == 0 || s.byte(p - 1) != '[' { return false }
+    p -= 1
+    p > 0 && (s.byte(p - 1) == 27 || p >= 6 && s[p - 6..p] == "\\u001b")
+}
+
+/// Random text, unlike a word or a name: it has a digit, or is long and mixes upper and lower case.
+priv fn looks_random(s: str, lo: u64, hi: u64) -> bool {
+    let upper = false
+    let lower = false
+    for i in lo..hi {
+        let b = s.byte(i)
+        if is_digit(b) { return true }
+        if b >= 'a' && b <= 'z' { lower = true }
+        if b >= 'A' && b <= 'Z' { upper = true }
+    }
+    upper && lower && hi - lo >= 20
+}
+
+priv struct Shape { start: str, least: u64, wide: bool }
+
+priv fn shapes() -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    for (list, wide) in [(PLAIN_KEYS, false), (WIDE_KEYS, true)] {
+        for w in list.split(" ") {
+            let parts = w.split(":")
+            out.push(Shape { start: parts[0].clone(), least: std.num.parse_u64(parts[1]) ?? 10, wide })
+        }
+    }
+    out
+}
+
+/// Keys that a fixed start gives away, and JSON web tokens.
+priv fn find_keys(s: str, mut cuts: Vec<Cut>) {
+    let all = shapes()
+    let first: Vec<bool> = []
+    for _ in 0..256 { first.push(false) }
+    for k in all { first[k.start.byte(0).to_u64()] = true }
+    let e: u64 = 'e'
+    first[e] = true
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if !first[s.byte(i).to_u64()] || !starts_word(s, i) {
+            i += 1
+            continue
+        }
+        let end: u64 = 0
+        let mark = ""
+        if s.matches_at(i, "eyJ") {
+            let p = i
+            while p < n && is_wide(s.byte(p)) { p += 1 }
+            if p - i >= 13 && p + 4 < n && s.byte(p) == '.' && is_wide(s.byte(p + 1)) {
+                while p < n && (is_wide(s.byte(p)) || s.byte(p) == '.') { p += 1 }
+                end = p
+                mark = "eyJ"
+            }
+        } else {
+            for k in all {
+                if !s.matches_at(i, k.start) { continue }
+                let from = i + k.start.len()
+                let p = from
+                while p < n && (if k.wide { is_wide(s.byte(p)) } else { is_alnum(s.byte(p)) }) { p += 1 }
+                if p - from < k.least || !looks_random(s, from, p) { continue }
+                while p < n && is_token(s.byte(p)) { p += 1 }
+                while s.byte(p - 1) == '.' { p -= 1 }
+                end = p
+                mark = k.start.clone()
+                break
+            }
+        }
+        if end > 0 {
+            cuts.push(Cut { lo: i, hi: end, mark: "$HIDDEN:$mark…»" })
+            i = end
+        } else { i += 1 }
+    }
+}
+
+/// Private key blocks, also ones that were cut off before their end.
+priv fn find_key_blocks(s: str, mut cuts: Vec<Cut>) {
+    let at: u64 = 0
+    while (try s.find_from("-----BEGIN ", at)).ok() is .Some(lo) {
+        at = lo + 11
+        let Some(head) = (try s.find_from("-----", at)).ok() else { return }
+        if head - at > 60 || !s[at..head].contains("PRIVATE KEY") { continue }
+        let p = head + 5
+        let end = match (try s.find_from("-----END ", p)).ok() {
+            .Some(e) => match (try s.find_from("-----", e + 9)).ok() { .Some(x) => x + 5, .None => s.len() }
+            .None => {
+                while p < s.len() && (is_token(s.byte(p)) || s.byte(p) == '\\' || s.byte(p) == ' ' || s.byte(p) == ':' || s.byte(p) == ',' || s.byte(p) == '\n' || s.byte(p) == '\r') { p += 1 }
+                p
+            }
+        }
+        cuts.push(Cut { lo, hi: end, mark: "[REDACTED PRIVATE KEY]" })
+        at = end
+    }
+}
+
+/// The password in `scheme://user:password@host`.
+priv fn find_url_passwords(s: str, mut cuts: Vec<Cut>) {
+    let at: u64 = 0
+    while (try s.find_from("://", at)).ok() is .Some(i) {
+        at = i + 3
+        let p = at
+        let colon: u64 = 0
+        let sign: u64 = 0
+        while p < s.len() {
+            let b = s.byte(p)
+            if b <= ' ' || b == '/' || b == '?' || b == '#' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '\\' || b == '`' || b == ')' { break }
+            if b == ':' && colon == 0 { colon = p }
+            if b == '@' { sign = p }
+            p += 1
+        }
+        if colon == 0 || sign < colon + 2 { continue }
+        let word = s[colon + 1..sign].clone()
+        let b = word.byte(0)
+        if b == '$' || b == '{' || b == '*' || b == '%' || word.starts_with(HIDDEN) { continue }
+        if SAMPLES.split(" ").contains(std.text.ascii_lower_str(word)) { continue }
+        cuts.push(Cut { lo: colon + 1, hi: sign, mark: "$HIDDEN-secret»" })
+        at = sign
+    }
+}
+
+/// `Authorization: Bearer …` and the like.
+priv fn find_auth_headers(s: str, mut cuts: Vec<Cut>) {
+    for word in ["Bearer ", "bearer ", "Basic "] {
+        let least: u64 = if word == "Basic " { 12 } else { 20 }
+        let at: u64 = 0
+        while (try s.find_from(word, at)).ok() is .Some(i) {
+            at = i + word.len()
+            if word == "Basic " {
+                // "Basic" is an ordinary word: only after the header's name.
+                let from = if i > 20 { s.floor_char_boundary(i - 20) } else { 0 }
+                if !std.text.ascii_lower_str(s[from..i].clone()).contains("authorization") { continue }
+            }
+            let p = at
+            while p < s.len() && is_token(s.byte(p)) { p += 1 }
+            if p - at < least || !looks_random(s, at, p) { continue }
+            cuts.push(Cut { lo: at, hi: p, mark: "$HIDDEN-secret»" })
+            at = p
+        }
+    }
+}
+
+priv fn apply_cuts(s: str, cuts: Vec<Cut>) -> str {
+    if cuts.is_empty() { return s.clone() }
+    let sorted = cuts.clone()
+    sorted.sort_by { a, b => a.lo.cmp(b.lo) }
+    let out = ""
+    let at: u64 = 0
+    for c in sorted {
+        if c.hi <= at { continue }
+        if c.lo >= at {
+            out.push(s[at..c.lo])
+            out.push(c.mark)
+        }
+        at = c.hi
+    }
+    out.push(s[at..])
+    out
+}
+
+/// `text` with every key and password it gives away replaced by a mark.
+pub fn redact(c: Config, text: str) -> str {
+    if !c.redact_secrets { return text.clone() }
+    let cuts: Vec<Cut> = []
+    if c.api_key.len() >= 8 {
+        for h in exact_hits(text, c.api_key) { cuts.push(Cut { lo: h.lo, hi: h.hi, mark: "$HIDDEN-secret»" }) }
+    }
+    find_keys(text, mut cuts)
+    find_key_blocks(text, mut cuts)
+    find_url_passwords(text, mut cuts)
+    find_auth_headers(text, mut cuts)
+    apply_cuts(text, cuts)
+}
+
+priv fn is_secret_name(name: str) -> bool {
+    let up = name.replace("-", "_")
+    for w in SECRET_WORDS.split(" ") {
+        for part in up.split("_") { if part == w { return true } }
+        if w.len() > 4 && up.ends_with(w) { return true }
+    }
+    up == "MYSQL_PWD"
+}
+
+/// The value's place when the line `s[lo..hi]` is `NAME=value` and the name says it is a secret.
+priv fn secret_value(s: str, lo: u64, hi: u64, dump: bool) -> Option<Cut> {
+    let at = lo
+    for word in ["export ", "declare -x ", "declare -rx "] { if at + word.len() < hi && s.matches_at(at, word) { at += word.len() } }
+    let eq = at
+    while eq < hi && (is_wide(s.byte(eq))) { eq += 1 }
+    if eq == at || eq + 1 >= hi || s.byte(eq) != '=' { return .None }
+    let name = s[at..eq].clone()
+    if !is_secret_name(if dump { std.text.ascii_upper_str(name) } else { name }) { return .None }
+    let from = eq + 1
+    let to = hi
+    if s.byte(to - 1) == '\r' { to -= 1 }
+    if to - from >= 2 && (s.byte(from) == '"' || s.byte(from) == '\'') && s.byte(to - 1) == s.byte(from) {
+        from += 1
+        to -= 1
+    }
+    if to <= from { return .None }
+    let digits = true
+    for i in from..to { if !is_digit(s.byte(i)) { digits = false } }
+    let b = s.byte(from)
+    if digits || b == '$' || b == '/' || b == '~' { return .None }
+    let value = s[from..to].clone()
+    if value.starts_with(HIDDEN) || value == "true" || value == "false" { return .None }
+    // Outside a dump of variables, only what cannot be a piece of code.
+    if !dump && (value.len() < 6 || value.contains(" ") || value.contains("(") || value.contains("[")) { return .None }
+    .Some(Cut { lo: from, hi: to, mark: "$HIDDEN-secret»" })
+}
+
+/// The first word of every command in a command line, without its folder.
+priv fn programs(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in command.replace("&&", "\n").replace("||", "\n").replace("|", "\n").replace(";", "\n").replace("$$(", "\n").split("\n") {
+        for w in part.trim().split(" ") {
+            if w.is_empty() || w == "sudo" || w.contains("=") { continue }
+            out.push(w[match (try w.rfind("/")).ok() { .Some(i) => i + 1, .None => 0 }..].clone())
+            break
+        }
+    }
+    out
+}
+
+/// What a command printed, with the values of secret-looking variables hidden as well.
+pub fn redact_output(c: Config, text: str, command: str) -> str {
+    if !c.redact_secrets { return text.clone() }
+    let ran = programs(command)
+    let reads_secrets = SECRET_FILES.split(" ").any { f => command.contains(f) }
+    let dump = reads_secrets || ENV_DUMPS.split(" ").any({ w => ran.contains(w) })
+    if !dump && PRINTERS.split(" ").any({ w => ran.contains(w) }) { return redact(c, text) }
+    let cuts: Vec<Cut> = []
+    let lo: u64 = 0
+    while lo < text.len() {
+        let hi = lo
+        // `/proc/PID/environ` ends its entries with a zero byte.
+        while hi < text.len() && text.byte(hi) != '\n' && text.byte(hi) != 0 { hi += 1 }
+        if secret_value(text, lo, hi, dump) is .Some(cut) { cuts.push(cut) }
+        lo = hi + 1
+    }
+    redact(c, apply_cuts(text, cuts))
+}
+
+/// "" when `new` can go into a file that now holds `old`. A model that saw a hidden value can copy the
+/// mark back, which would destroy the real one.
+pub fn mark_refusal(new: str, old: str) -> str {
+    if !new.contains(HIDDEN) || old.contains(HIDDEN) { return "" }
+    "The text holds the mark $HIDDEN…», which stands for a secret you were not shown. Writing it would destroy the real value. Patch only the lines around it, or ask the user for the value."
+}
+
+test "keys are hidden and ordinary text is not" {
+    let c = test_config("redact")
+    let body = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6"
+    for start in ["sk-ant-api03-", "ghp_", "xoxb-", "hf_", "AIza", "glpat-", "sk_live_"] {
+        let s = redact(c, "key: $start$body, and more")
+        assert !s.contains(body) && s.starts_with("key: $HIDDEN:") && s.ends_with("…», and more")
+    }
+    // Inside JSON, and coloured by a terminal.
+    assert redact(c, r#"{"output":"line\nghp_a1B2c3D4e5F6g7\n"}"#) == r#"{"output":"line\n«redacted:ghp_…»\n"}"#
+    assert !redact(c, "\u{1b}[31mghp_a1B2c3D4e5F6g7\u{1b}[0m").contains("a1B2")
+    assert !redact(c, "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcDEF123 ok").contains("eyJzdWI")
+    assert redact(c, "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----\nrest") == "[REDACTED PRIVATE KEY]\nrest"
+    assert redact(c, "-----BEGIN PRIVATE KEY-----\nMIIabc+/=\nzz") == "[REDACTED PRIVATE KEY]"
+    assert redact(c, "postgres://app:hunter2x@db/x") == "postgres://app:«redacted-secret»@db/x"
+    assert redact(c, r#"Authorization: Bearer abcdefghij0123456789"#) == "Authorization: Bearer «redacted-secret»"
+    let plain = "sk-learn-based-approach fc-feature-flags sk_buff_head_init hf_hub_download task-force-1 https://x.y/a@b postgres://user:password@localhost/db redis://u:$${PW}@h bearer of bad news"
+    assert redact(c, plain) == plain
+    c.api_key = "my-own-key-value"
+    assert redact(c, "x=my-own-key-value.") == "x=«redacted-secret»."
+    c.redact_secrets = false
+    assert redact(c, "x=my-own-key-value.") == "x=my-own-key-value."
+}
+
+test "secret variables are hidden in a dump but code is left alone" {
+    let c = test_config("redact-env")
+    let env = "HOME=/root\nDB_PASSWORD=correct horse\nexport MY_TOKEN='abc'\nMAX_TOKENS=100\nSSH_AUTH_SOCK=/tmp/s\nKEYBOARD=us"
+    assert redact_output(c, env, "env | sort") == "HOME=/root\nDB_PASSWORD=«redacted-secret»\nexport MY_TOKEN='«redacted-secret»'\nMAX_TOKENS=100\nSSH_AUTH_SOCK=/tmp/s\nKEYBOARD=us"
+    assert redact_output(c, "A_KEY=x1y2z3w4\u{0}B=1", "cat /proc/1/environ") == "A_KEY=«redacted-secret»\u{0}B=1"
+    assert redact_output(c, "ANTHROPIC_API_KEY=abcdef-123", "python show.py") == "ANTHROPIC_API_KEY=«redacted-secret»"
+    for (text, command) in [("SECRET_KEY=settings.SECRET", "cat conf.py"), ("CACHE_KEY=make_key(1)", "python x.py"), ("key=value_of_it", "make")] {
+        assert redact_output(c, text, command) == text
+    }
+}
