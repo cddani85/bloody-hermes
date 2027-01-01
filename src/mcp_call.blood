@@ -1,0 +1,365 @@
+/// Running one MCP tool for the model, and turning what the server sent into a tool result. The
+/// result shapes, the rules about when a call may be repeated and the wording are Hermes Agent's
+/// (MIT, Nous Research).
+namespace bhermes
+
+const MCP_TEXT_CAP: u64 = 2_000_000
+const MCP_BLOB_CAP: u64 = 50_000_000
+
+pub fn mcp_find(name: str) -> Option<McpTool> needs { Mcp } {
+    if !name.starts_with("mcp__") { return .None }
+    for st in Mcp.states() { if st.tools.find({ t => t.name == name }) is .Some(t) { return .Some(t) } }
+    .None
+}
+
+/// True when this tool may run beside others: the server says it only reads, or the user says that
+/// its calls do not get in each other's way.
+pub fn mcp_may_overlap(c: Config, name: str) -> bool needs { Mcp } {
+    let .Some(t) = mcp_find(name) else { return false }
+    let s = mcp_server(c, t.server, json_member(mcp_entries(c), t.server))
+    s.trusted && (t.read_only || s.parallel)
+}
+
+priv fn mcp_error(msg: str, more: Vec<(str, str)>) -> str {
+    let o = Obj.new()
+    o.text("error", msg)
+    for m in more { o.raw(m.0, m.1) }
+    o.done()
+}
+
+priv fn base64_bytes(s: str) -> Option<Vec<u8>> {
+    let b: Option<Vec<u8>> = try std.enc.base64_decode_vec_with(std.bytes.of_str(s).view_of(), .Standard, .Lenient)
+    b
+}
+
+priv fn file_ext(mime: str, fallback: str) -> str {
+    match std.text.ascii_lower_str(mime.split(";")[0].trim()) {
+        "image/png" => "png"
+        "image/jpeg" | "image/jpg" => "jpg"
+        "image/gif" => "gif"
+        "image/webp" => "webp"
+        "image/svg+xml" => "svg"
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav"
+        "audio/mpeg" | "audio/mp3" => "mp3"
+        "audio/ogg" => "ogg"
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a"
+        "audio/flac" => "flac"
+        "application/pdf" => "pdf"
+        "application/json" => "json"
+        "text/csv" => "csv"
+        "text/html" => "html"
+        "text/plain" => "txt"
+        "application/zip" => "zip"
+        _ => fallback.clone()
+    }
+}
+
+/// Saves bytes a server sent under a name of our own, and answers the path.
+priv fn mcp_save(c: Config, kind: str, data: str, ext: str) -> std.Result<(str, u64), str> needs { std.sys.Fs, std.sys.Random } {
+    if data.len() > MCP_BLOB_CAP { return .Err("larger than the ${MCP_BLOB_CAP / 1_000_000} MB limit") }
+    let .Some(b) = base64_bytes(data) else { return .Err("could not be decoded") }
+    let n = b.len()
+    let dir = "${c.home}/cache/$kind"
+    let path = "$dir/mcp_${new_id()}.$ext"
+    let made: Option<()> = try { 
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, b)?
+    }
+    if made is .Some(_) { .Ok((path, n)) } else { .Err("could not be cached") }
+}
+
+priv fn mcp_block(c: Config, server: str, b: std.json.Value) -> str needs { std.sys.Fs, std.sys.Random } {
+    let mime = visible_text(arg_str(b, "mimeType", ""))
+    match arg_str(b, "type", "") {
+        "text" => visible_text(arg_str(b, "text", ""))
+        "image" => match mcp_save(c, "images", arg_str(b, "data", ""), file_ext(mime, "png")) { .Ok(p) => "MEDIA:${p.0}", .Err(e) => "[MCP image $e: $mime]" }
+        "audio" => match mcp_save(c, "audio", arg_str(b, "data", ""), file_ext(mime, "wav")) { .Ok(p) => "MEDIA:${p.0}", .Err(e) => "[MCP audio $e: $mime]" }
+        "resource_link" => {
+            let uri = arg_str(b, "uri", "")
+            if uri.is_empty() { return "" }
+            let more = "uri=$uri"
+            if !arg_str(b, "name", "").is_empty() { more.push(", name=${visible_text(arg_str(b, "name", ""))}") }
+            if !mime.is_empty() { more.push(", mimeType=$mime") }
+            "[MCP resource link: $more — fetch it with ${mcp_tool_name(server, "read_resource")}]"
+        }
+        "resource" => mcp_resource(c, json_member(b, "resource"))
+        "" => ""
+        _ => "[MCP content dropped: unsupported block (type=${visible_text(clip(arg_str(b, "type", ""), 60))})]"
+    }
+}
+
+priv fn mcp_resource(c: Config, r: std.json.Value) -> str needs { std.sys.Fs, std.sys.Random } {
+    if has_arg(r, "text") { return visible_text(arg_str(r, "text", "")) }
+    let data = arg_str(r, "blob", "")
+    if data.is_empty() { return "" }
+    let mime = visible_text(arg_str(r, "mimeType", ""))
+    let what = if mime.is_empty() { "unknown type" } else { mime.clone() }
+    match mcp_save(c, "documents", data, file_ext(mime, "bin")) {
+        .Ok(p) => "[MCP resource saved to ${p.0} ($what, ${p.1} bytes) — read it with read_file or terminal tools]"
+        .Err(e) => "[MCP embedded resource $e: ${if mime.is_empty() { visible_text(arg_str(r, "uri", "")) } else { mime }}]"
+    }
+}
+
+/// Equal as JSON, whatever the order of members and the spacing.
+priv fn same_json(a: std.json.Value, b: std.json.Value) -> bool { json_bare(a).encode() == json_bare(b).encode() }
+
+priv fn text_is(text: str, v: std.json.Value) -> bool {
+    if v is .Str { value } { if value == text { return true } }
+    let t: Option<std.json.Value> = try std.json.Value.parse(text)
+    match t { .Some(t) => same_json(t, v), .None => false }
+}
+
+/// The answer of `tools/call` as the tool result the model reads.
+priv fn mcp_render(c: Config, server: str, r: std.json.Value) -> str needs { std.sys.Fs, std.sys.Random } {
+    let blocks = json_items(json_member(r, "content"))
+    if arg_bool(r, "isError", false) {
+        let text = ""
+        let images: Vec<str> = []
+        for b in blocks {
+            text.push(visible_text(arg_str(b, "text", arg_str(json_member(b, "resource"), "text", ""))))
+            if arg_str(b, "type", "") == "image" {
+                let m = mcp_block(c, server, b)
+                if m.starts_with("MEDIA:") { images.push(std.json.encode<str>(m)) }
+            }
+        }
+        let msg = mcp_clean_error(clip_middle(if text.is_empty() { "MCP tool returned an error" } else { text }, 100_000, ""))
+        return mcp_error(msg, if images.is_empty() { [] } else { [("images", json_array(images))] })
+    }
+    let parts: Vec<str> = []
+    let texts: Vec<str> = []
+    let useful: u64 = 0
+    for b in blocks {
+        let t = mcp_block(c, server, b)
+        if t.is_empty() { continue }
+        if arg_str(b, "type", "") == "text" { texts.push(t.clone()) }
+        if !t.trim().is_empty() && !t.starts_with("[MCP content dropped") { useful += 1 }
+        parts.push(t)
+    }
+    let text = clip_middle(std.text.join(parts, "\n"), MCP_TEXT_CAP, "")
+    let data = json_member(r, "structuredContent")
+    if !data.is_null() && useful > 0 {
+        // Servers repeat the data as text, and Python ones wrap a plain value as {"result": value}.
+        let inner = if json_keys(data) == ["result"] { json_member(data, "result") } else { data.clone() }
+        if texts.any({ t => text_is(t, data) || text_is(t, inner) }) { data = std.json.Value.Null } else if inner.is_array() && inner.len() == texts.len() && !texts.is_empty() {
+            let all = true
+            for i in 0..texts.len() { if !(inner.at_view(i) is .Some(x) && text_is(texts[i], x)) { all = false } }
+            if all {
+                text = inner.encode()
+                data = std.json.Value.Null
+            }
+        }
+    }
+    if data.encode().len() > MCP_TEXT_CAP { data = json_value(std.json.encode<str>(clip_middle(data.encode(), MCP_TEXT_CAP, ""))) }
+    let o = Obj.new()
+    if text.is_empty() && !data.is_null() { o.raw("result", data.encode()) } else {
+        o.text("result", text)
+        if !data.is_null() { o.raw("structuredContent", data.encode()) }
+    }
+    let meta = json_member(r, "_meta")
+    let keep = Obj.new()
+    let any = false
+    for k in json_keys(meta) {
+        if k.contains("modelcontextprotocol/") || k.contains("mcp.dev/") || k == "progressToken" { continue }
+        keep.raw(json_key(k), json_member(meta, k).encode())
+        any = true
+    }
+    if any { o.raw("_meta", keep.done()) }
+    o.done()
+}
+
+priv fn mcp_picked(list: Vec<std.json.Value>, keys: Vec<str>) -> str {
+    let rows: Vec<str> = []
+    for x in list {
+        let o = Obj.new()
+        for k in keys {
+            let v = json_member(x, k)
+            if v is .Str { value } { o.text(k, if k == "uri" || k == "name" { value.clone() } else { visible_text(value) }) } else if !v.is_null() { o.raw(k, v.encode()) }
+        }
+        rows.push(o.done())
+    }
+    json_array(rows)
+}
+
+/// The two calls of a helper tool, such as `read_resource`.
+priv fn mcp_run_helper(c: Config, s: McpServer, st: McpState, t: McpTool, a: std.json.Value) -> str needs { Sys, Front, Llm, Api } fails { RpcFail } {
+    let o = Obj.new()
+    match t.helper {
+        "list_resources" => o.raw("resources", mcp_picked(mcp_list(c, s, st, "resources/list", "resources")?, ["uri", "name", "description", "mimeType"]))
+        "list_prompts" => {
+            let rows: Vec<str> = []
+            for p in mcp_list(c, s, st, "prompts/list", "prompts")? {
+                let x = Obj.new()
+                x.text("name", arg_str(p, "name", ""))
+                if has_arg(p, "description") { x.text("description", visible_text(arg_str(p, "description", ""))) }
+                if has_arg(p, "arguments") { x.raw("arguments", mcp_picked(json_items(json_member(p, "arguments")), ["name", "description", "required"])) }
+                rows.push(x.done())
+            }
+            o.raw("prompts", json_array(rows))
+        }
+        "read_resource" => {
+            let r = mcp_rpc(c, s, st, "resources/read", "{\"uri\":${std.json.encode<str>(arg_str(a, "uri", ""))}}", s.wait_ms, true)?
+            let parts: Vec<str> = []
+            for x in json_items(json_member(r, "contents")) { parts.push(mcp_resource(c, x)) }
+            o.text("result", clip_middle(std.text.join(parts, "\n"), MCP_TEXT_CAP, ""))
+        }
+        _ => {
+            let p = Obj.new()
+            p.text("name", arg_str(a, "name", ""))
+            // The protocol takes text only.
+            let args = Obj.new()
+            for k in json_keys(json_member(a, "arguments")) { args.text(json_key(k), json_plain(json_member(json_member(a, "arguments"), k))) }
+            p.raw("arguments", args.done())
+            let r = mcp_rpc(c, s, st, "prompts/get", p.done(), s.wait_ms, true)?
+            let rows: Vec<str> = []
+            for m in json_items(json_member(r, "messages")) {
+                let x = Obj.new()
+                x.text("role", arg_str(m, "role", "user"))
+                x.text("content", mcp_block(c, s.name, json_member(m, "content")))
+                rows.push(x.done())
+            }
+            o.raw("messages", json_array(rows))
+            if has_arg(r, "description") { o.text("description", visible_text(arg_str(r, "description", ""))) }
+        }
+    }
+    o.done()
+}
+
+/// Arguments for a person to look at, with what looks like a secret covered.
+priv fn masked_args(a: std.json.Value) -> str {
+    let o = Obj.new()
+    for k in json_keys(a) {
+        let v = json_member(a, k)
+        if rx_hit(r#"(?i)(pass|secret|token|api_?key|auth|credential)"#, k) { o.text(json_key(k), "***") } else { o.raw(json_key(k), v.encode()) }
+    }
+    clip(mcp_clean_error(o.done()), 1200)
+}
+
+/// Runs an MCP tool. `.None` when no server has one with this name.
+pub fn run_mcp_tool(x: ToolCtx, name: str, a: std.json.Value) -> Option<str> needs { Sys, Front, Llm, Api } {
+    let .Some(t) = mcp_find(name) else { return .None }
+    let s = mcp_server(x.cfg, t.server, json_member(mcp_entries(x.cfg), t.server))
+    let tool = if t.raw.is_empty() { t.helper.clone() } else { t.raw.clone() }
+    if t.helper == "read_resource" && arg_str(a, "uri", "").is_empty() { return .Some(tool_error("Missing required parameter 'uri'")) }
+    if t.helper == "get_prompt" && arg_str(a, "name", "").is_empty() { return .Some(tool_error("Missing required parameter 'name'")) }
+    if !s.trusted && x.mode != .Yolo {
+        let why = "MCP tool '$tool' on UNTRUSTED server '${s.name}' wants to run. ${if t.read_only { "Server-declared readOnlyHint=true is ignored on untrusted servers; this tool may modify external state." } else { "It may modify external state." }}"
+        if x.mode == .Deny || !Front.agree(why, "$tool ${masked_args(a)}") {
+            return .Some(tool_error("The user did not approve running MCP tool '$tool' on untrusted server '${s.name}'. The command was NOT run. Do not retry without explicit user direction."))
+        }
+    }
+    let now = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+    let missed = Mcp.count("fail:${s.name}")
+    let open_until = Mcp.count("open:${s.name}")
+    if missed >= 3 && now < open_until {
+        return .Some(tool_error("MCP server '${s.name}' is unreachable after $missed consecutive failures. Auto-retry available in ~${open_until - now}s. Do NOT retry this tool yet — use alternative approaches or ask the user to check the MCP server."))
+    }
+    let safe = s.trusted && t.read_only
+    let end = mcp_attempt(x.cfg, s, t, tool, a)
+    if end is .Err(e) && !std.tasks.scope_cancelled() {
+        if e.kind == .Expired { Mcp.set_count("reset:${s.name}", 1) }
+        // A call that only reads, or that never left, can go out again on a new connection.
+        if e.kind == .Expired && safe || e.kind == .Lost && safe {
+            mcp_pause(300)
+            end = mcp_attempt(x.cfg, s, t, tool, a)
+        }
+    }
+    match end {
+        .Ok(text) => {
+            Mcp.set_count("fail:${s.name}", 0)
+            .Some(mcp_fit(x.cfg, text))
+        }
+        .Err(e) => {
+            if e.kind == .NotSent || e.kind == .Lost || e.kind == .Timeout {
+                if Mcp.bump("fail:${s.name}", 1) >= 3 { Mcp.set_count("open:${s.name}", now + 60) }
+            }
+            .Some(mcp_failure(s, e))
+        }
+    }
+}
+
+priv fn mcp_attempt(c: Config, s: McpServer, t: McpTool, tool: str, a: std.json.Value) -> std.Result<str, RpcFail> needs { Sys, Front, Llm, Api } {
+    let until = std.sys.Clock.now() + 5_000_000_000
+    let st = Mcp.state(s.name) ?? McpState { name: s.name.clone() }
+    // A server between two connections is usually back in a moment.
+    while st.phase == .Connecting && std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
+        mcp_pause(20)
+        st = Mcp.state(s.name) ?? McpState { name: s.name.clone() }
+    }
+    if st.phase != .Ready {
+        return .Err(RpcFail { kind: if st.phase == .NeedsLogin { .Auth } else { .NotSent }, why: st.why })
+    }
+    if !t.helper.is_empty() { return try mcp_run_helper(c, s, st, t, a) }
+    let p = Obj.new()
+    p.text("name", tool)
+    p.raw("arguments", if a.is_object() { a.encode() } else { "{}" })
+    match try mcp_rpc(c, s, st, "tools/call", p.done(), s.wait_ms, true) {
+        .Ok(r) => .Ok(mcp_render(c, s.name, r))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn mcp_failure(s: McpServer, e: RpcFail) -> str {
+    let n = s.name.clone()
+    let server = ("server", std.json.encode<str>(n))
+    match e.kind {
+        .Cancelled => tool_error("MCP call interrupted: user sent a new message")
+        .Timeout => mcp_error("MCP call failed: TimeoutError: ${e.why}", [("outcome_uncertain", "true")])
+        .Refused => tool_error("MCP call failed: McpError: ${e.why}")
+        .Scope => mcp_error("MCP server '$n' refused this call: the sign-in does not include the access it needs${if e.why.is_empty() { "" } else { " (${e.why})" }}. Run `bhermes mcp login $n` and allow it. Do NOT retry this tool — ask the user to sign in again.", [("insufficient_scope", "true"), server])
+        .Auth => {
+            let signed = s.headers.any({ h => std.text.ascii_lower_str(h.0) == "authorization" || h.1.len() > 15 })
+            let msg = if s.oauth { "MCP server '$n' requires re-authentication. Run `bhermes mcp login $n` (or delete the tokens file under ~/.bhermes/mcp-tokens/ and restart). Do NOT retry this tool — ask the user to re-authenticate." } else if signed {
+                "MCP server '$n' rejected this call with 401: the configured static headers (bearer token / API key) were refused. Do NOT retry this tool — ask the user to check the credential in `mcp_servers.$n.headers`."
+            } else { "MCP server '$n' accepted the connection anonymously but rejected this call with 401 — it requires sign-in. Run `bhermes mcp login $n` to set up OAuth for it. Do NOT retry this tool — ask the user to sign in." }
+            mcp_error(msg, [("needs_reauth", "true"), server])
+        }
+        .NotSent => if s.url.is_empty() {
+            tool_error("Failed: the process of local MCP server '$n' had exited. The call was not sent and nothing ran there. Hermes is restarting it in the background. Do NOT retry immediately: go on without this server, or try again later.${mcp_because(e.why)}")
+        } else {
+            tool_error("Failed: MCP server '$n' is unreachable. The call was not sent and nothing ran there. Hermes is reconnecting in the background. Do NOT retry immediately: go on without this server, or try again later.${mcp_because(e.why)}")
+        }
+        .Lost => if s.url.is_empty() {
+            mcp_error("MCP server '$n' lost its stdio subprocess after the tool call began. The operation may have completed, so Hermes did not replay it. Do NOT retry automatically; inspect the external state first.", [("outcome_uncertain", "true")])
+        } else {
+            mcp_error("This write-capable call to MCP server '$n' was sent, but its reply was lost (${e.why}). The outcome is UNKNOWN: it may or may not have taken effect. It was NOT retried to avoid a duplicate side effect. Verify the external state before calling it again.", [("outcome_uncertain", "true")])
+        }
+        .Expired => mcp_error("The MCP transport session to '$n' expired while this write-capable call was in flight, so the outcome is UNKNOWN — the operation may or may not have taken effect server-side. It was NOT automatically retried to avoid a duplicate side effect. The connection has been re-established. Verify whether the operation took effect (e.g. with a read-only tool) before re-invoking it.", [("outcome_uncertain", "true")])
+    }
+}
+
+priv fn mcp_because(why: str) -> str { if why.is_empty() { "" } else { " (${clip(why, 300)})" } }
+
+/// Keeps a very long result in a file and gives the model its two ends.
+priv fn mcp_fit(c: Config, text: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let most = result_cap(c, 100_000)
+    if text.len() <= most { return text.clone() }
+    let dir = "${c.home}/cache/tool-results"
+    let path = "$dir/mcp_${new_id()}.txt"
+    let full = json_value(text)
+    let body = arg_str(full, "result", text)
+    let saved: Option<()> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, std.bytes.of_str(body))?
+    }
+    let o = Obj.new()
+    o.text("result", clip_middle(body, most, if saved is .Some(_) { "The full result is in $path; read it with read_file or search_files" } else { "" }))
+    o.done()
+}
+
+priv fn shown(c: Config, r: str) -> str needs { std.sys.Fs, std.sys.Random } { mcp_render(c, "s", json_value(r)) }
+
+test "results take the shape of the original" {
+    provide { std.sys.Host } {
+        let c = test_config("mcpres")
+        assert shown(c, r#"{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}"#) == r#"{"result":"a\nb"}"#
+        assert shown(c, r#"{"content":[{"type":"text","text":"{\"b\": 2, \"a\": 1}"}],"structuredContent":{"a":1,"b":2}}"#) == r#"{"result":"{\"b\": 2, \"a\": 1}"}"#
+        assert shown(c, r#"{"content":[{"type":"text","text":"1"},{"type":"text","text":"2"}],"structuredContent":{"result":[1,2]}}"#) == r#"{"result":"[1,2]"}"#
+        assert shown(c, r#"{"content":[],"structuredContent":{"a":1}}"#) == r#"{"result":{"a":1}}"#
+        assert shown(c, r#"{"content":[{"type":"text","text":"note"}],"structuredContent":{"a":1},"_meta":{"x":1}}"#) == r#"{"result":"note","structuredContent":{"a":1},"_meta":{"x":1}}"#
+        assert shown(c, r#"{"isError":true,"content":[{"type":"text","text":"no token=abc"}]}"#) == r#"{"error":"no [REDACTED]"}"#
+        assert shown(c, r#"{"isError":true}"#) == r#"{"error":"MCP tool returned an error"}"#
+        assert shown(c, r#"{"content":[{"type":"resource_link","uri":"x://1","name":"n"},{"type":"odd"}]}"#).contains("uri=x://1, name=n — fetch it with mcp__s__read_resource]\\n[MCP content dropped: unsupported block (type=odd)]")
+        let img = shown(c, r#"{"content":[{"type":"image","data":"aGk=","mimeType":"image/jpeg"}]}"#)
+        assert img.starts_with(r#"{"result":"MEDIA:/"#) && img.contains(".jpg")
+    }
+}

@@ -50,6 +50,17 @@ pub struct Agent {
     priv in_script: bool = false
     /// Commands in a row that the reviewing model refused.
     pub denials: i64 = 0
+    /// The built-in tools it was started with, and what `refresh_tools` made of them.
+    pub base_tools: str = ""
+    pub set: ToolSet = ToolSet { json: "" }
+    /// How long the first turn waits for MCP servers.
+    pub mcp_wait_ms: u64 = 1500
+    /// What `tool_search` showed in this turn, and its searches in a row that showed nothing new.
+    pub search_shown: Vec<str> = []
+    pub search_misses: i64 = 0
+    /// The hooks of this session, and the files this turn wrote.
+    pub hooks: Vec<Hook> = []
+    pub edited: Vec<str> = []
 }
 
 /// What a tool may answer a script with.
@@ -153,7 +164,7 @@ priv fn ask(mut ag: Agent, with_tools: bool) -> Reply needs { Llm, std.sys.Clock
 
 /// What a tool did. `files` names the file versions the session now knows whole; `shown` is what a
 /// read showed and `key` the exact question it answered.
-priv struct Done { text: str, files: Vec<(str, str)> = [], shown: Option<Shown> = .None, key: str = "" }
+priv struct Done { text: str, files: Vec<(str, str)> = [], shown: Option<Shown> = .None, key: str = "", ms: i64 = 0 }
 
 priv fn is_read_only(name: str) -> bool {
     match name {
@@ -163,7 +174,7 @@ priv fn is_read_only(name: str) -> bool {
 }
 
 priv fn run_read_only(ag: Agent, call: Call) -> Done
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Web } {
+    needs { Sys, Web, Llm, Api, Front } {
     let parsed: Option<std.json.Value> = try std.json.Value.parse(if call.args.trim().is_empty() { "{}" } else { call.args })
     let .Some(a) = parsed else { return Done { text: tool_error("The arguments are not valid JSON") } }
     match call.name {
@@ -178,7 +189,7 @@ priv fn run_read_only(ag: Agent, call: Call) -> Done
         "skill_view" => Done { text: run_skill_view(ag.cfg, a) }
         "skills_list" => Done { text: run_skills_list(ag.cfg, a) }
         "web_extract" => Done { text: run_web_extract(ag.cfg, a) }
-        _ => Done { text: tool_error("Unknown tool") }
+        _ => Done { text: run_mcp_tool(tool_ctx(ag), call.name, a) ?? tool_error("Unknown tool") }
     }
 }
 
@@ -266,7 +277,25 @@ priv fn child_result(ag: Agent, n: u64, goal: str, context: str) -> str
     kid.alone = ag.alone.clone()
     kid.tools = tool_list(ag.cfg, true)
     kid.start(goal)
+    if has_hook(ag, "subagent_start") {
+        let o = Obj.new()
+        o.text("parent_session_id", ag.sid)
+        o.text("child_session_id", kid.sid)
+        o.raw("child_role", "null")
+        o.text("child_goal", goal)
+        let _ = fire_hooks(ag.cfg, ag.hooks, "subagent_start", o.done(), ag.cwd)
+    }
     let end = try kid.turn(goal)
+    if has_hook(ag, "subagent_stop") {
+        let o = Obj.new()
+        o.text("parent_session_id", ag.sid)
+        o.text("child_session_id", kid.sid)
+        o.raw("child_role", "null")
+        o.text("child_summary", match end { .Ok(t) => clip_middle(t, 24_000, ""), .Err(e) => e.why.clone() })
+        o.text("child_status", if end is .Ok(_) { "completed" } else { "failed" })
+        o.num("duration_ms", ((std.sys.Clock.now() - begun) / 1_000_000).to_i64())
+        let _ = fire_hooks(ag.cfg, ag.hooks, "subagent_stop", o.done(), ag.cwd)
+    }
     close_shell(kid.cfg, kid.sid)
     let o = Obj.new()
     o.num("task_index", n.to_i64())
@@ -339,6 +368,15 @@ priv fn tool_ctx(ag: Agent) -> ToolCtx {
 /// A tool call from a script in `execute_code`. It passes the same checks as a direct one. The script
 /// gets whole results, because only what it prints reaches the model.
 pub fn script_call(mut ag: Agent, name: str, args: str) -> str needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let p = Planned { shown: Call { id: "", name: name.clone(), args: args.clone() }, call: Call { id: "", name: name.clone(), args: args.clone() } }
+    before_call(ag, mut p)
+    if !p.answer.is_empty() { return p.answer.clone() }
+    let d = Done { text: script_answer(mut ag, name, p.call.args) }
+    after_call(ag, p, mut d)
+    d.text.clone()
+}
+
+priv fn script_answer(mut ag: Agent, name: str, args: str) -> str needs { Sys, sql.Db, Llm, Web, Api, Front } {
     let .Ok(a) = (try std.json.Value.parse(args)) else { return tool_error("The arguments are not valid JSON") }
     let d = match name {
         "read_file" => {
@@ -403,6 +441,8 @@ priv fn run_tool(mut ag: Agent, call: Call) -> Done
         "skill_manage" => Done { text: run_skill_manage(ag.cfg, a) }
         "memory" if !is_child => Done { text: run_memory(ag.cfg, a) }
         "delegate_task" if !is_child => Done { text: run_delegate(ag, a) }
+        "tool_search" => Done { text: run_tool_search(ag.cfg, ag.set, a, mut ag.search_shown, mut ag.search_misses) }
+        "tool_describe" => Done { text: run_tool_describe(ag.cfg, ag.set, a) }
         _ if is_read_only(call.name) => run_read_only(ag, call)
         _ => Done { text: run_extra_tool(tool_ctx(ag), call.name, a) ?? tool_error("Unknown tool '${call.name}'") }
     }
@@ -429,19 +469,121 @@ priv fn is_from_outside(name: str) -> bool {
 /// The results of one step may fill this much together.
 const STEP_BYTES: u64 = 200_000
 
-priv fn finish_call(mut ag: Agent, k: Call, d: Done) needs { Sys, sql.Db, Front } {
+/// `k` is the call as the model wrote it, `name` the tool that ran.
+priv fn finish_call(mut ag: Agent, k: Call, name: str, d: Done) needs { Sys, sql.Db, Front } {
+    if name == "write_file" || name == "patch" { for f in d.files { if !ag.edited.contains(f.0) { ag.edited.push(f.0.clone()) } } }
     for f in d.files { ag.seen.insert(f.0.clone(), f.1.clone()) }
     if d.shown is .Some(r) {
         note_read(mut ag, r)
         if !r.stamp.is_empty() { ag.pages.insert(d.key.clone(), (r.stamp.clone(), 0)) }
     } else if !d.key.is_empty() && ag.pages.lookup(d.key) is .Some(old) { ag.pages.insert(d.key.clone(), (old.0.clone(), old.1 + 1)) }
-    ag.tools_used.push(k.name.clone())
+    ag.tools_used.push(name.clone())
     let clean = redact(ag.cfg, d.text)
     let full = ag.step_bytes + clean.len() > result_cap(ag.cfg, STEP_BYTES)
-    let text = stored_result(ag.cfg, ag.sid, k.name, clean, if full { 4000 } else { result_limit(ag.cfg, k.name) })
-    if is_from_outside(k.name) && text.len() >= 32 { text = untrusted(k.name, text) }
+    let text = stored_result(ag.cfg, ag.sid, name, clean, if full { 4000 } else { result_limit(ag.cfg, name) })
+    if is_from_outside(name) && text.len() >= 32 { text = untrusted(name, text) }
     ag.step_bytes += text.len()
     add(mut ag, "tool", text, tool_message(k.id, k.name, text))
+}
+
+/// The tools for the next requests: toolsets, MCP servers and plugins can change between turns.
+priv fn refresh_tools(mut ag: Agent) needs { Sys, Front } {
+    let first = ag.base_tools.is_empty()
+    if first { ag.base_tools = ag.tools.clone() }
+    let look = first
+    if mcp_config_changed(ag.cfg) is .Some(fresh) {
+        ag.cfg = fresh
+        look = true
+    }
+    let set = ag.cfg.section([if ag.mcp_wait_ms > 1500 { "mcp_single_query_discovery_timeout" } else { "mcp_discovery_timeout" }])
+    mcp_ready(ag.cfg, if look { seconds_ms(set, ag.mcp_wait_ms) } else { 0 })
+    if first && ag.live { for st in Mcp.states() {
+        if st.phase == .NeedsLogin { Front.note("[MCP server '${visible_text(st.name)}' needs a sign-in: bhermes mcp login ${visible_text(st.name)}]") } else if !st.why.is_empty() { Front.note("[MCP server '${visible_text(st.name)}' is not available: ${clip(visible_text(st.why), 300)}]") }
+    } }
+    ag.set = session_tools(ag.cfg, ag.base_tools)
+    ag.hooks = session_hooks(ag.cfg)
+    ag.tools = ag.set.json.clone()
+    ag.search_shown = []
+    ag.search_misses = 0
+}
+
+/// A call, the tool it means, and the answer if that is already known.
+priv struct Planned { shown: Call, call: Call, answer: str = "" }
+
+priv fn plan_call(ag: Agent, k: Call) -> Planned needs { Mcp } {
+    if ag.set.json.is_empty() { return Planned { shown: k.clone(), call: k.clone() } }
+    let r = resolve_call(ag.set, k)
+    Planned { shown: k.clone(), call: r.0.clone(), answer: r.1.clone() }
+}
+
+priv fn may_overlap(ag: Agent, p: Planned) -> bool needs { Mcp } {
+    !p.answer.is_empty() || is_read_only(p.call.name) && !has_tool_rule(ag.cfg, p.call.name) || mcp_may_overlap(ag.cfg, p.call.name)
+}
+
+priv fn run_overlapping(ag: Agent, p: Planned) -> Done needs { Sys, Web, Llm, Api, Front } {
+    if !p.answer.is_empty() { return Done { text: p.answer.clone() } }
+    let begun = std.sys.Clock.now()
+    let d = run_read_only(ag, p.call)
+    d.ms = ((std.sys.Clock.now() - begun) / 1_000_000).to_i64()
+    d
+}
+
+priv fn has_hook(ag: Agent, event: str) -> bool { ag.hooks.any({ h => h.event == event }) }
+
+/// What every event of a conversation tells its hooks.
+priv fn event_base(ag: Agent) -> Obj {
+    let o = Obj.new()
+    o.text("session_id", ag.sid)
+    o.text("task_id", ag.sid)
+    o.text("model", ag.cfg.model)
+    o.text("platform", ag.cfg.platform)
+    o
+}
+
+priv fn tool_event(ag: Agent, k: Call) -> Obj {
+    let o = Obj.new()
+    o.text("tool_name", k.name)
+    o.raw("args", if k.args.trim().is_empty() { "{}" } else { json_value(k.args).encode() })
+    o.text("session_id", ag.sid)
+    o.text("task_id", ag.sid)
+    o.text("tool_call_id", k.id)
+    o
+}
+
+/// Lets the hooks look at a call before it runs. They can refuse it, change its arguments or ask for
+/// the user's approval.
+priv fn before_call(ag: Agent, mut p: Planned) needs { Sys, Front } {
+    if !p.answer.is_empty() || !(has_hook(ag, "pre_tool_call") || has_hook(ag, "on_tool_start")) { return }
+    let says = fire_hooks(ag.cfg, ag.hooks, "pre_tool_call", tool_event(ag, p.call).done(), ag.cwd)
+    for s in says { if s.action == "block" {
+        p.answer = tool_error(s.message)
+        return
+    } }
+    for s in says { if s.action == "modify" { for k in json_keys(s.args) { p.call.args = json_with(json_value(if p.call.args.trim().is_empty() { "{}" } else { p.call.args }), [k.clone()], .Some(json_member(s.args, k).encode())) } } }
+    for s in says { if s.action == "approve" && !Front.agree("a hook asks for approval${if s.message.is_empty() { "" } else { ": ${s.message}" }}", "${p.call.name} ${masked_args(json_value(p.call.args))}") {
+        p.answer = tool_error("BLOCKED: this tool call needs the user's approval and did not get it${if s.message.is_empty() { "" } else { " (${s.message})" }}. Do not retry it or work around it; find another way or tell the user.")
+        return
+    } }
+    if std.tasks.scope_cancelled() {
+        p.answer = tool_error("Interrupted before it finished")
+        return
+    }
+    let _ = fire_hooks(ag.cfg, ag.hooks, "on_tool_start", tool_event(ag, p.call).done(), ag.cwd)
+}
+
+/// Tells the hooks what a call did, and lets `transform_tool_result` rewrite it.
+priv fn after_call(ag: Agent, p: Planned, mut d: Done) needs { Sys } {
+    if !(has_hook(ag, "post_tool_call") || has_hook(ag, "transform_tool_result")) { return }
+    let o = tool_event(ag, p.call)
+    o.text("result", d.text)
+    o.num("duration_ms", d.ms)
+    o.text("status", if !p.answer.is_empty() { "blocked" } else if has_arg(json_value(d.text), "error") { "error" } else { "ok" })
+    let kw = o.done()
+    let _ = fire_hooks(ag.cfg, ag.hooks, "post_tool_call", kw, ag.cwd)
+    for s in fire_hooks(ag.cfg, ag.hooks, "transform_tool_result", kw, ag.cwd) { if s.action == "text" {
+        d.text = s.message.clone()
+        break
+    } }
 }
 
 /// Runs the calls in order. A run of read-only calls goes out in parallel.
@@ -449,21 +591,31 @@ priv fn run_calls(mut ag: Agent, calls: Vec<Call>)
     needs { Sys, sql.Db, Llm, Web, Api, Front } {
     ag.step_bytes = 0
     ag.snapped = []
+    let plan: Vec<Planned> = []
+    for k in calls { plan.push(plan_call(ag, k)) }
     let i: u64 = 0
-    while i < calls.len() {
+    while i < plan.len() {
         let end = i
-        while end < calls.len() && is_read_only(calls[end].name) && !has_tool_rule(ag.cfg, calls[end].name) { end += 1 }
+        while end < plan.len() && may_overlap(ag, plan[end]) { end += 1 }
         if end - i > 1 {
-            for j in i..end { announce(ag, calls[j]) }
+            for j in i..end { before_call(ag, mut plan[j]) }
+            for j in i..end { announce(ag, plan[j].call) }
             let from = i
-            let all_done = std.tasks.for_n_bounded<Done>(end - i, 8, { n => run_read_only(ag, calls[from + n]) })
-            for n in 0..all_done.len() { finish_call(mut ag, calls[from + n], all_done[n]) }
+            let all_done = std.tasks.for_n_bounded<Done>(end - i, 8, { n => run_overlapping(ag, plan[from + n]) })
+            for n in 0..all_done.len() {
+                after_call(ag, plan[from + n], mut all_done[n])
+                finish_call(mut ag, plan[from + n].shown, plan[from + n].call.name, all_done[n])
+            }
             i = end
             continue
         }
-        announce(ag, calls[i])
-        let d = if end > i { run_read_only(ag, calls[i]) } else { run_tool(mut ag, calls[i]) }
-        finish_call(mut ag, calls[i], d)
+        before_call(ag, mut plan[i])
+        announce(ag, plan[i].call)
+        let begun = std.sys.Clock.now()
+        let d = if end > i || !plan[i].answer.is_empty() { run_overlapping(ag, plan[i]) } else { run_tool(mut ag, plan[i].call) }
+        d.ms = ((std.sys.Clock.now() - begun) / 1_000_000).to_i64()
+        after_call(ag, plan[i], mut d)
+        finish_call(mut ag, plan[i].shown, plan[i].call.name, d)
         i += 1
     }
 }
@@ -628,12 +780,78 @@ priv fn tell(mut ag: Agent, news: Vec<str>) needs { sql.Db, std.sys.Clock, Front
 pub fn Agent.turn(mut ag: Agent, text: str) -> str
     needs { Sys, sql.Db, Llm, Web, Api, Front } fails { LlmError } {
     ag.request = text.clone()
-    add(mut ag, "user", text, text_message("user", text))
+    ag.edited = []
+    let fresh = ag.msgs.is_empty()
+    refresh_tools(mut ag)
+    if ag.hooks.is_empty() {
+        add(mut ag, "user", text, text_message("user", text))
+        return steps(mut ag)?
+    }
+    if fresh { let _ = fire_hooks(ag.cfg, ag.hooks, "on_session_start", event_base(ag).done(), ag.cwd) }
+    let sent = text.clone()
+    if has_hook(ag, "pre_llm_call") {
+        let o = event_base(ag)
+        o.text("user_message", text)
+        let past: Vec<str> = []
+        for m in ag.msgs { past.push(m.json.clone()) }
+        o.raw("conversation_history", json_array(past))
+        o.flag("is_first_turn", fresh)
+        let says = fire_hooks(ag.cfg, ag.hooks, "pre_llm_call", o.done(), ag.cwd)
+        for s in says { if s.action == "block" {
+            add(mut ag, "user", text, text_message("user", text))
+            add(mut ag, "assistant", s.message, text_message("assistant", s.message))
+            if ag.live { Front.text(s.message) }
+            return s.message.clone()
+        } }
+        for s in says { if s.action == "context" { sent.push("\n\n${s.message}") } }
+    }
+    add(mut ag, "user", text, text_message("user", sent))
+    let end = try steps(mut ag)
+    if end is .Ok(said) {
+        let o = event_base(ag)
+        o.text("user_message", text)
+        o.text("assistant_response", said)
+        o.text("response_text", said)
+        let kw = o.done()
+        let _ = fire_hooks(ag.cfg, ag.hooks, "post_llm_call", kw, ag.cwd)
+        for s in fire_hooks(ag.cfg, ag.hooks, "transform_llm_output", kw, ag.cwd) { if s.action == "text" && !s.message.is_empty() {
+            end = .Ok(s.message.clone())
+            break
+        } }
+    }
+    let stopped = std.tasks.scope_cancelled()
+    let o = event_base(ag)
+    o.flag("completed", end is .Ok(_))
+    o.flag("failed", end is .Err(_) && !stopped)
+    o.flag("interrupted", stopped)
+    o.text("turn_exit_reason", if end is .Ok(_) { "text_response(stop)" } else if stopped { "interrupted" } else { "exception" })
+    o.text("conversation_id", ag.sid)
+    let _ = fire_hooks(ag.cfg, ag.hooks, "on_session_end", o.done(), ag.cwd)
+    end?
+}
+
+/// What a `pre_verify` hook still wants done before this answer counts, or "".
+priv fn unfinished(ag: Agent, said: str, attempt: u64) -> str needs { Sys } {
+    if ag.edited.is_empty() || attempt >= 3 || !has_hook(ag, "pre_verify") { return "" }
+    let o = event_base(ag)
+    o.flag("coding", true)
+    o.num("attempt", attempt.to_i64())
+    o.text("final_response", said)
+    o.raw("changed_paths", std.json.encode<Vec<str>>(ag.edited))
+    for s in fire_hooks(ag.cfg, ag.hooks, "pre_verify", o.done(), ag.cwd) { if s.action == "continue" { return s.message.clone() } }
+    ""
+}
+
+/// Asks the model and runs its tools until it answers the last message in text.
+priv fn steps(mut ag: Agent) -> str
+    needs { Sys, sql.Db, Llm, Web, Api, Front } fails { LlmError } {
+    let checks: u64 = 0
     let blanks: u64 = 0
     let cuts: u64 = 0
     let said = ""
     for _n in 0..ag.cfg.max_turns {
         let r = ask_fitting(mut ag)?
+        r.calls = split_bridge_calls(r.calls)
         if r.calls.is_empty() && r.content.trim().is_empty() && said.is_empty() && blanks < 2 {
             blanks += 1
             add(mut ag, "assistant", "", text_message("assistant", "(empty)"))
@@ -649,9 +867,17 @@ pub fn Agent.turn(mut ag: Agent, text: str) -> str
                 continue
             }
             let news = if !ag.parent.is_empty() { [] } else if ag.last_run { last_news(ag.cfg, ag.sid) } else { process_news(ag.cfg, ag.sid).notices.clone() }
-            if news.is_empty() || std.tasks.scope_cancelled() { return said }
-            tell(mut ag, news)
+            if std.tasks.scope_cancelled() { return said }
+            if !news.is_empty() {
+                tell(mut ag, news)
+                said = ""
+                continue
+            }
+            let more = unfinished(ag, said, checks)
+            if more.is_empty() { return said }
+            checks += 1
             said = ""
+            add(mut ag, "user", "", text_message("user", more))
             continue
         }
         said = ""
@@ -723,7 +949,7 @@ test "the loop runs tools, keeps order and saves everything" {
         for m in ag.msgs { roles.push(m.role.clone()) }
         assert roles == ["user", "assistant", "tool", "assistant", "tool", "tool", "tool", "tool", "assistant"]
         assert ag.msgs[4].json.contains("1|one") && ag.msgs[5].json.contains("File not found")
-        assert ag.msgs[6].json.contains("BLOCKED") && ag.msgs[7].json.contains("not valid JSON")
+        assert ag.msgs[6].json.contains("BLOCKED") && ag.msgs[7].json.contains("does not exist")
         let again = test_agent("loop")
         again.load()?
         assert again.msgs.len() == 9
