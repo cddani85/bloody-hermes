@@ -1,0 +1,329 @@
+/// The curator: keeps the skills the program made itself in order. Unused ones become stale and then
+/// move to the archive; on request a model merges overlapping ones. Rules and prompt are Hermes
+/// Agent's (MIT, Nous Research).
+namespace bhermes
+
+priv struct CuratorState { last_run: str = "", summary: str = "", paused: bool = false, runs: i64 = 0 }
+
+priv fn curator_state(c: Config) -> CuratorState needs { std.sys.Fs } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text("${c.home}/skills/.curator_state") ?? "") ?? std.json.Value.Null
+    CuratorState { last_run: arg_str(v, "last_run_at", ""), summary: arg_str(v, "last_run_summary", ""), paused: arg_bool(v, "paused", false), runs: arg_i64(v, "run_count", 0) }
+}
+
+priv fn save_curator(c: Config, s: CuratorState) needs { std.sys.Fs } {
+    let o = Obj.new()
+    stamp_or_null(mut o, "last_run_at", s.last_run)
+    stamp_or_null(mut o, "last_run_summary", s.summary)
+    o.flag("paused", s.paused)
+    o.num("run_count", s.runs)
+    let _: Option<()> = try store("${c.home}/skills/.curator_state", o.done())
+}
+
+/// Whole days since an RFC 3339 stamp, or `.None` when it is not one.
+priv fn days_since(stamp: str) -> Option<i64> needs { std.sys.Clock } {
+    let t: Option<std.time.Timestamp> = try std.time.parse_rfc3339(stamp)
+    match t { .Some(x) => .Some((std.sys.Clock.wall().ns - x.ns) / 86_400_000_000_000), .None => .None }
+}
+
+/// The last time a skill was used, viewed or changed, else when it was first seen.
+priv fn last_active(u: Usage) -> str {
+    let out = ""
+    for s in [u.used_at.clone(), u.viewed_at.clone(), u.patched_at.clone()] { if s > out { out = s.clone() } }
+    if out.is_empty() { u.created_at.clone() } else { out }
+}
+
+/// Skills that scheduled jobs name.
+priv fn cron_text(c: Config) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("${c.home}/cron/jobs.json") ?? "" }
+
+/// What became of the skills: stale, archived, active again, as a line of text.
+pub fn curator_sweep(c: Config, dry: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let stale = parsed_i64(c.at("curator.stale_after_days", "14")) ?? 14
+    let gone = parsed_i64(c.at("curator.archive_after_days", "30")) ?? 30
+    let jobs = cron_text(c)
+    let counts: [i64; 3] = [0, 0, 0]
+    let names = ""
+    for s in skills_with(c, true) {
+        let u = usage_of(c, s.name)
+        if s.place != "home" || u.by != "agent" || u.pinned || hub_record(c, s.name) is .Some(_) || jobs.contains(std.json.encode<str>(s.name)) { continue }
+        let .Some(idle) = days_since(last_active(u)) else { continue }
+        if idle >= gone {
+            counts[1] += 1
+            names.push("\n  archive ${s.name} (idle $idle days)")
+            if !dry { let _ = archive_skill(c, s.name) }
+        } else if idle >= stale && u.state == "active" {
+            counts[0] += 1
+            names.push("\n  stale ${s.name} (idle $idle days)")
+            if !dry { note_skill(c, s.name, "stale") }
+        } else if idle < stale && u.state == "stale" {
+            counts[2] += 1
+            if !dry { note_skill(c, s.name, "active") }
+        }
+    }
+    let parts: Vec<str> = []
+    if counts[0] > 0 { parts.push("${counts[0]} marked stale") }
+    if counts[1] > 0 { parts.push("${counts[1]} archived") }
+    if counts[2] > 0 { parts.push("${counts[2]} reactivated") }
+    "${if dry { "dry-run auto: " } else { "auto: " }}${if parts.is_empty() { "no changes" } else { std.text.join(parts, ", ") }}${if dry { names } else { "" }}"
+}
+
+/// Runs the curator when its interval has passed. The first time only starts the clock. For front ends, at start.
+pub fn maybe_curate(c: Config) needs { Sys } {
+    let s = curator_state(c)
+    if c.at("curator.enabled", "true") == "false" || s.paused { return }
+    if s.last_run.is_empty() {
+        if !(std.sys.Fs.exists("${c.home}/skills") ?? false) { return }
+        s.last_run = now_text()
+        s.summary = "deferred first run — curator seeded, will run after one interval; use `bhermes curator run --dry-run` to preview now"
+        save_curator(c, s)
+        return
+    }
+    let hours = parsed_i64(c.at("curator.interval_hours", "168")) ?? 168
+    if (days_since(s.last_run) ?? 0) * 24 < hours { return }
+    let _: Option<()> = try make_private_dir("${c.home}/logs")
+    // Claimed before the start, so that two sessions do not both run it.
+    s.last_run = now_text()
+    save_curator(c, s)
+    let _ = start_self(c, ["curator", "run"], "${c.home}/logs/curator.log")
+}
+
+priv fn candidates(c: Config) -> str needs { std.sys.Fs } {
+    let out = ""
+    let jobs = cron_text(c)
+    for s in all_skills(c) {
+        let u = usage_of(c, s.name)
+        if s.place != "home" || u.by != "agent" || hub_record(c, s.name) is .Some(_) { continue }
+        out.push("\n- ${s.name}  state=${u.state}  pinned=${if u.pinned { "yes" } else { "no" }}  cron=${if jobs.contains(std.json.encode<str>(s.name)) { "yes" } else { "no" }}  use=${u.uses} view=${u.views} patches=${u.patches}  last_activity=${last_active(u)}  created=${u.created_at}")
+    }
+    out
+}
+
+/// A snapshot of the skills folder. Answers its path, or "" when it failed.
+priv fn backup_skills(c: Config, why: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let dir = "${c.home}/skills/.curator_backups/${digits_of(now_text())}"
+    let made: Option<()> = try std.sys.Fs.make_dir_all(dir)
+    if made is .None { return "" }
+    let cmd = std.sys.command("tar")
+    cmd.args = ["-czf", "$dir/skills.tar.gz", "--exclude=./.curator_backups", "-C", "${c.home}/skills", "."]
+    let r: Option<Ran> = try run_bounded(cmd, 120_000_000_000)
+    if !(r is .Some(x) && x.code == 0) {
+        let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+        return ""
+    }
+    let _: Option<()> = try store("$dir/manifest.json", "{\"reason\":${std.json.encode<str>(why)},\"created_at\":${std.json.encode<str>(now_text())}}")
+    let keep = std.num.max(parsed_u64(c.at("curator.backup.keep", "2")) ?? 2, 1)
+    let all = backup_ids(c)
+    while all.len() > keep {
+        let old: Option<str> = try all.remove(0)
+        if old is .Some(x) { let _: Option<()> = try std.sys.Fs.remove_tree("${c.home}/skills/.curator_backups/$x") }
+    }
+    dir
+}
+
+priv fn backup_ids(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${c.home}/skills/.curator_backups")
+    for e in rows ?? [] { if e.kind is .Dir && (std.sys.Fs.exists("${c.home}/skills/.curator_backups/${e.name}/skills.tar.gz") ?? false) { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// Puts a snapshot back. What is there now is saved as a snapshot first.
+priv fn rollback_skills(c: Config, id: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let ids = backup_ids(c)
+    if ids.is_empty() { return "There is no snapshot." }
+    let pick = if id.is_empty() { ids[ids.len() - 1].clone() } else { id.clone() }
+    if !ids.contains(pick) { return "No snapshot '$pick'." }
+    let root = "${c.home}/skills"
+    let fresh = "${c.home}/skills.new"
+    let old = "${c.home}/skills.old"
+    for d in [fresh.clone(), old.clone()] { let _: Option<()> = try std.sys.Fs.remove_tree(d) }
+    let made: Option<()> = try std.sys.Fs.make_dir_all(fresh)
+    let cmd = std.sys.command("tar")
+    cmd.args = ["-xzf", "$root/.curator_backups/$pick/skills.tar.gz", "-C", fresh.clone()]
+    let r: Option<Ran> = try run_bounded(cmd, 120_000_000_000)
+    if made is .None || !(r is .Some(x) && x.code == 0) { return "Could not unpack the snapshot. Nothing was changed." }
+    let _: Option<()> = try std.sys.Fs.rename("$root/.curator_backups", "$fresh/.curator_backups")
+    let a: Option<()> = try std.sys.Fs.rename(root, old)
+    let b: Option<()> = try std.sys.Fs.rename(fresh, root)
+    if a is .None || b is .None { return "Could not swap the folders. The former skills are in $old, the snapshot in $fresh." }
+    "Restored snapshot $pick. The skills from before are in $old."
+}
+
+priv fn consolidate(c: Config, dry: bool) -> str needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let list = candidates(c)
+    if list.is_empty() { return "llm: skipped (no candidates)" }
+    let ag = background_agent(c, "curator-${new_id()}", c.home, system_prompt(c, c.home))
+    let model = c.at("auxiliary.curator.model", "")
+    if !model.is_empty() && model != "auto" { ag.cfg.model = model }
+    ag.cfg.max_turns = 200
+    if dry { ag.tools = only_tools(ag.tools, ["skills_list", "skill_view"], []) } else { ag.tools = only_tools(ag.tools, [], ["skills"]) }
+    ag.parent = "curator"
+    ag.start("skill curator")
+    let said = try ag.turn("${if dry { "$CURATOR_DRY_RUN\n\n" } else { "" }}$CURATOR_PROMPT\n\nCandidate skills:$list")
+    close_shell(c, ag.sid)
+    match said {
+        .Ok(text) => {
+            let path = "${c.home}/logs/curator/${digits_of(now_text())}/REPORT.md"
+            let _: Option<()> = try store(path, "# Curator run ${now_text()}\n\n$text\n")
+            "llm: done, report in $path"
+        }
+        .Err(e) => "llm: failed (${clip(e.why, 200)})"
+    }
+}
+
+/// A yes from the person at the terminal; `--yes` says it beforehand. No terminal means no.
+pub fn confirmed(args: Vec<str>, question: str) -> bool needs { Front } {
+    if args.contains("--yes") || args.contains("-y") { return true }
+    match Front.ask("$question [y/N]", []) { .Some(s) => std.text.ascii_lower_str(s) == "y" || std.text.ascii_lower_str(s) == "yes", .None => false }
+}
+
+priv fn show_result(json: str) -> u8 needs { std.sys.Stdio } {
+    let v = std.json.Value.parse(json) ?? std.json.Value.Null
+    let bad = arg_str(v, "error", "")
+    say_line(if bad.is_empty() { arg_str(v, "message", "Done.") } else { bad })
+    if bad.is_empty() { 0 } else { 1 }
+}
+
+pub fn curator_command(c: Config, args: Vec<str>) -> u8 needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let what = if args.is_empty() { "status" } else { args[0].clone() }
+    let names = plain_args(args[std.num.min(1, args.len())..].to_vec(), ["--days", "--id", "--reason", "--sort"])
+    let name = if names.is_empty() { "" } else { names[0].clone() }
+    let s = curator_state(c)
+    let days = parsed_i64(flag_or(args, "--days", ""))
+    match what {
+        "status" => {
+            let n: [i64; 3] = [0, 0, 0]
+            for k in all_skills(c) {
+                let u = usage_of(c, k.name)
+                if k.place == "home" && u.by == "agent" { if u.state == "stale" { n[1] += 1 } else { n[0] += 1 } }
+                if u.pinned { n[2] += 1 }
+            }
+            say_line("curator: ${if c.at("curator.enabled", "true") == "false" { "DISABLED" } else if s.paused { "PAUSED" } else { "ENABLED" }}\n  runs:           ${s.runs}\n  last run:       ${if s.last_run.is_empty() { "never" } else { s.last_run.clone() }}\n  last summary:   ${if s.summary.is_empty() { "(none)" } else { s.summary.clone() }}\n  stale after:    ${c.at("curator.stale_after_days", "14")}d unused\n  archive after:  ${c.at("curator.archive_after_days", "30")}d unused\n  consolidate:    ${c.at("curator.consolidate", "false")}\n\ncurator-managed skills: ${n[0]} active, ${n[1]} stale, ${archived_skills(c).len()} archived, ${n[2]} pinned")
+        }
+        "usage" => {
+            let all = load_usage(c)
+            all.sort_by { a, b => (b.uses + b.views + b.patches).cmp(a.uses + a.views + a.patches) }
+            for u in all { say_line("${u.name}  use=${u.uses} view=${u.views} patch=${u.patches}  ${u.state}${if u.pinned { " pinned" } else { "" }}  by ${if hub_record(c, u.name) is .Some(_) { "hub" } else if u.by.is_empty() { "user" } else { u.by.clone() }}  last ${last_active(u)}") }
+        }
+        "run" => {
+            let dry = args.contains("--dry-run")
+            let merge = args.contains("--consolidate") || is_on(c.at("curator.consolidate", "false"))
+            if merge && !dry && c.at("curator.backup.enabled", "true") != "false" {
+                let at = backup_skills(c, "pre-curator-run")
+                if at.is_empty() {
+                    say_line("curator: could not take a snapshot, so nothing was changed")
+                    return 1
+                }
+                say_line("curator: snapshot created ($at)")
+            }
+            let line = curator_sweep(c, dry)
+            line.push("; ${if merge { consolidate(c, dry) } else { "llm: skipped (consolidation off)" }}")
+            if !dry {
+                s.last_run = now_text()
+                s.runs += 1
+            }
+            s.summary = line.clone()
+            save_curator(c, s)
+            say_line("curator: $line")
+        }
+        "pause" | "resume" => {
+            s.paused = what == "pause"
+            save_curator(c, s)
+            say_line("curator: ${if s.paused { "paused" } else { "resumed" }}")
+        }
+        "pin" | "unpin" => {
+            if skill_named(c, name) is .None {
+                say_line("skill '$name' not found")
+                return 1
+            }
+            note_skill(c, name, what)
+            say_line("curator: ${what}ned '$name'")
+        }
+        "list-unmanaged" => for k in all_skills(c) { if k.place == "home" && usage_of(c, k.name).by != "agent" && hub_record(c, k.name) is .None { say_line(k.name) } }
+        "adopt" => {
+            let pick = names.clone()
+            if args.contains("--all-unmanaged") { for k in all_skills(c) { if k.place == "home" && usage_of(c, k.name).by != "agent" && hub_record(c, k.name) is .None { pick.push(k.name.clone()) } } }
+            if args.contains("--dry-run") {
+                say_line("would adopt: ${std.text.join(pick, ", ")}")
+                return 0
+            }
+            if args.contains("--all-unmanaged") && !confirmed(args, "Hand ${pick.len()} skills to the curator?") { return 1 }
+            for n in pick {
+                match skill_named(c, n) {
+                    .Some(k) => if k.place == "home" && hub_record(c, n) is .None {
+                        note_skill(c, n, "adopt")
+                        say_line("adopted '$n' into curator management")
+                    } else { say_line("'$n' has another owner; the curator never manages it") }
+                    .None => say_line("skill '$n' not found")
+                }
+            }
+        }
+        "archive" => return show_result(archive_skill(c, name))
+        "restore" => return show_result(restore_skill(c, name))
+        "list-archived" => for n in archived_skills(c) { say_line(n) }
+        "prune" => {
+            let most = days ?? (parsed_i64(c.at("curator.archive_after_days", "30")) ?? 30)
+            let pick: Vec<str> = []
+            for k in all_skills(c) {
+                let u = usage_of(c, k.name)
+                if k.place == "home" && u.by == "agent" && !u.pinned && hub_record(c, k.name) is .None && (days_since(last_active(u)) ?? 0) >= most { pick.push(k.name.clone()) }
+            }
+            say_line(if pick.is_empty() { "Nothing is idle for $most days." } else { "Idle for $most days or more: ${std.text.join(pick, ", ")}" })
+            if pick.is_empty() || args.contains("--dry-run") { return 0 }
+            if !confirmed(args, "Archive ${pick.len()} skills?") { return 1 }
+            for n in pick { let _ = show_result(archive_skill(c, n)) }
+        }
+        "purge" => {
+            let most = days ?? (parsed_i64(c.at("curator.archive_ttl_days", "0")) ?? 0)
+            if most <= 0 {
+                say_line("curator.archive_ttl_days is 0, so archived skills are kept. Use --days N.")
+                return 1
+            }
+            let pick: Vec<str> = []
+            for n in archived_skills(c) {
+                let info: Option<std.sys.Stat> = try std.sys.Fs.stat("${c.home}/skills/.archive/$n")
+                if info is .Some(i) && (std.sys.Clock.wall().ns - i.modified.ns) / 86_400_000_000_000 >= most { pick.push(n.clone()) }
+            }
+            say_line("Archived for $most days or more: ${if pick.is_empty() { "none" } else { std.text.join(pick, ", ") }}")
+            if pick.is_empty() || args.contains("--dry-run") { return 0 }
+            if !confirmed(args, "Delete ${pick.len()} archived skills for good?") { return 1 }
+            for n in pick { let _: Option<()> = try std.sys.Fs.remove_tree("${c.home}/skills/.archive/$n") }
+        }
+        "backup" => {
+            let at = backup_skills(c, flag_or(args, "--reason", "manual"))
+            say_line(if at.is_empty() { "The snapshot failed." } else { "Snapshot: $at" })
+            return if at.is_empty() { 1 } else { 0 }
+        }
+        "rollback" => {
+            if args.contains("--list") {
+                for id in backup_ids(c) { say_line(id) }
+                return 0
+            }
+            if !confirmed(args, "Put the whole skills folder back to the snapshot?") { return 1 }
+            say_line(rollback_skills(c, flag_or(args, "--id", name)))
+        }
+        _ => {
+            say_line("usage: bhermes curator status | usage | run [--dry-run] [--consolidate] | pause | resume | pin NAME | unpin NAME | adopt NAME... [--all-unmanaged] | list-unmanaged | archive NAME | restore NAME | list-archived | prune [--days N] | purge [--days N] | backup | rollback [--list] [--id ID]")
+            return 2
+        }
+    }
+    0
+}
+
+test "the sweep archives idle skills and leaves pinned and foreign ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = test_config("curator")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        for n in ["old", "pinned", "mine", "new"] { store("${c.home}/skills/$n/SKILL.md", "---\nname: $n\ndescription: d\n---\n")? }
+        let past = "2020-01-01T00:00:00Z"
+        save_usage(c, [Usage { name: "old", by: "agent", created_at: past.clone() }, Usage { name: "pinned", by: "agent", created_at: past.clone(), pinned: true }, Usage { name: "mine", by: "learn", created_at: past }, Usage { name: "new", by: "agent", created_at: now_text() }])
+        assert curator_sweep(c, true).contains("archive old") && archived_skills(c).is_empty()
+        assert curator_sweep(c, false) == "auto: 1 archived" && archived_skills(c) == ["old"]
+        assert all_skills(c).len() == 3
+        let at = backup_skills(c, "t")
+        assert !at.is_empty()
+        std.sys.Fs.remove_tree("${c.home}/skills/mine")?
+        assert rollback_skills(c, "").contains("Restored") && all_skills(c).len() == 3
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}

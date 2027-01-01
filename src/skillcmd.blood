@@ -1,0 +1,278 @@
+/// Skills as slash commands: `/skill-name args`, several in a row, bundles and `/learn`. Each becomes
+/// one message for the model. The wording is Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// The command a skill name gives: `My Skill_2` is `my-skill-2`.
+pub fn skill_slug(name: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(std.text.ascii_lower_str(name)) {
+        if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) { out.push(std.text.from_utf8_lossy([b])) } else if (b == '-' || b == '_' || b == ' ') && !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    without_tail(out, "-")
+}
+
+/// Every skill that can be called by name, with its command.
+pub fn skill_commands(c: Config) -> Vec<(str, Skill)> needs { std.sys.Fs } {
+    let out: Vec<(str, Skill)> = []
+    for s in all_skills(c) {
+        let slug = skill_slug(s.name)
+        if !slug.is_empty() { out.push((slug, s.clone())) }
+    }
+    out
+}
+
+priv fn from_stranger(c: Config, name: str) -> bool needs { std.sys.Fs } {
+    match hub_record(c, name) { .Some(r) => arg_str(r, "trust_level", "community") == "community", .None => false }
+}
+
+/// Runs the `` !`command` `` pieces of a skill. Off by default, and never for a skill from a stranger.
+priv fn inline_shell(c: Config, s: Skill, text: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if !is_on(c.at("skills.inline_shell", "false")) || !text.contains("!`") || s.place == "project" || from_stranger(c, s.name) { return text.clone() }
+    let limit = std.num.clamp(parsed_u64(c.at("skills.inline_shell_timeout", "10")) ?? 10, 1, 300)
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let at: Option<u64> = try rest.find_from("!`", 0)
+        let .Some(i) = at else { break }
+        let end: Option<u64> = try rest.find_from("`", i + 2)
+        let .Some(j) = end else { break }
+        let command = rest[i + 2..j].trim()
+        out.push(rest[0..i])
+        if command.contains("\n") || command.is_empty() { out.push(rest[i..j + 1]) } else if hardline_reason(c.user_home, command) is .Some(w) { out.push("[inline-shell refused: $w]") } else {
+            let cmd = std.sys.command("bash")
+            cmd.args = ["-c", "unset OPENAI_API_KEY OPENROUTER_API_KEY; cd -- \"$$1\" && eval \"$$2\"", "bhermes", s.dir.clone(), command.clone()]
+            out.push(match try run_bounded(cmd, limit * 1_000_000_000) {
+                .Ok(r) => if r.timed_out { "[inline-shell timeout after ${limit}s: $command]" } else if r.out.trim().is_empty() && r.code != 0 { "[inline-shell exit ${r.code} with no output: $command]" } else { clip_middle(without_tail(r.out, "\n"), 4000, "") }
+                .Err(e) => "[inline-shell error: $e]"
+            })
+        }
+        rest = rest[j + 1..].clone()
+    }
+    "$out$rest"
+}
+
+/// A skill's text with its folder, settings and files, as the model gets it.
+priv fn skill_block(c: Config, sid: str, s: Skill, note: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    note_skill(c, s.name, "use")
+    lend_skill_env(c, sid, s.name)
+    let raw = std.sys.Fs.read_text("${s.dir}/SKILL.md") ?? ""
+    let text = raw.clone()
+    if c.at("skills.template_vars", "true") != "false" { text = text.replace("$${HERMES_SKILL_DIR}", s.dir).replace("$${HERMES_SESSION_ID}", sid) }
+    let out = "$note\n\n${inline_shell(c, s, text).trim()}\n\n[Skill directory: ${s.dir}]\nResolve any relative paths in this skill (e.g. `scripts/foo.js`, `templates/config.yaml`) against that directory, then run them with the terminal tool using the absolute path."
+    let settings = skill_settings(c, raw)
+    if !settings.is_empty() { out.push("\n\n$settings") }
+    let (_, missing) = skill_env(c, raw)
+    if !missing.is_empty() { out.push("\n\n[Skill setup note: Setup needed before using this skill: missing ${std.text.join(missing, ", ")}. They go in ${c.home}/.env.]") }
+    let files: Vec<str> = []
+    linked_files(s.dir, "", mut files)
+    files.sort()
+    if !files.is_empty() {
+        out.push("\n\n[This skill has supporting files (paths relative to the skill directory above):]")
+        for f in files { out.push("\n- $f") }
+        out.push("\n\nLoad any of these with skill_view(name=\"${s.name}\", file_path=\"<path>\"), or run scripts directly by absolute path (e.g. `node ${s.dir}/scripts/foo.js`).")
+    }
+    out
+}
+
+pub struct Bundle { pub name: str, pub slug: str, pub about: str, pub skills: Vec<str>, pub note: str, pub path: str }
+
+priv fn bundle_dir(c: Config) -> str {
+    let own = c.secret("HERMES_BUNDLES_DIR")
+    if own.is_empty() { "${c.home}/skill-bundles" } else { full_path(c, c.home, own) }
+}
+
+pub fn all_bundles(c: Config) -> Vec<Bundle> needs { std.sys.Fs } {
+    let out: Vec<Bundle> = []
+    let dir = bundle_dir(c)
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in rows ?? [] {
+        if !e.name.ends_with(".yaml") && !e.name.ends_with(".yml") { continue }
+        let parsed: Option<yaml.Doc> = try yaml.Doc.parse(std.sys.Fs.read_text("$dir/${e.name}") ?? "")
+        let .Some(d) = parsed else { continue }
+        let name = yaml_at(d, ["name"]) ?? e.name[0..(try e.name.rfind(".")).ok() ?? 0].clone()
+        let skills = yaml_list(d, ["skills"])
+        let slug = skill_slug(name)
+        if skills.is_empty() || slug.is_empty() { continue }
+        let about = yaml_at(d, ["description"]) ?? ""
+        out.push(Bundle { name, slug, about: if about.is_empty() { "Load ${skills.len()} skills as a bundle" } else { about }, skills, note: yaml_at(d, ["instruction"]) ?? "", path: "$dir/${e.name}" })
+    }
+    out.sort_by { a, b => a.slug.cmp(b.slug) }
+    out
+}
+
+/// Several skills in one message.
+priv fn many_skills(c: Config, sid: str, subject: str, lead: str, names: Vec<str>, block_note: str, extra: str, said: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let loaded: Vec<str> = []
+    let missing: Vec<str> = []
+    let blocks: Vec<str> = []
+    for n in names {
+        match skill_named(c, n) {
+            .Some(s) => {
+                loaded.push(s.name.clone())
+                blocks.push(skill_block(c, sid, s, block_note))
+            }
+            .None => missing.push(n.clone())
+        }
+    }
+    if blocks.is_empty() { return "" }
+    let out = "[IMPORTANT: The user has invoked the $subject, loading ${loaded.len()} skills together. Treat every skill below as active guidance for this turn.]\n\n${lead}Skills loaded: ${std.text.join(loaded, ", ")}"
+    if !missing.is_empty() { out.push("\nSkills missing (skipped): ${std.text.join(missing, ", ")}") }
+    if !extra.is_empty() { out.push("\n\nBundle instruction: $extra") }
+    if !said.is_empty() { out.push("\n\nUser instruction: $said") }
+    "$out\n\n${std.text.join(blocks, "\n\n")}"
+}
+
+/// Turns `/name args` into a message when `name` is a bundle or a skill; `/a /b args` loads both.
+/// "" when there is no such skill. Every front end may call this for a line that starts with `/`.
+pub fn expand_skill(c: Config, sid: str, line: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let words = std.text.split_whitespace(line)
+    if words.is_empty() || !words[0].starts_with("/") { return "" }
+    let first = skill_slug(words[0][1..])
+    let rest = line.trim()[words[0].len()..].trim()
+    for b in all_bundles(c) {
+        if b.slug == first { return many_skills(c, sid, "\"${b.name}\" skill bundle", "Bundle: ${b.name}\n", b.skills, "[Loaded as part of the \"${b.name}\" skill bundle.]", b.note, rest) }
+    }
+    let known = skill_commands(c)
+    let picked: Vec<Skill> = []
+    for w in words {
+        if !w.starts_with("/") { break }
+        let found = false
+        for k in known {
+            if k.0 == skill_slug(w[1..]) && !found {
+                picked.push(k.1.clone())
+                found = true
+            }
+        }
+        if !found { break }
+        if picked.len() > 1 { rest = rest[w.len()..].trim() }
+    }
+    if picked.is_empty() { return "" }
+    if picked.len() == 1 {
+        let out = skill_block(c, sid, picked[0], "[IMPORTANT: The user has invoked the \"${picked[0].name}\" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]")
+        if !rest.is_empty() { out.push("\n\nThe user has provided the following instruction alongside the skill invocation: $rest") }
+        return out
+    }
+    let names: Vec<str> = []
+    let typed = ""
+    for s in picked {
+        names.push(s.name.clone())
+        typed.push("${if typed.is_empty() { "" } else { " " }}/${skill_slug(s.name)}")
+    }
+    many_skills(c, sid, "\"$typed\" stacked skill bundle", "", names, "[Loaded as part of the stacked skill invocation \"$typed\".]", "", rest)
+}
+
+pub fn learn_message(request: str) -> str {
+    LEARN_PROMPT.replace("{REQUEST}", if request.trim().is_empty() { "the workflow we just went through in this conversation — review the steps taken and distill them into a reusable skill" } else { request.trim() })
+}
+
+priv fn yaml_text(s: str) -> str { std.json.encode<str>(s) }
+
+/// `bhermes bundles`: list, show, create, delete.
+pub fn bundles_command(c: Config, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let what = if args.is_empty() { "list" } else { args[0].clone() }
+    let name = if args.len() > 1 { args[1].clone() } else { "" }
+    if what == "list" || what == "reload" {
+        let all = all_bundles(c)
+        if all.is_empty() { say_line("No skill bundles yet. Create one with: bhermes bundles create NAME --skill A --skill B") }
+        for b in all { say_line("/${b.slug}  ${b.about}  [${std.text.join(b.skills, ", ")}]") }
+        return 0
+    }
+    if what == "show" || what == "delete" {
+        for b in all_bundles(c) {
+            if b.slug != skill_slug(name) { continue }
+            if what == "delete" {
+                let gone: Option<()> = try std.sys.Fs.remove(b.path)
+                say_line(if gone is .Some(_) { "Deleted bundle '${b.name}'." } else { "Could not delete ${b.path}" })
+                return if gone is .Some(_) { 0 } else { 1 }
+            }
+            say_line("${b.name}  (/${b.slug})\n${b.about}\nSkills: ${std.text.join(b.skills, ", ")}\nInstruction: ${b.note}\nFile: ${b.path}")
+            return 0
+        }
+        say_line("No bundle '$name'.")
+        return 1
+    }
+    if what == "create" && !skill_slug(name).is_empty() {
+        let skills: Vec<str> = flag_values(args, "--skill")
+        for s in flag_values(args, "-s") { skills.push(s.clone()) }
+        if skills.is_empty() {
+            say_line("A bundle needs at least one --skill NAME.")
+            return 2
+        }
+        let path = "${bundle_dir(c)}/${skill_slug(name)}.yaml"
+        if (std.sys.Fs.exists(path) ?? false) && !args.contains("--force") {
+            say_line("Bundle already exists at $path. Use --force to replace it.")
+            return 1
+        }
+        let text = "name: ${yaml_text(name)}\nskills:\n"
+        for s in skills {
+            text.push("  - ${yaml_text(s)}\n")
+            if skill_named(c, s) is .None { say_line("Note: skill '$s' is not installed yet.") }
+        }
+        for k in ["description", "instruction"] {
+            let v = flag_values(args, "--$k")
+            if !v.is_empty() { text.push("$k: ${yaml_text(v[0])}\n") }
+        }
+        return match try store(path, text) {
+            .Ok(_) => {
+                say_line("Created bundle '$name'. Use it with /${skill_slug(name)}.")
+                0
+            }
+            .Err(e) => {
+                say_line("$e")
+                1
+            }
+        }
+    }
+    say_line("usage: bhermes bundles list | show NAME | create NAME --skill A [--skill B] [--description T] [--instruction T] [--force] | delete NAME")
+    2
+}
+
+pub fn say_line(s: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of()) }
+
+/// Every value given for a repeatable `--flag VALUE` or `--flag=VALUE`.
+pub fn flag_values(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() { out.push(args[i + 1].clone()) }
+        if args[i].starts_with("$flag=") { out.push(args[i][flag.len() + 1..].clone()) }
+    }
+    out
+}
+
+/// The value of a flag, or `fallback`.
+pub fn flag_or(args: Vec<str>, flag: str, fallback: str) -> str {
+    let v = flag_values(args, flag)
+    if v.is_empty() { fallback.clone() } else { v[0].clone() }
+}
+
+/// The words that are neither flags nor values of the flags in `takes`.
+pub fn plain_args(args: Vec<str>, takes: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i].starts_with("-") && args[i] != "-" { if takes.contains(args[i]) { i += 1 } } else { out.push(args[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+test "skills expand into messages, alone, stacked and as bundles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = test_config("expand")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        store("${c.home}/skills/dev/my_skill/SKILL.md", "---\nname: my_skill\ndescription: x\n---\nRun $${HERMES_SKILL_DIR}/a. !`echo hi`\n")?
+        store("${c.home}/skills/dev/my_skill/scripts/a.sh", "echo a")?
+        store("${c.home}/skills/two/SKILL.md", "---\nname: two\ndescription: y\n---\nSecond\n")?
+        let one = expand_skill(c, "s", "/my-skill do it")
+        assert one.contains("invoked the \"my_skill\" skill") && one.contains("Run ${c.home}/skills/dev/my_skill/a. !`echo hi`") && one.contains("- scripts/a.sh") && one.ends_with("skill invocation: do it")
+        c.yaml_text = "skills:\n  inline_shell: true\n"
+        assert expand_skill(c, "s", "/my-skill").contains("/a. hi")
+        let both = expand_skill(c, "s", "/my-skill /two go")
+        assert both.contains("loading 2 skills") && both.contains("User instruction: go") && both.contains("Second")
+        provide { std.sys.SystemStdio } { assert bundles_command(c, ["create", "Dev Pack", "--skill", "two", "--skill", "gone", "--instruction", "Be quick"]) == 0 }
+        let pack = expand_skill(c, "s", "/dev-pack now")
+        assert pack.contains("Bundle: Dev Pack") && pack.contains("missing (skipped): gone") && pack.contains("Bundle instruction: Be quick")
+        assert expand_skill(c, "s", "/nothing").is_empty() && usage_of(c, "two").uses == 2
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}
