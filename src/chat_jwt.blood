@@ -1,0 +1,88 @@
+/// Signed tokens of Google and Microsoft: checking theirs and making our own, and the access tokens
+/// that both hand out for an hour.
+namespace bhermes
+
+/// The claims of `token` when one of the keys at `keys_url` signed it for `audience` and `issuers`.
+pub fn token_claims(token: str, keys_url: str, audience: str, issuers: Vec<str>) -> std.Result<std.json.Value, str> needs { Chat, Api, GwHub, crypto.Crypto } {
+    if token.is_empty() || audience.is_empty() { return .Err("no token") }
+    let now = now_ms() / 1000
+    let kept = GwHub.get("keys:$keys_url")
+    let age = parsed_i64(GwHub.get("keys-at:$keys_url")) ?? 0
+    // Keys change without notice, but not every minute: a stranger must not make us ask each time.
+    for fresh in [false, true] {
+        if fresh || kept.is_empty() || now - age > 86_400 {
+            if fresh && now - age < 300 { break }
+            match try chat_call(ApiCall { url: keys_url.clone(), timeout_ms: 20_000, max_bytes: 262_144 }, []) {
+                .Ok(r) => {
+                    kept = r.text()
+                    age = now
+                    GwHub.set("keys:$keys_url", kept)
+                    GwHub.set("keys-at:$keys_url", "$now")
+                }
+                .Err(e) => return .Err("the signing keys could not be fetched: ${e.why}")
+            }
+        }
+        if verified(token, kept) is .Some(payload) {
+            let c = json_value(payload)
+            if !issuers.contains(json_text(c, "iss")) { return .Err("an unexpected issuer") }
+            let aud = json_member(c, "aud")
+            let whom = json_items(aud).map({ x => json_plain(x) })
+            if json_text(c, "aud") != audience && !whom.contains(audience) { return .Err("it is meant for another app") }
+            if arg_i64(c, "exp", 0) < now - 300 { return .Err("it is out of date") }
+            if arg_i64(c, "nbf", 0) > now + 300 { return .Err("it is not valid yet") }
+            return .Ok(c)
+        }
+    }
+    .Err("the token is not valid")
+}
+
+/// The payload of `token` when a key of `keys` with the right id signed it. Only RS256, which is what
+/// both use: the token does not get to choose.
+fn verified(token: str, keys: str) -> Option<str> needs { crypto.Crypto } {
+    let p = token.split(".").map({ x => x.clone() })
+    if p.len() != 3 || token.len() > 16_384 { return .None }
+    let .Some(h) = url_b64(p[0]) else { return .None }
+    let .Some(payload) = url_b64(p[1]) else { return .None }
+    let .Some(sig) = url_b64(p[2]) else { return .None }
+    let head = json_value(std.text.from_utf8_lossy(h.view_of()))
+    let kid = json_text(head, "kid")
+    if json_text(head, "alg") != "RS256" || kid.is_empty() { return .None }
+    for k in json_items(json_member(json_value(keys), "keys")) {
+        if json_text(k, "kty") != "RSA" || json_text(k, "kid") != kid { continue }
+        let .Some(n) = url_b64(json_text(k, "n")) else { continue }
+        let .Some(e) = url_b64(json_text(k, "e")) else { continue }
+        let ok: Option<bool> = try { crypto.rsa.PublicKey.from_components(n, e)?.verify(.Pkcs1v15, .Sha256, std.bytes.of_str("${p[0]}.${p[1]}"), sig)? }
+        if ok == .Some(true) { return .Some(std.text.from_utf8_lossy(payload.view_of())) }
+    }
+    .None
+}
+
+fn url_b64(s: str) -> Option<Vec<u8>> { try std.enc.base64_decode_vec(std.bytes.of_str(s), .UrlNoPad) }
+
+/// Signs `claims` with a service account's private key (PKCS#8, as PEM).
+pub fn sign_claims(claims: str, pem: str, kid: str) -> Option<str> needs { crypto.Crypto } {
+    let body = ""
+    for l in pem.replace("\\n", "\n").split("\n") { if !l.starts_with("-----") { body.push(l.trim()) } }
+    let der: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(body), .Standard)
+    let .Some(der) = der else { return .None }
+    let head = "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":${std.json.encode<str>(kid)}}"
+    let said = "${std.enc.base64_str(std.bytes.of_str(head), .UrlNoPad)}.${std.enc.base64_str(std.bytes.of_str(claims), .UrlNoPad)}"
+    let sig: Option<Vec<u8>> = try crypto.Crypto.rsa_sign(der.view_of(), .Pkcs1v15, .Sha256, std.bytes.of_str(said))
+    let .Some(sig) = sig else { return .None }
+    .Some("$said.${std.enc.base64_str(sig.view_of(), .UrlNoPad)}")
+}
+
+/// An access token from `url`, kept until shortly before it ends.
+pub fn access_token(name: str, url: str, form: Vec<(str, str)>) -> str needs { Chat, Api, GwHub } fails { ChatError } {
+    let now = now_ms() / 1000
+    let kept = GwHub.get("token:$name").split(" ")
+    if kept.len() == 2 && now < (parsed_i64(kept[0]) ?? 0) { return kept[1].clone() }
+    let parts: Vec<str> = []
+    for f in form { parts.push("${chat_url_part(f.0)}=${chat_url_part(f.1)}") }
+    let call = ApiCall { method: "POST", url: url.clone(), headers: [("Content-Type", "application/x-www-form-urlencoded")], body: std.bytes.of_str(std.text.join(parts, "&")), timeout_ms: 30_000 }
+    let v = match try chat_call(call, []) { .Ok(r) => r.json(), .Err(e) => fail ChatError { why: "no access token: ${e.why}", retry: e.retry, wait_ms: e.wait_ms } }
+    let t = json_text(v, "access_token")
+    if t.is_empty() || t.contains(" ") { fail ChatError { why: "no access token in the answer" } }
+    GwHub.set("token:$name", "${now + arg_i64(v, "expires_in", 3600) - 300} $t")
+    t
+}

@@ -1,0 +1,190 @@
+/// Google Chat: events from a Pub/Sub subscription or from signed calls to a webhook, and the Chat API
+/// for answers. Settings follow Hermes Agent's adapter (MIT, Nous Research).
+namespace bhermes
+
+pub fn gc_caps() -> Caps { Caps { label: "Google Chat", limit: 4000, edits: true, buttons: true, tier: "medium" } }
+
+priv fn gc_opt(c: Config, key: str, fallback: str) -> str { chat_opt(c, "google_chat", key, "GOOGLE_CHAT_${std.text.ascii_upper_str(key)}", fallback) }
+
+/// The service account: the JSON itself or the path of its file.
+priv fn gc_account(c: Config) -> std.json.Value needs { std.sys.Fs } {
+    let s = gc_opt(c, "service_account_json", chat_opt(c, "google_chat", "service_account_file", "GOOGLE_APPLICATION_CREDENTIALS", ""))
+    if s.trim().starts_with("{") { json_value(s) } else { json_value(std.sys.Fs.read_text(home_path(c, s)) ?? "") }
+}
+
+pub fn gc_problem(c: Config) -> str {
+    if gc_opt(c, "service_account_json", chat_opt(c, "google_chat", "service_account_file", "GOOGLE_APPLICATION_CREDENTIALS", "")).is_empty() { return "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON is not set" }
+    if gc_opt(c, "http_events_url", "").is_empty() { return if gc_opt(c, "project_id", "").is_empty() || gc_opt(c, "subscription_name", "").is_empty() { "set GOOGLE_CHAT_PROJECT_ID and GOOGLE_CHAT_SUBSCRIPTION_NAME, or GOOGLE_CHAT_HTTP_EVENTS_URL" } else { "" } }
+    if gc_opt(c, "http_events_service_account_email", "").is_empty() { "GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL is not set, so calls could not be checked" } else { "" }
+}
+
+pub fn gc_spots(c: Config) -> Vec<HookSpot> {
+    let url = gc_opt(c, "http_events_url", "")
+    if url.is_empty() { return [] }
+    let rest = if (try std.text.find(url, "://")).ok() is .Some(i) { url[i + 3..].clone() } else { url.clone() }
+    let path = if (try std.text.find(rest, "/")).ok() is .Some(i) { rest[i..].clone() } else { "/" }
+    [HookSpot { platform: "google_chat", host: gc_opt(c, "http_events_host", "0.0.0.0"), port: parsed_u64(gc_opt(c, "http_events_port", "8647")) ?? 8647, path }]
+}
+
+pub fn gc_hook(h: HookCall) -> HookReply needs { GwHub } { signed_later("google_chat", h) }
+
+priv fn gc_token(c: Config) -> str needs { Chat, Api, GwHub } fails { ChatError } {
+    let a = gc_account(c)
+    let url = json_text(a, "token_uri")
+    if url.is_empty() { url = "https://oauth2.googleapis.com/token" }
+    if !GwHub.get("token:google").is_empty() {
+        let kept = GwHub.get("token:google").split(" ")
+        if now_ms() / 1000 < (parsed_i64(kept[0]) ?? 0) { return kept[1].clone() }
+    }
+    let now = now_ms() / 1000
+    let o = Obj.new()
+    o.text("iss", json_text(a, "client_email"))
+    o.text("scope", "https://www.googleapis.com/auth/chat.bot https://www.googleapis.com/auth/pubsub")
+    o.text("aud", url)
+    o.num("iat", now)
+    o.num("exp", now + 3600)
+    let signed = sign_claims(o.done(), json_text(a, "private_key"), json_text(a, "private_key_id"))
+    let .Some(s) = signed else { fail ChatError { why: "the service account's private key cannot be used" } }
+    access_token("google", url, [("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"), ("assertion", s)])?
+}
+
+priv fn gc_call(c: Config, method: str, url: str, body: str, wait_ms: u64) -> std.json.Value needs { Chat, Api, GwHub } fails { ChatError } {
+    let t = gc_token(c)?
+    let call = json_call(method, url, t, body)
+    call.timeout_ms = wait_ms
+    match try chat_call(call, [t.clone()]) {
+        .Ok(r) => r.json()
+        .Err(e) => {
+            if e.why.contains("HTTP 401") { let _ = GwHub.take("token:google") }
+            fail ChatError { why: "Google ${e.why}", retry: e.retry, wait_ms: e.wait_ms, dead: e.why.contains("HTTP 404") && url.contains("/spaces/") && method == "POST" }
+        }
+    }
+}
+
+priv fn gc_base(c: Config) -> str { chat_base(c, "google_chat", "GOOGLE_CHAT_BASE_URL", "https://chat.googleapis.com") }
+
+/// "spaces/A/messages/B" with nothing in it that could lead to another address.
+priv fn gc_name(s: str) -> str { std.text.join(s.split("/").map(chat_url_part), "/") }
+
+priv fn gc_body(to: Source, md: str, buttons: Vec<Button>) -> str {
+    let o = Obj.new()
+    let text = render_markup(.GoogleChat, md)
+    if buttons.is_empty() { o.text("text", text) } else {
+        let all: Vec<str> = []
+        for b in buttons { all.push("{\"text\":${std.json.encode<str>(clip(b.label, 80))},\"onClick\":{\"action\":{\"function\":\"hermes\",\"parameters\":[{\"key\":\"value\",\"value\":${std.json.encode<str>(b.value)}}]}}}") }
+        o.raw("cardsV2", "[{\"cardId\":\"hermes\",\"card\":{\"sections\":[{\"widgets\":[{\"textParagraph\":{\"text\":${std.json.encode<str>(html_escape(text))}}},{\"buttonList\":{\"buttons\":${json_array(all)}}}]}]}}]")
+    }
+    if !to.thread_id.is_empty() { o.raw("thread", "{\"name\":${std.json.encode<str>(to.thread_id)}}") }
+    o.done()
+}
+
+pub fn gc_send(c: Config, to: Source, md: str, buttons: Vec<Button>) -> str needs { Chat, Api, GwHub } fails { ChatError } {
+    json_text(gc_call(c, "POST", "${gc_base(c)}/v1/${gc_name(to.chat_id)}/messages${if to.thread_id.is_empty() { "" } else { "?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" }}", gc_body(to, md, buttons), 60_000)?, "name")
+}
+
+pub fn gc_edit(c: Config, id: str, md: str) needs { Chat, Api, GwHub } fails { ChatError } {
+    let o = Obj.new()
+    o.text("text", render_markup(.GoogleChat, md))
+    o.raw("cardsV2", "[]")
+    let _ = gc_call(c, "PATCH", "${gc_base(c)}/v1/${gc_name(id)}?updateMask=text,cardsV2", o.done(), 60_000)?
+}
+
+pub fn gc_delete(c: Config, id: str) needs { Chat, Api, GwHub } fails { ChatError } { let _ = gc_call(c, "DELETE", "${gc_base(c)}/v1/${gc_name(id)}", "", 30_000)? }
+
+/// A call to the webhook, with the token that Google signed.
+pub fn gc_signed(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    let keys = gc_opt(c, "keys_url", "https://www.googleapis.com/oauth2/v3/certs")
+    let who = match token_claims(json_text(v, "token"), keys, gc_opt(c, "http_events_audience", gc_opt(c, "http_events_url", "")), ["https://accounts.google.com", "accounts.google.com"]) {
+        .Ok(x) => x
+        .Err(why) => {
+            gw_log("google_chat: a call was refused: $why")
+            return
+        }
+    }
+    if !arg_bool(who, "email_verified", false) || !comma_list(std.text.ascii_lower_str(gc_opt(c, "http_events_service_account_email", ""))).contains(std.text.ascii_lower_str(json_text(who, "email"))) {
+        gw_log("google_chat: a call was refused: it is not from the expected service account")
+        return
+    }
+    gc_event(c, json_value(json_text(v, "body")))
+}
+
+priv fn gc_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
+    // Chat apps get one of two forms: the classic one, and the add-on's with everything under `chat`.
+    let chat = json_member(v, "chat")
+    let part = if chat.is_null() { v.clone() } else if json_member(chat, "buttonClickedPayload").is_null() { json_member(chat, "messagePayload") } else { json_member(chat, "buttonClickedPayload") }
+    let m = json_member(part, "message")
+    let space = json_member(part, "space")
+    if space.is_null() { space = json_member(m, "space") }
+    let clicked = json_text(v, "type") == "CARD_CLICKED" || !json_member(chat, "buttonClickedPayload").is_null()
+    if m.is_null() || !chat.is_null() && part.is_null() { return }
+    let user = json_member(m, "sender")
+    if clicked { user = if chat.is_null() { json_member(v, "user") } else { json_member(chat, "user") } }
+    let email = json_text(user, "email")
+    let kind = json_text(space, "type")
+    if kind.is_empty() { kind = json_text(space, "spaceType") }
+    let dm = kind == "DM" || kind == "DIRECT_MESSAGE"
+    let id = json_text(m, "name")
+    let e = Event {
+        src: Source { platform: "google_chat", chat_id: json_text(space, "name"), chat_type: if dm { "dm" } else { "group" }, chat_name: if dm { "" } else { json_text(space, "displayName") }, user_id: if email.is_empty() { json_text(user, "name") } else { email }, user_name: json_text(user, "displayName"), thread_id: if dm { "" } else { json_text(m, "thread.name") }, is_bot: json_text(user, "type") == "BOT" }
+        id, to_me: dm
+    }
+    if clicked {
+        for p in json_items(chat_json_at(v, "action.parameters")) { if json_text(p, "key") == "value" { e.press = json_text(p, "value") } }
+        if e.press.is_empty() { e.press = json_text(v, "commonEventObject.parameters.value") }
+        if e.press.is_empty() { e.press = json_text(v, "common.parameters.value") }
+        e.press_ref = "done"
+        e.id = ""
+        if !e.press.is_empty() { GwHub.push(e) }
+        return
+    }
+    for a in json_items(json_member(m, "annotations")) { if json_text(a, "type") == "USER_MENTION" && json_text(a, "userMention.user.type") == "BOT" { e.to_me = true } }
+    let text = json_text(m, "argumentText")
+    e.text = (if text.is_empty() { json_text(m, "text") } else { text }).trim()
+    if may_talk(c, e) {
+        for a in json_items(json_member(m, "attachment")) {
+            let at = json_text(a, "attachmentDataRef.resourceName")
+            let name = json_text(a, "contentName")
+            let got: Option<str> = .None
+            let t: Option<str> = try gc_token(c)
+            if t is .Some(t) && !at.is_empty() { got = fetch_incoming(c, "${gc_base(c)}/v1/media/${gc_name(at)}?alt=media", [("Authorization", "Bearer $t")], [t.clone()], name, json_text(a, "contentType")) }
+            if got is .Some(p) { e.files.push(p.clone()) } else { e.text = "${lost_file(name)}\n${e.text}".trim() }
+        }
+    }
+    if !e.text.is_empty() || !e.files.is_empty() { GwHub.push(e) }
+}
+
+pub fn gc_listen(c0: Config) needs { Chat, Api, GwHub } {
+    if !gc_opt(c0, "http_events_url", "").is_empty() {
+        hook_listen(c0, "google_chat")
+        return
+    }
+    let wait: u64 = 2000
+    let base = gc_opt(c0, "pubsub_url", "https://pubsub.googleapis.com")
+    let name = gc_opt(c0, "subscription_name", "")
+    if !name.starts_with("projects/") { name = "projects/${gc_opt(c0, "project_id", "")}/subscriptions/$name" }
+    let url = "$base/v1/${gc_name(name)}"
+    while !std.tasks.scope_cancelled() {
+        let c = fresh_config(c0)
+        match try gc_call(c, "POST", "$url:pull", "{\"maxMessages\":20}", 120_000) {
+            .Ok(v) => {
+                if GwHub.get("up:google_chat") != "connected" { chat_up("google_chat", "subscription ${file_leaf(name)}") }
+                wait = 2000
+                let ids: Vec<str> = []
+                let bodies: Vec<str> = []
+                for r in json_items(json_member(v, "receivedMessages")) {
+                    ids.push(std.json.encode<str>(json_text(r, "ackId")))
+                    let data: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(json_text(r, "message.data")), .Standard)
+                    if data is .Some(d) { bodies.push(std.text.from_utf8_lossy(d)) }
+                }
+                if ids.is_empty() {
+                    // An answer without messages usually took its time already.
+                    gw_nap(300)
+                    continue
+                }
+                let _: Option<std.json.Value> = try gc_call(c, "POST", "$url:acknowledge", "{\"ackIds\":${json_array(ids)}}", 30_000)
+                for b in bodies { gc_event(c, json_value(b)) }
+            }
+            .Err(e) => chat_down("google_chat", ChatError { why: e.why.clone(), wait_ms: e.wait_ms }, mut wait)
+        }
+    }
+}
