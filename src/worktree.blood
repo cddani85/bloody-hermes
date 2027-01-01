@@ -1,0 +1,159 @@
+/// Git worktrees for isolated work, and snapshots of the home folder. The folder and branch names are
+/// Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+priv fn repo_root(cwd: str) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let r = safe_git(cwd, ["rev-parse", "--show-toplevel"])
+    if r.code == 0 { r.out.trim().clone() } else { "" }
+}
+
+/// Makes a worktree with a branch of its own. Answers its folder, or what went wrong.
+pub fn make_worktree(cwd: str, name: str) -> std.Result<str, str> needs { Sys } {
+    let root = repo_root(cwd)
+    if root.is_empty() { return .Err("This folder is not in a git repository.") }
+    let n = if name.is_empty() { "hermes-${clip(new_id(), 8)}" } else { name.clone() }
+    if !plain_name(n) { return .Err("'$name' cannot be a worktree's name.") }
+    let dir = "$root/.worktrees/$n"
+    if std.sys.Fs.exists(dir) ?? true { return .Err("$dir exists.") }
+    // Keep the folder out of the repository without touching its .gitignore.
+    let common = safe_git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).out.trim().clone()
+    let file = "$common/info/exclude"
+    let had = std.sys.Fs.read_text(file) ?? ""
+    if !had.contains(".worktrees/") { let _: Option<()> = try std.sys.Fs.write(file, std.bytes.of_str("$had${if had.is_empty() || had.ends_with("\n") { "" } else { "\n" }}.worktrees/\n")) }
+    let r = safe_git(cwd, ["worktree", "add", "-b", "hermes/$n", dir.clone(), "HEAD"])
+    if r.code == 0 { .Ok(dir) } else { .Err(clip(r.out.trim(), 400)) }
+}
+
+/// Removes a worktree that holds no work: no changes and no commits that exist only there.
+pub fn drop_worktree(dir: str) -> bool needs { Sys } {
+    let changes = safe_git(dir, ["status", "--porcelain"])
+    if changes.code != 0 || !changes.out.trim().is_empty() { return false }
+    let branch = safe_git(dir, ["rev-parse", "--abbrev-ref", "HEAD"]).out.trim().clone()
+    let own = safe_git(dir, ["log", "--oneline", "HEAD", "--not", "--exclude=$branch", "--branches", "--remotes"])
+    if own.code != 0 || !own.out.trim().is_empty() { return false }
+    let root = safe_git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).out.trim().clone()
+    if safe_git(root, ["worktree", "remove", dir.clone()]).code != 0 { return false }
+    if branch.starts_with("hermes/") { let _ = safe_git(root, ["branch", "-D", branch]) }
+    true
+}
+
+priv fn own_worktrees(cwd: str) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    for l in safe_git(cwd, ["worktree", "list", "--porcelain"]).out.lines() { if l.starts_with("worktree ") && l.contains("/.worktrees/") { out.push(l[9..].clone()) } }
+    out
+}
+
+pub fn worktree_command(_c: Config, cwd: str, words: Vec<str>) -> str needs { Sys } {
+    if repo_root(cwd).is_empty() { return "This folder is not in a git repository." }
+    let verb = if words.is_empty() { "list" } else { words[0].clone() }
+    match verb {
+        "list" => {
+            let out = "Here: $cwd\n"
+            for d in own_worktrees(cwd) { out.push("  $d\n") }
+            out.push("/worktree new [name] makes one; start bhermes in it, or use bhermes -w.")
+            out
+        }
+        "new" => {
+            let name = ""
+            for w in words[1..].to_vec() { if !w.starts_with("--") { name = w.clone() } }
+            match make_worktree(cwd, name) { .Ok(d) => "Made $d. Start bhermes there to work in it.", .Err(why) => why }
+        }
+        "prune" => {
+            let dry = words.contains("--dry-run")
+            let out = ""
+            for d in own_worktrees(cwd) {
+                if under(cwd, d) { continue }
+                if dry { out.push("  $d\n") } else { out.push("  ${if drop_worktree(d) { "removed" } else { "kept, it holds work:" }} $d\n") }
+            }
+            if out.is_empty() { "There are no worktrees to remove." } else { "${if dry { "Looked at, if they hold no work they would go:\n" } else { "" }}$out" }
+        }
+        _ => "Usage: /worktree [new [name]|list|prune [--dry-run]]"
+    }
+}
+
+// ---- Snapshots of the home folder ----------------------------------------------------------------
+
+/// What a snapshot holds: settings, memory, the persona and the sessions. Secrets in `.env` too, so a
+/// snapshot stays in the home folder and is private.
+const SNAP_FILES: [str; 8] = ["config.yaml", ".env", "SOUL.md", "memories/MEMORY.md", "memories/USER.md", "bhermes.db", "auth.json", "cron/jobs.json"]
+
+priv fn snap_ids(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${c.home}/state-snapshots")
+    for e in rows ?? [] { if e.kind is .Dir { out.push(e.name.clone()) } }
+    out.sort()
+    out.reverse()
+    out
+}
+
+priv fn copy_state(c: Config, from: str, to: str) -> str needs { Sys, sql.Db } {
+    for f in SNAP_FILES {
+        let src = "$from/$f"
+        if !(std.sys.Fs.exists(src) ?? false) { continue }
+        let dst = "$to/$f"
+        let r: std.Result<(), std.sys.IoError> = try {
+            make_private_dir(to)?
+            make_private_dir(std.path.parent(dst) ?? to)?
+            if f == "bhermes.db" && from == c.home {
+                // A live database is copied by SQLite itself, so that it is whole.
+                let _: Option<()> = try std.sys.Fs.remove(dst)
+                let ok: std.Result<i64, sql.Error> = try sql"VACUUM INTO ${dst}".exec()
+                if ok is .Err(e) { return "The sessions could not be copied: $e" }
+            } else {
+                let _ = std.sys.Fs.copy_file(src, dst)?
+            }
+        }
+        if r is .Err(e) { return "$f could not be copied: $e" }
+    }
+    ""
+}
+
+/// `/backup snapshot ...` and `bhermes snapshot ...`.
+pub fn snapshot_command(c: Config, words: Vec<str>) -> str needs { Sys, sql.Db } {
+    let usage = "Usage: /backup snapshot [list|create|restore <id>|prune [N]]. Whole archives: bhermes backup and bhermes import."
+    if words.is_empty() || words[0] != "snapshot" { return usage }
+    let verb = if words.len() > 1 { words[1].clone() } else { "list" }
+    let ids = snap_ids(c)
+    match verb {
+        "list" => {
+            let out = ""
+            for i in ids { out.push("  $i\n") }
+            if out.is_empty() { "No snapshots yet. /backup snapshot create makes one." } else { "Snapshots\n$out" }
+        }
+        "create" => {
+            let id = new_session_id()
+            let bad = copy_state(c, c.home, "${c.home}/state-snapshots/$id")
+            if bad.is_empty() { "Made snapshot $id." } else { bad }
+        }
+        "restore" => {
+            if words.len() < 3 || !ids.contains(words[2]) { return "There is no such snapshot. /backup snapshot list shows them." }
+            "Restoring replaces the sessions, so it must not run inside one. Leave bhermes and run: bhermes snapshot restore ${words[2]}"
+        }
+        "prune" => {
+            let keep = if words.len() > 2 { parsed_u64(words[2]) ?? 20 } else { 20 }
+            let n: u64 = 0
+            for i in 0..ids.len() { if i >= keep && plain_name(ids[i]) && (try std.sys.Fs.remove_tree("${c.home}/state-snapshots/${ids[i]}")).ok() is .Some(_) { n += 1 } }
+            "Removed $n snapshots."
+        }
+        _ => usage
+    }
+}
+
+test "worktrees with work in them are kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = test_config("worktree")
+        let d = "${c.home}/repo"
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        std.sys.Fs.make_dir_all(d)?
+        assert make_worktree(d, "") is .Err(_)
+        for a in [["init", "-q"].to_vec(), ["config", "user.email", "t@example.com"].to_vec(), ["config", "user.name", "t"].to_vec(), ["commit", "-q", "--allow-empty", "-m", "x"].to_vec()] { assert safe_git(d, a).code == 0 }
+        let .Ok(w) = make_worktree(d, "one") else { assert false; return }
+        assert w.ends_with("/.worktrees/one") && worktree_command(c, d, []).contains(w)
+        std.sys.Fs.write("$w/f", std.bytes.of_str("1"))?
+        assert !drop_worktree(w)
+        assert safe_git(w, ["add", "f"]).code == 0 && safe_git(w, ["commit", "-qm", "y"]).code == 0 && !drop_worktree(w)
+        let .Ok(v) = make_worktree(d, "two") else { assert false; return }
+        assert worktree_command(c, d, ["prune"]).contains("removed") && !(std.sys.Fs.exists(v)?) && std.sys.Fs.exists(w)?
+        assert make_worktree(d, "../x") is .Err(_)
+    }
+}
