@@ -1,0 +1,634 @@
+/// Background processes: started by `terminal`, followed and driven with `process_manage`. Each has
+/// a folder under `procs/`, so it is still known after a restart. Result shapes and messages are
+/// Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const WATCH_SPACING: i64 = 15
+const WATCH_STRIKES: i64 = 3
+const WATCH_MOST: i64 = 8
+const KEEP_RESULTS: u64 = 64
+const KEEP_SECONDS: i64 = 604_800
+const LOG_KEEP: u64 = 200_000
+
+/// Starts `$3` in `$2` with the saved shell state `$1`. `$4` is the process folder, `$5` the helper
+/// that gives it a terminal, or "". With `$6`, the first line of input is the sudo password.
+const BACKGROUND: str = r#"unset __BH_INIT; [ -f "$1/env" ] && . "$1/env" >/dev/null 2>&1
+umask 077; mkdir -p "$4"
+if [ -n "$6" ]; then
+  export SUDO_ASKPASS="$4/ask"
+  cat > "$4/ask.pw"; printf '#!/bin/sh\ncat "$0.pw"\n' > "$4/ask"; chmod 700 "$4/ask"
+  sudo() { command sudo -A "$@"; }; export -f sudo
+fi
+[ "$2" = "~" ] && set -- "$1" "$HOME" "$3" "$4" "$5"
+cd -- "$2" || exit 126
+umask 022
+if [ -n "$5" ]; then
+  command -v python3 >/dev/null || { echo "pty=true needs python3"; exit 127; }
+  mkfifo -m 600 "$4/in"
+  setsid python3 -I -c "$5" "$4" "$3" > "$4/log" 2>&1 < /dev/null &
+else
+  setsid bash --norc --noprofile -c '__bh_d=$1; __bh_c=$2; set --; ( eval "$__bh_c"; __bh_r=$?; wait; exit $__bh_r ); echo $? > "$__bh_d/exit.part"; mv "$__bh_d/exit.part" "$__bh_d/exit"' bhermes "$4" "$3" > "$4/log" 2>&1 < /dev/null &
+fi
+echo $! > "$4/pid"; sed 's/.*) //' /proc/$!/stat 2>/dev/null | cut -d' ' -f20 > "$4/born"
+echo $!"#
+
+/// Runs a command on a terminal of its own. What arrives in the pipe `in` is typed there.
+const PTY_HELPER: str = r#"
+import fcntl, os, pty, select, signal, struct, sys, termios
+d, cmd = sys.argv[1:3]
+pid, tty = pty.fork()
+if pid == 0:
+    fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 120, 0, 0))
+    os.environ.setdefault('TERM', 'xterm-256color')
+    os.execvp('bash', ['bash', '--norc', '--noprofile', '-c', cmd])
+def stop(*_):
+    try: os.killpg(pid, signal.SIGHUP); os.killpg(pid, signal.SIGKILL)
+    except OSError: pass
+    os._exit(0)
+signal.signal(signal.SIGTERM, stop)
+typed = os.open(d + '/in', os.O_RDWR)
+while True:
+    ready = select.select([tty, typed], [], [], 0.5)[0]
+    if typed in ready:
+        b = os.read(typed, 65536)
+        while b: b = b[os.write(tty, b):]
+    if tty in ready:
+        try: b = os.read(tty, 65536)
+        except OSError: b = b''
+        if not b: break
+        while b: b = b[os.write(1, b):]
+code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+with open(d + '/exit.part', 'w') as f: f.write(str(code))
+os.replace(d + '/exit.part', d + '/exit')
+"#
+
+/// Prints `exit|alive|size` of the process folder `$1`, then its output from byte `$2`, or the last
+/// `$2` bytes when it starts with a minus. With `$3`, first waits that many seconds for its end.
+const LOOK: str = r#"cd "$1" 2>/dev/null || { echo "gone|0|0"; exit 0; }
+alive() { p=$(cat pid 2>/dev/null); [ -n "$p" ] && kill -0 "$p" 2>/dev/null && [ "$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f20)" = "$(cat born 2>/dev/null)" ]; }
+if [ -n "$3" ]; then
+  end=$((SECONDS + $3)); nap=0.01
+  while [ ! -f exit ] && [ $SECONDS -lt $end ]; do alive || break; sleep $nap; nap=0.05; done
+fi
+a=0; alive && a=1
+[ $a = 0 ] && [ ! -f exit ] && sleep 0.1
+x=$(cat exit 2>/dev/null); [ -n "$x" ] && { a=0; rm -f ask.pw; }
+echo "$x|$a|$(wc -c < log | tr -d ' ')"
+case $2 in -*) tail -c "${2#-}" log;; *) tail -c "+$(($2 + 1))" log | head -c 400000;; esac"#
+
+const STOP_PROCESS: str = r#"cd "$1" 2>/dev/null || exit 0
+p=$(cat pid 2>/dev/null); [ -n "$p" ] || exit 0
+if kill -0 -- "-$p" 2>/dev/null; then
+  b=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f20)
+  # The number may belong to somebody else by now.
+  if [ -z "$b" ] || [ "$b" = "$(cat born 2>/dev/null)" ]; then
+    kill -TERM -- "-$p"
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 -- "-$p" 2>/dev/null || break; sleep 0.1; done
+    kill -KILL -- "-$p" 2>/dev/null
+  fi
+fi
+[ -f exit ] || echo -15 > exit"#
+
+priv struct Proc {
+    id: str
+    sid: str
+    command: str
+    /// The backend it runs on, and its folder there.
+    kind: str
+    dir: str
+    pid: str = ""
+    started: i64 = 0
+    notify: bool = false
+    watch: Vec<str> = []
+    heartbeat: i64 = 0
+    persist: bool = false
+    pty: bool = false
+    /// Set when its end was reported or read, so that it is not reported again.
+    told: bool = false
+    handoff: str = ""
+    /// Where the next look for watch lines and heartbeats starts, in bytes.
+    seen: i64 = 0
+    beat_seen: i64 = 0
+    beat_at: i64 = 0
+    beats: i64 = 0
+    hits: i64 = 0
+    strikes: i64 = 0
+    struck: bool = false
+    quiet_until: i64 = 0
+    dropped: i64 = 0
+    /// Output size at the last `poll` or `wait`, and how many looks found it unchanged.
+    looked: i64 = -1
+    idle_looks: i64 = 0
+}
+
+priv fn procs_dir(c: Config) -> str { "${c.home}/procs" }
+priv fn proc_dir(c: Config, id: str) -> str { "${procs_dir(c)}/$id" }
+priv fn wall_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn save_proc(c: Config, p: Proc) needs { std.sys.Fs } {
+    let o = Obj.new()
+    o.text("id", p.id)
+    o.text("sid", p.sid)
+    o.text("command", p.command)
+    o.text("kind", p.kind)
+    o.text("dir", p.dir)
+    o.text("pid", p.pid)
+    o.num("started", p.started)
+    o.flag("notify", p.notify)
+    o.raw("watch", std.json.encode<Vec<str>>(p.watch))
+    o.num("heartbeat", p.heartbeat)
+    o.flag("persist", p.persist)
+    o.flag("pty", p.pty)
+    o.flag("told", p.told)
+    o.text("handoff", p.handoff)
+    for f in [("seen", p.seen), ("beat_seen", p.beat_seen), ("beat_at", p.beat_at), ("beats", p.beats), ("hits", p.hits), ("strikes", p.strikes), ("quiet_until", p.quiet_until), ("dropped", p.dropped), ("looked", p.looked), ("idle_looks", p.idle_looks)] { o.num(f.0, f.1) }
+    o.flag("struck", p.struck)
+    let _: Option<()> = try std.sys.Fs.write_atomic("${proc_dir(c, p.id)}/meta.json", o.done())
+}
+
+priv fn load_proc(c: Config, id: str) -> Option<Proc> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("${proc_dir(c, id)}/meta.json")
+    let .Some(text) = text else { return .None }
+    let v: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(v) = v else { return .None }
+    let watch: Vec<str> = []
+    if v.get_view("watch") is .Some(w) { for i in 0..w.len() { if w.at_view(i) is .Some(x) { watch.push(x.as_str() ?? "") } } }
+    .Some(Proc {
+        id: id.clone(), sid: arg_str(v, "sid", ""), command: arg_str(v, "command", ""), kind: arg_str(v, "kind", "local"), dir: arg_str(v, "dir", ""), pid: arg_str(v, "pid", "")
+        started: arg_i64(v, "started", 0), notify: arg_bool(v, "notify", false), watch, heartbeat: arg_i64(v, "heartbeat", 0), persist: arg_bool(v, "persist", false), pty: arg_bool(v, "pty", false)
+        told: arg_bool(v, "told", false), handoff: arg_str(v, "handoff", ""), seen: arg_i64(v, "seen", 0), beat_seen: arg_i64(v, "beat_seen", 0), beat_at: arg_i64(v, "beat_at", 0), beats: arg_i64(v, "beats", 0)
+        hits: arg_i64(v, "hits", 0), strikes: arg_i64(v, "strikes", 0), struck: arg_bool(v, "struck", false), quiet_until: arg_i64(v, "quiet_until", 0), dropped: arg_i64(v, "dropped", 0)
+        looked: arg_i64(v, "looked", -1), idle_looks: arg_i64(v, "idle_looks", 0)
+    })
+}
+
+/// The processes of one session, oldest first. With "", those of all.
+priv fn session_procs(c: Config, sid: str) -> Vec<Proc> needs { std.sys.Fs } {
+    let out: Vec<Proc> = []
+    let rows: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(procs_dir(c))
+    for e in rows ?? [] {
+        if e.name.starts_with("proc_") && load_proc(c, e.name) is .Some(p) && (sid.is_empty() || p.sid == sid) { out.push(move p) }
+    }
+    out.sort_by { a, b => a.started.cmp(b.started) }
+    out
+}
+
+priv struct Look { exit: Option<i64>, size: i64, out: str, lost: bool = false }
+
+/// The process as it is now. `from` is a byte position, or minus a count for the last bytes. Waits
+/// up to `wait` seconds for its end.
+priv fn look(c: Config, p: Proc, from: i64, wait: i64) -> Look needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let here = proc_dir(c, p.id)
+    // The result of an ended process in a sandbox is kept on this machine.
+    let local = p.kind == "local" || (std.sys.Fs.exists("$here/exit") ?? false)
+    let place: std.Result<Place, PlaceError> = if local { .Ok(Place { kind: "local", state: "", home: "", sid: p.sid.clone() }) } else { try open_place(c, p.sid) }
+    let .Ok(at) = place else { return Look { exit: .None, size: 0, out: "[the sandbox cannot be reached]", lost: true } }
+    let args: Vec<str> = [if local { here.clone() } else { p.dir.clone() }, "$from", if wait > 0 { "$wait" } else { "" }]
+    let r = match try in_place(c, mut at, LOOK, args, .None, (wait + 30).to_u64() * 1_000_000_000) { .Ok(r) => r, .Err(e) => return Look { exit: .None, size: 0, out: "[${e.why}]", lost: true } }
+    let cut = (try r.out.find("\n")).ok() ?? r.out.len()
+    let head = r.out[..cut].clone().split("|")
+    if head.len() < 3 { return Look { exit: .None, size: 0, out: "", lost: true } }
+    let text = ansi_free(r.out[std.num.min(cut + 1, r.out.len())..].clone())
+    if head[0] == "gone" { return Look { exit: .Some(-1), size: 0, out: "[the process folder is gone; its sandbox was replaced]" } }
+    let exit: Option<i64> = if head[1] == "1" { .None } else { .Some(parsed_i64(head[0].trim()) ?? -1) }
+    let size = parsed_i64(head[2].trim()) ?? 0
+    if !local && exit is .Some(code) {
+        let all = match try in_place(c, mut at, LOOK, [p.dir.clone(), "-$LOG_KEEP", ""], .None, 60_000_000_000) { .Ok(r) => r.out, .Err(_) => "" }
+        let start = (try all.find("\n")).ok() ?? all.len()
+        let _: Option<()> = try std.sys.Fs.write_atomic("$here/log", all[std.num.min(start + 1, all.len())..].clone())
+        let _: Option<()> = try std.sys.Fs.write_atomic("$here/exit", "$code")
+    }
+    Look { exit, size, out: redact_output(c, text, p.command) }
+}
+
+/// Text without the control sequences a terminal program prints.
+pub fn ansi_free(s: str) -> str {
+    if !s.contains("\u{1b}") && !s.contains("\r") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    // The cursor is back at the start of the line: what is printed next takes the line's place.
+    let back = false
+    let start: u64 = 0
+    while i < b.len() {
+        if b[i] == 27 {
+            i += 1
+            if i >= b.len() { break }
+            if b[i] == '[' {
+                i += 1
+                let from = i
+                while i < b.len() && !(b[i] >= 64 && b[i] <= 126) { i += 1 }
+                if i < b.len() && b[i] == 'G' && (i == from || i == from + 1 && b[from] == '1') { back = true }
+                i += 1
+            } else if b[i] == ']' || b[i] == 'P' || b[i] == '_' || b[i] == '^' {
+                while i < b.len() && b[i] != 7 && !(b[i] == '\\' && b[i - 1] == 27) { i += 1 }
+                i += 1
+            } else {
+                while i < b.len() && b[i] >= 32 && b[i] <= 47 { i += 1 }
+                i += 1
+            }
+            continue
+        }
+        if b[i] == '\r' {
+            back = true
+            i += 1
+            continue
+        }
+        if b[i] == '\n' { start = out.len() + 1 } else if back { out.truncate(start) }
+        back = false
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What the caller asked of a background process.
+pub struct Launch { pub notify: bool = false, pub watch: Vec<str> = [], pub heartbeat: i64 = 0, pub persist: bool = false, pub pty: bool = false, pub note: str = "", pub password: str = "", pub promoted: bool = false }
+
+priv const SILENT_HINT: str = "background=true without notify=true means this process runs SILENTLY: you will not be told when it exits. If this is a bounded task (test suite, build, CI poller, deploy, anything with a defined end), you almost certainly wanted notify=true so the system pings you on exit. Re-launch with notify=true, or block on it with process_manage(action='wait', session_id=..., timeout=...) to learn the outcome. Only ignore this hint for genuine long-lived processes that never exit (servers, watchers, daemons)."
+
+pub fn start_background(c: Config, mut p: Place, sid: str, dir: str, command: str, l: Launch) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let id = "proc_${new_id()}"
+    let here = proc_dir(c, id)
+    match try { make_private_dir(procs_dir(c))?; std.sys.Fs.make_dir_all(here)? } { .Ok(_) => {}, .Err(e) => return tool_error("$e") }
+    let pty = l.pty && p.is_local()
+    let run = Proc { id: id.clone(), sid: sid.clone(), command: command.clone(), kind: p.kind.clone(), dir: if p.is_local() { here.clone() } else { p.run_dir(id) }, started: wall_seconds(), notify: l.notify || l.heartbeat > 0, watch: l.watch.clone(), persist: l.persist, pty }
+    if l.heartbeat > 0 {
+        run.heartbeat = std.num.max(l.heartbeat, 60)
+        run.beat_at = run.started + run.heartbeat
+    }
+    let input: Option<std.bytes.Bytes> = .None
+    if !l.password.is_empty() {
+        let b = std.bytes.Bytes.new()
+        b.push_str("${l.password}\n")
+        input = .Some(move b)
+    }
+    let r = match try in_place(c, mut p, BACKGROUND, [p.state.clone(), dir.clone(), command.clone(), run.dir.clone(), if pty { PTY_HELPER.clone() } else { "" }, if l.password.is_empty() { "" } else { "s" }], input, 60_000_000_000) {
+        .Ok(r) => r
+        .Err(e) => return tool_error(e.why)
+    }
+    let lines = r.out.trim().split("\n")
+    let pid = lines[lines.len() - 1].trim()
+    if r.code != 0 || !(parsed_u64(pid) is .Some(_)) {
+        let _: Option<()> = try std.sys.Fs.remove_tree(here)
+        return tool_error("Could not start the process: ${r.out.trim()}")
+    }
+    run.pid = pid.clone()
+    save_proc(c, run)
+    let o = Obj.new()
+    o.text("output", if l.promoted { "Command exceeds the foreground limit, so it was started as a tracked background process. Do not run it again." } else { "Background process started" })
+    o.text("session_id", id)
+    o.raw("pid", pid)
+    o.num("exit_code", 0)
+    o.raw("error", "null")
+    if l.persist { o.flag("persist_on_release", true) }
+    if l.pty && !pty { o.text("pty_note", "PTY is only available on the local backend; the process runs without a terminal and without stdin.") }
+    if l.promoted { o.flag("auto_backgrounded", true) }
+    if !l.note.is_empty() { o.text("note", l.note) }
+    if run.notify { o.flag("notify_on_complete", true) } else if run.watch.is_empty() { o.text("hint", SILENT_HINT) }
+    if run.heartbeat > 0 { o.num("heartbeat_seconds", run.heartbeat) }
+    if !run.watch.is_empty() { o.raw("watch_patterns", std.json.encode<Vec<str>>(run.watch)) }
+    o.done()
+}
+
+priv fn reason_of(code: i64) -> str {
+    if code == -15 || code == 143 || code == -9 || code == 137 { "killed" } else if code == -1 { "lost" } else { "exited" }
+}
+
+/// The last `n` bytes of `s` from the start of a character.
+priv fn tail_of(s: str, n: u64) -> str {
+    if s.len() <= n { s.clone() } else { s[s.floor_char_boundary(s.len() - n)..].clone() }
+}
+
+priv fn missing_process(id: str) -> str {
+    let o = Obj.new()
+    o.text("status", "not_found")
+    o.text("error", "No process with ID $id")
+    o.done()
+}
+
+priv fn lookup_process(c: Config, sid: str, asked: str) -> Option<Proc> needs { std.sys.Fs } {
+    let hit: Option<Proc> = .None
+    let all = session_procs(c, sid)
+    for p in move all {
+        if p.id == asked || p.id == "proc_$asked" { return .Some(move p) }
+        if asked.len() >= 2 && (p.id.starts_with(asked) || p.id.starts_with("proc_$asked")) {
+            if hit is .Some(_) { return .None }
+            hit = .Some(move p)
+        }
+    }
+    hit
+}
+
+priv const STOP_NOTE: str = "The process is still running and has printed nothing new since your last check. notify_on_complete is now on for it: when it exits, you get a message with its exit code and final output, even after you end this turn. Do NOT call process_manage wait or poll on it again, and do not sleep or loop to wait for it. If you have other work, do it now; otherwise end your turn with a one-line status."
+
+/// After two looks without anything new, more looks are a waste: report the end instead.
+priv fn repeated_look(c: Config, mut p: Proc, size: i64, child: bool) -> str needs { std.sys.Fs } {
+    p.idle_looks = if size == p.looked { p.idle_looks + 1 } else { 0 }
+    p.looked = size
+    let many = p.idle_looks >= 2
+    if many && !child { p.notify = true }
+    save_proc(c, p)
+    if !many { "" } else if child { "The process is still running and has printed nothing new since your last poll. Polling again will not help: block on it with process_manage(action=\"wait\", session_id=\"${p.id}\", timeout=120), or do other work." } else { STOP_NOTE.clone() }
+}
+
+/// `parent` is the session of the agent that started this one, "" at the top.
+pub fn run_process(c: Config, sid: str, parent: str, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let action = arg_str(a, "action", "")
+    if action == "list" {
+        let rows: Vec<str> = []
+        for p in session_procs(c, sid) {
+            let l = look(c, p, -200, 0)
+            let o = Obj.new()
+            o.text("session_id", p.id)
+            o.text("command", clip(p.command, 200))
+            o.raw("pid", if parsed_u64(p.pid) is .Some(_) { p.pid.clone() } else { "0" })
+            o.num("uptime_seconds", wall_seconds() - p.started)
+            o.text("status", if l.exit is .Some(_) { "exited" } else { "running" })
+            o.text("output_preview", l.out)
+            if l.exit is .Some(code) { o.num("exit_code", code) }
+            if p.notify { o.flag("notify_on_complete", true) }
+            rows.push(o.done())
+        }
+        return "{\"processes\":${json_array(rows)}}"
+    }
+    match action {
+        "poll" | "log" | "wait" | "kill" | "write" | "submit" | "close" | "handoff" => {}
+        _ => return tool_error("Unknown process action: $action. Use: list, poll, log, wait, kill, write, submit, close, handoff")
+    }
+    let asked = match a.get_view("session_id") { .Some(v) => v.as_str() ?? "${v.as_i64() ?? 0}", .None => "" }
+    if asked.is_empty() { return tool_error("session_id is required for $action") }
+    let .Some(p) = lookup_process(c, sid, asked) else { return missing_process(asked) }
+    let o = Obj.new()
+    match action {
+        "poll" => {
+            let l = look(c, p, -1000, 0)
+            o.text("session_id", p.id)
+            o.text("command", p.command)
+            o.text("status", if l.exit is .Some(_) { "exited" } else if l.lost { "unknown" } else { "running" })
+            o.raw("pid", if parsed_u64(p.pid) is .Some(_) { p.pid.clone() } else { "0" })
+            o.num("uptime_seconds", wall_seconds() - p.started)
+            o.text("output_preview", l.out)
+            if l.exit is .Some(code) {
+                o.num("exit_code", code)
+                o.text("completion_reason", reason_of(code))
+                if arg_bool(a, "acknowledge", false) {
+                    p.told = true
+                    save_proc(c, p)
+                }
+            } else if !l.lost {
+                let note = repeated_look(c, mut p, l.size, !parent.is_empty())
+                if !note.is_empty() { o.text("note", note) }
+            }
+        }
+        "log" => {
+            let l = look(c, p, -LOG_KEEP.to_i64(), 0)
+            let lines = l.out.lines()
+            let limit = std.num.max(arg_i64(a, "limit", 200), 1).to_u64()
+            let from = if has_arg(a, "offset") { std.num.clamp(arg_i64(a, "offset", 0), 0, lines.len().to_i64()).to_u64() } else { lines.len() - std.num.min(limit, lines.len()) }
+            let to = std.num.min(from + limit, lines.len())
+            o.text("session_id", p.id)
+            o.text("command", p.command)
+            o.text("status", if l.exit is .Some(_) { "exited" } else if l.lost { "unknown" } else { "running" })
+            o.text("output", clip_middle(std.text.join(lines[from..to].to_vec(), "\n"), result_cap(c, OUTPUT_CAP), "Use offset and limit to page."))
+            o.num("total_lines", lines.len().to_i64())
+            o.text("showing", "${to - from} lines")
+            if l.size > LOG_KEEP.to_i64() { o.text("note", "Only the last $LOG_KEEP bytes of output are shown.") }
+            if l.exit is .Some(code) {
+                o.num("exit_code", code)
+                if to == lines.len() {
+                    p.told = true
+                    save_proc(c, p)
+                }
+            }
+        }
+        "wait" => {
+            let most = std.num.max(parsed_i64(term_setting(c, "timeout", "180")) ?? 180, 1)
+            let want = arg_i64(a, "timeout", most)
+            if want <= 0 { return tool_error("timeout must be positive (got $want)") }
+            let secs = std.num.min(want, std.num.max(most, 600))
+            let l = look(c, p, -2000, secs)
+            if std.tasks.scope_cancelled() {
+                o.text("status", "interrupted")
+                o.text("command", p.command)
+                o.text("note", "User sent a new message -- wait interrupted")
+                return o.done()
+            }
+            if l.exit is .Some(code) {
+                o.text("status", "exited")
+                o.text("command", p.command)
+                o.num("exit_code", code)
+                o.text("completion_reason", reason_of(code))
+                o.text("output", l.out)
+                if l.size > 2000 { o.text("note", "Only the end is shown; action='log' has more.") }
+                p.told = true
+                save_proc(c, p)
+            } else {
+                o.text("status", if l.lost { "unknown" } else { "timeout" })
+                o.text("command", p.command)
+                o.text("output", tail_of(l.out, 1000))
+                o.flag("process_running", true)
+                let note = "Wait window of ${secs}s elapsed: the process is still running. This is not an error. Uptime: ${wall_seconds() - p.started}s."
+                let more = repeated_look(c, mut p, l.size, !parent.is_empty())
+                o.text("timeout_note", if !more.is_empty() { more } else if p.notify && parent.is_empty() { "$note You will be notified on exit: do other work instead of waiting again." } else { "$note Poll again later or wait again for the result." })
+            }
+        }
+        "kill" => {
+            let before = look(c, p, -1, 0)
+            stop_process(c, p)
+            let l = look(c, p, -2000, 0)
+            o.text("status", if before.exit is .Some(_) { "already_exited" } else if l.exit is .Some(_) { "killed" } else { "error" })
+            o.text("session_id", p.id)
+            o.text("command", p.command)
+            o.num("exit_code", l.exit ?? -1)
+            o.text("output", l.out)
+            p.told = true
+            save_proc(c, p)
+        }
+        "handoff" => {
+            if parent.is_empty() { return tool_error("handoff is only available to a running subagent with a live parent; you are not one.") }
+            let purpose = arg_str(a, "data", "").trim()
+            if purpose.is_empty() { return tool_error("handoff requires `data`: one sentence saying what the process is for and what the parent should do with its result.") }
+            if look(c, p, -1, 0).exit is .Some(_) { return tool_error("cannot hand off ${p.id}: not a running process you own (already exited? read its result with poll/log and report it instead).") }
+            p.sid = parent.clone()
+            p.handoff = purpose
+            p.notify = true
+            save_proc(c, p)
+            o.text("status", "handed_off")
+            o.text("session_id", p.id)
+            o.text("command", p.command)
+            o.text("note", "Your parent now owns this process and will receive its completion; you will not. Mention the handoff in your final answer.")
+        }
+        _ => {
+            let data = arg_str(a, "data", "")
+            if look(c, p, -1, 0).exit is .Some(_) {
+                o.text("status", "already_exited")
+                o.text("error", if p.pty { "Process has already finished" } else { "Process has already finished. It was started without stdin (terminal background=true without pty=true), so if it read stdin, it got end-of-file at once. Relaunch it with terminal(background=true, pty=true) to send input." })
+                return o.done()
+            }
+            if !p.pty {
+                o.text("status", "error")
+                o.text("error", if p.kind == "local" { "This process was started without stdin (terminal background=true without pty=true). Relaunch it with terminal(background=true, pty=true) to send input." } else { "Process stdin not available: it runs on a non-local terminal backend, which has no live stdin. Pass input non-interactively instead (arguments, a here-doc, or `printf ... | cmd`)." })
+                return o.done()
+            }
+            // Enter is the carriage return that a keyboard sends. Ctrl-D ends input only at the start of
+            // a line, and a second one after a partial line.
+            let bytes = if action == "submit" { "$data\r" } else if action == "close" { "\u{4}" } else { data.clone() }
+            let b = std.bytes.Bytes.new()
+            b.push_str(bytes)
+            let at = Place { kind: "local", state: "", home: "", sid: sid.clone() }
+            let sent = try in_place(c, mut at, "exec 3<>\"$$1/in\" && cat >&3", [p.dir.clone()], .Some(b), 5_000_000_000)
+            if sent is .Ok(r) && r.code == 0 {
+                o.text("status", "ok")
+                if action == "close" { o.text("message", "EOF sent") } else { o.num("bytes_written", bytes.len().to_i64()) }
+            } else {
+                o.text("status", "error")
+                o.text("error", "The process does not take input")
+            }
+        }
+    }
+    o.done()
+}
+
+priv fn stop_process(c: Config, p: Proc) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let place: std.Result<Place, PlaceError> = if p.kind == "local" { .Ok(Place { kind: "local", state: "", home: "", sid: p.sid.clone() }) } else { try open_place(c, p.sid) }
+    if place is .Ok(at) { let _ = try in_place(c, mut at, STOP_PROCESS, [p.dir.clone()], .None, 15_000_000_000) }
+}
+
+/// Stops what a session left running, except what was asked to outlive it.
+pub fn close_processes(c: Config, sid: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let all = session_procs(c, sid)
+    for p in move all {
+        if p.persist || look(c, p, -1, 0).exit is .Some(_) { continue }
+        stop_process(c, p)
+        let _ = look(c, p, -1, 0)
+        p.told = true
+        save_proc(c, p)
+    }
+    prune_processes(c)
+}
+
+/// Forgets old results: after seven days, or when there are more than 64.
+priv fn prune_processes(c: Config) needs { std.sys.Fs, std.sys.Clock } {
+    let now = wall_seconds()
+    let ended: u64 = 0
+    let all = session_procs(c, "")
+    all.reverse()
+    for p in all {
+        if !(std.sys.Fs.exists("${proc_dir(c, p.id)}/exit") ?? false) { continue }
+        ended += 1
+        if ended > KEEP_RESULTS || now - p.started > KEEP_SECONDS { let _: Option<()> = try std.sys.Fs.remove_tree(proc_dir(c, p.id)) }
+    }
+}
+
+priv fn age_text(secs: i64) -> str {
+    if secs < 60 { "${secs}s" } else if secs < 3600 { "${secs / 60}m ${secs % 60}s" } else { "${secs / 3600}h ${secs % 3600 / 60}m" }
+}
+
+/// The news from a session's background processes, each as a message for the model. What is
+/// returned here is not returned again. `running` counts the processes whose end is still awaited.
+pub struct News { pub notices: Vec<str>, pub running: u64 }
+
+pub fn process_news(c: Config, sid: str) -> News needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    let running: u64 = 0
+    let all = session_procs(c, sid)
+    for p in move all {
+        if p.told || !p.notify && p.watch.is_empty() { continue }
+        let l = look(c, p, p.seen, 0)
+        if l.lost { continue }
+        let now = wall_seconds()
+        let from = if p.handoff.is_empty() { "" } else { "Handed off to you by a subagent before it finished. Purpose: ${p.handoff}\n" }
+        let head = "${from}Command: ${clip_middle(p.command, 600, "")}"
+        if l.exit is .Some(code) {
+            p.told = true
+            if p.notify {
+                let end = look(c, p, -2000, 0)
+                let cut = if end.size > 2000 { "...(first ${end.size - 2000} bytes cut: process_manage(action=\"log\", session_id=\"${p.id}\") has more)\n" } else { "" }
+                let how = if reason_of(code) == "killed" { "was terminated" } else if code == 0 { "completed" } else { "exited" }
+                out.push("[IMPORTANT: Background process ${p.id} $how (exit code $code${if code == -15 || code == 143 { ", SIGTERM" } else { "" }}).\n$head\nOutput:\n$cut${end.out}]")
+            }
+            save_proc(c, p)
+            continue
+        }
+        if p.notify { running += 1 }
+        let news = false
+        if !p.watch.is_empty() {
+            // Only whole lines: the rest of the last one is still to come.
+            let end = (try l.out.rfind("\n")).ok()
+            if end is .Some(end) && l.size > p.seen {
+                let hits: Vec<str> = []
+                let which = ""
+                for line in l.out[..end].clone().split("\n") {
+                    for w in p.watch { if !w.is_empty() && line.contains(w) {
+                        if which.is_empty() { which = w.clone() }
+                        hits.push(line.trim_end())
+                        break
+                    } }
+                }
+                p.seen = l.size - (l.out.len() - end - 1).to_i64()
+                news = true
+                if !hits.is_empty() && now < p.quiet_until {
+                    p.dropped += hits.len().to_i64()
+                    if !p.struck {
+                        p.struck = true
+                        p.strikes += 1
+                        if p.strikes >= WATCH_STRIKES {
+                            p.watch = []
+                            p.notify = true
+                            out.push("[IMPORTANT: Watch patterns disabled for process ${p.id} — $WATCH_STRIKES consecutive rate-limit windows triggered (min spacing ${WATCH_SPACING}s). Falling back to notify_on_complete semantics; you'll get exactly one notification when the process exits.]")
+                        }
+                    }
+                } else if !hits.is_empty() {
+                    if !p.struck { p.strikes = 0 }
+                    p.struck = false
+                    p.quiet_until = now + WATCH_SPACING
+                    p.hits += 1
+                    let more = if p.dropped > 0 { "\n(${p.dropped} earlier matches were suppressed by rate limit)" } else { "" }
+                    p.dropped = 0
+                    hits.truncate(std.num.min(hits.len(), 20))
+                    out.push("[IMPORTANT: Background process ${p.id} matched watch pattern \"$which\".\n$head\nMatched output:\n${clip(std.text.join(hits, "\n"), 2000)}$more]")
+                    if p.hits >= WATCH_MOST {
+                        p.watch = []
+                        p.notify = true
+                        out.push("[IMPORTANT: Watch patterns disabled for process ${p.id} — reached the lifetime cap of $WATCH_MOST delivered matches. Falling back to notify_on_complete semantics; you'll get exactly one notification when the process exits.]")
+                    }
+                }
+            }
+        }
+        if p.heartbeat > 0 && now >= p.beat_at {
+            p.beat_at = now + p.heartbeat
+            news = true
+            if l.size > p.beat_seen {
+                let got = look(c, p, p.beat_seen, 0).out
+                p.beat_seen = l.size
+                p.beats += 1
+                let omitted = if got.len() > 2000 { "...(${got.len() - 2000} earlier characters omitted)\n" } else { "" }
+                out.push("[Background process ${p.id} heartbeat #${p.beats} — still running after ${age_text(now - p.started)} (next in ${p.heartbeat}s when there is new output; you will also be told when it exits).\n$head\nOutput since last heartbeat:\n$omitted${tail_of(got, 2000)}]")
+            }
+        }
+        if news { save_proc(c, p) }
+    }
+    News { notices: out, running }
+}
+
+/// The news at the end of a run that gets no later message: waits for the processes that announce
+/// their end, up to `terminal.oneshot_completion_wait_seconds`.
+pub fn last_news(c: Config, sid: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let limit = parsed_u64(c.at("terminal.oneshot_completion_wait_seconds", "600").split(".")[0]) ?? 600
+    let begun = std.sys.Clock.now()
+    loop {
+        let n = process_news(c, sid)
+        if !n.notices.is_empty() || n.running == 0 || std.tasks.scope_cancelled() || std.sys.Clock.now() - begun > limit * 1_000_000_000 { return n.notices.clone() }
+        let _: Option<()> = try std.tasks.sleep(std.time.millis(300))
+    }
+}
+
+test "control sequences are dropped from terminal output" {
+    assert ansi_free("\u{1b}[31mred\u{1b}[0m\r\nx\u{1b}]0;t\u{7}y") == "red\nxy"
+}
+
+test "a line that is drawn again counts once" {
+    assert ansi_free("10%\r50%\r\nok\r\n\u{1b}[1mbold\u{1b}[0m\n\u{1b}[1G>>> p\u{1b}[1G>>> pr\r") == "50%\nok\nbold\n>>> pr" && ansi_free("a\rb\r") == "b"
+}

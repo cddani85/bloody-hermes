@@ -1,0 +1,705 @@
+/// Where commands and file tools act: on this machine, or in the sandbox named by
+/// `terminal.backend`. A place turns a bash script into the command that runs it there.
+///
+/// Docker, SSH and Singularity are driven through their own programs. Modal, Daytona and Vercel go
+/// through a small Python bridge (`cloud.blood`) and need the vendor's Python package. The container
+/// settings and their defaults are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// Commands that Hermes itself answers for never see these variables.
+const BLOCKED_ENV: str = "OPENAI_*|OPENROUTER_*|ANTHROPIC_*|LLM_MODEL|GOOGLE_API_KEY|GEMINI_*|VERTEX_*|GOOGLE_APPLICATION_CREDENTIALS|DEEPSEEK_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|TOGETHER_API_KEY|PERPLEXITY_API_KEY|COHERE_API_KEY|FIREWORKS_API_KEY|XAI_API_KEY|HELICONE_API_KEY|PARALLEL_API_KEY|FIRECRAWL_*|TAVILY_API_KEY|EXA_API_KEY|BRAVE_API_KEY|BRAVE_SEARCH_API_KEY|ELEVENLABS_API_KEY|FAL_KEY|BROWSERBASE_*|BROWSER_USE_API_KEY|NOUS_API_KEY|QWEN_API_KEY|DASHSCOPE_API_KEY|KIMI_*|MOONSHOT_API_KEY|MINIMAX_*|GLM_*|ZAI_API_KEY|HF_TOKEN|HUGGING*FACE*_TOKEN|AZURE_ANTHROPIC_KEY|AZURE_OPENAI_*|CUSTOM_API_KEY|AWS_BEARER_TOKEN_BEDROCK|GH_TOKEN|GITHUB_TOKEN|GITHUB_APP_*|COPILOT_*|MODAL_TOKEN_*|DAYTONA_API_KEY|VERCEL_OIDC_TOKEN|VERCEL_TOKEN|VERCEL_PROJECT_ID|VERCEL_TEAM_ID|EMAIL_*|TELEGRAM_*|DISCORD_*|SLACK_*|WHATSAPP_*|SIGNAL_*|MATRIX_*|MATTERMOST_*|FEISHU_*|DINGTALK_*|WECOM_*|QQ_*|YUANBAO_*|MSGRAPH_*|TWILIO_*|HASS_TOKEN|GATEWAY_*|API_SERVER_KEY|WEBHOOK_SECRET|*_BOT_TOKEN|HERMES_*SECRET*|HERMES_*PASSWORD*|HERMES_*TOKEN*|BHERMES_*SECRET*|BHERMES_*PASSWORD*|BHERMES_*TOKEN*|SUDO_PASSWORD|BRV_API_KEY|RETAINDB_*|HINDSIGHT_*|HONCHO_API_KEY|MEM0_API_KEY|BWS_ACCESS_TOKEN|OP_SERVICE_ACCOUNT_TOKEN|OP_CONNECT_TOKEN|OP_SESSION_*"
+
+/// Drops the blocked variables, sets the ones in the file `$1`, then runs the rest.
+priv fn prelude() -> str {
+    "for __bh_v in $$(compgen -e); do case $$__bh_v in $BLOCKED_ENV) unset $$__bh_v;; esac; done; unset __bh_v; if [ -f \"$$1\" ]; then set -a; . \"$$1\"; set +a; fi; shift; exec \"$$@\""
+}
+
+/// Printed before a script's own output in a sandbox. Without it, the script never started.
+const BEGIN_MARK: str = "\u{1e}bh\u{1e}\n"
+
+pub struct Place {
+    /// "local", "docker", "ssh", "singularity", "modal", "daytona" or "vercel_sandbox".
+    pub kind: str
+    /// The program and arguments that run `bash ...` there.
+    pub head: Vec<str> = []
+    /// For Docker: the same, with standard input connected.
+    pub head_in: Vec<str> = []
+    /// The folder for a session's shell state, in the place.
+    pub state: str
+    /// The user's home folder, in the place.
+    pub home: str
+    /// A file on this machine with variables for the command.
+    pub pass: str = ""
+    pub sid: str
+    pub id: str = ""
+}
+
+@derive(Show)
+pub struct PlaceError { pub why: str }
+
+/// Where a sandbox keeps what belongs to `id`. Other people may use an ssh host, and its /tmp is
+/// theirs too.
+pub fn Place.run_dir(p: Place, id: str) -> str { if p.kind == "ssh" { "${p.home}/.bhermes/run/$id" } else { "/tmp/.bhermes/$id" } }
+
+pub fn Place.is_local(p: Place) -> bool { p.kind == "local" }
+
+priv fn joined(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out = a.clone()
+    for x in b { out.push(x.clone()) }
+    out
+}
+
+pub fn sh_quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+priv fn env_line(name: str, value: str) -> str { "$name=${sh_quote(value)}\n" }
+
+/// A setting under `terminal`, which the environment may override as `TERMINAL_NAME`.
+pub fn term_setting(c: Config, name: str, fallback: str) -> str {
+    let env = c.secret(if name == "backend" { "TERMINAL_ENV" } else { "TERMINAL_${std.text.ascii_upper_str(name)}" })
+    if env.is_empty() { c.at("terminal.$name", fallback) } else { env }
+}
+
+priv fn term_on(c: Config, name: str, fallback: bool) -> bool {
+    match std.text.ascii_lower_str(term_setting(c, name, if fallback { "true" } else { "false" })) {
+        "true" | "1" | "yes" | "on" => true
+        _ => false
+    }
+}
+
+/// A list setting. The environment holds it as a JSON array or separated by commas.
+pub fn term_list(c: Config, name: str) -> Vec<str> {
+    let env = c.secret("TERMINAL_${std.text.ascii_upper_str(name)}")
+    if env.is_empty() { return c.names("terminal.$name") }
+    let out: Vec<str> = []
+    let v: Option<std.json.Value> = try std.json.Value.parse(env)
+    if v is .Some(v) && env.starts_with("[") {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } }
+    } else {
+        for x in env.split(",") { if !x.trim().is_empty() { out.push(x.trim()) } }
+    }
+    out
+}
+
+pub fn backend(c: Config) -> str {
+    match term_setting(c, "backend", "local") {
+        "" | "local" => "local"
+        "apptainer" => "singularity"
+        "vercel" => "vercel_sandbox"
+        b => b
+    }
+}
+
+/// True when the sandbox keeps commands away from this machine, so that they need no approval.
+pub fn is_isolated(c: Config) -> bool {
+    match backend(c) {
+        "docker" => term_list(c, "docker_volumes").is_empty() && !term_on(c, "docker_mount_cwd_to_workspace", false) && term_list(c, "docker_extra_args").is_empty()
+        "modal" | "daytona" | "vercel_sandbox" => true
+        _ => false
+    }
+}
+
+/// The folder a session starts in. `cwd` is where the program was started.
+pub fn start_cwd(c: Config, cwd: str) -> str {
+    let b = backend(c)
+    if b == "local" { return cwd.clone() }
+    if b == "docker" && term_on(c, "docker_mount_cwd_to_workspace", false) { return "/workspace" }
+    let set = term_setting(c, "cwd", "")
+    let usable = set.starts_with("/") || set.starts_with("~")
+    // A folder of this machine means nothing inside a container.
+    if usable && (b == "ssh" || !set.starts_with("/home/") && !set.starts_with("/Users/") && set != cwd) { return set }
+    match b {
+        "ssh" | "daytona" => "~"
+        "vercel_sandbox" => "/vercel/sandbox"
+        _ => "/root"
+    }
+}
+
+/// The session at the top of a chain of subagents, which owns the sandbox.
+priv fn root_sid(sid: str) -> str {
+    let n = sid.len()
+    if n > 14 && sid[n - 14..n - 12] == "-c" && is_hex(sid[n - 12..].clone()) { return root_sid(sid[..n - 14].clone()) }
+    sid.clone()
+}
+
+priv fn is_hex(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    !s.is_empty()
+}
+
+priv fn short_hash(s: str) -> str { "${std.hash.fnv1a(std.bytes.of_str(s).view_of())}" }
+
+/// Names that `terminal.env_passthrough` may not open: they belong to Hermes itself.
+priv fn is_blocked_name(name: str) -> bool {
+    for p in BLOCKED_ENV.split("|") { if walk.Glob.parse(p).matches(name, .File) { return true } }
+    false
+}
+
+priv fn is_env_name(s: str) -> bool {
+    if s.is_empty() || s.byte(0) >= '0' && s.byte(0) <= '9' { return false }
+    for b in std.bytes.of_str(s) { if !(b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z') { return false } }
+    true
+}
+
+/// The variables that go into the place, by name. Their values never appear in an argument list.
+priv fn passed_env(c: Config) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let b = backend(c)
+    let names: Vec<str> = if b == "ssh" && !term_on(c, "ssh_passthrough_env", true) { [] } else { term_list(c, "env_passthrough") }
+    for n in names { if is_env_name(n) && !is_blocked_name(n) && !c.secret(n).is_empty() { out.push((n.clone(), c.secret(n))) } }
+    // The person names these for the container itself, so they may be any variable.
+    if b == "docker" {
+        for n in term_list(c, "docker_forward_env") { if is_env_name(n) && !c.secret(n).is_empty() { out.push((n.clone(), c.secret(n))) } }
+        for n in c.names("terminal.docker_env") { if is_env_name(n) { out.push((n.clone(), c.at("terminal.docker_env.$n", ""))) } }
+    }
+    out
+}
+
+/// The names of the variables that go into the place.
+pub fn passed_names(c: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in passed_env(c) { out.push(v.0.clone()) }
+    out
+}
+
+/// Writes the variables for the place, and for the client program that reaches it, to a file. The
+/// folder it is in is closed to others.
+priv fn write_pass(c: Config, dir: str) -> str needs { std.sys.Fs } fails { PlaceError } {
+    let text = ""
+    for v in passed_env(c) { text.push(env_line(v.0, v.1)) }
+    let mine: [str] = match backend(c) {
+        "modal" => ["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"]
+        "daytona" => ["DAYTONA_API_KEY", "DAYTONA_API_URL", "DAYTONA_TARGET"]
+        "vercel_sandbox" => ["VERCEL_TOKEN", "VERCEL_OIDC_TOKEN", "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID"]
+        _ => []
+    }
+    for n in mine { if !c.secret(n).is_empty() { text.push(env_line(n, c.secret(n))) } }
+    if backend(c) == "local" {
+        let files = term_list(c, "shell_init_files")
+        if files.is_empty() && term_on(c, "auto_source_bashrc", true) { files = [".profile", ".bash_profile", ".bashrc"] }
+        let full: Vec<str> = []
+        for f in files { full.push(full_path(c, c.user_home, f)) }
+        text.push(env_line("__BH_INIT", std.text.join(full, ":")))
+    }
+    let path = "$dir/pass"
+    let old: Option<str> = try std.sys.Fs.read_text(path)
+    if old is .Some(o) && o == text { return path }
+    match try std.sys.Fs.write_atomic(path, text) { .Ok(_) => path, .Err(e) => fail PlaceError { why: "$e" } }
+}
+
+/// The command that runs `script` with `args` as `$1`, `$2`, ... in the place.
+pub fn Place.command(p: Place, script: str, args: Vec<str>, with_input: bool) -> std.sys.Command {
+    let cmd = std.sys.command("bash")
+    cmd.args = ["--norc", "--noprofile", "-c", prelude(), "bhermes", p.pass.clone()]
+    let run: Vec<str> = ["bash", "--norc", "--noprofile", "-c", if p.is_local() { script.clone() } else { "printf '\\036bh\\036\\n'; exec 2>&1; $script" }, "bhermes"]
+    for a in args { run.push(a.clone()) }
+    for h in (if with_input && !p.head_in.is_empty() { p.head_in } else { p.head }) { cmd.args.push(h.clone()) }
+    if p.kind == "ssh" {
+        // sshd hands one string to the login shell.
+        let q: Vec<str> = []
+        for w in run { q.push(sh_quote(w)) }
+        cmd.args.push(std.text.join(q, " "))
+    } else {
+        for w in run { cmd.args.push(w.clone()) }
+    }
+    cmd
+}
+
+/// Where the tools work, for the system prompt: this machine, or the sandbox and nothing of this one.
+pub fn place_hint(c: Config, cwd: str) -> str {
+    let kind = backend(c)
+    if kind == "local" { return "User home directory: ${c.user_home}\nCurrent working directory: $cwd" }
+    let what = match kind {
+        "docker" => "a Docker container (Linux)"
+        "modal" => "a Modal sandbox (Linux)"
+        "daytona" => "a Daytona workspace (Linux)"
+        "vercel_sandbox" => "a Vercel sandbox (Linux)"
+        "ssh" => "a remote host reached over SSH (likely Linux)"
+        _ => "a $kind environment (likely Linux)"
+    }
+    "Terminal backend: $kind. Your `terminal`, `read_file`, `write_file`, `patch`, and `search_files` tools all operate inside $what — NOT on the machine where Hermes itself runs. The sandbox's OS, current user, $$HOME, and working directory are not listed here. If you need them, probe directly with a terminal call like `uname -a && whoami && pwd`."
+}
+
+/// Whether commands run somewhere else than on this machine.
+pub fn is_sandboxed(c: Config) -> bool { backend(c) != "local" }
+
+/// Runs a script in the place. A sandbox that went away is started again, once.
+pub fn in_place(c: Config, mut p: Place, script: str, args: Vec<str>, input: Option<std.bytes.Bytes>, limit_ns: u64) -> Ran
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { PlaceError } {
+    for attempt in 0..2 {
+        let cmd = p.command(script, args, input is .Some(_))
+        let r = match try run_with_input(cmd, input, limit_ns) { .Ok(r) => r, .Err(e) => fail PlaceError { why: "$e" } }
+        if p.is_local() { return r }
+        if (try r.out.find(BEGIN_MARK)).ok() is .Some(i) {
+            r.out = r.out[i + BEGIN_MARK.len()..].clone()
+            return r
+        }
+        if r.timed_out || std.tasks.scope_cancelled() { return r }
+        let gone = r.out.contains("No such container") || r.out.contains("is not running") || r.out.contains("No such exec") || r.out.contains("not found") || r.out.contains("no instance")
+        if attempt == 1 || !gone { fail PlaceError { why: place_trouble(p.kind, r.out) } }
+        let _: Option<()> = try std.sys.Fs.remove("${shell_dir(c, p.sid)}/place")
+        p = open_place(c, p.sid)?
+    }
+    fail PlaceError { why: "unreachable" }
+}
+
+priv fn place_trouble(kind: str, out: str) -> str {
+    let what = clip(out.trim(), 2000)
+    match kind {
+        "ssh" => "SSH connection failed: $what\nCheck terminal.ssh_host, ssh_user, ssh_port and ssh_key, and that `ssh` with the same values works without a password prompt."
+        "docker" => "Docker could not run the command: $what"
+        _ => "The $kind sandbox could not run the command: $what"
+    }
+}
+
+/// The place for `c`, started if needed. Repeated calls in a session are cheap.
+pub fn open_place(c: Config, sid: str) -> Place needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { PlaceError } {
+    let dir = shell_dir(c, sid)
+    match try { make_private_dir("${c.home}/shell")?; std.sys.Fs.make_dir_all(dir)? } { .Ok(_) => {}, .Err(e) => fail PlaceError { why: "$e" } }
+    let kind = backend(c)
+    let p = Place { kind: kind.clone(), state: dir.clone(), home: c.user_home.clone(), sid: sid.clone() }
+    p.pass = write_pass(c, dir)?
+    if kind == "local" { return p }
+    p.state = "/tmp/.bhermes/$sid"
+    let saved: Option<str> = try std.sys.Fs.read_text("$dir/place")
+    if saved is .Some(s) {
+        let l = s.split("\n")
+        if l.len() >= 3 && l[0] == kind {
+            p.id = l[1].clone()
+            p.home = l[2].clone()
+            if kind == "ssh" { p.state = p.run_dir(sid) }
+            set_head(c, mut p)?
+            return p
+        }
+    }
+    // One task starts the sandbox, and the others that ask at the same time find it running.
+    let fd = match try std.sys.Fs.open("${c.home}/shell/place.lock", .ReadWriteCreate) { .Ok(f) => f, .Err(e) => fail PlaceError { why: "$e" } }
+    defer { let _: Option<()> = try std.sys.Fs.close(move fd) }
+    let _: Option<()> = try std.sys.Fs.lock(fd, .Exclusive)
+    p.id = match kind {
+        "docker" => docker_open(c, sid)?
+        "ssh" => ssh_target(c)?
+        "singularity" => singularity_open(c, sid)?
+        "modal" | "daytona" | "vercel_sandbox" => cloud_open(c, sid, p.pass)?
+        _ => fail PlaceError { why: "Unknown terminal.backend '$kind'. Use local, docker, ssh, singularity, modal, daytona or vercel_sandbox." }
+    }
+    set_head(c, mut p)?
+    let first = if kind == "ssh" { ".bhermes/run/$sid" } else { p.state.clone() }
+    let r = match try run_bounded(p.command("umask 077; cd && mkdir -p \"$$1\" && pwd -P", [first], false), 60_000_000_000) { .Ok(r) => r, .Err(e) => fail PlaceError { why: "$e" } }
+    let at = (try r.out.find(BEGIN_MARK)).ok()
+    let .Some(at) = at else { fail PlaceError { why: place_trouble(kind, r.out) } }
+    let home = r.out[at + BEGIN_MARK.len()..].trim()
+    if r.code != 0 || !home.starts_with("/") { fail PlaceError { why: place_trouble(kind, home) } }
+    p.home = home.clone()
+    if kind == "ssh" { p.state = p.run_dir(sid) }
+    sync_files(c, p)?
+    match try std.sys.Fs.write_atomic("$dir/place", "$kind\n${p.id}\n$home\n") { .Ok(_) => {}, .Err(e) => fail PlaceError { why: "$e" } }
+    p
+}
+
+priv fn set_head(c: Config, mut p: Place) fails { PlaceError } {
+    match p.kind {
+        "docker" => {
+            let env: Vec<str> = []
+            for v in passed_env(c) {
+                env.push("-e")
+                env.push(v.0.clone())
+            }
+            let h: Vec<str> = [docker_bin(c), "exec", "-w", "/"]
+            p.head = joined(h, env)
+            p.head.push(p.id.clone())
+            let i: Vec<str> = [docker_bin(c), "exec", "-i", "-w", "/"]
+            p.head_in = joined(i, env)
+            p.head_in.push(p.id.clone())
+        }
+        "ssh" => p.head = ssh_head(c)?
+        "singularity" => p.head = [singularity_bin(c), "exec", "--pwd", "/", "instance://${p.id}"]
+        _ => p.head = cloud_head(c, mut p)
+    }
+}
+
+/// Files of this machine that the person lets into the sandbox: `terminal.credential_files`, by
+/// their path under the home folder. Hermes's own stores never go.
+pub fn credential_files(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let home = std.sys.Fs.resolve(c.home) ?? c.home.clone()
+    for rel in c.names("terminal.credential_files") {
+        if rel.starts_with("/") || rel.starts_with("~") || rel.contains("\n") || rel.contains(":") { continue }
+
+        let real = std.sys.Fs.resolve("$home/$rel") ?? ""
+        if !real.starts_with("$home/") { continue }
+        let inner = real[home.len() + 1..].clone()
+        match inner.split("/")[0] {
+            ".env" | "config.yaml" | "auth.json" | "mcp-tokens" | "state.db" | "state.db-wal" | "pairing" | "shell" | "sessions" | "google_oauth.json" | "memories" => continue
+            _ => {}
+        }
+        if inner.ends_with(".env") || inner.ends_with(".db") { continue }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(real)
+        if st is .Some(s) && s.kind is .File { out.push(inner) }
+    }
+    out
+}
+
+/// Copies skills and credential files to a machine that cannot mount them.
+priv fn sync_files(c: Config, p: Place) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { PlaceError } {
+    if p.kind == "docker" || p.kind == "singularity" || p.kind == "ssh" && !term_on(c, "ssh_sync_files", true) { return }
+    let names = credential_files(c)
+    if std.sys.Fs.exists("${c.home}/skills") ?? false { names.push("skills") }
+    if names.is_empty() { return }
+    let tar = std.sys.command("tar")
+    tar.args = ["-czhf", "-", "--exclude=*.sock", "--exclude=.git", "-C", c.home.clone(), "--"]
+    for n in names { tar.args.push(n.clone()) }
+    tar.timeout_ns = 120_000_000_000
+    let pack = match try std.sys.run_bytes(tar, 500_000_000) { .Ok(r) => r, .Err(e) => fail PlaceError { why: "Could not pack the skills for the sandbox: $e" } }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(pack.stdout.view_of())
+    let cmd = p.command("umask 077; mkdir -p \"$$1\" && tar -xzf - -C \"$$1\"", ["${p.home}/.bhermes"], true)
+    let r = match try run_with_input(cmd, .Some(b), 300_000_000_000) { .Ok(r) => r, .Err(e) => fail PlaceError { why: "$e" } }
+    if r.code != 0 { fail PlaceError { why: "Could not copy the skills to the sandbox: ${clip(r.out, 500)}" } }
+}
+
+// Docker -------------------------------------------------------------------------------------
+
+priv fn docker_bin(c: Config) -> str {
+    let set = c.secret("HERMES_DOCKER_BINARY")
+    if set.is_empty() { "docker" } else { set }
+}
+
+priv fn docker_image(c: Config, name: str) -> str { term_setting(c, name, "nousresearch/hermes-sandbox:desktop") }
+
+/// Runs a client program and answers its output, or why it failed.
+priv fn client(args: Vec<str>, secs: u64, what: str) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { PlaceError } {
+    let cmd = std.sys.command(args[0])
+    cmd.args = args[1..].to_vec()
+    let r = match try run_bounded(cmd, secs * 1_000_000_000) { .Ok(r) => r, .Err(e) => fail PlaceError { why: "$what: $e" } }
+    if r.code != 0 { fail PlaceError { why: "$what: ${clip(r.out.trim(), 1500)}" } }
+    r.out.trim()
+}
+
+/// "" when the container may see `cwd`, or why not.
+priv fn mount_refusal(c: Config, cwd: str) -> str {
+    for secret in [c.user_home.clone(), c.home.clone()] {
+        if cwd == "/" || cwd == secret || under(secret, cwd) { return "terminal.docker_mount_cwd_to_workspace would expose $secret to the container. Start in a project folder." }
+    }
+    if under(cwd, c.home) { return "terminal.docker_mount_cwd_to_workspace cannot mount a folder inside ${c.home}." }
+    ""
+}
+
+/// The arguments of `docker run`, without the name and the labels.
+priv fn docker_options(c: Config, key: str, host_user: str) -> Vec<str> needs { std.sys.Fs } fails { PlaceError } {
+    let a: Vec<str> = ["--init", "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE", "--cap-add", "CHOWN", "--cap-add", "FOWNER",
+        "--security-opt", "no-new-privileges", "--pids-limit", "2048",
+        "--tmpfs", "/tmp:rw,nosuid,size=512m", "--tmpfs", "/var/tmp:rw,noexec,nosuid,size=256m", "--tmpfs", "/run:rw,noexec,nosuid,size=64m"]
+    if term_on(c, "docker_run_as_host_user", false) && !host_user.is_empty() {
+        a.push("--user")
+        a.push(host_user.clone())
+    } else {
+        for cap in ["SETUID", "SETGID"] {
+            a.push("--cap-add")
+            a.push(cap.clone())
+        }
+    }
+    let cpu = term_setting(c, "container_cpu", "1")
+    if cpu != "0" {
+        a.push("--cpus")
+        a.push(cpu)
+    }
+    let memory = parsed_u64(term_setting(c, "container_memory", "5120")) ?? 5120
+    if memory > 0 {
+        a.push("--memory")
+        a.push("${memory}m")
+    }
+    let shm = term_setting(c, "docker_shm_size", "1g")
+    if !shm.is_empty() {
+        a.push("--shm-size")
+        a.push(shm)
+    }
+    let extra = term_list(c, "docker_extra_args")
+    if !term_on(c, "docker_network", true) {
+        for e in extra { if e.starts_with("--net") { fail PlaceError { why: "terminal.docker_network is false, but docker_extra_args sets a network. Remove one of them." } } }
+        a.push("--network=none")
+    }
+    let dir = "${c.home}/sandboxes/docker/$key"
+    let mount_cwd = term_on(c, "docker_mount_cwd_to_workspace", false)
+    if mount_cwd {
+        let cwd = std.sys.Fs.resolve(".") ?? "/"
+        let no = mount_refusal(c, cwd)
+        if !no.is_empty() { fail PlaceError { why: no } }
+        a.push("-v")
+        a.push("$cwd:/workspace")
+    }
+    if term_on(c, "container_persistent", true) {
+        for part in [("home", "/root"), ("workspace", "/workspace")] {
+            if part.0 == "workspace" && mount_cwd { continue }
+            match try std.sys.Fs.make_dir_all("$dir/${part.0}") { .Ok(_) => {}, .Err(e) => fail PlaceError { why: "$e" } }
+            a.push("-v")
+            a.push("$dir/${part.0}:${part.1}")
+        }
+    } else {
+        for t in ["/home:rw,exec,size=1g", "/root:rw,exec,size=1g"] {
+            a.push("--tmpfs")
+            a.push(t.clone())
+        }
+        if !mount_cwd {
+            a.push("--tmpfs")
+            a.push("/workspace:rw,exec,size=10g")
+        }
+    }
+    for v in term_list(c, "docker_volumes") {
+        if !v.contains(":") { fail PlaceError { why: "terminal.docker_volumes: '$v' is not host:container" } }
+        a.push("-v")
+        a.push(if v.starts_with("~") { full_path(c, "/", v) } else { v.clone() })
+    }
+    if std.sys.Fs.exists("${c.home}/skills") ?? false {
+        a.push("-v")
+        a.push("${c.home}/skills:/root/.bhermes/skills:ro")
+    }
+    for f in credential_files(c) {
+        a.push("-v")
+        a.push("${c.home}/$f:/root/.bhermes/$f:ro")
+    }
+    for e in extra { a.push(e.clone()) }
+    a
+}
+
+priv fn docker_key(c: Config, sid: str) -> str {
+    let shared = term_setting(c, "docker_shared_container_key", "")
+    if !shared.is_empty() { return "shared-${short_hash(shared)}" }
+    if term_on(c, "container_persistent", true) { "default" } else { clip(root_sid(sid).replace("/", "_"), 60) }
+}
+
+priv fn docker_open(c: Config, sid: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { PlaceError } {
+    let bin = docker_bin(c)
+    let key = docker_key(c, sid)
+    let user = if term_on(c, "docker_run_as_host_user", false) { client(["bash", "-c", "echo $$(id -u):$$(id -g)"], 5, "id")? } else { "" }
+    let opts = docker_options(c, key, user)?
+    let image = docker_image(c, "docker_image")
+    let owner = short_hash(c.home)
+    let want = short_hash("${std.text.join(opts, "\n")}\n$image")
+    let rows = client([bin.clone(), "ps", "-a", "--filter", "label=bhermes-agent=$owner", "--filter", "label=bhermes-task=$key", "--format", "{{.ID}} {{.State}} {{.Label \"bhermes-config\"}}"], 30, "Docker is not available")?
+    for row in rows.split("\n") {
+        let w = std.text.split_whitespace(row)
+        if w.len() < 2 { continue }
+        if w.len() >= 3 && w[2] == want {
+            if w[1] != "running" && (try client([bin.clone(), "start", w[0].clone()], 60, "docker start")) is .Err(_) {
+                let _ = try client([bin.clone(), "rm", "-f", w[0].clone()], 30, "docker rm")
+                continue
+            }
+            return w[0].clone()
+        }
+        // The settings changed since this one was made. What it kept lives in the mounted folders.
+        let _ = try client([bin.clone(), "rm", "-f", w[0].clone()], 30, "docker rm")
+    }
+    let run: Vec<str> = [bin, "run", "-d", "--name", "bhermes-$owner-$key", "--label", "bhermes-agent=$owner", "--label", "bhermes-task=$key", "--label", "bhermes-config=$want", "-w", "/"]
+    for o in opts { run.push(o.clone()) }
+    for w in [image, "sleep", "infinity"] { run.push(w.clone()) }
+    let out = client(run, 600, "docker run failed")?
+    // A first pull prints its progress before the container id.
+    let l = out.split("\n")
+    l[l.len() - 1].trim()
+}
+
+// SSH ----------------------------------------------------------------------------------------
+
+priv fn ssh_bin(c: Config) -> str { term_setting(c, "ssh_binary", "ssh") }
+
+priv fn ssh_target(c: Config) -> str fails { PlaceError } {
+    let host = term_setting(c, "ssh_host", "")
+    let user = term_setting(c, "ssh_user", "")
+    if host.is_empty() || user.is_empty() { fail PlaceError { why: "The ssh backend needs terminal.ssh_host and terminal.ssh_user." } }
+    for bad in [" ", "\n", "@", "'", "\""] { if host.contains(bad) || user.contains(bad) { fail PlaceError { why: "terminal.ssh_host or ssh_user is not a plain name" } } }
+    if host.starts_with("-") || user.starts_with("-") { fail PlaceError { why: "terminal.ssh_host or ssh_user is not a plain name" } }
+    "$user@$host"
+}
+
+priv fn ssh_socket(c: Config) -> str {
+    let s = "${c.home}/shell/ssh-${short_hash("${term_setting(c, "ssh_user", "")}@${term_setting(c, "ssh_host", "")}:${term_setting(c, "ssh_port", "22")}")}"
+    // A socket path has a hard limit, and ssh adds a suffix while it connects.
+    if s.len() > 84 { "" } else { s }
+}
+
+priv fn ssh_head(c: Config) -> Vec<str> fails { PlaceError } {
+    let target = ssh_target(c)?
+    let a: Vec<str> = [ssh_bin(c)]
+    let opts: Vec<str> = ["BatchMode=yes", "StrictHostKeyChecking=accept-new", "ConnectTimeout=10", "ServerAliveInterval=15", "ServerAliveCountMax=3", "LogLevel=ERROR"]
+    let sock = ssh_socket(c)
+    if !sock.is_empty() { for o in ["ControlPath=$sock", "ControlMaster=auto", "ControlPersist=300"] { opts.push(o.clone()) } }
+    for v in passed_env(c) { opts.push("SendEnv=${v.0}") }
+    let key = term_setting(c, "ssh_key", "")
+    if !key.is_empty() {
+        a.push("-i")
+        a.push(full_path(c, c.user_home, key))
+        opts.push("IdentitiesOnly=yes")
+    }
+    for o in opts {
+        a.push("-o")
+        a.push(o.clone())
+    }
+    a.push("-p")
+    a.push("${parsed_u64(term_setting(c, "ssh_port", "22")) ?? 22}")
+    a.push("--")
+    a.push(target)
+    a
+}
+
+// Singularity --------------------------------------------------------------------------------
+
+priv fn singularity_bin(c: Config) -> str { term_setting(c, "singularity_binary", "singularity") }
+
+priv fn singularity_open(c: Config, sid: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { PlaceError } {
+    let key = docker_key(c, sid)
+    let name = "bhermes-${short_hash(c.home)}-$key"
+    let bin = singularity_bin(c)
+    let have = client([bin.clone(), "instance", "list", name.clone()], 30, "Singularity is not available")?
+    if have.contains(name) { return name }
+    let run: Vec<str> = [bin, "instance", "start", "--containall", "--no-home"]
+    if term_on(c, "container_persistent", true) {
+        let dir = "${c.home}/sandboxes/singularity/$key"
+        for part in ["home", "workspace"] { match try std.sys.Fs.make_dir_all("$dir/$part") { .Ok(_) => {}, .Err(e) => fail PlaceError { why: "$e" } } }
+        for b in ["$dir/home:/root", "$dir/workspace:/workspace"] {
+            run.push("--bind")
+            run.push(b.clone())
+        }
+    }
+    run.push("--writable-tmpfs")
+    if std.sys.Fs.exists("${c.home}/skills") ?? false {
+        run.push("--bind")
+        run.push("${c.home}/skills:/root/.bhermes/skills:ro")
+    }
+    for f in credential_files(c) {
+        run.push("--bind")
+        run.push("${c.home}/$f:/root/.bhermes/$f:ro")
+    }
+    let memory = parsed_u64(term_setting(c, "container_memory", "5120")) ?? 5120
+    if memory > 0 {
+        run.push("--memory")
+        run.push("${memory}M")
+    }
+    let cpu = term_setting(c, "container_cpu", "1")
+    if cpu != "0" {
+        run.push("--cpus")
+        run.push(cpu)
+    }
+    run.push(term_setting(c, "singularity_image", "docker://nousresearch/hermes-sandbox:desktop"))
+    run.push(name.clone())
+    let _ = client(run, 900, "singularity instance start failed")?
+    name
+}
+
+/// Ends a session's use of its sandbox. Subagents share the sandbox of their parent.
+pub fn close_place(c: Config, sid: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let kind = backend(c)
+    let dir = shell_dir(c, sid)
+    let saved: Option<str> = try std.sys.Fs.read_text("$dir/place")
+    let .Some(saved) = saved else { return }
+    let got: std.Result<Place, PlaceError> = try open_place(c, sid)
+    let .Ok(p) = got else { return }
+    let _ = try run_bounded(p.command("rm -rf -- \"$$1\"", [p.state.clone()], false), 20_000_000_000)
+    let _: Option<()> = try std.sys.Fs.remove("$dir/place")
+    if root_sid(sid) != sid || saved.is_empty() { return }
+    let keep = term_on(c, "container_persistent", true)
+    match kind {
+        "docker" => {
+            if !keep { let _ = try client([docker_bin(c), "rm", "-f", p.id.clone()], 30, "docker rm") } else if !term_on(c, "docker_persist_across_processes", true) { let _ = try client([docker_bin(c), "stop", "-t", "2", p.id.clone()], 30, "docker stop") }
+        }
+        "ssh" => if !ssh_socket(c).is_empty() { let _ = try client([ssh_bin(c), "-o", "ControlPath=${ssh_socket(c)}", "-O", "exit", p.id.clone()], 5, "ssh") }
+        "singularity" => if !keep { let _ = try client([singularity_bin(c), "instance", "stop", p.id.clone()], 30, "singularity") }
+        _ => cloud_close(c, sid, p)
+    }
+}
+
+/// The configuration as it looks from inside the place: its home folders are the sandbox's.
+pub fn place_config(c: Config, p: Place) -> Config {
+    let i = c.clone()
+    if !p.is_local() {
+        i.user_home = p.home.clone()
+        i.home = "${p.home}/.bhermes"
+    }
+    i
+}
+
+test "container options follow the settings" {
+    provide { std.sys.Host } {
+        let c = test_config("opts")
+        c.yaml_text = "terminal:\n  backend: docker\n  docker_network: false\n  container_memory: 100\n  docker_volumes: ['/data:/data']\n"
+        let a = std.text.join(docker_options(c, "default", "")?, " ")
+        assert a.contains("--cap-drop ALL") && a.contains("--memory 100m") && a.contains("--network=none") && a.contains("/data:/data") && a.contains("/sandboxes/docker/default/home:/root")
+        assert !is_isolated(c)
+        c.yaml_text = "terminal:\n  backend: docker\n  docker_network: false\n  docker_extra_args: ['--network=host']\n"
+        assert (try docker_options(c, "default", "")) is .Err(_)
+        assert !mount_refusal(c, "/tmp").is_empty() && mount_refusal(c, "/srv/project").is_empty()
+    }
+}
+
+test "only allowed variables and files go into a sandbox" {
+    provide { std.sys.Host } {
+        let c = test_config("pass")
+        c.yaml_text = "terminal:\n  env_passthrough: [MY_KEY, OPENAI_API_KEY, 'BAD NAME']\n  credential_files: [ok.json, .env, ../x, /etc/passwd, link.json]\n"
+        c.env_text = "MY_KEY=a'b\nOPENAI_API_KEY=x\n"
+        assert passed_env(c).len() == 1 && env_line("A", "a'b") == "A='a'\\''b'\n"
+        std.sys.Fs.make_dir_all(c.home)?
+        for f in ["ok.json", ".env"] { std.sys.Fs.write_atomic("${c.home}/$f", "x")? }
+        let _: Option<()> = try std.sys.Fs.symlink("/etc/passwd", "${c.home}/link.json")
+        assert credential_files(c) == ["ok.json"]
+        std.sys.Fs.remove_tree(c.home)?
+    }
+}
+
+test "subagents use the sandbox of their parent" {
+    assert root_sid("20270101_1-c0123456789ab-cabcdefabcdef") == "20270101_1" && root_sid("my-chat") == "my-chat"
+}
+
+/// Stands in for docker and ssh: keeps one "container" and runs its commands on this machine.
+const FAKE_CLIENT: str = r#"#!/bin/bash
+d=$(dirname "$0"); echo "$*" >> "$d/calls"
+case $1 in
+  ps) [ -f "$d/up" ] && cat "$d/up"; exit 0;;
+  run) for a in "$@"; do case $a in bhermes-config=*) echo "c1 running ${a#bhermes-config=}" > "$d/up";; esac; done; echo c1; exit 0;;
+  rm) rm -f "$d/up"; exit 0;;
+  exec) shift; while [ "$1" != c1 ]; do shift; done; shift
+    [ -f "$d/up" ] || { echo "Error response from daemon: No such container: c1" >&2; exit 1; }
+    exec "$@";;
+  -o|-i) while [ "$1" != -- ]; do [ "$1" = -O ] && exit 0; shift; done; echo "Welcome"; export HOME="$d"; exec bash -c "$3";;
+esac
+"#
+
+pub fn fake_place(c: Config) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${c.home}/bin")?
+    std.sys.Fs.write_atomic("${c.home}/bin/fake", FAKE_CLIENT)?
+    let chmod = std.sys.command("chmod")
+    chmod.args = ["755", "${c.home}/bin/fake"]
+    let _ = std.sys.Process.run_status(chmod)?
+}
+
+test "a container and an ssh host run commands, and a lost container is made again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for kind in ["docker", "ssh"] {
+            let c = test_config("place-$kind")
+            let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+            std.sys.Fs.make_dir_all(c.home)?
+            fake_place(c)?
+            c.env_text = "MY_KEY=it's\nHERMES_DOCKER_BINARY=${c.home}/bin/fake\nTERMINAL_SSH_BINARY=${c.home}/bin/fake\n"
+            c.yaml_text = "terminal:\n  backend: $kind\n  env_passthrough: [MY_KEY]\n  ssh_host: h\n  ssh_user: u\n  ssh_sync_files: false\n"
+            let cwd = "/tmp"
+            let a = run_terminal(c, "s", mut cwd, cmd_arg(r#"{"command":"cd /usr; X=5; export X; echo \"$MY_KEY\"; exit 3"}"#), Shell {})
+            assert a.contains("\"output\":\"it's\"") && a.contains("\"exit_code\":3") && cwd == "/usr"
+            if kind == "docker" { std.sys.Fs.remove("${c.home}/bin/up")? }
+            let b = run_terminal(c, "s", mut cwd, cmd_arg(r#"{"command":"echo $X; pwd; echo err >&2"}"#), Shell {})
+            assert b.contains(r#""output":"5\n/usr\nerr""#)
+            let t = run_terminal(c, "s", mut cwd, cmd_arg(r#"{"command":"echo early; sleep 31.7","timeout":1}"#), Shell {})
+            assert t.contains("early") && t.contains("\"exit_code\":124")
+            let bg = run_terminal(c, "s", mut cwd, cmd_arg(r#"{"command":"echo hi; exit 4","background":true,"notify":true}"#), Shell {})
+            assert bg.contains("\"notify_on_complete\":true")
+            let n = last_news(c, "s")
+            assert n.len() == 1 && n[0].contains("exit code 4") && n[0].contains("hi")
+            let p = open_place(c, "s")?
+            assert disk_stat(c, mut p, "/nope").kind == "missing"
+            disk_write(c, mut p, "/tmp/bh-place-$kind/a b.txt", "x\u{0}y")?
+            assert disk_read(c, mut p, "/tmp/bh-place-$kind/a b.txt")?.len() == 3 && disk_stat(c, mut p, "/tmp/bh-place-$kind/a b.txt").size == 3
+            std.sys.Fs.remove_tree("/tmp/bh-place-$kind")?
+            let calls = std.sys.Fs.read_text("${c.home}/bin/calls")?
+            assert !calls.contains("it's")
+            close_shell(c, "s")
+            std.sys.Fs.remove_tree(c.home)?
+        }
+    }
+}

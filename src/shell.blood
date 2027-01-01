@@ -1,0 +1,754 @@
+/// Reads a shell command the way a shell would, without running it, so that the approval rules see
+/// the commands behind quotes, substitutions, wrappers such as `sudo`, and `sh -c` strings.
+namespace bhermes
+
+/// One word, with its quotes removed.
+priv struct ShWord { text: str, quoted: bool = false, op: bool = false }
+
+/// A simple command. `piped` means that it reads what command `from` writes.
+priv struct ShCommand {
+    words: Vec<ShWord> = []
+    docs: Vec<str> = []
+    piped: bool = false
+    from: u64 = 0
+    /// What is left of the words after each wrapper (`sudo`, `env`, `timeout 5`). The last one is
+    /// the program that really runs.
+    layers: Vec<Vec<str>> = []
+    /// Where its output and its input redirections point.
+    writes: Vec<str> = []
+    reads: Vec<str> = []
+}
+
+/// Everything a command line would run.
+priv struct ShRead {
+    commands: Vec<ShCommand> = []
+    /// The text itself without here-documents that are only data, and the same with quoted text blanked.
+    plain: Vec<str> = []
+    masked: Vec<str> = []
+    /// sudo is told to read its password from standard input.
+    sudo_stdin: bool = false
+    /// Nested or long beyond what is read here: not everything was seen.
+    deep: bool = false
+    /// Text that the shell expands a second time.
+    odd: bool = false
+    /// Commands for another machine, through ssh.
+    remote: Vec<str> = []
+}
+
+priv struct ShDoc { word: str, tabs: bool, literal: bool, cmd: Option<u64> = .None }
+
+priv struct Sh {
+    s: Vec<u8>
+    i: u64 = 0
+    mask: Vec<u8>
+    vars: Map<str, str> = Map.new()
+    commands: Vec<ShCommand> = []
+    /// The command being read.
+    now: ShCommand = .{}
+    piped: bool = false
+    waiting: Vec<ShDoc> = []
+    drop: Vec<(u64, u64, u64)> = []
+    payloads: Vec<str> = []
+    level: u64 = 0
+    deep: bool = false
+    odd: bool = false
+}
+
+priv fn sh_at(sh: Sh, i: u64) -> u8 { if i < sh.s.len() { sh.s[i] } else { 0 } }
+
+priv fn sh_slice(sh: Sh, a: u64, b: u64) -> str {
+    let e = std.num.min(b, sh.s.len())
+    if a >= e { return "" }
+    std.text.from_utf8_lossy(sh.s.view_of()[a..e])
+}
+
+priv fn is_name_byte(b: u8) -> bool { b == '_' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' }
+
+/// `NAME=value`: how long the name is, or 0.
+priv fn assigned(w: str) -> u64 {
+    let n: u64 = 0
+    while n < w.len() && is_name_byte(w.byte(n)) { n += 1 }
+    if n == 0 || w.byte(0) >= '0' && w.byte(0) <= '9' || n >= w.len() { return 0 }
+    if w.byte(n) == '=' { n } else { 0 }
+}
+
+priv fn sh_finish(mut sh: Sh) {
+    let c = sh.now.clone()
+    sh.now = .{}
+    while !c.words.is_empty() && !c.words[0].quoted && !c.words[0].op {
+        match c.words[0].text {
+            "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" | "}" | "fi" | "done" | "esac" | "coproc" => { let _: Option<ShWord> = try c.words.remove(0) }
+            _ => break
+        }
+    }
+    if c.words.is_empty() && c.docs.is_empty() && c.writes.is_empty() { return }
+    c.piped = sh.piped && !sh.commands.is_empty()
+    c.from = if c.piped { sh.commands.len() - 1 } else { 0 }
+    sh.piped = false
+    let first: u64 = if c.words.is_empty() { 0 } else if c.words[0].text == "export" || c.words[0].text == "declare" || c.words[0].text == "readonly" || c.words[0].text == "local" { 1 } else { 0 }
+    let only = !c.words.is_empty()
+    for i in first..c.words.len() { if assigned(c.words[i].text) == 0 { only = false } }
+    if only { for i in first..c.words.len() {
+        let w = c.words[i].text.clone()
+        let n = assigned(w)
+        if w[0..n] == "PS4" || w[0..n] == "PROMPT_COMMAND" { sh.odd = true }
+        sh.vars.insert(w[0..n].clone(), w[n + 1..].clone())
+    } }
+    let at = sh.commands.len()
+    for i in 0..sh.waiting.len() { if sh.waiting[i].cmd is .None { sh.waiting[i].cmd = .Some(at) } }
+    sh.commands.push(move c)
+}
+
+priv fn has_byte(set: str, b: u8) -> bool {
+    for i in 0..set.len() { if set.byte(i) == b { return true } }
+    false
+}
+
+/// The character at byte `i`, or "" in or at a longer one.
+priv fn char_at(w: str, i: u64) -> str { if i < w.len() && w.byte(i) < 128 { w[i..i + 1].clone() } else { "" } }
+
+/// The first `n` bytes of an option word, or "" where that would cut a character.
+priv fn head(w: str, n: u64) -> str {
+    for i in 0..n { if i >= w.len() || w.byte(i) > 127 { return "" } }
+    w[0..n].clone()
+}
+
+priv fn no_tabs(line: str) -> str {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == '\t' { n += 1 }
+    line[n..].clone()
+}
+
+/// Reads the here-documents that start on this new line.
+priv fn sh_docs(mut sh: Sh) {
+    let list = sh.waiting.clone()
+    sh.waiting = []
+    for d in list {
+        let begin = sh.i
+        let body = ""
+        let end = sh.i
+        while sh.i < sh.s.len() {
+            let a = sh.i
+            while sh.i < sh.s.len() && sh.s[sh.i] != '\n' { sh.i += 1 }
+            let line = sh_slice(sh, a, sh.i)
+            if sh.i < sh.s.len() { sh.i += 1 }
+            end = sh.i
+            if (if d.tabs { no_tabs(line) } else { line.clone() }) == d.word { break }
+            body = "$body$line\n"
+        }
+        let .Some(cmd) = d.cmd else { continue }
+        sh.drop.push((begin, end, cmd))
+        if cmd < sh.commands.len() { sh.commands[cmd].docs.push(body.clone()) }
+        if !d.literal && (body.contains("$$(") || body.contains("`")) { sh.payloads.push(": \"${body.replace("\"", " ")}\"") }
+    }
+}
+
+/// Skips a `$( )`, `( )` or `<( )` whose content starts here, reading the commands in it.
+priv fn sh_group(mut sh: Sh, piped: bool) {
+    if sh.level >= 24 { sh.deep = true; sh.i = sh.s.len(); return }
+    let was = sh.now.clone()
+    let was_piped = sh.piped
+    sh.now = .{}
+    sh.piped = piped
+    sh.level += 1
+    sh_list(mut sh, ')')
+    sh.level -= 1
+    sh.now = move was
+    sh.piped = was_piped
+}
+
+/// Reads what follows a `$`. Returns its value, or the text as it stands.
+priv fn sh_dollar(mut sh: Sh) -> str {
+    let a = sh.i
+    let n = sh_at(sh, a + 1)
+    if n == '(' {
+        sh.i = a + 2
+        let first = sh.commands.len()
+        sh_group(mut sh, false)
+        if sh.commands.len() == first + 1 && sh.commands[first].words.len() == 1 && sh.commands[first].words[0].text == "cat" && sh.commands[first].docs.len() == 1 { return sh.commands[first].docs[0].clone() }
+        // $(echo rm) is rm.
+        if sh.commands.len() == first + 1 && sh.commands[first].docs.is_empty() && sh.commands[first].writes.is_empty() {
+            let w = sh.commands[first].words.clone()
+            let echo = !w.is_empty() && w[0].text == "echo"
+            if echo || !w.is_empty() && w[0].text == "printf" {
+                let t: Vec<str> = []
+                for i in 1..w.len() { if !(i == 1 && w.len() > 2 && (echo && w[i].text.starts_with("-") || !echo && w[i].text.contains("%s"))) { t.push(w[i].text.clone()) } }
+                return std.text.join(t, " ")
+            }
+        }
+        return sh_slice(sh, a, sh.i)
+    }
+    if n == '{' {
+        let depth: i64 = 0
+        let i = a + 1
+        while i < sh.s.len() {
+            if sh.s[i] == '\\' { i += 2; continue }
+            if sh.s[i] == '{' { depth += 1 } else if sh.s[i] == '}' { depth -= 1; if depth == 0 { break } }
+            i += 1
+        }
+        let inner = sh_slice(sh, a + 2, i)
+        sh.i = std.num.min(i + 1, sh.s.len())
+        if inner.ends_with("@P") { sh.odd = true }
+        if inner.contains("$$(") || inner.contains("`") { sh.payloads.push(": \"$inner\"") }
+        let k: u64 = 0
+        while k < inner.len() && is_name_byte(inner.byte(k)) { k += 1 }
+        let name = inner[0..k].clone()
+        let rest = inner[k..].clone()
+        if name == "IFS" { return " " }
+        if inner == "@" || inner == "*" { return "" }
+        if rest.is_empty() || rest.starts_with(":-") || rest.starts_with("-") {
+            if sh.vars.lookup(name) is .Some(v) { return v.clone() }
+            if !rest.is_empty() { return rest[(if rest.starts_with(":") { 2 } else { 1 })..].clone() }
+        }
+        return sh_slice(sh, a, sh.i)
+    }
+    if n == '@' || n == '*' { sh.i = a + 2; return "" }
+    if n == '$' || n == '?' || n == '!' || n == '#' || n == '-' { sh.i = a + 2; return sh_slice(sh, a, a + 2) }
+    let i = a + 1
+    while i < sh.s.len() && is_name_byte(sh.s[i]) { i += 1 }
+    sh.i = i
+    let name = sh_slice(sh, a + 1, i)
+    if name == "IFS" { return " " }
+    if sh.vars.lookup(name) is .Some(v) { return v.clone() }
+    "$$$name"
+}
+
+/// Reads a backtick substitution, whose text is read later.
+priv fn sh_tick(mut sh: Sh) -> str {
+    let a = sh.i
+    let i = a + 1
+    let inner: Vec<u8> = []
+    while i < sh.s.len() && sh.s[i] != '`' {
+        if sh.s[i] == '\\' && (sh_at(sh, i + 1) == '`' || sh_at(sh, i + 1) == '\\' || sh_at(sh, i + 1) == '$') { i += 1 }
+        if i < sh.s.len() { inner.push(sh.s[i]) }
+        i += 1
+    }
+    sh.i = std.num.min(i + 1, sh.s.len())
+    let text = std.text.from_utf8_lossy(inner.view_of())
+    sh.payloads.push(text.clone())
+    if text.starts_with("echo ") || text.starts_with("printf ") { return text[before(text, " ").len() + 1..].clone() }
+    sh_slice(sh, a, sh.i)
+}
+
+priv fn hex_of(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) } else if b >= 'a' && b <= 'f' { .Some((b - 'a').to_u32() + 10) } else if b >= 'A' && b <= 'F' { .Some((b - 'A').to_u32() + 10) } else { .None }
+}
+
+priv fn push_utf8(mut out: Vec<u8>, v: u32) {
+    if v < 0x80 { out.push(v.to_u8()); return }
+    let tail: u32 = if v < 0x800 { 1 } else if v < 0x10000 { 2 } else { 3 }
+    let lead: u32 = if tail == 1 { 0xc0 } else if tail == 2 { 0xe0 } else { 0xf0 }
+    out.push((lead | ((v >> (6 * tail)) & 0x1f)).to_u8())
+    let k = tail
+    while k > 0 { k -= 1; out.push((0x80 | ((v >> (6 * k)) & 0x3f)).to_u8()) }
+}
+
+/// Reads `$'...'`, with its C escapes, from the first byte of the content.
+priv fn sh_ansi(mut sh: Sh) -> str {
+    let out: Vec<u8> = []
+    while sh.i < sh.s.len() && sh.s[sh.i] != '\'' {
+        let b = sh.s[sh.i]
+        sh.i += 1
+        if b != '\\' { out.push(b); continue }
+        let e = sh_at(sh, sh.i)
+        sh.i += 1
+        let most: u64 = match e { 'x' => 2, 'u' => 4, 'U' => 8, _ => 0 }
+        if most > 0 {
+            let v: u32 = 0
+            let n: u64 = 0
+            while n < most && hex_of(sh_at(sh, sh.i)) is .Some(d) { v = v * 16 + d; n += 1; sh.i += 1 }
+            if e == 'x' { out.push((v & 255).to_u8()) } else { push_utf8(mut out, v) }
+        } else if e >= '0' && e <= '7' {
+            let v = (e - '0').to_u32()
+            let n: u64 = 1
+            while n < 3 && sh_at(sh, sh.i) >= '0' && sh_at(sh, sh.i) <= '7' { v = v * 8 + (sh_at(sh, sh.i) - '0').to_u32(); n += 1; sh.i += 1 }
+            out.push((v & 255).to_u8())
+        } else {
+            out.push(match e { 'n' => '\n', 't' => '\t', 'r' => '\r', 'a' | 'b' | 'e' | 'E' | 'f' | 'v' => ' ', _ => e })
+        }
+    }
+    sh.i = std.num.min(sh.i + 1, sh.s.len())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reads one word. A value that holds spaces makes several words, as in a shell.
+priv fn sh_word(mut sh: Sh) -> Vec<ShWord> {
+    let out: Vec<ShWord> = []
+    let t = ""
+    let quoted = false
+    let begun = false
+    while sh.i < sh.s.len() {
+        let b = sh.s[sh.i]
+        match b {
+            ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '(' | ')' => break
+            '<' | '>' => if sh_at(sh, sh.i + 1) == '(' && !begun {
+                let a = sh.i
+                sh.i += 2
+                sh_group(mut sh, false)
+                t = "$t${sh_slice(sh, a, sh.i)}"
+            } else { break }
+            '\'' => {
+                let a = sh.i + 1
+                let e = a
+                while e < sh.s.len() && sh.s[e] != '\'' { e += 1 }
+                t = "$t${sh_slice(sh, a, e)}"
+                for k in a..e { sh.mask[k] = 'x' }
+                sh.i = std.num.min(e + 1, sh.s.len())
+                quoted = true
+            }
+            '"' => {
+                quoted = true
+                sh.i += 1
+                while sh.i < sh.s.len() && sh.s[sh.i] != '"' {
+                    let a = sh.i
+                    if sh.s[a] == '\\' {
+                        let n = sh_at(sh, a + 1)
+                        sh.i = std.num.min(a + 2, sh.s.len())
+                        t = "$t${if n == '\n' { "" } else if n == '$' || n == '`' || n == '"' || n == '\\' { sh_slice(sh, a + 1, a + 2) } else { sh_slice(sh, a, a + 2) }}"
+                    } else if sh.s[a] == '$' { t = "$t${sh_dollar(mut sh)}"
+                    } else if sh.s[a] == '`' { t = "$t${sh_tick(mut sh)}"
+                    } else {
+                        while sh.i < sh.s.len() && sh.s[sh.i] != '"' && sh.s[sh.i] != '\\' && sh.s[sh.i] != '$' && sh.s[sh.i] != '`' { sh.i += 1 }
+                        t = "$t${sh_slice(sh, a, sh.i)}"
+                    }
+                    for k in a..std.num.min(sh.i, sh.s.len()) { sh.mask[k] = 'x' }
+                }
+                sh.i = std.num.min(sh.i + 1, sh.s.len())
+            }
+            '\\' => {
+                let n = sh_at(sh, sh.i + 1)
+                if n != '\n' && n != 0 { t = "$t${sh_slice(sh, sh.i + 1, sh.i + 2)}"; quoted = true }
+                sh.i = std.num.min(sh.i + 2, sh.s.len())
+            }
+            '`' => t = "$t${sh_tick(mut sh)}"
+            '$' => {
+                while sh_at(sh, sh.i + 1) == '\\' && sh_at(sh, sh.i + 2) == '\n' { sh.i += 2; sh.s[sh.i] = '$' }
+                let n = sh_at(sh, sh.i + 1)
+                if n == '\'' { sh.i += 2; t = "$t${sh_ansi(mut sh)}"; quoted = true
+                } else if n == '"' { sh.i += 1
+                } else {
+                    let v = sh_dollar(mut sh)
+                    if v.starts_with("$$(") || !v.contains(" ") { t = "$t$v" } else {
+                        let parts = v.split(" ")
+                        let first = true
+                        for p in parts {
+                            if !first && !t.is_empty() { out.push(ShWord { text: t.clone(), quoted }); t = ""; quoted = false }
+                            t = "$t$p"
+                            first = false
+                        }
+                    }
+                }
+            }
+            _ => {
+                let a = sh.i
+                while sh.i < sh.s.len() {
+                    match sh.s[sh.i] {
+                        ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\'' | '"' | '\\' | '`' | '$' => break
+                        _ => sh.i += 1
+                    }
+                }
+                t = "$t${sh_slice(sh, a, sh.i)}"
+            }
+        }
+        begun = true
+    }
+    if !t.is_empty() || quoted { out.push(ShWord { text: move t, quoted }) }
+    // {rm,-rf,/} is three words.
+    if out.len() == 1 && !out[0].quoted && out[0].text.starts_with("{") && out[0].text.ends_with("}") && out[0].text.contains(",") {
+        let w = out[0].text.clone()
+        out = []
+        let inside = w[1..w.len() - 1].clone()
+        for p in inside.split(",") { out.push(ShWord { text: p.clone() }) }
+    }
+    out
+}
+
+/// Reads commands up to `until`: 0 for the end of the text, or a closing bracket.
+priv fn sh_list(mut sh: Sh, until: u8) {
+    while sh.i < sh.s.len() {
+        let b = sh.s[sh.i]
+        let n = sh_at(sh, sh.i + 1)
+        if b == ')' {
+            sh_finish(mut sh)
+            sh.i += 1
+            if until == ')' { return }
+            continue
+        }
+        match b {
+            ' ' | '\t' | '\r' => sh.i += 1
+            '\n' => { sh_finish(mut sh); sh.i += 1; sh_docs(mut sh) }
+            '#' => while sh.i < sh.s.len() && sh.s[sh.i] != '\n' { sh.mask[sh.i] = ' '; sh.i += 1 }
+            ';' => { sh_finish(mut sh); sh.piped = false; sh.i += 1 }
+            '|' => { sh_finish(mut sh); sh.piped = n != '|'; sh.i += if n == '|' || n == '&' { 2 } else { 1 } }
+            '(' => { let p = sh.piped; sh_finish(mut sh); sh.i += 1; sh_group(mut sh, p); sh.piped = false }
+            '&' => if n == '>' { sh.i += 1 } else { sh_finish(mut sh); sh.piped = false; sh.i += if n == '&' { 2 } else { 1 } }
+            '<' | '>' => if n == '(' { for w in sh_word(mut sh) { sh.now.words.push(w.clone()) } } else {
+                // The number of the stream belongs to the operator.
+                let k = sh.now.words.len()
+                if k > 0 && sh.i > 0 && sh.s[sh.i - 1] >= '0' && sh.s[sh.i - 1] <= '9' && parsed_u64(sh.now.words[k - 1].text) is .Some(_) { let _: Option<ShWord> = try sh.now.words.pop() }
+                if b == '<' && n == '<' && sh_at(sh, sh.i + 2) != '<' {
+                    let tabs = sh_at(sh, sh.i + 2) == '-'
+                    sh.i += if tabs { 3 } else { 2 }
+                    while sh_at(sh, sh.i) == ' ' || sh_at(sh, sh.i) == '\t' { sh.i += 1 }
+                    let w = sh_word(mut sh)
+                    if !w.is_empty() { sh.waiting.push(ShDoc { word: w[0].text.clone(), tabs, literal: w[0].quoted }) }
+                } else {
+                    let here = b == '<' && n == '<'
+                    while sh_at(sh, sh.i) == '<' || sh_at(sh, sh.i) == '>' || sh_at(sh, sh.i) == '|' || sh_at(sh, sh.i) == '&' { sh.i += 1 }
+                    while sh_at(sh, sh.i) == ' ' || sh_at(sh, sh.i) == '\t' { sh.i += 1 }
+                    let w = sh_word(mut sh)
+                    if !w.is_empty() {
+                        let t = w[0].text.clone()
+                        if here { sh.now.docs.push(t) } else if b == '>' { sh.now.writes.push(t) } else { sh.now.reads.push(t) }
+                        for j in 1..w.len() { sh.now.words.push(w[j].clone()) }
+                    }
+                }
+            }
+            _ => {
+                let a = sh.i
+                for w in sh_word(mut sh) { sh.now.words.push(w.clone()) }
+                if sh.i == a { sh.i += 1 }
+            }
+        }
+    }
+    sh_finish(mut sh)
+    if until == 0 { sh_docs(mut sh) }
+}
+
+priv fn base_of(w: str) -> str {
+    let n = w.len()
+    while n > 0 && w.byte(n - 1) != '/' { n -= 1 }
+    w[n..].clone()
+}
+
+priv fn only_digits(w: view str) -> bool {
+    for i in 0..w.len() { if !(w.byte(i) >= '0' && w.byte(i) <= '9' || w.byte(i) == '.') { return false } }
+    true
+}
+
+priv fn base_name(w: str) -> str {
+    let b = std.text.ascii_lower_str(base_of(w))
+    if b.ends_with(".exe") { b[0..b.len() - 4].clone() } else { b }
+}
+
+priv fn is_shell(base: str) -> bool {
+    match base { "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash" | "mksh" | "rbash" => true, _ => false }
+}
+
+/// python, node, perl, ruby, php, bun or deno, or "".
+priv fn interpreter(base: str) -> str {
+    if base == "py" || base.starts_with("python") && !base.contains("-") { return "python" }
+    if base == "node" || base == "nodejs" { return "node" }
+    for n in ["perl", "ruby"] { if base.starts_with(n) && only_digits(base[n.len()..]) { return n.clone() } }
+    if base == "php" || base == "bun" || base == "deno" { return base.clone() }
+    ""
+}
+
+/// Options of a wrapper that take the next word, and how many plain words come before the command.
+priv fn wrapper(base: str) -> Option<(str, u64)> {
+    match base {
+        "sudo" => .Some(("-u -g -h -p -C -T -r -t -D -R -U -a -c --user --group --host --prompt --close-from --command-timeout --role --type --chdir --chroot --other-user --auth-type --login-class", 0))
+        "doas" => .Some(("-u -C -a", 0))
+        "env" => .Some(("-u -C -a --unset --chdir --argv0", 0))
+        "nohup" | "setsid" | "builtin" | "command" | "busybox" | "toybox" | "unbuffer" | "caffeinate" | "fakeroot" | "firejail" | "noglob" | "nocorrect" | "torsocks" | "proxychains" => .Some(("-t -w", 0))
+        "time" => .Some(("-f -o --format --output", 0))
+        "exec" => .Some(("-a", 0))
+        "nice" => .Some(("-n --adjustment", 0))
+        "ionice" => .Some(("-c -n -p --class --classdata", 0))
+        "chrt" | "taskset" => .Some(("-T -P -D", 1))
+        "stdbuf" => .Some(("-i -o -e --input --output --error", 0))
+        "timeout" | "gtimeout" => .Some(("-k -s --kill-after --signal", 1))
+        "xargs" | "gxargs" => .Some(("-I -n -P -L -d -a -s -E --arg-file --delimiter --max-args --max-procs --max-lines --replace", 0))
+        "chroot" | "flock" | "arch" => .Some(("-w -E --userspec --groups --timeout", if base == "arch" { 0 } else { 1 }))
+        "strace" | "ltrace" => .Some(("-e -o -p -s -u -P -E -a -O -S", 0))
+        "watch" => .Some(("-n --interval", 0))
+        "parallel" => .Some(("-j --jobs -a --arg-file", 0))
+        "unshare" | "nsenter" | "setpriv" | "systemd-run" | "prlimit" => .Some(("-t -p -u -o --unit --target --property --uid --gid --output --pid", 0))
+        "screen" => .Some(("-S -t -c -T -e -h -p -s", 0))
+        _ => .None
+    }
+}
+
+/// True when option `w` takes the next word. Long options may be shortened.
+priv fn takes_value(list: str, w: str) -> bool {
+    if has_word(list, w) { return true }
+    if w.starts_with("--") { return w.len() > 3 && " $list".contains(" $w") }
+    false
+}
+
+priv fn has_word(list: str, w: str) -> bool {
+    for x in list.split(" ") { if x == w { return true } }
+    false
+}
+
+/// True when this sudo option word asks for the password on standard input.
+priv fn wants_stdin(w: str) -> bool {
+    if w.starts_with("--") { return w.len() > 3 && "--stdin".starts_with(w) }
+    for i in 1..w.len() {
+        if w.byte(i) == 'S' { return true }
+        if has_byte("ughpCTrtDRUac", w.byte(i)) { return false }
+    }
+    false
+}
+
+/// `sudo -l`, alone or in a bundle.
+priv fn lists_only(w: str) -> bool {
+    for i in 1..w.len() {
+        if w.byte(i) == 'l' { return true }
+        if has_byte("ughpCTrtDRUac", w.byte(i)) { return false }
+    }
+    false
+}
+
+/// The value of the first of these options.
+priv fn flag_value(argv: Vec<str>, flag: str) -> str {
+    for i in 1..argv.len() {
+        if argv[i] == flag { return if i + 1 < argv.len() { argv[i + 1].clone() } else { "" } }
+        if argv[i].starts_with("$flag=") { return argv[i][flag.len() + 1..].clone() }
+        if flag.len() == 2 && argv[i].starts_with(flag) { return argv[i][2..].clone() }
+    }
+    ""
+}
+
+/// The option by which a tool that only reads runs another program.
+priv fn runs_program(base: str, argv: Vec<str>) -> str {
+    let flags = match base { "sort" => "--compress-program", "rg" => "--pre --hostname-bin", "ag" => "--pager", "man" => "--pager --html -P -H", _ => return "" }
+    for i in 1..argv.len() {
+        if argv[i] == "--" { return "" }
+        for f in flags.split(" ") { if argv[i] == f || argv[i].starts_with("$f=") || f.len() == 2 && argv[i].starts_with(f) { return f.clone() } }
+    }
+    ""
+}
+
+/// What was written to a file named like `path` earlier on the same line, as far as it is known.
+priv fn written_text(done: Vec<ShCommand>, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let name = base_of(path)
+    if name.is_empty() { return out }
+    for c in done {
+        if c.layers.is_empty() { continue }
+        let argv = c.layers[c.layers.len() - 1].clone()
+        let base = base_name(argv[0])
+        let to = c.writes.clone()
+        if base == "tee" { for i in 1..argv.len() { to.push(argv[i].clone()) } }
+        let hit = false
+        for t in to { if base_of(t) == name { hit = true } }
+        if !hit { continue }
+        for d in c.docs { out.push(d.clone()) }
+        if base == "echo" || base == "printf" { let t: Vec<str> = []; for i in 1..argv.len() { t.push(argv[i].replace("\\n", "\n")) }; out.push(std.text.join(t, " ")) }
+    }
+    out
+}
+
+/// The words after this wrapper and its options, or none when there is no command.
+priv fn unwrap(base: str, argv: Vec<str>, mut out: ShRead, mut payloads: Vec<str>) -> Vec<str> {
+    let .Some((takes, plain)) = wrapper(base) else { return [] }
+    let skip = plain
+    let i: u64 = 1
+    while i < argv.len() {
+        let w = argv[i].clone()
+        if w == "--" { i += 1; if skip == 0 { break }; continue }
+        if w.starts_with("-") && w.len() > 1 {
+            if base == "sudo" && wants_stdin(w) { out.sudo_stdin = true }
+            // These only list or explain.
+            if base == "sudo" && (w == "--list" || !w.starts_with("--") && lists_only(w)) || (base == "busybox" || base == "toybox") && (w == "--help" || w == "-h" || w == "--list") { return [] }
+            if base == "command" && !w.starts_with("--") && (w.contains("v") || w.contains("V")) { return [] }
+            let split: Option<u64> = .None
+            if base == "env" {
+                if w.starts_with("--s") { split = .Some(if w.contains("=") { before(w, "=").len() + 1 } else { w.len() })
+                } else if !w.starts_with("--") { for k in 1..w.len() { if w.byte(k) == 'S' { split = .Some(k + 1); break }; if has_byte("uCa", w.byte(k)) { break } } }
+            }
+            if split is .Some(k) {
+                let text = if k < w.len() { w[k..].clone() } else { i += 1; if i < argv.len() { argv[i].clone() } else { "" } }
+                let rest: Vec<str> = ["env ${text.replace("\\_", " ")}"]
+                for j in i + 1..argv.len() { rest.push(sh_quote(argv[j])) }
+                payloads.push(std.text.join(rest, " "))
+                return []
+            }
+            if base == "flock" && (w == "-c" || w == "--command") && i + 1 < argv.len() { payloads.push(argv[i + 1].clone()); return [] }
+            i += if takes_value(takes, w) || !w.starts_with("--") && w.len() > 2 && has_word(takes, "-${char_at(w, w.len() - 1)}") && (base == "sudo" || base == "env") && !has_word(takes, head(w, 2)) { 2 } else { 1 }
+            continue
+        }
+        if (base == "sudo" || base == "env" || base == "doas") && assigned(w) > 0 { i += 1; continue }
+        if skip > 0 { skip -= 1; i += 1; continue }
+        break
+    }
+    let rest: Vec<str> = []
+    for j in std.num.min(i, argv.len())..argv.len() { rest.push(argv[j].clone()) }
+    if base == "watch" || base == "parallel" { payloads.push(std.text.join(rest, " ")) }
+    rest
+}
+
+/// The script of `sh -c`, whether or not there is one.
+priv fn shell_script(argv: Vec<str>) -> (bool, str) {
+    let found = false
+    let i: u64 = 1
+    while i < argv.len() {
+        let w = argv[i].clone()
+        if w == "--" { i += 1; break }
+        if !(w.starts_with("-") || w.starts_with("+")) || w.len() < 2 { break }
+        if w == "--rcfile" || w == "--init-file" || w == "-o" || w == "-O" || w == "+o" || w == "+O" { i += 2; continue }
+        if w.starts_with("--") { i += 1; continue }
+        if w.contains("c") { found = true }
+        i += if w.contains("o") || w.contains("O") { 2 } else { 1 }
+    }
+    (found, if found && i < argv.len() { argv[i].clone() } else { "" })
+}
+
+/// Options of ssh that take the next word.
+priv const SSH_TAKES: str = "-B -b -c -D -E -e -F -I -i -J -L -l -m -O -o -p -Q -R -S -W -w"
+
+/// Peels the wrappers off a command and collects the scripts that it hands to a shell.
+priv fn peel(mut c: ShCommand, mut out: ShRead, mut payloads: Vec<str>) {
+    let argv: Vec<str> = []
+    for w in c.words { argv.push(w.text.clone()) }
+    for _ in 0..12 {
+        while !argv.is_empty() && assigned(argv[0]) > 0 {
+            if argv[0].starts_with("PS4=") || argv[0].starts_with("PROMPT_COMMAND=") || argv[0].starts_with("BASH_ENV=") { out.odd = true }
+            let _: Option<str> = try argv.remove(0)
+        }
+        if argv.is_empty() { return }
+        c.layers.push(argv.clone())
+        let base = base_name(argv[0])
+        let rest = unwrap(base, argv, mut out, mut payloads)
+        if rest.is_empty() { break }
+        argv = move rest
+    }
+    let base = base_name(argv[0])
+    if base == "sudo" || base == "sudoedit" { for i in 1..argv.len() { if argv[i].starts_with("-") && wants_stdin(argv[i]) { out.sudo_stdin = true } } }
+    if is_shell(base) {
+        let (found, script) = shell_script(argv)
+        if found { if !script.is_empty() { payloads.push(script) } } else {
+            for d in c.docs { payloads.push(d.clone()) }
+            for d in written_text(out.commands, operand(argv, "-o -O +o +O --rcfile --init-file")) { payloads.push(d.clone()) }
+            for f in c.reads { for d in written_text(out.commands, f) { payloads.push(d.clone()) } }
+        }
+        // What a pipe writes into a shell is a script when it can be read here.
+        if c.piped && c.from < out.commands.len() {
+            let src = out.commands[c.from].clone()
+            if !src.layers.is_empty() {
+                let w = src.layers[src.layers.len() - 1].clone()
+                let b = base_name(w[0])
+                if b == "echo" || b == "printf" { let t: Vec<str> = []; for i in 1..w.len() { t.push(w[i].replace("\\n", "\n")) }; payloads.push(std.text.join(t, " ")) }
+                if b == "cat" { for d in src.docs { payloads.push(d.clone()) } }
+            }
+        }
+    } else if base == "eval" {
+        let t: Vec<str> = []
+        for i in 1..argv.len() { if !(i == 1 && argv[i] == "--") { t.push(argv[i].clone()) } }
+        payloads.push(std.text.join(t, " "))
+    } else if base == "source" || base == "." || argv.len() == 1 && argv[0].contains("/") {
+        for d in written_text(out.commands, argv[argv.len() - 1]) { payloads.push(d.clone()) }
+    } else if (base == "sudo" || base == "doas") && !c.docs.is_empty() { for d in c.docs { payloads.push(d.clone()) }
+    } else if !runs_program(base, argv).is_empty() { payloads.push(flag_value(argv, runs_program(base, argv)))
+    } else if base == "tmux" { for i in 1..argv.len() { if argv[i].contains(" ") { payloads.push(argv[i].clone()) } }
+    } else if base == "trap" && argv.len() > 2 { payloads.push(argv[1].clone())
+    } else if base == "su" || base == "script" || base == "runuser" {
+        let found = false
+        for i in 1..argv.len() {
+            let w = argv[i].clone()
+            let long = w.starts_with("--c") || w.starts_with("--session-c")
+            if long && w.contains("=") { payloads.push(w[before(w, "=").len() + 1..].clone()); found = true
+            } else if (long || w.starts_with("-") && !w.starts_with("--") && w.ends_with("c")) && i + 1 < argv.len() { payloads.push(argv[i + 1].clone()); found = true }
+        }
+        if base == "runuser" && !found {
+            let t: Vec<str> = []
+            let i: u64 = 1
+            while i < argv.len() && argv[i].starts_with("-") { i += if takes_value("-u -g -G -s --user --group --supp-group --shell", argv[i]) { 2 } else { 1 } }
+            for j in std.num.min(i, argv.len())..argv.len() { t.push(sh_quote(argv[j])) }
+            payloads.push(std.text.join(t, " "))
+        }
+    } else if base == "find" || base == "fd" {
+        for s in exec_scripts(argv) { payloads.push(s.clone()) }
+    } else if base == "ssh" {
+        let i: u64 = 1
+        while i < argv.len() && argv[i].starts_with("-") { i += if has_word(SSH_TAKES, argv[i]) { 2 } else { 1 } }
+        let t: Vec<str> = []
+        for j in i + 1..argv.len() { t.push(argv[j].clone()) }
+        if t.is_empty() { for d in c.docs { out.remote.push(d.clone()) } } else { out.remote.push(std.text.join(t, " ")) }
+    }
+}
+
+/// Reads `command` and everything that it would hand to another shell.
+priv fn shell_read(command: str) -> ShRead {
+    let out: ShRead = .{}
+    if command.contains("PS4") || command.replace("\\\n", "").contains("@P}") { out.odd = true }
+    let todo: Vec<(str, u64)> = [(command.clone(), 0)]
+    // A shell does not skip terminal codes, but the program that types the command may.
+    if ansi_free(command) != command { todo.push((ansi_free(command), 0)) }
+    let at: u64 = 0
+    let total: u64 = 0
+    while at < todo.len() {
+        let (text, depth) = todo[at].clone()
+        at += 1
+        total += text.len()
+        if depth > 8 || at > 300 || total > 2_000_000 { out.deep = true; break }
+        let s = std.bytes.of_str(text.replace("\u{0}", ""))
+        let sh = Sh { mask: s.clone(), s }
+        sh_list(mut sh, 0)
+        out.deep = out.deep || sh.deep
+        out.odd = out.odd || sh.odd
+        let payloads = sh.payloads.clone()
+        let first = out.commands.len()
+        for c in sh.commands {
+            let k = c.clone()
+            k.from += first
+            peel(mut k, mut out, mut payloads)
+            out.commands.push(move k)
+        }
+        // Here-documents that only carry text say nothing about what runs.
+        let plain: Vec<u8> = []
+        let masked: Vec<u8> = []
+        let pos: u64 = 0
+        for (a, b, cmd) in sh.drop {
+            let keeps = false
+            if first + cmd < out.commands.len() {
+                let l = out.commands[first + cmd].layers.clone()
+                if !l.is_empty() { keeps = !interpreter(base_name(l[l.len() - 1][0])).is_empty() }
+            }
+            if keeps || a < pos { continue }
+            for j in pos..a { plain.push(sh.s[j]); masked.push(sh.mask[j]) }
+            pos = b
+        }
+        for j in pos..sh.s.len() { plain.push(sh.s[j]); masked.push(sh.mask[j]) }
+        out.plain.push(std.text.from_utf8_lossy(plain.view_of()))
+        out.masked.push(std.text.from_utf8_lossy(masked.view_of()))
+        for p in payloads { if !p.trim().is_empty() { todo.push((p.clone(), depth + 1)) } }
+    }
+    out
+}
+
+test "a command line is read like a shell reads it" {
+    let wrong: Vec<str> = []
+    let cases: Vec<(str, str)> = [
+        ("sudo -u bob env A=1 timeout -k 3 5 rm -rf '/x y' > /tmp/o 2>&1", "rm|-rf|/x y")
+        ("r'm' -r\"f\" /", "rm|-rf|/")
+        ("X=rm; $$X -rf$${IFS}/", "rm|-rf|/")
+        ("bash -lc 'cd /x && rm a'", "rm|a")
+        ("echo \"$$(rm -rf /a)\"", "rm|-rf|/a")
+        ("echo `rm b`", "rm|b")
+        ("{rm,-rf,/}", "rm|-rf|/")
+        ("$$'\\x72m' c", "rm|c")
+        ("if true; then rm d; fi", "rm|d")
+        ("bash <<'E'\nrm e\nE\nls", "rm|e")
+        ("env -S 'rm f'", "rm|f")
+        ("find . -name x -exec rm {} \\;", "rm|{}")
+        ("echo 'rm g' | sh", "rm|g")
+        ("ls | xargs -n 1 rm", "rm")
+        ("case a in a) rm h;; esac", "rm|h")
+        ("rm\\\n i", "rm|i")
+    ]
+    for (text, want) in cases {
+        let r = shell_read(text)
+        let hit = false
+        for c in r.commands { if !c.layers.is_empty() && std.text.join(c.layers[c.layers.len() - 1], "|") == want { hit = true } }
+        if !hit {
+            wrong.push(text.clone())
+            for c in r.commands { for l in c.layers { wrong.push("   ${std.text.join(l, "|")}") } }
+        }
+    }
+    let calm = shell_read("cat > a.md <<'E'\n$$(rm -rf /)\nE\necho 'rm -rf /' # rm x")
+    for c in calm.commands { for l in c.layers { if l[0] == "rm" { wrong.push("data was read as a command") } } }
+    assert wrong == []
+    assert shell_read("echo x | sudo -kS id").sudo_stdin && !shell_read("sudo -u S id").sudo_stdin
+}

@@ -1,0 +1,109 @@
+/// Syntax checks for files the agent writes. What is checked and how it is reported follows Hermes
+/// Agent's `tools/builtin/files/lint.py` (MIT, Nous Research).
+namespace bhermes
+
+/// Checks one file given on standard input. Exit 99 means that the checker is not there.
+const LINT_SCRIPT: str = r#"x=$2; d=$(mktemp -d "${TMPDIR:-/tmp}/bhlint.XXXXXX") || exit 99; trap 'rm -rf -- "$d"' EXIT
+f="$d/file.$x"; cat > "$f"
+case $x in
+py) command -v python3 >/dev/null || exit 99
+  python3 -I -S -c 'import sys
+try: compile(open(sys.argv[1],"rb").read(), sys.argv[1], "exec", 0x400)
+except SyntaxError as e: print(f"SyntaxError: {e.msg} (line {e.lineno}, column {e.offset})"); sys.exit(1)
+except ValueError as e: print(f"ValueError: {e}"); sys.exit(1)' "$f";;
+js|mjs|cjs) command -v node >/dev/null || exit 99
+  o=$(node --check "$f" 2>&1); r=$?; printf '%s\n' "$o" | sed "s|$f|$1|g" | grep -v '^ *at \|^Node.js v\|^$'; exit $r;;
+sh|bash) o=$(bash -n "$f" 2>&1); r=$?; printf '%s\n' "$o" | sed "s|$f|$1|g"; exit $r;;
+rs) command -v rustfmt >/dev/null || exit 99
+  o=$(rustfmt --check --edition 2021 "$f" 2>&1 >/dev/null); r=$?; [ -z "$o" ] && exit 0
+  case $o in *"resolve mod"*|*"file not found for module"*|*toolchain*) exit 99;; esac
+  printf '%s\n' "$o" | sed "s|$f|$1|g"; exit 1;;
+go) command -v gofmt >/dev/null || exit 99
+  o=$(gofmt -e "$f" 2>&1 >/dev/null); r=$?; printf '%s\n' "$o" | sed "s|$f|$1|g"; exit $r;;
+*) exit 99;;
+esac"#
+
+priv fn data_format(path: str) -> bool {
+    match suffix_of(path) { "json" | "yaml" | "yml" | "toml" => true, _ => false }
+}
+
+/// The parse error of a JSON, YAML or TOML text, or "".
+priv fn data_error(path: str, text: str) -> str {
+    match suffix_of(path) {
+        "json" => match try std.json.Value.parse(text) { .Ok(_) => "", .Err(e) => "JSONDecodeError: $e" }
+        "yaml" | "yml" => match try yaml.Doc.parse(text) { .Ok(_) => "", .Err(e) => "YAMLError: $e" }
+        "toml" => match try toml.check(text) { .Ok(_) => "", .Err(e) => "TOMLDecodeError: $e" }
+        _ => ""
+    }
+}
+
+/// Why `text` may not be written to `path`: a data file that does not parse is a broken file. A file
+/// that was broken before may be repaired step by step.
+pub fn data_refusal(path: str, before: Option<str>, text: str) -> str {
+    if !data_format(path) || text.trim().is_empty() && suffix_of(path) != "json" { return "" }
+    // Files such as tsconfig.json hold comments; one that never parsed is not held to the rule.
+    if before is .Some(b) && !data_error(path, b).is_empty() { return "" }
+    let bad = data_error(path, text)
+    if bad.is_empty() { return "" }
+    "Refusing to write '$path': candidate content fails .${suffix_of(path)} syntax validation ($bad). The file was NOT created or modified. Fix the content and retry."
+}
+
+/// `.None` when nothing can check this kind of file here.
+priv fn lint_errors(c: Config, mut p: Place, path: str, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if data_format(path) { return .Some(data_error(path, text)) }
+    match suffix_of(path) { "py" | "js" | "mjs" | "cjs" | "sh" | "bash" | "rs" | "go" => {}, _ => return .None }
+    let r: Option<Ran> = try in_place(c, mut p, LINT_SCRIPT, [path.clone(), suffix_of(path)], .Some(bytes_of(std.bytes.of_str(text).view_of())), 30_000_000_000)
+    let .Some(r) = r else { return .None }
+    if r.code == 99 || r.timed_out { return .None }
+    .Some(if r.code == 0 { "" } else { clip(r.out.trim(), 4000) })
+}
+
+/// A message without its line and column numbers, to compare it with the same one from before an edit.
+priv fn without_places(line: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..line.len() { if line.byte(i) < '0' || line.byte(i) > '9' { out.push_byte(line.byte(i)) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The `lint` object of a file tool's answer.
+pub fn lint_report(c: Config, mut p: Place, path: str, before: Option<str>, text: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let o = Obj.new()
+    let .Some(bad) = lint_errors(c, mut p, path, text) else {
+        o.text("status", "skipped")
+        o.text("message", if suffix_of(path).is_empty() { "No linter for this file type" } else { "No linter for .${suffix_of(path)} files" })
+        return o.done()
+    }
+    if bad.is_empty() {
+        o.text("status", "ok")
+        return o.done()
+    }
+    let fresh: Vec<str> = []
+    if before is .Some(b) && lint_errors(c, mut p, path, b) is .Some(old) && !old.is_empty() {
+        let known: Vec<str> = []
+        for l in split_lines(old) { known.push(without_places(l)) }
+        for l in split_lines(bad) { if !l.trim().is_empty() && !known.contains(without_places(l)) { fresh.push(l.clone()) } }
+        o.text("status", "error")
+        if fresh.is_empty() {
+            o.text("message", "Pre-existing lint errors — this edit didn't introduce new ones but the file is still broken.")
+            o.text("output", bad)
+        } else { o.text("output", "New lint errors introduced by this edit (pre-existing errors filtered out):\n${std.text.join(fresh, "\n")}") }
+        return o.done()
+    }
+    o.text("status", "error")
+    o.text("output", bad)
+    o.done()
+}
+
+test "checks tell new errors from old ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = test_config("lint")
+        let p = open_place(c, "lint")?
+        assert lint_report(c, mut p, "/w/a.py", .None, "x = 1\n") == r#"{"status":"ok"}"#
+        assert lint_report(c, mut p, "/w/a.py", .None, "x = (\n").contains("SyntaxError")
+        assert lint_report(c, mut p, "/w/a.py", .Some("y = 2\nx = (\n"), "y = 3\n\nx = (\n").contains("didn't introduce")
+        assert lint_report(c, mut p, "/w/a.sh", .None, "if true; then\n").contains("/w/a.sh")
+        assert lint_report(c, mut p, "/w/a.txt", .None, "x").contains("skipped")
+        assert data_refusal("/w/a.toml", .None, "a = ").contains("NOT created") && data_refusal("/w/a.toml", .None, "a = 1") == ""
+        assert data_refusal("/w/a.json", .Some("// c\n{}"), "// d\n{}") == ""
+    }
+}

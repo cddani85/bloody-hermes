@@ -1,0 +1,648 @@
+/// `execute_code`: Python that runs in a kernel of its own per session and calls our tools. The texts,
+/// limits and results follow Hermes Agent's `tools/code_*.py` (MIT, Nous Research).
+///
+/// Kernel and agent talk through files in one private folder, so a sandbox works like this machine:
+/// the agent writes `i.N` (a cell, or the result of a tool call) and the kernel answers with `o.N`
+/// (a tool call, or the end of the cell).
+namespace bhermes
+
+const KERNEL_RUNNER: str = r##"import os, re, sys
+KDIR, HOST, IDLE = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+if sys.argv[4] != "-":
+    # First start: drop what may hold a secret, and start again so that no trace of it is left.
+    PASS = set(sys.argv[4].split(","))
+    SECRET = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSWD", "AUTH", "DSN", "WEBHOOK", "CREDS", "BEARER", "COOKIE")
+    SAFE = ("PATH", "HOME", "USER", "LANG", "LC_", "TERM", "TMPDIR", "TMP", "TEMP", "SHELL", "LOGNAME", "XDG_", "PYTHONPATH", "VIRTUAL_ENV", "CONDA")
+    def keep(k, v):
+        if k in PASS: return True
+        u = k.upper()
+        if any(s in u for s in SECRET) or u.endswith("_PASS"): return False
+        return k.startswith(SAFE) and not re.match(r"[A-Za-z][\w+.-]*://[^/\s]*:[^/\s]*@", v)
+    env = {k: v for k, v in os.environ.items() if keep(k, v)}
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    try: os.setsid()
+    except OSError: pass
+    os.execve(sys.executable, [sys.executable, sys.argv[0], KDIR, sys.argv[2], sys.argv[3], "-"], env)
+import io, json, linecache, shutil, threading, time, traceback
+CAP = 5_000_000
+STATE = {"n": 0, "cell": False}
+LOCK = threading.RLock()
+MAIN = os.getpid()
+
+def put(name, value):
+    path = os.path.join(KDIR, name)
+    fd = os.open(path + ".t", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogatepass") as f: f.write(json.dumps(value))
+    os.replace(path + ".t", path)
+
+def orphaned():
+    try: os.kill(HOST, 0)
+    except ProcessLookupError: return HOST > 1
+    except OSError: pass
+    return False
+
+def take(quick):
+    """The next message of the agent. Ends the kernel when none comes."""
+    STATE["n"] += 1
+    path = os.path.join(KDIR, "i.%d" % STATE["n"])
+    begun, wait = time.monotonic(), 0.0005
+    while True:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f: text = f.read()
+            os.unlink(path)
+            return text
+        except FileNotFoundError: pass
+        spent = time.monotonic() - begun
+        if spent > 1 and orphaned():
+            shutil.rmtree(KDIR, ignore_errors=True)
+            os._exit(0)
+        if spent > IDLE or not os.path.isdir(KDIR):
+            try: open(os.path.join(KDIR, "idle"), "w").close()
+            except OSError: pass
+            os._exit(0)
+        time.sleep(wait)
+        wait = min(wait * 1.5, 0.02 if quick or spent < 20 else 0.1)
+
+def call(tool, args):
+    if os.getpid() != MAIN: raise RuntimeError("hermes_tools can only be called from the script's own process. Use threads instead of processes.")
+    with LOCK:
+        if not STATE["cell"]: raise RuntimeError("No execute_code call is running, so no tool can be called now.")
+        for s in (sys.stdout, sys.stderr):
+            try: s.flush()
+            except Exception: pass
+        put("o.%d" % STATE["n"], {"kind": "call", "tool": tool, "args": {k: v for k, v in args.items() if v is not None}})
+        text = take(True)
+    try: value = json.loads(text, strict=False)
+    except ValueError: return text
+    if tool == "read_file" and isinstance(value, dict) and isinstance(value.get("content"), str):
+        value["text"] = "\n".join(re.sub(r"^\d+\|", "", l) for l in value["content"].split("\n"))
+    return value
+
+class Capped(io.RawIOBase):
+    def __init__(self, fd): self.fd, self.total, self.kept = fd, 0, 0
+    def writable(self): return True
+    def fileno(self): return self.fd
+    def write(self, b):
+        b = bytes(b)
+        self.total += len(b)
+        part = b[:max(0, CAP - self.kept)]
+        self.kept += len(part)
+        while part: part = part[os.write(self.fd, part):]
+        return len(b)
+
+RECORDS = {}
+STDLIB = os.path.dirname(os.__file__) + os.sep
+def edited(report):
+    """Project modules whose file changed since this kernel loaded them."""
+    out = []
+    try:
+        for name, module in list(sys.modules.items()):
+            try:
+                d = object.__getattribute__(module, "__dict__")
+                path, spec = d.get("__file__"), d.get("__spec__")
+                if not isinstance(path, str) or not path.endswith(".py") or path.startswith((STDLIB, KDIR)) or "site-packages" in path or "dist-packages" in path: continue
+                at = os.stat(path).st_mtime_ns
+            except Exception: continue
+            old = RECORDS.get(name)
+            if report and old and old[0] != at and old[1] is spec: out.append(name)
+            if report or old is None or old[1] is not spec: RECORDS[name] = (at, spec)
+    except Exception: pass
+    return sorted(out)
+
+def main():
+    globs = {"__name__": "__main__", "__builtins__": __builtins__}
+    sys.path.insert(1, "")
+    sys.argv = [""]
+    last, count = None, 0
+    while True:
+        cell = json.loads(take(False))
+        count += 1
+        stale = edited(True)
+        raws = []
+        for fd, name in ((1, "out"), (2, "err")):
+            f = os.open(os.path.join(KDIR, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
+            os.dup2(f, fd)
+            os.close(f)
+            raws.append(Capped(fd))
+        sys.stdout, sys.stderr = (io.TextIOWrapper(r, encoding="utf-8", errors="replace", line_buffering=True) for r in raws)
+        streams = sys.stdout, sys.stderr
+        code, name = cell["code"], "<cell-%d>" % count
+        linecache.cache[name] = (len(code), None, io.StringIO(code, newline=None).readlines(), name)
+        status, trace, ended = "success", "", False
+        STATE["cell"] = True
+        try:
+            if cell["cwd"] and cell["cwd"] != last:
+                os.chdir(cell["cwd"])
+                last = cell["cwd"]
+            exec(compile(code, name, "exec"), globs)
+        except SystemExit as e:
+            ended = True
+            if isinstance(e.code, str): print(e.code, file=sys.stderr)
+        except BaseException as e:
+            status, trace = "error", "".join(traceback.format_exception(type(e), e, e.__traceback__ and e.__traceback__.tb_next))
+        for s in streams:
+            try: s.flush()
+            except Exception: pass
+        edited(False)
+        with LOCK:
+            STATE["cell"] = False
+            put("o.%d" % STATE["n"], {"kind": "end", "status": status, "trace": trace, "ended": ended, "count": count, "total": raws[0].total, "stale": stale})
+        if ended: os._exit(0)
+
+if __name__ == "__main__":
+    sys.modules["bhermes_kernel"] = sys.modules["__main__"]
+    main()
+"##
+
+const KERNEL_HELPERS: str = r##""""Tools of the agent, for scripts that run in execute_code. Each returns a dict."""
+import json, shlex, time
+from bhermes_kernel import call as _call
+
+def json_parse(text: str):
+    """Parse JSON tolerant of control characters and a UTF-8 BOM."""
+    if isinstance(text, str) and text.startswith("\ufeff"): text = text[1:]
+    return json.loads(text, strict=False)
+
+def shell_quote(s: str) -> str:
+    """Shell-escape a string for safe interpolation into commands."""
+    return shlex.quote(s)
+
+def retry(fn, max_attempts=3, delay=2):
+    """Retry a function up to max_attempts times with exponential backoff."""
+    last = None
+    for attempt in range(max_attempts):
+        try: return fn()
+        except Exception as e:
+            last = e
+            if attempt < max_attempts - 1: time.sleep(delay * (2 ** attempt))
+    raise last
+
+"##
+
+/// What a script may call: name, parameters with defaults, and the line that describes it to the model.
+priv fn script_table() -> Vec<(str, str, str)> { [
+    ("web_search", "query, limit=5", "  web_search(query: str, limit: int = 5)\n    Returns {\"data\": {\"web\": [{\"url\", \"title\", \"description\"}, ...]}}"),
+    ("web_extract", "urls, char_limit=None", "  web_extract(urls: list[str], char_limit: int = None)\n    Returns {\"results\": [{\"url\", \"title\", \"content\", \"error\"}, ...]} where content is markdown.\n    No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer)."),
+    ("read_file", "path, offset=1, limit=2000", "  read_file(path: str, offset: int = 1, limit: int = 2000)\n    Lines are 1-indexed. Returns {\"content\", \"text\" (no line numbers), \"total_lines\"}"),
+    ("write_file", "path, content", "  write_file(path: str, content: str)\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused."),
+    ("search_files", "pattern, target='content', path='.', file_glob=None, limit=50, offset=0, output_mode='content', context=0, order='discovery'", "  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\")\n    target=\"content\" returns {\"matches\": [{\"path\", \"line\", \"content\"}]}; target=\"files\" returns {\"files\": [path]}"),
+    ("patch", "path=None, old_string=None, new_string=None, replace_all=False, mode=None, patch=None", "  patch(path: str, old_string: str, new_string: str, replace_all: bool = False)"),
+    ("terminal", "command, timeout=None, workdir=None", "  terminal(command: str, timeout=None, workdir=None)\n    Foreground only (no background/pty). Returns {\"output\": \"...\", \"exit_code\": N}"),
+] }
+
+/// Starts a kernel in the folder `$1` and prints its process id. The saved shell state gives the
+/// virtual environment the terminal uses. On this machine the kernel ends when the agent is gone.
+const KERNEL_START: str = r#"k=$1; umask 077; mkdir "$k" || exit 1
+printf %s "$7" > "$k/runner.py"; printf %s "$8" > "$k/hermes_tools.py"
+[ -f "$3/env" ] && . "$3/env" >/dev/null 2>&1; set +eu
+py=; if [ "$4" = project ]; then for v in "$VIRTUAL_ENV" "$CONDA_PREFIX"; do [ -n "$v" ] && [ -x "$v/bin/python" ] && py=$v/bin/python && break; done; d=$2; else d=$k/work; mkdir "$d"; fi
+[ -n "$py" ] || py=$(type -P python3 || type -P python) || { echo "no Python found"; exit 9; }
+cd -- "$d" 2>/dev/null || cd || exit 1
+umask 022; h=0; [ -z "$9" ] || h=$PPID
+"$py" "$k/runner.py" "$k" "$h" "$5" "$6" </dev/null >"$k/err" 2>&1 &
+echo "pid=$!""#
+
+/// Hands over message `$2` unless `$5` is empty, and waits up to `$4` twentieths of a second for the answer.
+const KERNEL_TALK: str = r#"k=$1
+if [ -n "$5" ]; then (umask 077; cat > "$k/i.$2.t") && mv "$k/i.$2.t" "$k/i.$2" || { echo dead; exit; }; fi
+i=0; while [ $i -lt "$4" ]; do
+  [ -f "$k/o.$2" ] && { echo ready; exit; }
+  if [ $((i % 20)) = 10 ] && { ! kill -0 "$3" 2>/dev/null || grep -q ') Z ' "/proc/$3/stat" 2>/dev/null; }; then [ -f "$k/o.$2" ] && echo ready || echo dead; exit; fi
+  sleep 0.05; i=$((i + 1))
+done; echo wait"#
+
+/// Ends the kernel in `$1` with all it started. Its process id may belong to somebody else by now.
+const KERNEL_STOP: str = r#"[ -n "$2" ] || exit 0
+if [ -r "/proc/$2/cmdline" ]; then tr '\0' ' ' < "/proc/$2/cmdline" | grep -qF -- "$1" || exit 0
+elif [ -d /proc/self ]; then :; else ps -o args= -p "$2" 2>/dev/null | grep -qF -- "$1" || exit 0; fi
+kill -KILL -- "-$2" 2>/dev/null"#
+
+priv struct Kernel {
+    dir: str
+    pid: str
+    /// The sandbox it runs in.
+    place: str
+    mode: str
+    /// The number of the last message.
+    n: i64 = 0
+    count: i64 = 0
+}
+
+priv fn load_kernel(c: Config, sid: str) -> Option<Kernel> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("${shell_dir(c, sid)}/kernel.json")
+    let .Some(text) = text else { return .None }
+    let .Ok(v) = (try std.json.Value.parse(text)) else { return .None }
+    .Some(Kernel { dir: arg_str(v, "dir", ""), pid: arg_str(v, "pid", ""), place: arg_str(v, "place", ""), mode: arg_str(v, "mode", ""), n: arg_i64(v, "n", 0), count: arg_i64(v, "count", 0) })
+}
+
+priv fn save_kernel(c: Config, sid: str, k: Kernel) needs { std.sys.Fs } {
+    let o = Obj.new()
+    o.text("dir", k.dir)
+    o.text("pid", k.pid)
+    o.text("place", k.place)
+    o.text("mode", k.mode)
+    o.num("n", k.n)
+    o.num("count", k.count)
+    let _: Option<()> = try std.sys.Fs.write_atomic("${shell_dir(c, sid)}/kernel.json", o.done())
+}
+
+/// Ends a kernel. Works for a turn that was cancelled too.
+priv fn stop_kernel(p: Place, k: Kernel) needs { std.sys.Process } {
+    if parsed_i64(k.pid) is .None { return }
+    let cmd = p.command(KERNEL_STOP, [k.dir.clone(), k.pid.clone()], false)
+    cmd.timeout_ns = 10_000_000_000
+    let _: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+}
+
+priv fn drop_kernel(c: Config, p: Place, k: Kernel) needs { std.sys.Fs, std.sys.Process } {
+    stop_kernel(p, k)
+    let _: Option<()> = try std.sys.Fs.remove("${shell_dir(c, p.sid)}/kernel.json")
+    if !k.dir.starts_with("${p.state}/k-") { return }
+    if p.is_local() {
+        let _: Option<()> = try std.sys.Fs.remove_tree(k.dir)
+    } else {
+        let cmd = p.command("rm -rf -- \"$$1\"", [k.dir.clone()], false)
+        cmd.timeout_ns = 10_000_000_000
+        let _: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    }
+}
+
+/// Ends the kernel of a session, if it has one. For `/new` and the end of a session.
+pub fn close_kernel(c: Config, sid: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(k) = load_kernel(c, sid) else { return }
+    let p: Option<Place> = try open_place(c, sid)
+    if p is .Some(p) { drop_kernel(c, p, k) }
+}
+
+priv fn stub_module(allowed: Vec<str>) -> str {
+    let out = KERNEL_HELPERS.clone()
+    for t in script_table() {
+        if !has_item(allowed, t.0) { continue }
+        let args: Vec<str> = []
+        let list = t.1.split(", ")
+        for p in list { args.push("'${before(p, "=")}': ${before(p, "=")}") }
+        out.push("def ${t.0}(${t.1}):\n    return _call('${t.0}', {${std.text.join(args, ", ")}})\n\n")
+    }
+    out
+}
+
+priv fn start_kernel(c: Config, mut p: Place, cwd: str, mode: str, allowed: Vec<str>) -> Kernel
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { PlaceError } {
+    let k = Kernel { dir: "${p.state}/k-${new_id()}", pid: "", place: p.id.clone(), mode: mode.clone() }
+    let pass = std.text.join(passed_names(c), ",")
+    let idle = parsed_i64(c.at("code_execution.kernel_idle_timeout", "1800")) ?? 1800
+    let args: Vec<str> = [k.dir.clone(), cwd.clone(), p.state.clone(), mode.clone(), "${if idle > 0 { idle } else { 1800 }}", if pass.is_empty() { "," } else { pass }, KERNEL_RUNNER.clone(), stub_module(allowed), if p.is_local() { "here" } else { "" }]
+    let r = in_place(c, mut p, KERNEL_START, args, .None, 60_000_000_000)?
+    k.place = p.id.clone()
+    let at = (try r.out.rfind("pid=")).ok()
+    let .Some(at) = at else { fail PlaceError { why: "The Python kernel could not start: ${clip(r.out.trim(), 1000)}" } }
+    k.pid = r.out[at + 4..].trim()
+    save_kernel(c, p.sid, k)
+    k
+}
+
+/// A process that ended but that nobody has collected yet does not count.
+priv fn is_alive(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    pid > 1 && (try std.sys.Process.kill(pid, 0)).ok() is .Some(_) && !(std.sys.Fs.read_text("/proc/$pid/stat") ?? "").contains(") Z ")
+}
+
+priv enum Heard { Answer(str), Late, Dead, Stopped }
+
+/// Sends the next message and waits for the answer. Gives up at the time `until`.
+priv fn talk(c: Config, mut p: Place, mut k: Kernel, text: str, until: u64) -> Heard
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    k.n += 1
+    let n = k.n
+    save_kernel(c, p.sid, k)
+    let answer = "${k.dir}/o.$n"
+    if p.is_local() {
+        let sent: Option<()> = try {
+            std.sys.Fs.write("${k.dir}/i.$n.t", std.bytes.of_str(text))?
+            std.sys.Fs.rename("${k.dir}/i.$n.t", "${k.dir}/i.$n")?
+        }
+        if sent is .None { return .Dead }
+        let pid = parsed_u64(k.pid) ?? 0
+        let pause: u64 = 500_000
+        let checked = std.sys.Clock.now()
+        loop {
+            let got: Option<Vec<u8>> = try std.sys.Fs.read(answer)
+            if got is .Some(b) { return .Answer(std.text.from_utf8_lossy(b.view_of())) }
+            if std.tasks.scope_cancelled() { return .Stopped }
+            let now = std.sys.Clock.now()
+            if now >= until { return .Late }
+            if now - checked > 300_000_000 {
+                checked = now
+                // Python's own output has a limit. This is for programs that the script started.
+                for f in ["out", "err"] { if (try std.sys.Fs.stat("${k.dir}/$f")).ok() is .Some(s) && s.len > 500_000_000 { return .Dead } }
+                if !is_alive(pid) && !(std.sys.Fs.exists(answer) ?? false) { return .Dead }
+            }
+            let slept: Option<()> = try std.tasks.sleep(std.time.nanos(pause))
+            if slept is .None { return .Stopped }
+            pause = std.num.min(pause * 3 / 2, 20_000_000)
+        }
+    }
+    let first = true
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return .Late }
+        let steps = std.num.clamp((until - now) / 50_000_000, 1, 200)
+        let input: Option<std.bytes.Bytes> = if first { .Some(bytes_of(std.bytes.of_str(text).view_of())) } else { .None }
+        let r = match try in_place(c, mut p, KERNEL_TALK, [k.dir.clone(), "$n", k.pid.clone(), "$steps", if first { "send" } else { "" }], input, 60_000_000_000) { .Ok(r) => r, .Err(_) => return .Dead }
+        first = false
+        if std.tasks.scope_cancelled() { return .Stopped }
+        // The sandbox was started again, without the kernel.
+        if p.id != k.place { return .Dead }
+        match r.out.trim() {
+            "ready" => {
+                let got: Option<Vec<u8>> = try disk_read(c, mut p, answer)
+                return match got { .Some(b) => .Answer(std.text.from_utf8_lossy(b.view_of())), .None => .Dead }
+            }
+            "wait" => {}
+            _ => return .Dead
+        }
+    }
+}
+
+priv fn said(c: Config, mut p: Place, k: Kernel, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let path = "${k.dir}/$name"
+    if disk_stat(c, mut p, path).size > 50_000_000 { return "[the output is too large to keep]" }
+    let b: Option<Vec<u8>> = try disk_read(c, mut p, path)
+    match b { .Some(b) => ansi_free(std.text.from_utf8_lossy(b.view_of())), .None => "" }
+}
+
+/// The name between the first `from` and the `to` that follows it at once.
+priv fn pick(text: str, from: str, to: str) -> Option<str> {
+    let at = ((try text.find(from)).ok()?) + from.len()
+    let end = (try text.find_from("'", at)).ok()?
+    if text[end..].starts_with(to) { .Some(text[at..end].clone()) } else { .None }
+}
+
+/// How to get past a mistake that models often make in these scripts.
+priv fn script_hint(trace: str, allowed: Vec<str>) -> str {
+    let t = clip(trace, 4000)
+    if trace.len() > 4000 { t.push(trace[trace.floor_char_boundary(trace.len() - 2000)..]) }
+    if pick(t, "cannot import name '", "' from 'hermes_tools'") is .Some(x) {
+        return "'$x' is not available inside the execute_code sandbox. Importable tools here: ${std.text.join(allowed, ", ")}. For anything else, use the normal tool call instead of execute_code."
+    }
+    if pick(t, "NameError: name '", "' is not defined") is .Some(x) && (x == "json_parse" || x == "shell_quote" || x == "retry") { return "Import $x before calling it: from hermes_tools import $x" }
+    if pick(t, "ModuleNotFoundError: No module named '", "'") is .Some(x) {
+        return "'$x' is not installed in the sandbox interpreter. Use Python stdlib inside execute_code, or run the code via terminal() with the project venv's python instead."
+    }
+    if t.contains("TypeError: string indices must be integers") || t.contains("AttributeError: 'str' object has no attribute 'get'") {
+        return "Tool functions in the sandbox return DICTS (already parsed) — do not json.loads() them or index them like strings. Example: read_file(path)['content']."
+    }
+    ""
+}
+
+priv fn with_stderr(out: str, err: str) -> str {
+    if err.trim().is_empty() { out.clone() } else { "$out\n--- stderr ---\n$err" }
+}
+
+priv fn script_error(tool: str, text: str) -> str {
+    let o = Obj.new()
+    o.text("tool", tool)
+    o.text("error", clip(text, 500))
+    o.done()
+}
+
+const SCRIPT_STDOUT: u64 = 50_000
+
+/// The tools of `list`, a JSON array of schemas, that a script may use.
+pub fn script_tools(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in script_table() { if list.contains("\"name\":\"${t.0}\"") { out.push(t.0.clone()) } }
+    out
+}
+
+pub fn run_code(mut ag: Agent, a: std.json.Value) -> str needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let kind = match a.get_view("code") { .Some(v) => if v.as_str() is .Some(_) { "" } else if v.is_object() { "dict" } else if v.is_array() { "list" } else if v.as_bool() is .Some(_) { "bool" } else if v.is_null() { "NoneType" } else { "number" }, .None => "" }
+    if !has_arg(a, "code") && has_arg(a, "command") { return tool_error("execute_code received a 'command' parameter, but it requires Python source in 'code'. Use terminal(command=...) for shell commands; for Python, retry as execute_code(code=...).") }
+    if !kind.is_empty() && kind != "NoneType" { return tool_error("execute_code received a $kind in 'code', but it requires Python source as a string. Retry as execute_code(code=\"...\").") }
+    let code = arg_str(a, "code", "")
+    if code.trim().is_empty() { return tool_error("No code provided. execute_code requires a non-empty 'code' parameter containing Python source. To run shell commands, use terminal(command=...) instead.") }
+    let no = script_refusal(ag)
+    if !no.is_empty() { return no }
+    let c = ag.cfg.clone()
+    let sid = ag.sid.clone()
+    let begun = std.sys.Clock.now()
+    let limit = std.num.max(parsed_i64(c.at("code_execution.timeout", "300")) ?? 300, 1)
+    let most = std.num.max(parsed_i64(c.at("code_execution.max_tool_calls", "50")) ?? 50, 0)
+    let mode = if c.at("code_execution.mode", "project") == "strict" { "strict" } else { "project" }
+    let allowed = script_tools(ag.tools)
+    let p = match try open_place(c, sid) { .Ok(p) => p, .Err(e) => return tool_error(e.why) }
+    let reset = false
+    let lost = ""
+    let reused = false
+    let k = Kernel { dir: "", pid: "", place: "", mode: "" }
+    if load_kernel(c, sid) is .Some(old) {
+        if arg_bool(a, "reset", false) || old.mode != mode {
+            drop_kernel(c, p, old)
+            reset = true
+        } else {
+            let live = if p.is_local() { is_alive(parsed_u64(old.pid) ?? 0) } else { old.place == p.id }
+            let idle = disk_stat(c, mut p, "${old.dir}/idle").kind == "file"
+            if live && !idle && disk_stat(c, mut p, old.dir).kind == "dir" {
+                k = old
+                reused = true
+            } else {
+                lost = if idle { "The previous session kernel was reaped after code_execution.kernel_idle_timeout seconds idle; state from earlier calls was lost and a fresh kernel was started." } else { "The previous session kernel had exited; state from earlier calls was lost and a fresh kernel was started." }
+                drop_kernel(c, p, old)
+            }
+        }
+    }
+    if !reused { k = match try start_kernel(c, mut p, ag.cwd, mode, allowed) { .Ok(k) => k, .Err(e) => return tool_error(e.why) } }
+
+    let until = begun + limit.to_u64() * 1_000_000_000
+    let first = Obj.new()
+    first.text("code", code)
+    first.text("cwd", if mode == "strict" { "" } else { ag.cwd })
+    let next = first.done()
+    let calls: i64 = 0
+    let errors: Vec<str> = []
+    let over = false
+    let flying = ""
+    let end = "died"
+    let last = std.json.Value.Null
+    loop {
+        let .Answer(text) = (match talk(c, mut p, mut k, next, until) {
+            .Answer(t) => Heard.Answer(t)
+            .Late => { end = "timeout"; break }
+            .Stopped => { end = "interrupted"; break }
+            .Dead => break
+        }) else { break }
+        let .Ok(m) = (try std.json.Value.parse(text)) else { break }
+        if arg_str(m, "kind", "") != "call" {
+            end = arg_str(m, "status", "error")
+            last = m.clone()
+            break
+        }
+        let tool = arg_str(m, "tool", "")
+        let why = if !has_item(allowed, tool) { "Tool '$tool' is not available in execute_code. Available: ${std.text.join(allowed, ", ")}" } else if calls >= most { "Tool call limit reached ($most). No more tool calls allowed in this execution." } else { "" }
+        if !why.is_empty() {
+            next = tool_error(why)
+            if calls < most || !over { if errors.len() < 5 { errors.push(script_error(tool, why)) } }
+            over = calls >= most
+            continue
+        }
+        let args = match m.get_view("args") { .Some(v) => v.encode(), .None => "{}" }
+        next = script_call(mut ag, tool, args)
+        if std.tasks.scope_cancelled() || std.sys.Clock.now() >= until { flying = tool.clone() }
+        calls += 1
+        if errors.len() < 5 {
+            if (try std.json.Value.parse(next)).ok() is .Some(v) && arg_str(v, "error", "") != "" { errors.push(script_error(tool, arg_str(v, "error", ""))) }
+        }
+    }
+
+    if end == "died" && std.tasks.scope_cancelled() { end = "interrupted" }
+    let killed = end == "timeout" || end == "interrupted" || end == "died"
+    // First: nothing may run past the limit while its output is read.
+    if killed { stop_kernel(p, k) }
+    k.count += 1
+    let out = redact_output(c, said(c, mut p, k, "out"), "")
+    let err = clip_middle(redact_output(c, said(c, mut p, k, "err"), ""), 10_000, "")
+    let total = std.num.max(arg_i64(last, "total", 0), out.len().to_i64())
+    let o = Obj.new()
+    let shown = out.clone()
+    let warning = ""
+    let saved = ""
+    let cap = result_cap(c, SCRIPT_STDOUT)
+    if out.len() > cap {
+        shown = clip_middle(out, cap, "")
+        let name = "stdout-${std.text.fmt_hex_u64(std.hash.fnv1a(std.bytes.of_str(out).view_of()), 16)}.txt"
+        saved = if p.is_local() { "${c.home}/cache/exec/$name" } else { "${p.state}/results/$name" }
+        if p.is_local() { let _: Option<()> = try make_private_dir("${c.home}/cache/exec") }
+        if !place_store(c, mut p, saved, out) { saved = "" }
+        let page = "page it with read_file(path=\"$saved\", offset=...) instead of re-running."
+        warning = if saved.is_empty() { "execute_code stdout was truncated; the script did run, but only the captured head/tail output is included. Re-run only with narrower output if the omitted data is required." } else if total > out.len().to_i64() { "execute_code stdout was truncated (head/tail shown); the script did run. Only the start of the output was saved to $saved: the file is INCOMPLETE, so treat it as partial; $page" } else { "execute_code stdout was truncated (head/tail shown); the script did run. FULL output saved to $saved — $page" }
+    }
+    let stale: Vec<str> = []
+    if last.get_view("stale") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.as_str() is .Some(s) && s.len() <= 200 && !s.contains(" ") && !s.contains("\n") { stale.push(s) } } }
+    if !stale.is_empty() {
+        let more = if stale.len() > 8 { " and ${stale.len() - 8} more" } else { "" }
+        stale.truncate(8)
+        if !warning.is_empty() { warning.push(" ") }
+        warning.push("Edited on disk after this kernel imported it: ${std.text.join(stale, ", ")}$more. If this cell used it without reloading, it ran the OLD code. Run importlib.reload(<module>) (and re-import any names taken from it), or call again with reset=true to start from fresh imports.")
+    }
+    let trace = arg_str(last, "trace", "")
+    let ended = arg_bool(last, "ended", false)
+    let status = if end == "died" { "error" } else { end.clone() }
+    let error = ""
+    let exit: i64 = 0
+    match end {
+        "timeout" => {
+            error = "Cell timed out after ${limit}s; the session kernel was killed and its state was lost. The next execute_code call starts a fresh kernel."
+            shown = if shown.is_empty() { "⏰ $error" } else { "$shown\n\n⏰ $error" }
+        }
+        "interrupted" => {
+            error = "Interrupted; the session kernel was killed and its state was lost."
+            shown = if shown.is_empty() { "[execution interrupted]" } else { "$shown\n[execution interrupted]" }
+        }
+        "died" => error = "The session kernel died while running the cell${if err.trim().is_empty() { "." } else { ": ${err.trim()}" }}"
+        "error" => {
+            error = clip_middle(trace, 10_000, "")
+            shown = with_stderr(shown, "$err$error")
+        }
+        _ => shown = with_stderr(shown, err)
+    }
+    if end == "error" { exit = 1 } else if killed { exit = -1 }
+    o.text("status", status)
+    o.text("output", shown)
+    o.num("exit_code", exit)
+    o.num("tool_calls_made", calls)
+    o.raw("duration_seconds", std.text.fmt_f64_fixed((std.sys.Clock.now() - begun).to_f64() / 1e9, 2))
+    let q = Obj.new()
+    q.text("mode", "session")
+    q.flag("reused", reused)
+    q.num("execution_count", k.count)
+    q.flag("state_reset", reset)
+    if !lost.is_empty() {
+        q.flag("state_lost", true)
+        q.text("note", lost)
+    }
+    if ended { q.flag("ended", true) }
+    o.raw("kernel", q.done())
+    if out.len() > cap {
+        o.flag("stdout_truncated", true)
+        o.num("stdout_bytes_captured", cap.to_i64())
+        o.num("stdout_bytes_total", total)
+        o.num("stdout_bytes_omitted", total - cap.to_i64())
+        if !saved.is_empty() { o.text("stdout_spill_path", saved) }
+    }
+    if !warning.is_empty() { o.text("warning", warning) }
+    if !errors.is_empty() { o.raw("tool_errors", json_array(errors)) }
+    if !error.is_empty() { o.text("error", error) }
+    if end == "error" {
+        let hint = script_hint(trace, allowed)
+        if !hint.is_empty() { o.text("hint", hint) }
+    }
+    if killed && !flying.is_empty() {
+        o.text("tool_in_flight", flying)
+        o.text("tool_in_flight_note", "A $flying call had not returned when this cell ended. It may have taken effect and may still be running; check its effects before repeating it.")
+    }
+    if killed || ended { drop_kernel(c, p, k) } else { save_kernel(c, sid, k) }
+    o.done()
+}
+
+/// The tool as the model sees it: it names only what a script can use here.
+pub fn code_schema(c: Config, allowed: Vec<str>) -> str {
+    let lines: Vec<str> = []
+    for t in script_table() { if has_item(allowed, t.0) { lines.push(t.2.clone()) } }
+    let limit = parsed_i64(c.at("code_execution.timeout", "300")) ?? 300
+    let most = parsed_i64(c.at("code_execution.max_tool_calls", "50")) ?? 50
+    let where_ = if c.at("code_execution.mode", "project") == "strict" { "Scripts run in their own temp dir, not the session's CWD — pass absolute paths for any file that lives outside the session's working directory, or use terminal()/read_file() to reach it." } else { "Scripts run in the session's working directory. Interpreter: the project's activated venv/conda python when one is active (VIRTUAL_ENV/CONDA_PREFIX — matches terminal()); otherwise the system's python3 (check `import x` before relying on project packages)." }
+    let text = "Run Python that calls Hermes tools programmatically. Use when you need 3+ tool calls with logic between them: filtering/reducing large outputs before they enter context, branching, or loops (N pages/files, retry on failure). Use normal tool calls for single calls, results you must reason over in full, or anything needing user interaction.\n\nCalls run in a persistent session kernel: variables, imports, and loaded data survive across execute_code calls, so build on earlier work instead of re-loading it. A timed-out or interrupted call loses that state.\n\nAvailable via `from hermes_tools import ...` (each returns a dict):\n\n${std.text.join(lines, "\n")}\n\nLimits: ${if limit == 300 { "5-minute" } else { "$limit-second" }} timeout, max $most tool calls per call. Stdout over 50KB shows head/tail inline; the FULL text is auto-saved to a file whose path rides in the result.\n\n$where_\n\nHelpers require imports: `from hermes_tools import json_parse, shell_quote, retry`. json_parse(text) — tolerant json.loads for terminal() output; shell_quote(s) — shlex.quote for dynamic shell args; retry(fn, max_attempts=3, delay=2) — exponential backoff."
+    tool_schema("execute_code", text, r#"{"type":"object","properties":{"code":{"type":"string","description":"Python code to execute; print your final result to stdout."},"reset":{"type":"boolean","description":"Discard the kernel's persistent state and start fresh before running this code."}},"required":["code"]}"#)
+}
+
+priv fn cell(code: str) -> std.json.Value {
+    let o = Obj.new()
+    o.text("code", code)
+    std.json.Value.parse(o.done()) ?? std.json.Value.Null
+}
+
+test "scripts keep their state and call tools, here and in a sandbox" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Web.Fake, Api.Off, Front.Nobody, Llm.Script([]) } {
+        open_store()?
+        for backend in ["local", "docker"] {
+            let c = test_config("kernel-$backend")
+            c.env_text = "MY_KEY=sesame\nHERMES_DOCKER_BINARY=${c.home}/bin/fake\n"
+            c.yaml_text = "terminal:\n  backend: $backend\n  env_passthrough: [MY_KEY]\napprovals:\n  unattended_mode: approve\n  deny: [\"git clean*\"]\n"
+            fake_place(c)?
+            let _: Option<()> = try std.sys.Fs.remove("/tmp/bh-kernel.txt")
+            let ag = Agent.new(c, "kern", "/tmp", .Deny, "")
+            close_shell(c, "kern")
+            let r = run_code(mut ag, cell("import os, subprocess\nx = 41\nprint('hé', os.environ.get('MY_KEY'), os.environ.get('SSH_AUTH_SOCK'), len([k for k in os.environ if 'TOKEN' in k]))\nsubprocess.run(['echo', 'from a child'])"))
+            assert r.contains(r#""status":"success","output":"hé sesame None 0\nfrom a child\n","exit_code":0,"tool_calls_made":0"#) && r.contains("\"reused\":false")
+            let r = run_code(mut ag, cell("from hermes_tools import *\nfrom hermes_tools import shell_quote\nx += 1\nwrite_file('/tmp/bh-kernel.txt', 'a\\nb|c\\n')\nr = read_file('/tmp/bh-kernel.txt')\nt = terminal('echo ' + shell_quote('it\\'s $$HOME'))\nprint(x, repr(r['text']), r['total_lines'], t['output'], t['exit_code'])\nprint(len(search_files('b.c', path='/tmp/bh-kernel.txt')['matches']))\nprint(terminal('false', timeout=5)['exit_code'], 'error' in read_file('/nope'))"))
+            assert r.contains(r#""output":"42 'a\\nb|c' 2 it's $HOME 0\n1\n1 True\n""#) && r.contains("\"tool_calls_made\":6") && r.contains("\"reused\":true") && r.contains("\"execution_count\":2") && r.contains(r#""tool_errors":[{"tool":"read_file""#)
+            // A forbidden command from a script is stopped like any other.
+            let r = run_code(mut ag, cell("from hermes_tools import terminal\nprint(terminal('git clean -n'))"))
+            assert r.contains("BLOCKED")
+            let r = run_code(mut ag, cell("import sys\nprint('so far')\nprint('oops', file=sys.stderr)\ndef f():\n    return {}['k']\nf()"))
+            assert r.contains(r#""status":"error","output":"so far\n\n--- stderr ---\noops\nTraceback"#) && r.contains("return {}['k']") && r.contains("\"exit_code\":1") && r.contains("KeyError: 'k'")
+            assert run_code(mut ag, cell("from hermes_tools import nope")).contains("Importable tools here: web_extract, read_file")
+            ag.cfg.yaml_text.push("code_execution:\n  timeout: 2\n  max_tool_calls: 1\n")
+            let r = run_code(mut ag, cell("from hermes_tools import terminal\nfor i in range(3): print(terminal('true').get('error'))"))
+            assert r.contains("None\\nTool call limit reached (1). No more") && r.contains("\"tool_calls_made\":1")
+            let r = run_code(mut ag, cell("import time\nprint('partial')\ntime.sleep(60)"))
+
+            assert r.contains("\"status\":\"timeout\"") && r.contains("partial\\n\\n\\n⏰ Cell timed out after 2s") && r.contains("\"exit_code\":-1")
+            let r = run_code(mut ag, cell("print('x' in globals())\nraise SystemExit(0)"))
+            assert r.contains("False") && r.contains("\"ended\":true") && r.contains("\"reused\":false")
+            let r = run_code(mut ag, cell("import os\nprint('bye')\nos._exit(3)"))
+            assert r.contains("The session kernel died") && r.contains("bye")
+            let r = run_code(mut ag, cell("for i in range(20000): print('line', i)"))
+            assert r.contains("\"stdout_truncated\":true") && r.contains("FULL output saved to ") && r.contains("line 19999")
+            let _ = run_code(mut ag, cell("open('/tmp/bh_mod.py','w').write('v = 1'); import sys; sys.path.append('/tmp'); import bh_mod"))
+            let r = run_code(mut ag, cell("import os; os.utime('/tmp/bh_mod.py', (5, 5))"))
+            let r = run_code(mut ag, cell("print(bh_mod.v)"))
+            assert r.contains("Edited on disk after this kernel imported it: bh_mod.")
+            let .Some(k) = load_kernel(c, "kern") else { assert false; return }
+            close_shell(c, "kern")
+            std.sys.Clock.sleep(std.time.millis(100))
+            assert !is_alive(parsed_u64(k.pid) ?? 0) && !(std.sys.Fs.exists(k.dir)?)
+        }
+        let ag = Agent.new(test_config("kernel-no"), "kern", "/tmp", .Deny, "")
+        assert run_code(mut ag, cell("print(1)")).contains("BLOCKED: execute_code runs arbitrary local Python") && run_code(mut ag, cell(" ")).contains("No code provided")
+    }
+}

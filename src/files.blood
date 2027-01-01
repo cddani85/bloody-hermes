@@ -1,4 +1,5 @@
-/// File tools: `read_file`, `write_file`, `patch` and `search_files`.
+/// File tools: `read_file`, `write_file`, `patch` and `search_files`. Several answers and refusals
+/// are worded as in Hermes Agent (MIT, Nous Research).
 namespace bhermes
 
 const READ_BUDGET: u64 = 100_000
@@ -6,14 +7,6 @@ const MAX_LINE: u64 = 2_000
 const SEARCH_BATCH: u64 = 256
 const MAX_SEARCH_FILE: u64 = 20_000_000
 const MAX_READ_FILE: u64 = 200_000_000
-
-/// Identifies the version of a file a session has seen (size and modification time).
-pub fn file_stamp(path: str) -> str needs { std.sys.Fs } {
-    match try std.sys.Fs.stat(path) {
-        .Ok(st) => "${st.len}:${st.modified.ns}"
-        .Err(_) => ""
-    }
-}
 
 priv fn is_binary(d: [u8]) -> bool {
     let n = std.num.min(d.len(), 8192)
@@ -25,54 +18,104 @@ priv fn line_count(d: [u8]) -> u64 {
     std.bytes.count_byte(d, '\n') + (if d[d.len() - 1] == '\n' { 0 } else { 1 })
 }
 
-priv fn read_dir_listing(c: Config, path: str) -> str needs { std.sys.Fs } {
-    let entries = match try std.sys.Fs.list(path) {
-        .Ok(e) => e
-        .Err(e) => return tool_error("$e")
+/// What `read_file` showed: lines `from` to `to` of `total` in the version `stamp` of `path`.
+pub struct Shown { pub text: str, pub path: str = "", pub stamp: str = "", pub from: u64 = 0, pub to: u64 = 0, pub total: u64 = 0 }
+
+/// `path` as the place of the commands knows it.
+pub fn place_path(c: Config, p: Place, cwd: str, path: str) -> str needs { std.sys.Fs } {
+    if p.is_local() { full_path(c, cwd, path) } else if path == "~" { p.home.clone() } else if path.starts_with("~/") { "${p.home}/${path[2..]}" } else if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize("$cwd/$path") }
+}
+
+const LIST_SCRIPT: str = r#"cd -- "$1" || exit 1
+for f in * .[!.]* ..?*; do [ -e "$f" ] || [ -L "$f" ] || continue; d=; [ -d "$f" ] && d=/; s=$(stat -L -c %s -- "$f" 2>/dev/null || stat -L -f %z -- "$f" 2>/dev/null); printf '%s\t%s%s\n' "${s:-0}" "$f" "$d"; done"#
+
+priv fn dir_rows(c: Config, mut p: Place, path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { PlaceError } {
+    let rows: Vec<str> = []
+    if !p.is_local() {
+        let r = in_place(c, mut p, LIST_SCRIPT, [path.clone()], .None, 30_000_000_000)?
+        if r.code != 0 { fail PlaceError { why: clip(r.out.trim(), 300) } }
+        for l in split_lines(r.out) { if !l.is_empty() { rows.push(l.clone()) } }
+        return rows
     }
+    let entries = match try std.sys.Fs.list(path) { .Ok(e) => e, .Err(e) => fail PlaceError { why: "$e" } }
     entries.sort_by { a, b => a.name.cmp(b.name) }
-    let out = "$path: ${entries.len()} entries\n"
     for e in entries {
-        let full = "$path/${e.name}"
-        let size = match try std.sys.Fs.stat(full) { .Ok(st) => st.len, .Err(_) => 0 }
-        out.push("${size}\t${e.name}${if e.kind is .Dir { "/" } else { "" }}\n")
+        let size = match try std.sys.Fs.stat("$path/${e.name}") { .Ok(st) => st.len, .Err(_) => 0 }
+        rows.push("$size\t${e.name}${if e.kind is .Dir { "/" } else { "" }}")
     }
+    rows
+}
+
+priv fn listing(c: Config, mut p: Place, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let rows = match try dir_rows(c, mut p, path) { .Ok(r) => r, .Err(e) => return tool_error(e.why) }
     let o = Obj.new()
     o.text("path", path)
     o.flag("is_directory", true)
-    o.num("total_entries", entries.len().to_i64())
-    o.text("content", clip(out, result_cap(c, READ_BUDGET)))
+    o.num("total_entries", rows.len().to_i64())
+    o.text("content", clip("$path: ${rows.len()} entries\n${std.text.join(rows, "\n")}", result_cap(c, READ_BUDGET)))
     o.done()
 }
 
-pub fn read_file(c: Config, cwd: str, a: std.json.Value) -> str needs { std.sys.Fs } {
-    let path = full_path(c, cwd, arg_str(a, "path", ""))
-    let no = read_refusal(c, path)
-    if !no.is_empty() { return tool_error(no) }
-    let st = match try std.sys.Fs.stat(path) {
-        .Ok(st) => st
-        .Err(e) => {
-            let o = Obj.new()
-            o.text("error", if e.kind is .NotFound { "File not found: $path" } else { "$e" })
-            o.flag("not_found", e.kind is .NotFound)
-            return o.done()
+/// The answer for a path with nothing there, with names nearby that the model may have meant.
+priv fn missing(c: Config, mut p: Place, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let o = Obj.new()
+    o.text("error", "File not found: $path")
+    o.flag("not_found", true)
+    let cut = (try path.rfind("/")).ok() ?? 0
+    let dir = if cut == 0 { "/" } else { path[0..cut].clone() }
+    let name = std.text.ascii_lower_str(path[std.num.min(cut + 1, path.len())..].clone())
+    let near: Vec<(f64, str)> = []
+    for row in (try dir_rows(c, mut p, dir)).ok() ?? [] {
+        let other = row[((try row.find("\t")).ok() ?? 0) + 1..].clone()
+        let like = likeness(name, std.text.ascii_lower_str(other))
+        if like >= 0.6 && name_refusal(c, "$dir/$other").is_empty() { near.push((like, "$dir/$other")) }
+    }
+    near.sort_by { x, y => y.0.cmp(x.0) }
+    near.truncate(5)
+    let names: Vec<str> = []
+    for n in near { names.push(n.1.clone()) }
+    if !names.is_empty() { o.raw("similar_files", std.json.encode<Vec<str>>(names)) }
+    o.done()
+}
+
+pub fn read_file(c: Config, mut p: Place, cwd: str, a: std.json.Value) -> Shown needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    read_within(c, mut p, cwd, a, result_cap(c, READ_BUDGET))
+}
+
+/// The same with room for `budget` bytes of text.
+pub fn read_within(c: Config, mut p: Place, cwd: str, a: std.json.Value, budget: u64) -> Shown needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let inner = place_config(c, p)
+    if arg_str(a, "path", "").is_empty() { return Shown { text: tool_error("read_file: missing required field 'path'") } }
+    let path = place_path(c, p, cwd, arg_str(a, "path", ""))
+    // Taken before the read, so a write in between still counts as unseen.
+    let st = disk_stat(c, mut p, path)
+    let no = read_denied(inner, path, st.real)
+    if !no.is_empty() { return Shown { text: tool_error(no) } }
+    match st.kind {
+        "missing" => return Shown { text: missing(c, mut p, path) }
+        "error" => return Shown { text: tool_error(st.why) }
+        "dir" => return Shown { text: listing(c, mut p, path) }
+        // A device or a pipe may never end.
+        "other" => return Shown { text: tool_error("Not a regular file: $path") }
+        _ => {}
+    }
+    if st.size > MAX_READ_FILE { return Shown { text: tool_error("$path is ${st.size} bytes, too large to read here. Use sed -n or head in the terminal to take out the part you need.") } }
+    let raw = match try disk_read(c, mut p, path) { .Ok(b) => b, .Err(e) => return Shown { text: tool_error(e.why) } }
+    let o = Obj.new()
+    let document = is_document(path)
+    if document {
+        match try document_text(raw.view_of(), path) {
+            .Ok(t) => raw = std.bytes.of_str(t)
+            // A broken notebook is still a text file, and so may a file with any other ending be.
+            .Err(e) => if is_binary(raw.view_of()) { return Shown { text: tool_error("Cannot read '$path' (.${suffix_of(path)}): document extraction failed — ${e.why}. Use terminal utilities to inspect or convert the file.") } } else { document = false }
         }
     }
-    if st.kind is .Dir { return read_dir_listing(c, path) }
-    // A device or a pipe may never end.
-    if !(st.kind is .File) { return tool_error("Not a regular file: $path") }
-    if st.len > MAX_READ_FILE { return tool_error("$path is ${st.len} bytes, too large to read here. Use sed -n or head in the terminal to take out the part you need.") }
-    let raw = match try std.sys.Fs.read(path) {
-        .Ok(b) => b
-        .Err(e) => return tool_error("$e")
-    }
     let d = raw.view_of()
-    let o = Obj.new()
     if is_binary(d) {
-        o.text("error", "Cannot read binary file: $path")
+        o.text("error", "Cannot read binary file: $path${if is_picture(path) { ". Use vision_analyze to look at an image." } else { "" }}")
         o.num("file_size", d.len().to_i64())
         o.flag("is_binary", true)
-        return o.done()
+        return Shown { text: o.done() }
     }
     let total = line_count(d)
     let asked = arg_i64(a, "offset", 1)
@@ -81,11 +124,12 @@ pub fn read_file(c: Config, cwd: str, a: std.json.Value) -> str needs { std.sys.
         if back >= total { 1 } else { total - back + 1 }
     } else if asked == 0 { 1 } else { asked.to_u64() }
     let limit = std.num.clamp(arg_i64(a, "limit", 2000), 1, 2000).to_u64()
-    let budget = result_cap(c, READ_BUDGET)
     let out = std.bytes.Bytes.new()
     let at: u64 = 0
     let line: u64 = 1
     let shown: u64 = 0
+    let conflicts: u64 = 0
+    let cut = false
     while at < d.len() {
         let end = std.bytes.find_byte(d, at, d.len(), '\n')
         if line >= first {
@@ -93,43 +137,39 @@ pub fn read_file(c: Config, cwd: str, a: std.json.Value) -> str needs { std.sys.
             if shown > 0 { out.push_byte('\n') }
             out.push_u64(line)
             out.push_byte('|')
-            out.push_bytes(d[at..std.num.min(end, at + MAX_LINE)])
-            if end - at > MAX_LINE { out.push_str("... [line truncated]") }
+            let from = if at == 0 && d.len() >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { at + 3 } else { at }
+            out.push_bytes(d[from..std.num.min(end, at + MAX_LINE)])
+            if end - at > MAX_LINE {
+                out.push_str("... [truncated]")
+                cut = true
+            }
+            if end - at >= 8 && std.bytes.count_byte(d[at..at + 7], '<') == 7 && d[at + 7] == ' ' { conflicts += 1 }
             shown += 1
         }
         line += 1
         at = end + 1
     }
+    let last = first + shown - std.num.min(shown, 1)
     o.text("content", std.text.from_utf8_lossy(out.view_of()))
     o.num("total_lines", total.to_i64())
-    o.num("file_size", d.len().to_i64())
+    o.num("file_size", st.size.to_i64())
     let more = first + shown <= total
     o.flag("truncated", more)
-    if more { o.num("next_offset", (first + shown).to_i64()) }
-    o.done()
+    if document { o.flag("extracted_document", true) }
+    if cut { o.flag("truncated_lines", true) }
+    if more {
+        o.num("next_offset", (first + shown).to_i64())
+        o.text("hint", "Use offset=${first + shown} to continue reading (showing $first-$last of $total lines)")
+    }
+    if conflicts > 0 {
+        o.num("conflict_blocks", conflicts.to_i64())
+        o.text("_hint", "$conflicts unresolved git merge-conflict block(s) (<<<<<<< / ======= / >>>>>>>) in this range. Resolve them (keep one side or combine, delete the markers) before editing around them.")
+    }
+    Shown { text: o.done(), path, stamp: st.stamp, from: if cut { 0 } else { first }, to: last, total }
 }
 
-/// Checks the syntax of a file just written. Python goes through the system `python3`.
-priv fn lint(path: str, text: str) -> str needs { std.sys.Process } {
-    let bad = if path.ends_with(".json") {
-        match try std.json.Value.parse(text) { .Ok(_) => "", .Err(e) => "$e" }
-    } else if path.ends_with(".yaml") || path.ends_with(".yml") {
-        match try yaml.Doc.parse(text) { .Ok(_) => "", .Err(e) => "$e" }
-    } else if path.ends_with(".py") {
-        let cmd = std.sys.command("python3")
-        cmd.args = ["-I", "-S", "-c", "import sys\ntry: compile(open(sys.argv[1],'rb').read(), sys.argv[1], 'exec', 0x400)\nexcept SyntaxError as e: print(f'SyntaxError: {e.msg} (line {e.lineno}, column {e.offset})')", path.clone()]
-        cmd.timeout_ns = 10_000_000_000
-        match try std.sys.Process.run_status(cmd) {
-            .Ok(r) => r.stdout.trim()
-            .Err(_) => return r#"{"status":"skipped","message":"python3 is not available"}"#
-        }
-    } else {
-        return r#"{"status":"skipped","message":"No linter for this file type"}"#
-    }
-    let o = Obj.new()
-    o.text("status", if bad.is_empty() { "ok" } else { "error" })
-    if !bad.is_empty() { o.text("output", bad) }
-    o.done()
+priv fn is_picture(path: str) -> bool {
+    match suffix_of(path) { "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "ico" | "heic" => true, _ => false }
 }
 
 /// Writes through a temporary file and a rename. An existing file keeps its mode.
@@ -142,189 +182,240 @@ priv fn store(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError
     }
 }
 
-/// `seen` is the stamp of the version this session read or wrote last, "" when it never did.
-pub fn write_file(c: Config, cwd: str, a: std.json.Value, seen: Map<str, str>) -> str needs { std.sys.Fs, std.sys.Process } {
-    if !has_arg(a, "path") || !has_arg(a, "content") { return tool_error("write_file needs 'path' and 'content'") }
-    let path = full_path(c, cwd, arg_str(a, "path", ""))
+/// Why a text may not replace what is at `path`, or "": credentials, system files, and files whose
+/// real content is not the text that `read_file` shows.
+pub fn target_refusal(c: Config, p: Place, path: str, st: DiskStat) -> str {
+    let no = write_denied(place_config(c, p), path, st.real)
+    if !no.is_empty() { return no }
+    if st.kind == "dir" { return "$path is a directory" }
+    if st.kind == "other" { return "Not a regular file: $path" }
+    if st.kind == "error" { return st.why.clone() }
+    let ext = suffix_of(path)
+    match ext {
+        "docx" | "docm" | "xlsx" | "xlsm" | "xlsb" | "pptx" | "pptm" | "ppsx" | "doc" | "xls" | "ppt" | "odt" | "ods" | "odp" | "epub" => return "Refusing to write plain text to binary document '$path' (.$ext). A text write cannot produce a valid document container and would corrupt the file (read_file showed you EXTRACTED text, not the real bytes). Use the microsoft-office skill or a library like python-docx/openpyxl/python-pptx via the terminal to create or edit this document."
+        "pdf" if st.kind == "file" => return "Refusing to overwrite existing PDF '$path' with plain text. read_file showed you EXTRACTED text, not the real bytes. Use a PDF library via the terminal instead."
+        _ => {}
+    }
+    if path.ends_with("-wal") || path.ends_with("-shm") || path.ends_with("-journal") { return "Refusing to write plain text to binary SQLite sidecar '$path'. Use the sqlite3 CLI or a SQLite library via the terminal to modify the database instead." }
+    ""
+}
+
+/// A finished write: the stamp of the new version and what the checks said.
+pub struct Wrote { pub size: u64, pub stamp: str, pub lint: str, pub diagnostics: str = "" }
+
+/// The text of an existing file, `.None` when there is none.
+pub fn old_text(c: Config, mut p: Place, path: str, st: DiskStat) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { NoPatch } {
+    if st.kind != "file" { return .None }
+    let raw = match try disk_read(c, mut p, path) { .Ok(b) => b, .Err(e) => fail NoPatch { why: "Failed to read file: ${e.why}" } }
+    if is_binary(raw.view_of()) { fail NoPatch { why: "Refusing to change '$path': it is a binary file, and a text write would destroy it." } }
+    match try std.bytes.to_str(raw) { .Ok(s) => .Some(s), .Err(_) => fail NoPatch { why: "$path is not UTF-8 text. Change it with a script in the terminal that keeps its encoding." } }
+}
+
+/// The one way a file tool changes a file: syntax gate, write, read back, lint. The caller has asked
+/// `target_refusal`.
+pub fn save_text(c: Config, mut p: Place, path: str, before: Option<str>, text: str) -> Wrote needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { NoPatch } {
+    let hidden = mark_refusal(text, before ?? "")
+    if !hidden.is_empty() { fail NoPatch { why: hidden } }
+    let no = data_refusal(path, before, text)
+    if !no.is_empty() { fail NoPatch { why: no } }
+    match try disk_write(c, mut p, path, text) { .Ok(_) => {}, .Err(e) => fail NoPatch { why: "Failed to write file: ${e.why}" } }
+    let back = match try disk_read(c, mut p, path) { .Ok(b) => b, .Err(e) => fail NoPatch { why: "Post-write verification failed: could not re-read $path (${e.why})" } }
+    if !back.view_of().eq(std.bytes.of_str(text).view_of()) { fail NoPatch { why: "Post-write verification failed for $path: the content on disk differs from what was written. Re-read the file and try again." } }
+    let lint = lint_report(c, mut p, path, before, text)
+    let seen = if lint.contains("\"status\":\"error\"") || !p.is_local() { "" } else { lsp_report(c, path, before, text) }
+    Wrote { size: text.len(), stamp: disk_stat(c, mut p, path).stamp, lint, diagnostics: seen }
+}
+
+/// A file version the session has now seen whole.
+pub struct Touched { pub text: str, pub files: Vec<(str, str)> = [], pub failed: str = "" }
+
+/// Lines of `after` that were in `before` already, when that is nearly all of a big file.
+priv fn rewrite_hint(before: str, after: str) -> str {
+    if before.len() < 2000 || after.len() < 2000 || after.len() > 400_000 { return "" }
+    let left: Map<str, u64> = Map.new()
+    let a = split_lines(before)
+    let b = split_lines(after)
+    for l in a { left.insert(l.clone(), (left.lookup(l) ?? 0) + 1) }
+    let same: u64 = 0
+    for l in b {
+        let n = left.lookup(l) ?? 0
+        if n > 0 {
+            same += 1
+            left.insert(l.clone(), n - 1)
+        }
+    }
+    let most = std.num.max(a.len(), b.len())
+    if same * 10 < most * 8 { return "" }
+    "$same of ${b.len()} lines were already on disk (${same * 100 / most}% unchanged); ~${most - same} line(s) actually changed. Re-sending a ${after.len()}-char file costs output tokens for every unchanged line; for edits like this use patch (old_string/new_string), which sends only the changed region."
+}
+
+/// `seen` holds, per path, the stamp of the version this session knows whole.
+pub fn write_file(c: Config, mut p: Place, cwd: str, a: std.json.Value, seen: Map<str, str>) -> Touched needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if arg_str(a, "path", "").is_empty() { return Touched { text: tool_error("write_file: missing required field 'path'. Re-emit the tool call with both 'path' and 'content' set.") } }
+    let content = a.get_view("content")
+    if content is .None { return Touched { text: tool_error("write_file: missing required field 'content'. The tool call included a path but no content argument — this is almost always a dropped-arg bug under context pressure. Re-emit the tool call with the full content payload, or use execute_code with hermes_tools.write_file() for very large files.") } }
+    if content is .Some(v) && v.as_str() is .None { return Touched { text: tool_error("write_file: 'content' must be a string.") } }
     let text = arg_str(a, "content", "")
-    let no = write_refusal(c, path)
-    if !no.is_empty() { return tool_error(no) }
-    let now = file_stamp(path)
-    if !now.is_empty() {
+    let path = place_path(c, p, cwd, arg_str(a, "path", ""))
+    let st = disk_stat(c, mut p, path)
+    let no = target_refusal(c, p, path, st)
+    if !no.is_empty() { return Touched { text: tool_error(no) } }
+    if without_numbers(text) is .Some(_) && split_lines(text).len() > 1 { return Touched { text: tool_error("Refusing to write internal read_file display text as file content. Strip read_file line-number prefixes or reconstruct the intended file contents before writing.") } }
+    if st.kind == "file" {
         let known = seen.lookup(path) ?? ""
-        if known.is_empty() { return tool_error("Refusing to overwrite $path: it exists and was not read in this session. Call read_file first, merge, then retry.") }
-        if known != now { return tool_error("Refusing to overwrite $path: it changed on disk since it was last read. Call read_file again, merge, then retry.") }
+        if known.is_empty() { return Touched { text: tool_error("Refusing to overwrite $path: it exists and was not read in this session. Call read_file first, merge, then retry.") } }
+        if known.starts_with("part:") { return Touched { text: tool_error("Refusing to overwrite $path: only a part of it was read in this session. Read the rest with read_file (offset/limit), or use patch for a targeted edit.") } }
+        if known != st.stamp { return Touched { text: tool_error("Refusing to overwrite $path: it changed on disk since it was last read. Call read_file again, merge, then retry.") } }
     }
-    if text.contains(HIDDEN) {
-        let no = mark_refusal(text, std.sys.Fs.read_text(path) ?? "")
-        if !no.is_empty() { return tool_error(no) }
+    let before = match try old_text(c, mut p, path, st) { .Ok(b) => b, .Err(e) => return Touched { text: tool_error(e.why) } }
+    let hint = ""
+    if before is .Some(b) {
+        // read_file shows neither \r nor a byte order mark, so the model cannot send them back.
+        if b.contains("\r\n") && !text.contains("\r\n") { text = text.replace("\n", "\r\n") }
+        if b.starts_with("\u{feff}") && !text.starts_with("\u{feff}") { text = "\u{feff}$text" }
+        hint = rewrite_hint(b, text)
     }
-    match try store(path, text) {
-        .Ok(_) => {}
-        .Err(e) => return tool_error("$e")
-    }
-    let back: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let w = match try save_text(c, mut p, path, before, text) { .Ok(w) => w, .Err(e) => return Touched { text: tool_error(e.why) } }
     let o = Obj.new()
-    o.num("bytes_written", text.len().to_i64())
-    o.flag("verified", back is .Some(b) && b.view_of().eq(std.bytes.of_str(text).view_of()))
-    o.raw("lint", lint(path, text))
+    o.num("bytes_written", w.size.to_i64())
+    o.flag("verified", true)
+    o.raw("lint", w.lint)
+    if !w.diagnostics.is_empty() { o.text("lsp_diagnostics", w.diagnostics) }
+    if !hint.is_empty() { o.text("hint", hint) }
     o.text("resolved_path", path)
-    o.done()
+    o.raw("files_modified", "[${std.json.encode<str>(path)}]")
+    Touched { text: o.done(), files: [(path.clone(), w.stamp.clone())] }
 }
 
-priv struct Hit { lo: u64, hi: u64 }
+const PATCH_SHAPE: str = "patch takes one of two shapes: path + old_string + new_string (find-and-replace), or patch alone (a V4A '*** Begin Patch' ... '*** End Patch' body). Send one and leave the other's fields out."
 
-priv fn exact_hits(text: str, old: str) -> Vec<Hit> {
-    let out: Vec<Hit> = []
-    let at: u64 = 0
-    while (try text.find_from(old, at)).ok() is .Some(i) {
-        out.push(Hit { lo: i, hi: i + old.len() })
-        at = i + old.len()
+/// Both shapes of `patch`. `seen` decides whether an edited file still counts as known whole.
+pub fn patch_file(c: Config, mut p: Place, cwd: str, a: std.json.Value, seen: Map<str, str>) -> Touched needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let body = arg_str(a, "patch", "")
+    if !body.trim().is_empty() && (arg_str(a, "old_string", "").is_empty() || arg_str(a, "mode", "") == "patch") { return patch_many(c, mut p, cwd, body, seen) }
+    if arg_str(a, "path", "").is_empty() || a.get_view("old_string") is .None || a.get_view("new_string") is .None { return Touched { text: tool_error(PATCH_SHAPE) } }
+    let path = place_path(c, p, cwd, arg_str(a, "path", ""))
+    let st = disk_stat(c, mut p, path)
+    let no = target_refusal(c, p, path, st)
+    if !no.is_empty() { return Touched { text: tool_error(no) } }
+    if st.kind != "file" { return Touched { text: tool_error("Failed to read file: $path does not exist. To create it, use write_file.") } }
+    let got: std.Result<(str, Edited), NoPatch> = try {
+        let before = old_text(c, mut p, path, st)? ?? ""
+        let e = edit_text(before, arg_str(a, "old_string", ""), arg_str(a, "new_string", ""), arg_bool(a, "replace_all", false))?
+        (before, e)
     }
-    out
-}
-
-/// A line with every run of spaces and tabs as one space, and no space at either end.
-priv fn squeeze(s: str) -> str {
-    let out = ""
-    let gap = false
-    for part in s.replace("\t", " ").split(" ") {
-        if part.is_empty() { continue }
-        if gap { out.push(" ") }
-        out.push(part)
-        gap = true
-    }
-    out
-}
-
-/// Matches whole lines after `norm`, for edits whose whitespace is slightly off.
-priv fn line_hits(text: str, old: str, norm: fn(str) -> str) -> Vec<Hit> {
-    let want: Vec<str> = []
-    for l in old.split("\n") { want.push(norm(l)) }
-    while want.len() > 1 && want[want.len() - 1].is_empty() { want.truncate(want.len() - 1) }
-    let lines = text.split("\n")
-    let have: Vec<str> = []
-    let starts: Vec<u64> = []
-    let at: u64 = 0
-    for l in lines {
-        have.push(norm(l))
-        starts.push(at)
-        at += l.len() + 1
-    }
-    let out: Vec<Hit> = []
-    if want.len() > have.len() { return out }
-    let i: u64 = 0
-    while i + want.len() <= have.len() {
-        let same = true
-        for j in 0..want.len() {
-            if have[i + j] != want[j] {
-                same = false
-                break
-            }
+    let done = match got {
+        .Ok(d) => d
+        .Err(e) => {
+            let o = Obj.new()
+            o.text("error", e.why)
+            if e.missing && !e.why.contains("Did you mean") { o.text("_hint", "old_string not found. Use read_file to verify the current content, or search_files to locate the text.") }
+            return Touched { text: o.done(), failed: if e.missing { path.clone() } else { "" } }
         }
-        if same {
-            let last = i + want.len() - 1
-            out.push(Hit { lo: starts[i], hi: starts[last] + lines[last].len() })
-            i += want.len()
-        } else {
-            i += 1
-        }
-    }
-    out
-}
-
-priv fn indent_of(s: str) -> str { s[0..s.len() - s.trim_start().len()].clone() }
-
-/// Shifts `new` from the indentation the model guessed to the one the file uses.
-priv fn reindent(new: str, guessed: str, actual: str) -> str {
-    if guessed == actual { return new.clone() }
-    let out: Vec<str> = []
-    for l in new.split("\n") {
-        if l.trim().is_empty() {
-            out.push(l.clone())
-        } else if l.starts_with(guessed) {
-            out.push("$actual${l[guessed.len()..]}")
-        } else {
-            out.push(l.clone())
-        }
-    }
-    std.text.join(out, "\n")
-}
-
-@derive(Show)
-pub struct NoPatch { pub why: str }
-
-/// The text after one replacement (or all), with increasingly tolerant matching.
-pub fn apply_patch(text: str, old: str, new: str, all_hits: bool) -> str fails { NoPatch } {
-    if old.is_empty() { fail NoPatch { why: "old_string must not be empty" } }
-    if old == new { fail NoPatch { why: "new_string must differ from old_string" } }
-    let hits = exact_hits(text, old)
-    let loose = hits.is_empty()
-    if loose { hits = line_hits(text, old, { l => l.trim() }) }
-    if loose && hits.is_empty() { hits = line_hits(text, old, { l => squeeze(l) }) }
-    if hits.is_empty() { fail NoPatch { why: "Could not find old_string in the file. Read the file again and copy the text exactly." } }
-    if hits.len() > 1 && !all_hits { fail NoPatch { why: "Found ${hits.len()} matches for old_string. Add surrounding lines to make it unique, or set replace_all=true." } }
-    let out = ""
-    let at: u64 = 0
-    for h in hits {
-        out.push(text[at..h.lo])
-        let found: view str = text[h.lo..h.hi]
-        let put = if loose { reindent(new, indent_of(old), indent_of(found)) } else { new.clone() }
-        if found.contains("\r\n") && !put.contains("\r\n") { put = put.replace("\n", "\r\n") }
-        out.push(put)
-        at = h.hi
-    }
-    out.push(text[at..])
-    out
-}
-
-/// A one-hunk unified diff that covers every changed line.
-pub fn unified_diff(path: str, before: str, after: str) -> str {
-    let a = before.split("\n")
-    let b = after.split("\n")
-    let lo: u64 = 0
-    while lo < a.len() && lo < b.len() && a[lo] == b[lo] { lo += 1 }
-    let a_hi = a.len()
-    let b_hi = b.len()
-    while a_hi > lo && b_hi > lo && a[a_hi - 1] == b[b_hi - 1] {
-        a_hi -= 1
-        b_hi -= 1
-    }
-    let from = if lo > 3 { lo - 3 } else { 0 }
-    let to = std.num.min(a_hi + 3, a.len())
-    let tail = to - a_hi
-    let out = "--- a/$path\n+++ b/$path\n@@ -${from + 1},${to - from} +${from + 1},${b_hi + tail - from} @@\n"
-    for i in from..lo { out.push(" ${a[i]}\n") }
-    for i in lo..a_hi { out.push("-${a[i]}\n") }
-    for i in lo..b_hi { out.push("+${b[i]}\n") }
-    for i in a_hi..to { out.push(" ${a[i]}\n") }
-    out
-}
-
-pub fn patch_file(c: Config, cwd: str, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } {
-    let path = full_path(c, cwd, arg_str(a, "path", ""))
-    let no = write_refusal(c, path)
-    if !no.is_empty() { return tool_error(no) }
-    let before = match try std.sys.Fs.read(path) {
-        .Ok(b) => match try std.bytes.to_str(b) { .Ok(s) => s, .Err(_) => return tool_error("$path is not UTF-8 text") }
-        .Err(e) => return tool_error("$e")
-    }
-    let bad = mark_refusal("${arg_str(a, "old_string", "")}${arg_str(a, "new_string", "")}", before)
-    if !bad.is_empty() { return tool_error(bad) }
-    let after = match try apply_patch(before, arg_str(a, "old_string", ""), arg_str(a, "new_string", ""), arg_bool(a, "replace_all", false)) {
-        .Ok(s) => s
-        .Err(e) => return tool_error(e.why)
-    }
-    match try store(path, after) {
-        .Ok(_) => {}
-        .Err(e) => return tool_error("$e")
     }
     let o = Obj.new()
     o.flag("success", true)
-    o.text("diff", clip(unified_diff(path, before, after), 20_000))
-    o.raw("lint", lint(path, after))
+    if done.1.same {
+        o.flag("no_change", true)
+        o.text("note", "File already contains the target text — the edit appears to be already applied to $path. No write performed; do not re-send this patch.")
+        return Touched { text: o.done() }
+    }
+    let w = match try save_text(c, mut p, path, .Some(done.0.clone()), done.1.text) { .Ok(w) => w, .Err(e) => return Touched { text: tool_error("Failed to write changes: ${e.why}") } }
+    o.text("diff", clip(unified_diff(path, done.0, done.1.text), 20_000))
+    o.raw("files_modified", "[${std.json.encode<str>(path)}]")
+    if !done.1.note.is_empty() { o.text("note", done.1.note) }
+    o.raw("lint", w.lint)
+    if !w.diagnostics.is_empty() { o.text("lsp_diagnostics", w.diagnostics) }
+    if edit_warning(path, seen, st.stamp) is .Some(t) { o.text("_warning", t) }
     o.text("resolved_path", path)
-    o.done()
+    Touched { text: o.done(), files: [(path.clone(), stamp_after(seen, path, st.stamp, w.stamp))] }
+}
+
+/// An edit keeps what the session knows about the rest of the file, no more.
+pub fn stamp_after(seen: Map<str, str>, path: str, before: str, after: str) -> str {
+    let known = seen.lookup(path) ?? ""
+    if known == before || before.is_empty() { after.clone() } else { "part:0:$after" }
+}
+
+priv fn edit_warning(path: str, seen: Map<str, str>, now: str) -> Option<str> {
+    let known = seen.lookup(path) ?? ""
+    if known.is_empty() || known.ends_with(now) { return .None }
+    .Some("$path was modified on disk since you last read it (by the user, a command or another agent). The edit was applied to the current content; re-read the file before further edits.")
+}
+
+priv fn diff_lines(text: str) -> Vec<str> {
+    let l: Vec<str> = []
+    for x in text.split("\n") { l.push(x.clone()) }
+    if l[l.len() - 1].is_empty() { let _: Option<str> = try l.pop() }
+    l
+}
+
+/// The next place where both sides go on alike, as the lines to skip on each side.
+priv fn next_match(a: Vec<str>, b: Vec<str>, i: u64, j: u64) -> (u64, u64) {
+    let most = std.num.min((a.len() - i) + (b.len() - j), 400)
+    for sum in 1..most + 1 {
+        for di in 0..sum + 1 {
+            let dj = sum - di
+            if i + di > a.len() || j + dj > b.len() { continue }
+            if i + di == a.len() && j + dj == b.len() { return (di, dj) }
+            if i + di == a.len() || j + dj == b.len() || a[i + di] != b[j + dj] { continue }
+            // One blank line or brace in common is no sign that the sides are in step again.
+            let two = i + di + 1 == a.len() && j + dj + 1 == b.len() || i + di + 1 < a.len() && j + dj + 1 < b.len() && a[i + di + 1] == b[j + dj + 1]
+            if two || a[i + di].trim().len() > 3 { return (di, dj) }
+        }
+    }
+    (a.len() - i, b.len() - j)
+}
+
+/// The changes as a unified diff with three lines around each.
+pub fn unified_diff(path: str, before: str, after: str) -> str {
+    let a = diff_lines(before)
+    let b = diff_lines(after)
+    let out = "--- a/$path\n+++ b/$path\n"
+    let i: u64 = 0
+    let j: u64 = 0
+    // The open hunk: where it starts, its lines, and how many at its end are unchanged.
+    let at: (u64, u64) = (0, 0)
+    let rows: Vec<str> = []
+    let calm: u64 = 0
+    loop {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            if !rows.is_empty() {
+                rows.push(" ${a[i]}")
+                calm += 1
+            }
+            i += 1
+            j += 1
+        } else if i < a.len() || j < b.len() {
+            let (di, dj) = next_match(a, b, i, j)
+            if rows.is_empty() {
+                let back = std.num.min(std.num.min(i, j), 3)
+                at = (i - back, j - back)
+                for k in i - back..i { rows.push(" ${a[k]}") }
+            }
+            for k in i..i + di { rows.push("-${a[k]}") }
+            for k in j..j + dj { rows.push("+${b[k]}") }
+            i += di
+            j += dj
+            calm = 0
+            continue
+        }
+        let end = i >= a.len() && j >= b.len()
+        if !rows.is_empty() && (calm > 6 || end) {
+            let extra = if calm > 3 { calm - 3 } else { 0 }
+            rows.truncate(rows.len() - extra)
+            let (x, y) = (i - extra - at.0, j - extra - at.1)
+            out.push("@@ -${span_text(at.0, x)} +${span_text(at.1, y)} @@\n${std.text.join(rows, "\n")}\n")
+            rows = []
+            calm = 0
+        }
+        if end { return out }
+    }
+}
+
+/// Where a hunk lies on one side: "3,7", or "3" for a single line.
+priv fn span_text(from: u64, count: u64) -> str {
+    if count == 1 { "${from + 1}" } else if count == 0 { "$from,0" } else { "${from + 1},$count" }
 }
 
 priv struct Match { line: u64, text: str, hit: bool }
@@ -425,7 +516,9 @@ priv fn find_by_name(root: str, pattern: str, limit: u64, offset: u64, newest: b
     o.done()
 }
 
-pub fn search_files(c: Config, cwd: str, a: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn search_files(c: Config, mut p: Place, cwd: str, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if arg_str(a, "pattern", "").is_empty() { return tool_error("search_files is missing required argument(s): pattern. The tool was NOT invoked.") }
+    if !p.is_local() { return search_remote(c, mut p, place_path(c, p, cwd, arg_str(a, "path", ".")), a) }
     let pattern = arg_str(a, "pattern", "")
     // Resolved once here: the walk itself never follows a link.
     let asked_root = full_path(c, cwd, arg_str(a, "path", "."))
@@ -503,40 +596,115 @@ pub fn search_files(c: Config, cwd: str, a: std.json.Value) -> str needs { std.s
     o.done()
 }
 
-test "exact edits need one match" {
-    assert apply_patch("a\nb\na\n", "b", "c", false)? == "a\nc\na\n"
-    assert apply_patch("a\nb\na\n", "a", "c", true)? == "c\nb\nc\n"
-    assert (try apply_patch("a\nb\na\n", "a", "c", false)) is .Err(_)
-    assert (try apply_patch("a", "zz", "c", false)) is .Err(_)
-}
 
-test "loose edits keep the file's indentation" {
-    let src = "def f():\n        x = 1\n        return x\n"
-    let got = apply_patch(src, "    x = 1\n    return x", "    x = 2\n    return x", false)?
-    assert got == "def f():\n        x = 2\n        return x\n"
-    assert apply_patch("a  =  1\n", "a = 1", "a = 2", false)? == "a = 2\n"
-}
+/// Searching where the files are not on this machine: ripgrep when it is there, else grep and find.
+const REMOTE_SEARCH: str = r#"mode=$1; root=$2; pat=$3; glob=$4; ctx=$5; cd / || exit 1
+if [ ! -e "$root" ]; then echo "__missing"; exit 0; fi
+if [ "$mode" = files ]; then
+  if command -v rg >/dev/null; then rg --files --no-messages --glob "$pat" -- "$root" | head -n 20000
+  else find "$root" \( -name .git -o -name node_modules -o -name __pycache__ -o -name .venv \) -prune -o -type f -name "$pat" -print 2>/dev/null | head -n 20000; fi
+  exit 0
+fi
+if command -v rg >/dev/null; then set -- -n -H --null --no-heading --color never --no-messages -M 2000 -C "$ctx"; [ -n "$glob" ] && set -- "$@" --glob "$glob"; rg "$@" -e "$pat" -- "$root"
+else set -- -rnHIE --null -C "$ctx" --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=__pycache__ --exclude-dir=.venv; [ -n "$glob" ] && set -- "$@" --include="$glob"; grep "$@" -e "$pat" -- "$root" 2>&1; fi | head -n 20000
+exit 0"#
 
-test "crlf files stay crlf" {
-    assert apply_patch("a\r\nb\r\n", "a\nb", "x\ny", false)?.contains("x\r\ny")
+priv fn search_remote(c: Config, mut p: Place, root: str, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let inner = place_config(c, p)
+    let names_only = arg_str(a, "target", "content") == "files"
+    let limit = std.num.clamp(arg_i64(a, "limit", 50), 1, 1000).to_u64()
+    let offset = std.num.max(arg_i64(a, "offset", 0), 0).to_u64()
+    let context = std.num.clamp(arg_i64(a, "context", 0), 0, 20).to_u64()
+    let pattern = arg_str(a, "pattern", "")
+    if names_only && (try pattern.rfind("/")).ok() is .Some(i) { pattern = pattern[i + 1..].clone() }
+    let r = match try in_place(c, mut p, REMOTE_SEARCH, [if names_only { "files" } else { "content" }, root.clone(), pattern, arg_str(a, "file_glob", ""), "$context"], .None, 120_000_000_000) { .Ok(r) => r, .Err(e) => return tool_error(e.why) }
+    if r.out.trim() == "__missing" { return tool_error("Path not found: $root") }
+    let o = Obj.new()
+    let rows: Vec<str> = []
+    if names_only {
+        for l in split_lines(r.out) { if !l.is_empty() { rows.push(std.json.encode<str>(l)) } }
+        let page: Vec<str> = []
+        for i in offset..std.num.min(rows.len(), offset + limit) { page.push(rows[i].clone()) }
+        o.num("total_count", rows.len().to_i64())
+        o.raw("files", json_array(page))
+        if rows.len() > offset + limit { o.flag("truncated", true) }
+        return o.done()
+    }
+    let mode = arg_str(a, "output_mode", "content")
+    let hits: u64 = 0
+    let files: Vec<str> = []
+    let counts: Vec<u64> = []
+    for l in split_lines(r.out) {
+        let zero = (try l.find("\u{0}")).ok()
+        let .Some(z) = zero else { continue }
+        let path = l[0..z].clone()
+        if !name_refusal(inner, path).is_empty() { continue }
+        let n: u64 = z + 1
+        while n < l.len() && l.byte(n) >= '0' && l.byte(n) <= '9' { n += 1 }
+        if n >= l.len() { continue }
+        let hit = l.byte(n) == ':'
+        if hit {
+            hits += 1
+            if files.is_empty() || files[files.len() - 1] != path {
+                files.push(path.clone())
+                counts.push(0)
+            }
+            counts[counts.len() - 1] += 1
+        }
+        if mode != "content" || hits < offset + (if hit { 1 } else { 0 }) || hits > offset + limit { continue }
+        let x = Obj.new()
+        x.text("path", path)
+        x.num("line", parsed_i64(l[z + 1..n].clone()) ?? 0)
+        x.text("content", clip(l[n + 1..].clone(), 500))
+        if !hit { x.flag("context", true) }
+        rows.push(x.done())
+    }
+    o.num("total_count", hits.to_i64())
+    if mode == "content" { o.raw("matches", json_array(rows)) } else {
+        for i in offset..std.num.min(offset + limit, std.num.max(offset, files.len())) {
+            let name = std.json.encode<str>(files[i])
+            rows.push(if mode == "count" { "$name:${counts[i]}" } else { name })
+        }
+        if mode == "count" { o.raw("counts", "{${std.text.join(rows, ",")}}") } else { o.raw("files", json_array(rows)) }
+    }
+    if (if mode == "content" { hits } else { files.len() }) > offset + limit {
+        o.flag("truncated", true)
+        o.text("_hint", "Results truncated. Use offset=${offset + limit} to see more, or narrow with a more specific pattern or file_glob.")
+    }
+    o.done()
 }
 
 test "diff covers the change with context" {
     let d = unified_diff("f", "1\n2\n3\n4\n5\n6\n", "1\n2\n3\n4\nX\n6\n")
-    assert d.contains("@@ -2,6 +2,6 @@") && d.contains("-5\n+X\n")
+    assert d.contains("@@ -2,5 +2,5 @@") && d.contains("-5\n+X\n")
+}
+
+test "a diff has one hunk per place that changed" {
+    assert unified_diff("f", "one\n", "two\n") == "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-one\n+two\n"
+    assert unified_diff("f", "", "a\nb\n").ends_with("@@ -0,0 +1,2 @@\n+a\n+b\n") && unified_diff("f", "a\n", "").ends_with("@@ -1 +0,0 @@\n-a\n")
+    let old: Vec<str> = []
+    for n in 0..30 { old.push("line $n") }
+    let new = old.clone()
+    new[4] = "x"
+    new[20] = "y"
+    new.insert(21, "z")?
+    let d = unified_diff("f", "${std.text.join(old, "\n")}\n", "${std.text.join(new, "\n")}\n")
+    assert d.contains("@@ -2,7 +2,7 @@\n line 1\n") && d.contains("@@ -18,7 +18,8 @@\n line 17\n line 18\n line 19\n-line 20\n+y\n+z\n line 21\n") && !d.contains("line 12")
+    assert unified_diff("f", "a\n", "a\n") == "--- a/f\n+++ b/f\n"
 }
 
 test "the mark of a hidden secret is never written over the secret" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let c = test_config("mark")
         let p = "${c.home}/conf"
+        let at = open_place(c, "mark")?
+        let seen: Map<str, str> = Map.new()
         std.sys.Fs.make_dir_all(c.home)?
         std.sys.Fs.write_atomic(p, "key: ghp_a1B2c3D4e5F6g7\nport: 1\n")?
-        assert patch_file(c, "/", cmd_arg("{\"path\":\"$p\",\"old_string\":\"port: 1\",\"new_string\":\"key: «redacted:ghp_…»\"}")).contains("were not shown")
-        assert patch_file(c, "/", cmd_arg("{\"path\":\"$p\",\"old_string\":\"port: 1\",\"new_string\":\"port: 2\"}")).contains("\"success\":true")
-        let seen: Map<str, str> = Map.new()
-        seen.insert(p.clone(), file_stamp(p))
-        assert write_file(c, "/", cmd_arg("{\"path\":\"$p\",\"content\":\"key: «redacted:ghp_…»\"}"), seen).contains("were not shown")
+        assert patch_file(c, mut at, "/", cmd_arg("{\"path\":\"$p\",\"old_string\":\"port: 1\",\"new_string\":\"key: «redacted:ghp_…»\"}"), seen).text.contains("were not shown")
+        assert patch_file(c, mut at, "/", cmd_arg("{\"path\":\"$p\",\"old_string\":\"port: 1\",\"new_string\":\"port: 2\"}"), seen).text.contains("\"success\":true")
+        seen.insert(p.clone(), disk_stat(c, mut at, p).stamp.clone())
+        assert write_file(c, mut at, "/", cmd_arg("{\"path\":\"$p\",\"content\":\"key: «redacted:ghp_…»\"}"), seen).text.contains("were not shown")
         assert std.sys.Fs.read_text(p)? == "key: ghp_a1B2c3D4e5F6g7\nport: 2\n"
         std.sys.Fs.remove_tree(c.home)?
     }
