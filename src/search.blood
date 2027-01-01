@@ -1,0 +1,533 @@
+/// `web_search`: one question, many search services, and the calls that read pages through them.
+///
+/// The tool description, the notice for an empty answer and the prompt for xAI are Hermes Agent's
+/// (MIT, Nous Research).
+namespace bhermes
+
+const SEARCH_ABOUT: str = "Search the web: returns titles, URLs and snippets. Read pages with web_extract. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them."
+const SEARCH_PARAMS: str = r#"{"type":"object","properties":{"query":{"type":"string","description":"The search query to look up on the web. You may include backend-supported operators such as site:example.com, filetype:pdf, intitle:word, -term, or \"exact phrase\"."},"limit":{"type":"integer","description":"Maximum number of results to return.","minimum":1,"maximum":100,"default":5}},"required":["query"]}"#
+const NOTHING_FOUND: str = "GATHER GATE: no real data was retrieved for this step. Do NOT invent, estimate, assume, or fabricate any results, values, examples, or content to fill the gap. Report the gap honestly to the user and either stop or retry the gather (different query, URL, or provider). Fabricated placeholder data is a hard failure."
+
+pub fn web_search_schema() -> str { tool_schema("web_search", SEARCH_ABOUT, SEARCH_PARAMS) }
+
+/// Services that answer without a key, in the order they take turns.
+const KEYLESS: [str; 4] = ["exa", "parallel", "firecrawl", "keenable"]
+/// Services that are used as soon as their key is there.
+const KEYED: [(str, str); 8] = [("tavily", "TAVILY_API_KEY"), ("perplexity", "PERPLEXITY_API_KEY"), ("exa", "EXA_API_KEY"), ("parallel", "PARALLEL_API_KEY"), ("keenable", "KEENABLE_API_KEY"), ("firecrawl", "FIRECRAWL_API_KEY"), ("searxng", "SEARXNG_URL"), ("brave-free", "BRAVE_SEARCH_API_KEY")]
+
+pub struct WebHit { pub title: str, pub url: str, pub about: str }
+pub struct SearchFail { pub why: str, pub status: i64 = 0 }
+
+impl std.Show for SearchFail { fn show(x: Self, mut s: str) { s.push(x.why) } }
+
+/// Name, key variable, address of the API, and where to get a key.
+priv struct Vendor { label: str, key: str, base: str, site: str }
+
+priv fn vendor_of(l: str, k: str, b: str, s: str) -> Vendor { Vendor { label: l.clone(), key: k.clone(), base: b.clone(), site: s.clone() } }
+
+priv fn vendor(name: str) -> Option<Vendor> {
+    match name {
+        "tavily" => .Some(vendor_of("Tavily", "TAVILY_API_KEY", "https://api.tavily.com", "https://app.tavily.com/home"))
+        "perplexity" => .Some(vendor_of("Perplexity", "PERPLEXITY_API_KEY", "https://api.perplexity.ai", "https://www.perplexity.ai/account/api"))
+        "exa" => .Some(vendor_of("Exa", "EXA_API_KEY", "https://api.exa.ai", "https://exa.ai"))
+        "parallel" => .Some(vendor_of("Parallel", "PARALLEL_API_KEY", "https://api.parallel.ai", "https://parallel.ai"))
+        "keenable" => .Some(vendor_of("Keenable", "KEENABLE_API_KEY", "https://api.keenable.ai", "https://keenable.ai"))
+        "firecrawl" => .Some(vendor_of("Firecrawl", "FIRECRAWL_API_KEY", "https://api.firecrawl.dev", "https://firecrawl.dev"))
+        "searxng" => .Some(vendor_of("SearXNG", "SEARXNG_URL", "", "https://searx.space/"))
+        "brave-free" => .Some(vendor_of("Brave Search (Free)", "BRAVE_SEARCH_API_KEY", "https://api.search.brave.com", "https://brave.com/search/api/"))
+        "ddgs" => .Some(vendor_of("DuckDuckGo", "", "https://html.duckduckgo.com", ""))
+        "xai" => .Some(vendor_of("xAI Web Search (Grok)", "XAI_API_KEY", "https://api.x.ai/v1", "https://console.x.ai"))
+        _ => .None
+    }
+}
+
+priv fn trimmed_base(s: str) -> str {
+    let b = s.trim()
+    while b.ends_with("/") { b = b[..b.len() - 1].clone() }
+    b
+}
+
+/// Where a service lives: `web.base_url.NAME` in config, the variable Hermes reads, or its own address.
+priv fn vendor_base(c: Config, name: str, v: Vendor) -> str {
+    let set = trimmed_base(c.at("web.base_url.$name", ""))
+    if !set.is_empty() { return set }
+    let env = match name {
+        "tavily" => c.secret("TAVILY_BASE_URL")
+        "perplexity" => c.secret("PERPLEXITY_BASE_URL")
+        "firecrawl" => c.secret("FIRECRAWL_API_URL")
+        "searxng" => c.secret("SEARXNG_URL")
+        "xai" => c.secret("XAI_BASE_URL")
+        _ => ""
+    }
+    if env.is_empty() { v.base.clone() } else { trimmed_base(env) }
+}
+
+/// The value at a dotted path, or null.
+pub fn jget(v: std.json.Value, path: str) -> std.json.Value {
+    let at = v.clone()
+    for k in path.split(".") {
+        let next: std.json.Value = match at.get_view(k) { .Some(x) => x.to_owned(), .None => return std.json.Value.Null }
+        at = next
+    }
+    at
+}
+
+pub fn jtext(v: std.json.Value, path: str) -> str { jget(v, path).as_str() ?? "" }
+
+/// The elements of an array at a dotted path. Empty when there is none.
+pub fn jlist(v: std.json.Value, path: str) -> Vec<std.json.Value> {
+    let list = if path.is_empty() { v.clone() } else { jget(v, path) }
+    let out: Vec<std.json.Value> = []
+    if !(list is .List { .. }) { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+priv fn vendor_call(label: str, c: ApiCall) -> ApiReply needs { Api } fails { SearchFail } {
+    let r = match try Api.call(c) {
+        .Ok(r) => r
+        .Err(e) => fail SearchFail { why: mask_keys("Could not reach $label: $e") }
+    }
+    if r.status >= 400 { fail SearchFail { why: mask_keys("$label returned HTTP ${r.status}: ${clip(r.text().trim(), 300)}"), status: r.status.to_i64() } }
+    r
+}
+
+priv fn vendor_json(label: str, c: ApiCall) -> std.json.Value needs { Api } fails { SearchFail } {
+    let v = vendor_call(label, c)?.json()
+    if v is .Null { fail SearchFail { why: "Could not parse the answer of $label as JSON" } }
+    v
+}
+
+priv fn hits_of(rows: Vec<std.json.Value>, about: str) -> Vec<WebHit> {
+    let out: Vec<WebHit> = []
+    for r in rows {
+        let url = jtext(r, "url")
+        if url.is_empty() { continue }
+        let text = jtext(r, about)
+        if text.is_empty() {
+            let parts: Vec<str> = []
+            for p in jlist(r, about) { parts.push(p.as_str() ?? "") }
+            text = std.text.join(parts, " ")
+        }
+        out.push(WebHit { title: jtext(r, "title"), url, about: clip(std.text.join(std.text.split_whitespace(text), " "), 1000) })
+    }
+    out
+}
+
+/// One call of a search service that speaks MCP over HTTP, and its text answer.
+priv fn mcp_text(label: str, url: str, tool: str, args: str) -> str needs { Api } fails { SearchFail } {
+    let call = json_call("POST", url, "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}")
+    call.headers.push(("Accept", "application/json, text/event-stream"))
+    let body = vendor_call(label, call)?.text()
+    let v: std.json.Value = .Null
+    if body.trim_start().starts_with("{") { v = std.json.Value.parse(body) ?? .Null } else {
+        for line in body.lines() {
+            if !line.starts_with("data:") { continue }
+            let x = std.json.Value.parse(line[5..].trim()) ?? .Null
+            if has_arg(x, "result") || has_arg(x, "error") { v = x }
+        }
+    }
+    if has_arg(v, "error") { fail SearchFail { why: "$label: ${jtext(v, "error.message")}", status: if jtext(v, "error.message").contains("rate") { 429 } else { 0 } } }
+    let parts: Vec<str> = []
+    for p in jlist(v, "result.content") { if jtext(p, "type") == "text" { parts.push(jtext(p, "text")) } }
+    let text = std.text.join(parts, "\n")
+    if arg_bool(jget(v, "result"), "isError", false) { fail SearchFail { why: "$label: ${clip(text, 300)}", status: if std.text.ascii_lower_str(text).contains("rate limit") { 429 } else { 0 } } }
+    if text.is_empty() { fail SearchFail { why: "$label sent an empty answer" } }
+    text
+}
+
+/// Exa's MCP answers in text: blocks between `---` lines with `Title:`, `URL:` and highlights.
+priv fn exa_blocks(text: str) -> Vec<WebHit> {
+    let out: Vec<WebHit> = []
+    for b in "\n$text\n".split("\n---\n") {
+        let h = WebHit { title: "", url: "", about: "" }
+        let rest: Vec<str> = []
+        for line in b.lines() {
+            if line.starts_with("Title:") && h.title.is_empty() { h.title = line[6..].trim() } else if line.starts_with("URL:") && h.url.is_empty() { h.url = line[4..].trim() } else if line.starts_with("Highlights:") || line.starts_with("Text:") {
+                rest.clear()
+                if (try line.find(":")).ok() is .Some(i) { rest.push(line[i + 1..].trim()) }
+            } else if !line.starts_with("Published") && !line.starts_with("Author") { rest.push(line.trim()) }
+        }
+        h.about = clip(std.text.join(rest, " ").trim(), 1000)
+        if !h.url.is_empty() { out.push(move h) }
+    }
+    out
+}
+
+/// Results on DuckDuckGo's page for browsers without scripts.
+pub fn ddg_hits(page: str) -> Vec<WebHit> {
+    let out: Vec<WebHit> = []
+    let at: u64 = 0
+    while (try page.find_from("class=\"result__a\"", at)).ok() is .Some(i) {
+        let open = i
+        while open > 0 && page.byte(open) != '<' { open -= 1 }
+        let gt = (try page.find_from(">", i)).ok() ?? page.len() - 1
+        let end = (try page.find_from("</a>", gt)).ok() ?? page.len()
+        at = end
+        let href = attr_value(page[open + 1..gt], "href")
+        if (try href.find("uddg=")).ok() is .Some(k) {
+            let v = href[k + 5..].clone()
+            if (try v.find("&")).ok() is .Some(z) { v = v[..z].clone() }
+            href = percent_decoded(v)
+        }
+        let next = (try page.find_from("class=\"result__a\"", end)).ok() ?? page.len()
+        let about = ""
+        if (try page.find_from("result__snippet", end)).ok() is .Some(s) && s < next {
+            let from = (try page.find_from(">", s)).ok() ?? s
+            let to = (try page.find_from("</a>", from)).ok() ?? page.len()
+            about = html_text(page[from + 1..std.num.max(to, from + 1)])
+        }
+        if href.starts_with("http") && !href.contains("duckduckgo.com/y.js") { out.push(WebHit { title: html_text(page[gt + 1..std.num.max(end, gt + 1)]), url: href, about }) }
+    }
+    out
+}
+
+priv fn xai_prompt(query: str, limit: u64) -> str {
+    "Use the web_search tool to find current information for the query below, then respond with ONLY a single JSON object — no prose, no markdown fences, no inline citation links — matching this exact schema:\n\n{\"results\": [{\"title\": \"string\", \"url\": \"string\", \"description\": \"1-2 sentence summary\"}]}\n\nReturn at most $limit results, ordered by relevance, with absolute https:// URLs. If no usable results exist, return {\"results\": []}.\n\nQuery: $query"
+}
+
+/// What a Responses API answer says: its text, and the pages it cites as title and address.
+pub fn response_text(v: std.json.Value) -> (str, Vec<(str, str)>) {
+    let texts: Vec<str> = []
+    let cites: Vec<(str, str)> = []
+    let messages = jlist(v, "output")
+    let final_only = messages.any({ m => jtext(m, "type") == "message" && jtext(m, "phase") != "commentary" })
+    for m in messages {
+        if jtext(m, "type") != "message" || final_only && jtext(m, "phase") == "commentary" { continue }
+        for p in jlist(m, "content") {
+            if jtext(p, "type") != "output_text" { continue }
+            texts.push(jtext(p, "text"))
+            for a in jlist(p, "annotations") { if jtext(a, "type") == "url_citation" && !jtext(a, "url").is_empty() { cites.push((jtext(a, "title"), jtext(a, "url"))) } }
+        }
+    }
+    (std.text.join(texts, "\n").trim(), cites)
+}
+
+priv fn xai_search(c: Config, base: str, key: str, q: str, n: u64) -> Vec<WebHit> needs { Api } fails { SearchFail } {
+    let yes = c.names("web.xai.allowed_domains")
+    let no = c.names("web.xai.excluded_domains")
+    if !yes.is_empty() && !no.is_empty() { fail SearchFail { why: "web.xai.allowed_domains and web.xai.excluded_domains cannot both be set (xAI restriction)." } }
+    let tool = "{\"type\":\"web_search\"}"
+    if !yes.is_empty() { tool = "{\"type\":\"web_search\",\"filters\":{\"allowed_domains\":${std.json.encode<Vec<str>>(yes.slice(0, std.num.min(yes.len(), 5)))}}}" }
+    if !no.is_empty() { tool = "{\"type\":\"web_search\",\"filters\":{\"excluded_domains\":${std.json.encode<Vec<str>>(no.slice(0, std.num.min(no.len(), 5)))}}}" }
+    let b = Obj.new()
+    b.text("model", c.at("web.xai.model", "grok-4.7"))
+    b.raw("input", "[{\"role\":\"user\",\"content\":${std.json.encode<str>(xai_prompt(q, n))}}]")
+    b.raw("tools", "[$tool]")
+    b.raw("include", "[\"no_inline_citations\"]")
+    let call = json_call("POST", "$base/responses", key, b.done())
+    call.timeout_ms = (parsed_u64(c.at("web.xai.timeout", "90")) ?? 90) * 1000
+    let v = vendor_json("xAI web search", call)?
+    if has_arg(v, "error") && !jtext(v, "error.message").is_empty() { fail SearchFail { why: "xAI returned an error: ${jtext(v, "error.message")}" } }
+    let said = response_text(v)
+    let a = (try said.0.find("{")).ok() ?? 0
+    let z = said.0.len()
+    while z > a && said.0.byte(z - 1) != '}' { z -= 1 }
+    let hits = hits_of(jlist(std.json.Value.parse(said.0[a..z]) ?? .Null, "results"), "description")
+    if hits.is_empty() { for x in said.1 { hits.push(WebHit { title: x.0.clone(), url: x.1.clone(), about: "" }) } }
+    if hits.is_empty() { for u in jlist(v, "citations") { if u.as_str() is .Some(s) { hits.push(WebHit { title: "", url: s, about: "" }) } } }
+    hits
+}
+
+priv fn hit_score(r: std.json.Value) -> f64 { jget(r, "score").as_f64() ?? 0.0 }
+
+/// Asks one service. Without a key the services in `KEYLESS` still answer, more slowly.
+pub fn vendor_search(c: Config, name: str, q: str, n: u64) -> Vec<WebHit> needs { Api } fails { SearchFail } {
+    if name == "openai-native" { fail SearchFail { why: "openai-native runs inside the model's own request and cannot answer a web_search call. Choose another web.search_backend." } }
+    let .Some(v) = vendor(name) else { fail SearchFail { why: "web.search_backend is '$name', but no web search provider has that name. Use one of: tavily, perplexity, exa, parallel, keenable, firecrawl, searxng, brave-free, ddgs, xai." } }
+    let base = vendor_base(c, name, v)
+    let key: str = if v.key.is_empty() { "" } else { c.secret(v.key) }
+    let few = std.num.min(n, 20)
+    let query = std.json.encode<str>(q)
+    if key.is_empty() && (name == "xai" || name == "brave-free" || name == "perplexity") { fail SearchFail { why: "${v.key} is not set. Get a key at ${v.site}" } }
+    match name {
+        "brave-free" => {
+            let call = ApiCall { url: "$base/res/v1/web/search?q=${percent_encoded(q)}&count=$few", headers: [("X-Subscription-Token", key), ("Accept", "application/json")] }
+            hits_of(jlist(vendor_json(v.label, call)?, "web.results"), "description")
+        }
+        "searxng" => {
+            if base.is_empty() { fail SearchFail { why: "SEARXNG_URL is not set" } }
+            let rows = jlist(vendor_json(v.label, ApiCall { url: "$base/search?q=${percent_encoded(q)}&format=json&pageno=1", headers: [("Accept", "application/json")] })?, "results")
+            rows.sort_by({ a, b => if hit_score(a) > hit_score(b) { .Less } else if hit_score(a) < hit_score(b) { .Greater } else { .Equal } })
+            hits_of(rows, "content")
+        }
+        "tavily" => {
+            let call = json_call("POST", "$base/search", key, "{\"query\":$query,\"max_results\":$few,\"include_raw_content\":false,\"include_images\":false}")
+            if key.is_empty() { call.headers.push(("X-Tavily-Access-Mode", "keyless")) }
+            hits_of(jlist(vendor_json(v.label, call)?, "results"), "content")
+        }
+        "perplexity" => hits_of(jlist(vendor_json(v.label, json_call("POST", "$base/search", key, "{\"query\":$query,\"max_results\":$few,\"search_context_size\":\"low\"}"))?, "results"), "snippet")
+        "exa" if key.is_empty() => {
+            let text = mcp_text(v.label, c.at("web.base_url.exa_mcp", "https://mcp.exa.ai/mcp"), "web_search_exa", "{\"query\":$query,\"numResults\":$n}")?
+            exa_blocks(text)
+        }
+        "exa" => {
+            let call = json_call("POST", "$base/search", "", "{\"query\":$query,\"numResults\":$n,\"contents\":{\"highlights\":true}}")
+            call.headers.push(("x-api-key", key))
+            hits_of(jlist(vendor_json(v.label, call)?, "results"), "highlights")
+        }
+        "parallel" if key.is_empty() => {
+            let text = mcp_text(v.label, c.at("web.base_url.parallel_mcp", "https://search.parallel.ai/mcp"), "web_search", "{\"objective\":$query,\"search_queries\":[$query],\"session_id\":\"bhermes\"}")?
+            hits_of(jlist(std.json.Value.parse(text) ?? .Null, "results"), "excerpts")
+        }
+        "parallel" => {
+            let mode = c.secret("PARALLEL_SEARCH_MODE")
+            let call = json_call("POST", "$base/v1beta/search", "", "{\"search_queries\":[$query],\"objective\":$query,\"mode\":\"${if mode == "fast" || mode == "one-shot" { mode } else { "agentic" }}\",\"max_results\":$few}")
+            call.headers.push(("x-api-key", key))
+            hits_of(jlist(vendor_json(v.label, call)?, "results"), "excerpts")
+        }
+        "keenable" => {
+            let call = json_call("POST", if key.is_empty() { "$base/v1/search/public" } else { "$base/v1/search" }, "", "{\"query\":$query,\"max_results\":$n}")
+            call.headers.push(if key.is_empty() { ("X-Keenable-Title", "bhermes") } else { ("X-API-Key", key) })
+            let got = vendor_json(v.label, call)?
+            hits_of(jlist(got, "results"), if jlist(got, "results").any({ r => !jtext(r, "description").is_empty() }) { "description" } else { "snippet" })
+        }
+        "firecrawl" => {
+            let got = vendor_json(v.label, json_call("POST", "$base/v2/search", key, "{\"query\":$query,\"limit\":$n}"))?
+            let rows = jlist(got, "data.web")
+            if rows.is_empty() { rows = jlist(got, "data") }
+            hits_of(rows, "description")
+        }
+        "ddgs" => {
+            let call = ApiCall { method: "POST", url: "$base/html/", body: std.bytes.of_str("q=${percent_encoded(q)}"), timeout_ms: 30_000 }
+            call.headers = [("Content-Type", "application/x-www-form-urlencoded"), ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")]
+            let page = vendor_call(v.label, call)?.text()
+            let hits = ddg_hits(page)
+            if hits.is_empty() && page.contains("anomaly") { fail SearchFail { why: "DuckDuckGo is limiting requests from this network. Try again later or switch to a different search provider.", status: 429 } }
+            hits
+        }
+        "xai" => xai_search(c, base, key, q, few)?
+        _ => fail SearchFail { why: "Unknown search service" }
+    }
+}
+
+/// The service for `kind` ("search" or "extract") that the settings or the keys choose. "" for none.
+pub fn web_backend(c: Config, kind: str) -> str {
+    let named = c.at("web.${kind}_backend", "").trim()
+    if named.is_empty() { named = c.at("web.backend", "").trim() }
+    match named {
+        "" | "auto" => {}
+        "brave" => return "brave-free"
+        "duckduckgo" => return "ddgs"
+        "openai" => return "openai-native"
+        _ => return named
+    }
+    for k in KEYED {
+        if kind == "extract" && !can_extract(k.0) { continue }
+        if !c.secret(k.1).is_empty() || k.0 == "firecrawl" && !c.secret("FIRECRAWL_API_URL").is_empty() { return k.0.clone() }
+    }
+    ""
+}
+
+pub fn can_extract(name: str) -> bool { match name { "tavily" | "perplexity" | "exa" | "parallel" | "keenable" | "firecrawl" | "direct" => true, _ => false } }
+
+/// The services that need no key, starting at a random one so that no single one gets every call.
+pub fn keyless_ring(c: Config, skip: str) -> Vec<str> needs { std.sys.Random } {
+    let out: Vec<str> = []
+    if c.at("web.keyless_fallback", "true") == "false" { return out }
+    let r: Option<Vec<u8>> = try std.sys.Random.bytes(1)
+    let from = (match r { .Some(b) => b[0], .None => 0u8 }).to_u64()
+    for i in 0..KEYLESS.len() {
+        let name = KEYLESS[(from + i) % KEYLESS.len()].clone()
+        if name != skip { out.push(name) }
+    }
+    out
+}
+
+priv struct Found { hits: Vec<WebHit>, by: str, from: str = "", because: str = "" }
+
+priv fn first_keyless(c: Config, q: str, n: u64, skip: str) -> Found needs { Api, std.sys.Random } fails { SearchFail } {
+    let failed: Vec<str> = []
+    let ring = keyless_ring(c, skip)
+    if ring.is_empty() { fail SearchFail { why: "No web search service is set up. Set web.search_backend, or a key such as TAVILY_API_KEY, EXA_API_KEY or BRAVE_SEARCH_API_KEY." } }
+    if skip != "ddgs" { ring.push("ddgs") }
+    for name in ring {
+        // Without the key: this is the free way in.
+        match try vendor_search(without_keys(c), name, q, n) {
+            .Ok(hits) => return Found { hits, by: name.clone() }
+            .Err(e) => failed.push(e.why)
+        }
+        if std.tasks.scope_cancelled() { break }
+    }
+    fail SearchFail { why: "Web search failed (all keyless vendors unavailable: ${std.text.join(failed, "; ")}). Set a key such as TAVILY_API_KEY, EXA_API_KEY or BRAVE_SEARCH_API_KEY for reliable service." }
+}
+
+pub fn without_keys(c: Config) -> Config {
+    let x = c.clone()
+    x.env_text = ""
+    x
+}
+
+priv fn find_hits(c: Config, q: str, n: u64) -> Found needs { Api, std.sys.Random } fails { SearchFail } {
+    let name = web_backend(c, "search")
+    if name.is_empty() { return first_keyless(c, q, n, "")? }
+    match try vendor_search(c, name, q, n) {
+        .Ok(hits) => Found { hits, by: name }
+        .Err(e) => {
+            if c.at("web.keyless_rescue", "true") == "false" || vendor(name) is .None { fail e }
+            match try first_keyless(c, q, n, name) {
+                .Ok(f) => {
+                    f.from = name
+                    f.because = e.why
+                    f
+                }
+                .Err(_) => fail e
+            }
+        }
+    }
+}
+
+priv fn hits_json(hits: Vec<WebHit>, n: u64) -> str {
+    let rows: Vec<str> = []
+    for i in 0..std.num.min(hits.len(), n) {
+        let o = Obj.new()
+        o.text("title", hits[i].title)
+        o.text("url", hits[i].url)
+        o.text("description", hits[i].about)
+        o.num("position", (i + 1).to_i64())
+        rows.push(o.done())
+    }
+    json_array(rows)
+}
+
+priv fn cache_minutes(c: Config) -> u64 {
+    if c.at("web.cache_enabled", "true") == "false" { return 0 }
+    std.num.clamp(parsed_u64(c.at("web.cache_ttl_minutes", "20")) ?? 20, 1, 1440)
+}
+
+pub fn short_hash(s: str, n: u64) -> str {
+    let h = std.crypto.sha256(std.bytes.of_str(s).view_of())
+    std.enc.hex_str(h)[..n].clone()
+}
+
+/// What was stored at `path` less than the cache time ago.
+pub fn cached_value(c: Config, path: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+    let most = cache_minutes(c)
+    if most == 0 { return .None }
+    let v = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null
+    let at = arg_i64(v, "at", 0)
+    let age = std.sys.Clock.wall().ns / 1_000_000_000 - at
+    if at == 0 || age < 0 || age > most.to_i64() * 60 { .None } else { .Some(v) }
+}
+
+const MOST_CACHED: u64 = 500
+
+/// Keeps `o` at `path` with the time. Drops everything that is out of date once there are many.
+pub fn keep_cached(c: Config, path: str, mut o: Obj) needs { std.sys.Fs, std.sys.Clock } {
+    if cache_minutes(c) == 0 { return }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    o.num("at", now)
+    let dir = (try std.path.parent(path)).ok() ?? ""
+    let _: Option<()> = try std.sys.Fs.make_dir_all(dir)
+    let old: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    if old is .Some(es) && es.len() > MOST_CACHED {
+        for e in es {
+            let p = "$dir/${e.name}"
+            if e.name.ends_with(".cache.json") && cached_value(c, p) is .None { let _: Option<()> = try std.sys.Fs.remove(p) }
+        }
+    }
+    let _: Option<()> = try std.sys.Fs.write_atomic(path, o.done())
+}
+
+pub fn failed_json(why: str) -> str { "{\"success\":false,\"error\":${std.json.encode<str>(why)}}" }
+
+pub fn run_web_search(c: Config, a: std.json.Value) -> str needs { Api, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let q = arg_str(a, "query", "").trim()
+    if q.is_empty() { return failed_json("web_search needs a non-empty 'query' string.") }
+    let n = std.num.clamp(arg_i64(a, "limit", 5), 1, 100).to_u64()
+    // Rounded up, so that asking again with another limit finds the stored answer.
+    let want: u64 = if n <= 10 { 10 } else if n <= 20 { 20 } else if n <= 50 { 50 } else { 100 }
+    let words = std.text.join(std.text.split_whitespace(std.text.ascii_lower_str(q)), " ")
+    let path = "${c.home}/cache/web/search-${short_hash("${web_backend(c, "search")}\n$want\n$words", 16)}.cache.json"
+    let hits: Vec<WebHit> = []
+    let extra = Obj.new()
+    if cached_value(c, path) is .Some(v) { hits = hits_of(jlist(v, "web"), "description") } else {
+        let f = match try find_hits(c, q, want) { .Ok(f) => f, .Err(e) => return failed_json(e.why) }
+        if f.from.is_empty() && !f.hits.is_empty() {
+            let o = Obj.new()
+            o.raw("web", hits_json(f.hits, want))
+            keep_cached(c, path, mut o)
+        }
+        if !f.from.is_empty() {
+            extra.text("rescued_from", f.from)
+            extra.text("backend_error", f.because)
+            extra.text("served_by", f.by)
+        }
+        hits = f.hits
+    }
+    extra.raw("web", hits_json(hits, n))
+    let o = Obj.new()
+    o.flag("success", true)
+    o.raw("data", extra.done())
+    if hits.is_empty() {
+        o.flag("gather_aborted", true)
+        o.text("gather_reason", "The search returned no results.")
+        o.text("gather_instruction", NOTHING_FOUND)
+    }
+    o.done()
+}
+
+priv fn has_header(c: ApiCall, k: str, v: str) -> bool { c.headers.any({ h => h.0 == k && h.1 == v }) }
+
+layer Api.FakeSearch: Api {
+    fn call(c: ApiCall) -> ApiReply fails { ApiError } {
+        let body = std.text.from_utf8_lossy(c.body.view_of())
+        let text = if c.url.starts_with("https://api.search.brave.com/") && has_header(c, "X-Subscription-Token", "bk") { r#"{"web":{"results":[{"title":"B","url":"https://b.test/","description":"from brave"}]}}"# }
+            else if c.url.starts_with("http://sx.test/search?q=a%20b") { r#"{"results":[{"title":"low","url":"https://l.test/","content":"x","score":0.1},{"title":"high","url":"https://h.test/","content":"y","score":2.5}]}"# }
+            else if c.url == "https://api.tavily.com/search" && has_header(c, "Authorization", "Bearer tk") && body.contains("\"max_results\":10") { r#"{"results":[{"title":"T","url":"https://t.test/","content":"from tavily"}]}"# }
+            else if c.url == "https://api.exa.ai/search" { r#"{"results":[{"title":"E","url":"https://e.test/","highlights":["one","two"]}]}"# }
+            else if c.url == "https://mcp.exa.ai/mcp" { "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: K\\nURL: https://k.test/\\nHighlights:\\nfree words\"}]}}\n\n" }
+            else if c.url == "https://api.x.ai/v1/responses" { r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"Sure: {\"results\":[{\"title\":\"X\",\"url\":\"https://x.test/\",\"description\":\"grok\"}]}"}]}]}"# }
+            else { return ApiReply { status: 429, headers: [], body: std.bytes.of_str("slow down") } }
+        ApiReply { status: 200, headers: [], body: std.bytes.of_str(text) }
+    }
+}
+
+test "the service is chosen by setting, then by key" {
+    let c = test_config("choice")
+    assert web_backend(c, "search") == ""
+    c.env_text = "EXA_API_KEY=e\nTAVILY_API_KEY=t\n"
+    assert web_backend(c, "search") == "tavily" && web_backend(c, "extract") == "tavily"
+    c.env_text = "BRAVE_SEARCH_API_KEY=b\n"
+    assert web_backend(c, "search") == "brave-free" && web_backend(c, "extract") == ""
+    c.yaml_text = "web:\n  backend: exa\n  search_backend: brave\n"
+    assert web_backend(c, "search") == "brave-free" && web_backend(c, "extract") == "exa"
+}
+
+test "search services answer in one shape" {
+    provide { std.sys.Host, Api.FakeSearch } {
+        let c = test_config("search")
+        c.env_text = "BRAVE_SEARCH_API_KEY=bk\n"
+        let r = run_web_search(c, cmd_arg(r#"{"query":"cats"}"#))
+        assert r == r#"{"success":true,"data":{"web":[{"title":"B","url":"https://b.test/","description":"from brave","position":1}]}}"#
+        c.env_text = "SEARXNG_URL=http://sx.test/\n"
+        let s = run_web_search(c, cmd_arg(r#"{"query":"a b","limit":1}"#))
+        assert s.contains("high") && !s.contains("low")
+        c.env_text = "TAVILY_API_KEY=tk\n"
+        assert run_web_search(c, cmd_arg(r#"{"query":"q"}"#)).contains("from tavily")
+        c.env_text = "EXA_API_KEY=k\n"
+        assert run_web_search(c, cmd_arg(r#"{"query":"q"}"#)).contains("one two")
+        c.env_text = "XAI_API_KEY=k\n"
+        c.yaml_text = "web:\n  backend: xai\n"
+        assert run_web_search(c, cmd_arg(r#"{"query":"q"}"#)).contains("grok")
+    }
+}
+
+test "a broken service is replaced by a free one and says so" {
+    provide { std.sys.Host, Api.FakeSearch } {
+        let c = test_config("rescue")
+        c.env_text = "PERPLEXITY_API_KEY=p\n"
+        let r = run_web_search(c, cmd_arg(r#"{"query":"q"}"#))
+        assert r.contains("free words") && r.contains(r#""rescued_from":"perplexity""#) && r.contains("HTTP 429") && r.contains(r#""served_by":"exa""#)
+        c.yaml_text = "web:\n  keyless_rescue: false\n"
+        assert run_web_search(c, cmd_arg(r#"{"query":"q"}"#)).contains(r#""success":false"#)
+        c.yaml_text = "web:\n  backend: nope\n"
+        assert run_web_search(c, cmd_arg(r#"{"query":"q"}"#)).contains("no web search provider has that name")
+        assert run_web_search(c, cmd_arg(r#"{"query":" "}"#)).contains("non-empty 'query'")
+    }
+}
+
+test "DuckDuckGo's page is read" {
+    let hits = ddg_hits("<div class=\"result\"><a rel=\"nofollow\" class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.test%2Fx&amp;rut=1\">The <b>A</b> page</a><a class=\"result__snippet\" href=\"x\">All <b>about</b> it</a></div>")
+    assert hits.len() == 1 && hits[0].url == "https://a.test/x" && hits[0].title.contains("page") && hits[0].about.contains("about")
+}
