@@ -15,20 +15,6 @@ const CRON_SYSTEM: str = "You are running as a scheduled cron job. There is no u
 /// What a script did. `text` is what it printed, or the error when `ok` is false.
 pub struct CronRan { pub ok: bool, pub text: str }
 
-/// Names of variables that hold keys; a job's script does not see them unless
-/// `terminal.env_passthrough` lists them.
-priv fn cron_secret_names(c: Config) -> Vec<str> {
-    let keep = c.names("terminal.env_passthrough")
-    let out: Vec<str> = []
-    for line in c.env_text.lines() {
-        let name = line.split("=")[0].trim()
-        let up = std.text.ascii_upper_str(name)
-        let secret = up.ends_with("_KEY") || up.ends_with("_TOKEN") || up.ends_with("_SECRET") || up.ends_with("_PASSWORD") || up.ends_with("_CREDENTIALS")
-        if secret && !name.contains(" ") && !keep.contains(name) && !out.contains(name) { out.push(name) }
-    }
-    out
-}
-
 /// Runs a file from `scripts/` with bash or Python, or with the job's own interpreter.
 pub fn cron_run_script(c: Config, j: Rec, script: str, workdir: str) -> CronRan needs { Sys } {
     let secs = parsed_i64(c.secret("HERMES_CRON_SCRIPT_TIMEOUT")) ?? (parsed_i64(c.at("cron.script_timeout_seconds", "")) ?? 3600)
@@ -54,24 +40,24 @@ pub fn cron_script_on(c: Config, interpreter: str, script: str, workdir: str, in
     }
     let cmd = std.sys.command("env")
     cmd.args = []
-    for n in cron_secret_names(c) {
-        cmd.args.push("-u")
-        cmd.args.push(n.clone())
-    }
-    for a in ["HERMES_CRON_SCRIPT=1", "BHERMES_HOME=${c.home}", "bash", "--norc", "--noprofile", "-c", "umask 077; cd -- \"$$1\" || exit 126; e=$$2; i=$$3; shift 3; exec \"$$@\" <\"$$i\" 2>\"$$e\"", "bhermes", if workdir.is_empty() { std.text.join(path.split("/")[0..path.split("/").len() - 1].to_vec(), "/") } else { workdir.clone() }, errs.clone(), from.clone(), tool.clone(), path.clone()] { cmd.args.push(a.clone()) }
+    // Keys stay out of the script's sight, except those that `terminal.env_passthrough` names.
+    let keep: Vec<str> = ["="]
+    for n in c.names("terminal.env_passthrough") { if is_env_name(n) && !is_blocked_name(n) { keep.push(n.clone()) } }
+    for a in ["HERMES_CRON_SCRIPT=1", "BHERMES_HOME=${c.home}", "bash", "--norc", "--noprofile", "-c", "for v in $$(compgen -e); do case $$v in ${std.text.join(keep, "|")}) ;; $BLOCKED_ENV|*_KEY|*_TOKEN|*_SECRET|*_PASSWORD|*_CREDENTIALS) unset $$v;; esac; done; umask 077; cd -- \"$$1\" || exit 126; e=$$2; i=$$3; shift 3; exec \"$$@\" <\"$$i\" 2>\"$$e\"", "bhermes", if workdir.is_empty() { std.text.join(path.split("/")[0..path.split("/").len() - 1].to_vec(), "/") } else { workdir.clone() }, errs.clone(), from.clone(), tool.clone(), path.clone()] { cmd.args.push(a.clone()) }
     let r = try run_bounded(cmd, std.num.max(secs, 1).to_u64() * 1_000_000_000)
-    let err = clip_middle((std.sys.Fs.read_text(errs) ?? "").trim(), 8000, "")
+    let err = clip_middle(redact(c, std.sys.Fs.read_text(errs) ?? "").trim(), 8000, "")
     let _: Option<()> = try std.sys.Fs.remove(errs)
     if !input.is_empty() { let _: Option<()> = try std.sys.Fs.remove(from) }
     match r {
         .Err(e) => CronRan { ok: false, text: "Script execution failed: $e" }
         .Ok(r) => {
+            let out = redact(c, r.out).trim()
             if std.tasks.scope_cancelled() { return CronRan { ok: false, text: "Script cancelled: $path" } }
             if r.timed_out { return CronRan { ok: false, text: "Script timed out after ${secs}s: $path" } }
-            if r.code == 0 { return CronRan { ok: true, text: r.out.trim() } }
+            if r.code == 0 { return CronRan { ok: true, text: out } }
             let why = "Script exited with code ${r.code}"
             if !err.is_empty() { why.push("\nstderr:\n$err") }
-            if !r.out.trim().is_empty() { why.push("\nstdout:\n${clip_middle(r.out.trim(), 8000, "")}") }
+            if !out.is_empty() { why.push("\nstdout:\n${clip_middle(out, 8000, "")}") }
             CronRan { ok: false, text: why }
         }
     }
@@ -92,7 +78,7 @@ pub fn cron_look(c: Config, j: Rec, workdir: str, now: i64) -> CronWatch needs {
     let url = j.str("monitor_url")
     let got = if url.is_empty() { cron_run_script(c, j, j.str("monitor_script"), workdir) } else {
         match try Web.fetch(url) {
-            .Ok(p) => if p.status >= 200 && p.status < 300 { CronRan { ok: true, text: clip(p.body, 262_144) } } else { CronRan { ok: false, text: "monitor_url fetch failed: HTTP ${p.status}" } }
+            .Ok(p) => if p.status >= 200 && p.status < 300 { CronRan { ok: true, text: clip(redact(c, p.body), 262_144) } } else { CronRan { ok: false, text: "monitor_url fetch failed: HTTP ${p.status}" } }
             .Err(e) => CronRan { ok: false, text: "monitor_url fetch failed: ${e.why}" }
         }
     }
@@ -244,12 +230,13 @@ test "scripts run apart from keys, and their errors say why" {
         std.sys.Fs.make_dir_all("${c.home}/cron")?
         std.sys.Fs.write_atomic("${c.home}/scripts/w.sh", "echo \"out $$HERMES_CRON_SCRIPT $$0\"; echo noise >&2\n")?
         std.sys.Fs.write_atomic("${c.home}/scripts/f.sh", "echo secret >&2; exit 3\n")?
+        std.sys.Fs.write_atomic("${c.home}/scripts/k.sh", "echo \"[$$OPENAI_ORG]\" sk-proj-a1B2c3D4e5F6g7H8i9J0k1L2\n")?
         let j = Rec.new()
         let r = cron_run_script(c, j, "w.sh", "")
+        assert cron_run_script(c, j, "k.sh", "").text == "[] «redacted:sk-…»"
         assert r.ok && r.text.starts_with("out 1 ") && !r.text.contains("noise")
         let f = cron_run_script(c, j, "f.sh", "/tmp")
         assert !f.ok && f.text == "Script exited with code 3\nstderr:\nsecret" && cron_first_line(f.text) == "Script exited with code 3"
-        assert cron_secret_names(c) == ["MY_TOKEN"]
         assert !cron_wakes("x\n{\"wakeAgent\": false}\n") && cron_wakes("x") && cron_wakes("{\"a\":1}")
         j.put("id", "j1")
         j.put("monitor_script", "w.sh")
