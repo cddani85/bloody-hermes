@@ -20,9 +20,9 @@ Which server it uses, in this order:
 
 1. `--address URL --token TOKEN`, or the address on the page Connection: a running `bhermes serve`, over WebSocket.
 2. `--server PATH`, the path on the page Connection, or `BHERMES_BIN`: started as a child with `serve --stdio`.
-3. `bhermes` beside the app, then on the `PATH`. On Windows `wsl.exe` starts the `bhermes` of the Linux inside.
+3. `bhermes` beside the app, then on the `PATH`. On Windows `wsl` or `wsl:/path/to/bhermes` as the path takes the one of the Linux inside.
 
-Settings of the window (size, sidebar, theme, pins of the view) are in `~/.config/bloody-hermes/desktop.json`; `BHERMES_DESKTOP_CONFIG` names another file.
+Settings of the window (size, sidebar, theme, pins of the view) are in `~/.config/bloody-hermes/desktop.json` (Windows: `%APPDATA%`, macOS: `~/Library/Application Support`); `BHERMES_DESKTOP_CONFIG` names another file.
 
 ## How it works
 

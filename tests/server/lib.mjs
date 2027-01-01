@@ -2,7 +2,8 @@
 // A prompt holding {{JSON}} decides what the model does: {steps:[[[tool,args],...],...], final, think, wait}.
 import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os'
 import { spawn } from 'node:child_process'; import { fileURLToPath } from 'node:url'
-export const BIN = process.env.BHERMES || fileURLToPath(new URL('../../bhermes', import.meta.url))
+export const WIN = process.platform === 'win32', EXE = WIN ? '.exe' : ''
+export const BIN = process.env.BHERMES || fileURLToPath(new URL('../../bhermes' + EXE, import.meta.url))
 export const PORT = +(process.env.PORT || 18900)
 export const sleep = ms => new Promise(r => setTimeout(r, ms))
 let passed = 0, failed = 0
@@ -39,14 +40,22 @@ export function model(port) {
 }
 
 export function home(name, modelPort, extra = '') {
-  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), `bh-${name}-`))
-  const work = path.join(dir, 'work'); fs.mkdirSync(work)
+  // Spelled as the program spells it: links followed, long names, forward slashes.
+  const dir = plain(fs.realpathSync.native(fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), `bh-${name}-`))))
+  const work = dir + '/work'; fs.mkdirSync(work)
   fs.writeFileSync(path.join(dir, 'config.yaml'), `model:\n  default: mock-a\n  base_url: http://127.0.0.1:${modelPort}/v1\n  api_key: upstream-secret\n  supports_vision: true\napprovals:\n  mode: manual\n${extra}`)
   return { dir, work }
 }
 
+export const plain = p => WIN ? p.replaceAll('\\', '/') : p
+// What a program on Windows cannot do without, and nothing of the person's own.
+export function base(dir) {
+  const e = { PATH: process.env.PATH, HOME: dir }
+  if (WIN) { delete e.HOME; e.USERPROFILE = dir.replaceAll('/', '\\'); for (const k of ['SystemRoot', 'SystemDrive', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData', 'NUMBER_OF_PROCESSORS', 'LOCALAPPDATA', 'APPDATA', 'HERMES_GIT_BASH_PATH']) if (process.env[k]) e[k] = process.env[k] }
+  return e
+}
 export function start(h, args, env = {}) {
-  const p = spawn(BIN, args, { cwd: h.work, env: { PATH: process.env.PATH, HOME: h.dir, BHERMES_HOME: h.dir, ...env } })
+  const p = spawn(BIN, args, { cwd: h.work, env: { ...base(h.dir), BHERMES_HOME: h.dir, ...env } })
   p.out = ''; p.err = ''
   p.stdout.on('data', d => p.out += d); p.stderr.on('data', d => p.err += d)
   p.gone = new Promise(r => p.on('exit', (c, s) => { p.code = c ?? s; r(p.code) }))
