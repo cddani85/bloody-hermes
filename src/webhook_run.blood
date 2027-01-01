@@ -11,6 +11,8 @@ const HOOK_SYSTEM: str = "You are running because a webhook event arrived. There
 
 @derive(sql.Row) priv struct HookJob { id: i64, kind: str, route: str, grp: str, job: str, event: str, delivery: str, prompt: str, target: str, due: i64, count: i64, tries: i64 }
 
+@derive(sql.Row) priv struct HookOwner { pid: i64, ticks: i64 }
+
 // ---- Delivery ----
 
 /// Sends `text` where `to` says. Answers the trouble, or "".
@@ -73,13 +75,13 @@ priv fn hook_mirror(target: str, route: str, text: str) needs { sql.Db, std.sys.
 // ---- Work ----
 
 /// Takes what is due: one event, or all events of one batch. They belong to this process then.
-priv fn hook_take(now: i64) -> Vec<HookJob> needs { sql.Db, std.sys.Process } fails { CronError } {
+priv fn hook_take(now: i64) -> Vec<HookJob> needs { Sys, sql.Db } fails { CronError } {
     let tx = cron_ok(try sql.Db.begin(sql.TxMode.Immediate))?
     let out = provide { sql.InTx(tx) } { try hook_take_in(now) }
     kb_close(tx, move out)?
 }
 
-priv fn hook_take_in(now: i64) -> Vec<HookJob> needs { sql.Db, std.sys.Process } fails { CronError } {
+priv fn hook_take_in(now: i64) -> Vec<HookJob> needs { Sys, sql.Db } fails { CronError } {
     let one = cron_ok(try sql"SELECT id, kind, route, grp, job, event, delivery, prompt, target, due, count, tries FROM webhook_queue WHERE status = 'new' AND due <= ${now} AND (kind != 'cron' OR grp = '' OR grp NOT IN (SELECT grp FROM webhook_queue WHERE status = 'running' AND kind = 'cron')) ORDER BY due, id LIMIT 1".query_as<HookJob>())?
     if one.is_empty() { return [] }
     let pid = std.sys.Process.pid().to_i64()
@@ -87,17 +89,20 @@ priv fn hook_take_in(now: i64) -> Vec<HookJob> needs { sql.Db, std.sys.Process }
         let grp = one[0].grp.clone()
         one = cron_ok(try sql"SELECT id, kind, route, grp, job, event, delivery, prompt, target, due, count, tries FROM webhook_queue WHERE status = 'new' AND kind = 'cron' AND grp = ${grp} ORDER BY id".query_as<HookJob>())?
     }
-    for j in one { let _ = cron_ok(try sql"UPDATE webhook_queue SET status = 'running', pid = ${pid} WHERE id = ${j.id}".exec())? }
+    // With its start time, because numbers of processes come again.
+    let ticks = kb_ticks(pid) ?? 0
+    for j in one { let _ = cron_ok(try sql"UPDATE webhook_queue SET status = 'running', pid = ${pid}, ticks = ${ticks} WHERE id = ${j.id}".exec())? }
     one
 }
 
 /// Gives events back whose process is gone. After three tries an event is dropped. `own` also gives
 /// back what this process left behind when its server ended.
-priv fn hook_recover(own: bool) needs { sql.Db, std.sys.Process, std.sys.Stdio } fails { CronError } {
+priv fn hook_recover(own: bool) needs { Sys, sql.Db } fails { CronError } {
     hook_tables()?
     let me = std.sys.Process.pid().to_i64()
-    for pid in cron_ok(try sql.column<i64>(sql"SELECT DISTINCT pid FROM webhook_queue WHERE status = 'running'"))? {
-        if if pid == me { !own } else { cron_alive(pid) } { continue }
+    for w in cron_ok(try sql"SELECT DISTINCT pid, ticks FROM webhook_queue WHERE status = 'running'".query_as<HookOwner>())? {
+        let pid = w.pid
+        if if pid == me && w.ticks == (kb_ticks(me) ?? 0) { !own } else { kb_running(pid, w.ticks) } { continue }
         let n = cron_ok(try sql"DELETE FROM webhook_queue WHERE status = 'running' AND pid = ${pid} AND tries >= 2".exec())?
         if n > 0 { hook_log("gave up on $n event(s) whose work was cut off three times") }
         let _ = cron_ok(try sql"UPDATE webhook_queue SET status = 'new', pid = 0, tries = tries + 1 WHERE status = 'running' AND pid = ${pid}".exec())?
@@ -196,6 +201,9 @@ priv fn hook_agent(c: Config, j: HookJob) needs { Sys, sql.Db, Llm, Web, Api, De
 
 /// Works through the queue until its task is cancelled.
 pub fn webhook_work(c: Config) needs { Sys, Llm, Web, Api, Deliver } {
+    // Before any worker takes something: what an earlier server left behind, also in this process.
+    let r: Option<()> = try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { hook_recover(true)? } }
+    if r is .None { hook_log("could not look for work that was cut off") }
     let _ = std.tasks.run_workers<bool>(HOOK_WORKERS, { w => hook_worker(c, w) })
 }
 
@@ -209,18 +217,15 @@ priv fn hook_worker(c: Config, w: u64) -> bool needs { Sys, Llm, Web, Api, Deliv
 }
 
 priv fn hook_loop(c: Config, w: u64) needs { Sys, sql.Db, Llm, Web, Api, Deliver } {
-    let looked: i64 = 0
-    let first = true
+    let looked = hook_ms()
     while !std.tasks.scope_cancelled() {
         let now = hook_ms()
         let did = false
         let r: std.Result<(), CronError> = try {
-            if first { hook_tables()? }
             if w == 0 && now - looked > 60_000 {
-                hook_recover(first)?
+                hook_recover(false)?
                 looked = now
             }
-            first = false
             let jobs = hook_take(now)?
             if !jobs.is_empty() {
                 did = true
@@ -666,7 +671,7 @@ test "a request is checked, queued once and worked on" {
             hook_recover(false)?
             assert sql"SELECT count(*) FROM webhook_queue".scalar<i64>()? == if i == 2 { 0 } else { 2 }
         }
-        assert hook_tools(c, "run", tool_list(c, false)) == "[]" || !hook_tools(c, "run", tool_list(c, false)).contains("terminal")
+        assert !hook_tools(c, "run", tool_list(c, false)).contains("terminal")
         assert hook_try(c, "run", r#"{"type":"go","n":9}"#).status == 202
         for _ in 0..12 { let _ = hook_try(c, "run", "{}") }
         assert hook_try(c, "run", "{}").status == 429
