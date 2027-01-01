@@ -1,0 +1,668 @@
+/// Installing, updating and removing skills, and `bhermes skills`. A download waits in quarantine
+/// until the security scan and the policy let it in. Files, messages and rules are Hermes Agent's
+/// (MIT, Nous Research).
+namespace bhermes
+
+const REVOKED_URLS: Vec<str> = ["https://hermes-assets.nousresearch.com/api/revoked-skills.json", "https://hermes-agent.nousresearch.com/docs/api/revoked-skills.json"]
+
+priv fn lock_rows(c: Config) -> std.Result<Vec<(str, std.json.Value)>, str> needs { std.sys.Fs } {
+    let out: Vec<(str, std.json.Value)> = []
+    let p = "${hub_dir(c)}/lock.json"
+    if !(std.sys.Fs.exists(p) ?? false) { return .Ok(out) }
+    let v: Option<std.json.Value> = try std.json.Value.parse(std.sys.Fs.read_text(p) ?? "")
+    let .Some(doc) = v else { return .Err("$p is damaged. Repair or remove it first.") }
+    let all = doc.get("installed") ?? std.json.Value.Null
+    match all { .Object { keys, values } => for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }, _ => {} }
+    .Ok(out)
+}
+
+/// Replaces or, with `row` "", removes one entry of the lock file.
+priv fn change_lock(c: Config, name: str, row: str) -> bool needs { std.sys.Fs } {
+    let _: Option<()> = try std.sys.Fs.make_dir_all(hub_dir(c))
+    let done: Option<bool> = try std.sys.Fs.with_lock("${hub_dir(c)}/lock.guard", .Exclusive, { =>
+        let rows = match lock_rows(c) { .Ok(r) => r, .Err(_) => return false }
+        let o = Obj.new()
+        for r in rows { if r.0 != name { o.raw((std.json.encode<str>(r.0))[1..std.json.encode<str>(r.0).len() - 1].clone(), r.1.encode()) } }
+        if !row.is_empty() { o.raw(name, row) }
+        let r: Option<()> = try store("${hub_dir(c)}/lock.json", "{\"version\":1,\"installed\":${o.done()}}\n")
+        r is .Some(_)
+    })
+    done ?? false
+}
+
+priv fn audit_log(c: Config, line: str) needs { std.sys.Fs, std.sys.Clock } {
+    let p = "${hub_dir(c)}/audit.log"
+    let _: Option<()> = try store(p, "${clip_tail(std.sys.Fs.read_text(p) ?? "", 500_000)}${now_text()} $line\n")
+}
+
+/// The last `max` bytes, from the start of a line.
+priv fn clip_tail(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let at = s.len() - max
+    while at < s.len() && !s.is_char_boundary(at) { at += 1 }
+    let nl: Option<u64> = try s.find_from("\n", at)
+    s[(nl ?? at - 1) + 1..].clone()
+}
+
+/// Why a skill is on Hermes's list of withdrawn ones, or "". Without network the last known list counts.
+priv fn revoked_why(c: Config, repo: str, hash: str) -> str needs { Api, Sys } {
+    let text = cached(c, "revoked-skills", 300)
+    if text.is_empty() {
+        for u in REVOKED_URLS {
+            let at = c.at("skills.revoked_url", u)
+            if hub_get(c, at, "", "") is .Ok(r) {
+                text = r.text()
+                keep_cached(c, "revoked-skills", text)
+                break
+            }
+            if at != u { break }
+        }
+    }
+    if text.is_empty() { text = cached(c, "revoked-skills", 1_000_000_000) }
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    let list = v.get("revoked") ?? std.json.Value.Null
+    let low = std.text.ascii_lower_str(repo)
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        let r = std.text.ascii_lower_str(arg_str(x, "repo", ""))
+        let h = arg_str(x, "hash", "")
+        if (r.is_empty() || r != low) && (h.is_empty() || h != hash) { continue }
+        return "${arg_str(x, "reason", "no reason recorded")} (listed ${arg_str(x, "date", "undated")}) ${arg_str(x, "action", "")}".trim()
+    }
+    ""
+}
+
+/// The repository part of an identifier, or "".
+priv fn repo_of(b: HubBundle) -> str {
+    if !b.upstream.is_empty() { return b.upstream.clone() }
+    let p = b.id.replace("https://github.com/", "").split("/")
+    if b.source != "github" || p.len() < 2 { "" } else { "${p[0]}/${p[1]}" }
+}
+
+/// Writes a bundle below `dir`. Every path is checked first.
+priv fn write_bundle(b: HubBundle, dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let seen: Vec<str> = []
+    for f in b.files {
+        let p = safe_rel(f.0)
+        if p.is_empty() || seen.contains(std.text.ascii_lower_str(p)) { return "Unsafe file path in the skill: ${shown(f.0)}" }
+        seen.push(std.text.ascii_lower_str(p))
+    }
+    for f in b.files {
+        let p = "$dir/${safe_rel(f.0)}"
+        let made: std.Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(std.path.parent(p) ?? dir)
+        if made is .Err(e) { return "$e" }
+        let w: std.Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(p, f.1.view_of())
+        if w is .Err(e) { return "$e" }
+        if b.programs.contains(f.0) {
+            let cmd = std.sys.command("chmod")
+            cmd.args = ["u+x", p]
+            let _: Option<Ran> = try run_bounded(cmd, 5_000_000_000)
+        }
+    }
+    ""
+}
+
+/// Why `to` may not be written, or "".
+priv fn bad_target(c: Config, rel: str) -> str needs { std.sys.Fs } {
+    let root = "${c.home}/skills"
+    let at = root.clone()
+    let parts = rel.split("/")
+    for i in 0..parts.len() {
+        at.push("/${parts[i]}")
+        let s: Option<std.sys.Stat> = try std.sys.Fs.lstat(at)
+        let .Some(info) = s else { return "" }
+        if info.kind is .Symlink { return "Unsafe install path: $at is a link" }
+        if !(info.kind is .Dir) { return "Refusing to install: '$at' already exists and is not a directory. Remove it or choose a different skill name." }
+        if i + 1 < parts.len() && (std.sys.Fs.exists("$at/SKILL.md") ?? false) { return "Refusing to install into '${parts[i]}': it is an existing skill directory, not a category. Choose a different category." }
+    }
+    if !(std.sys.Fs.exists("$at/SKILL.md") ?? false) {
+        let inner: Vec<Skill> = []
+        find_skills(at, "", 0, "home", mut inner)
+        if !inner.is_empty() { return "Refusing to overwrite category directory '$at' which contains ${inner.len()} skill(s). Use a different --name or install into a subcategory." }
+    }
+    ""
+}
+
+priv fn hub_name(s: str) -> bool { !s.contains("/") && good_name(std.text.ascii_lower_str(s)) }
+
+pub struct InstallHow {
+    pub category: str = ""
+    pub name: str = ""
+    pub force: bool = false
+    pub yes: bool = false
+    /// An update: what is there may be replaced.
+    pub again: bool = false
+}
+
+/// Checks a downloaded skill and puts it in its place. Answers what happened.
+pub fn install_bundle(c: Config, given: HubBundle, how: InstallHow) -> std.Result<str, str> needs { Api, Sys, Front } {
+    let b = given.clone()
+    if !how.name.is_empty() { b.name = how.name.clone() }
+    if !hub_name(b.name) { return .Err("'${shown(b.name)}' is not a valid skill name. Give one with --name.") }
+    if bundle_text(b, "SKILL.md").trim().is_empty() { return .Err("The download has no SKILL.md.") }
+    let hash = files_hash(b.files)
+    let why = revoked_why(c, repo_of(b), hash)
+    if !why.is_empty() { return .Err("Not installed: this skill was withdrawn. ${shown(why)}") }
+    let category = how.category.clone()
+    if category.is_empty() && b.source == "official" && !how.again {
+        let p = b.id.split("/")
+        if p.len() > 2 { category = std.text.join(p[1..p.len() - 1].to_vec(), "/") }
+    }
+    if !category.is_empty() && (safe_rel(category) != category || category.starts_with(".") || category.contains("/.")) { return .Err("Unsafe category: $category") }
+    let rel = if category.is_empty() { b.name.clone() } else { "$category/${b.name}" }
+    let no = bad_target(c, rel)
+    if !no.is_empty() { return .Err(no) }
+    if !how.again {
+        if skill_named(c, b.name) is .Some(s) && !(how.force && s.dir == "${c.home}/skills/$rel") { return .Err("'${b.name}' is already installed at ${s.dir}. ${if s.dir == "${c.home}/skills/$rel" { "Use --force to reinstall." } else { "Use --name to install under another name." }}") }
+    }
+    if lock_rows(c) is .Err(e) { return .Err(e) }
+    let stage = "${hub_dir(c)}/quarantine/${new_id()}"
+    defer { let _: Option<()> = try std.sys.Fs.remove_tree(stage) }
+    let wrong = write_bundle(b, "$stage/${b.name}")
+    if !wrong.is_empty() { return .Err(wrong) }
+    let scan = scan_skill("$stage/${b.name}", b.name, if b.source == "github" { repo_of(b) } else { b.source.clone() }, b.trust)
+    Front.note(scan_report(scan, how.force))
+    let (say, reason) = install_decision(scan, how.force)
+    if say == "block" || say == "ask" && !how.yes && !Front.agree(reason, "install ${b.name}") {
+        audit_log(c, "BLOCKED ${b.name} ${b.source}:${b.trust} ${scan.verdict} ${scan.findings.len()}_findings")
+        return .Err("Not installed: $reason")
+    }
+    if !how.yes && !how.force {
+        let from = if !b.upstream.is_empty() { "This catalog entry installs third-party content from https://github.com/${b.upstream}." } else if b.source == "official" { "This is an official skill maintained by Nous Research." } else { "You are installing a third-party skill at your own risk. External skills can contain instructions that influence agent behavior, shell commands, and scripts. Even after automated scanning, you should review the installed files before use." }
+        if !confirmed([], "$from\n  Files will be at: ${c.home}/skills/$rel/\n  Install '${b.name}'?") { return .Err("Installation cancelled.") }
+    }
+    let to = "${c.home}/skills/$rel"
+    let old = "$stage/old"
+    let had = std.sys.Fs.exists(to) ?? false
+    let made: std.Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(std.path.parent(to) ?? c.home)
+    if made is .Err(e) { return .Err("$e") }
+    if had && !((try std.sys.Fs.rename(to, old)) is .Ok(_)) { return .Err("Could not replace $to") }
+    if (try std.sys.Fs.rename("$stage/${b.name}", to)) is .Err(e) {
+        if had { let _: Option<()> = try std.sys.Fs.rename(old, to) }
+        return .Err("$e")
+    }
+    let was = hub_record(c, b.name) ?? std.json.Value.Null
+    let o = Obj.new()
+    o.text("source", b.source)
+    o.text("identifier", b.id)
+    o.text("trust_level", b.trust)
+    o.text("scan_verdict", scan.verdict)
+    o.text("content_hash", hash)
+    o.text("install_path", rel)
+    let names: Vec<str> = []
+    for f in b.files { names.push(std.json.encode<str>(safe_rel(f.0))) }
+    o.raw("files", "[${std.text.join(names, ",")}]")
+    o.raw("metadata", if b.upstream.is_empty() { "{}" } else { "{\"upstream_repo\":${std.json.encode<str>(b.upstream)}}" })
+    o.text("installed_at", arg_str(was, "installed_at", now_text()))
+    o.text("updated_at", now_text())
+    if !change_lock(c, b.name, o.done()) { return .Err("Installed at $to, but the record in ${hub_dir(c)}/lock.json could not be written.") }
+    audit_log(c, "INSTALL ${b.name} ${b.source}:${b.trust} ${scan.verdict} $hash")
+    note_skill(c, b.name, "hub")
+    .Ok("Installed: $rel\nFiles: ${clip(shown(std.text.join(names, ", ").replace("\"", "")), 600)}")
+}
+
+/// Removes a skill that the hub installed. Answers what happened and whether it worked.
+pub fn hub_uninstall(c: Config, name: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(r) = hub_record(c, name) else { return (false, "'$name' is not a hub-installed skill (may be a builtin)") }
+    let rel = arg_str(r, "install_path", "")
+    if safe_rel(rel) != rel || rel.is_empty() || ends_part(rel) != name { return (false, "Refusing to uninstall '$name': unsafe install path '$rel'") }
+    let at = "${c.home}/skills"
+    for p in rel.split("/") {
+        at.push("/$p")
+        let s: Option<std.sys.Stat> = try std.sys.Fs.lstat(at)
+        if s is .Some(x) && x.kind is .Symlink { return (false, "Refusing to uninstall '$name': $at is a link") }
+    }
+    if std.sys.Fs.exists(at) ?? false { if (try std.sys.Fs.remove_tree(at)) is .Err(e) { return (false, "$e") } }
+    change_lock(c, name, "")
+    forget_skill(c, name)
+    audit_log(c, "UNINSTALL $name ${arg_str(r, "source", "")}:${arg_str(r, "trust_level", "")} n/a user_request")
+    (true, "Uninstalled '$name' from $rel")
+}
+
+/// Whether the files on disk still are what was installed.
+priv fn has_edits(c: Config, r: std.json.Value) -> bool needs { std.sys.Fs } { skill_hash("${c.home}/skills/${arg_str(r, "install_path", "-")}") != arg_str(r, "content_hash", "") }
+
+/// Name, state and, when there is one, the newer download of every hub skill.
+priv fn hub_states(c: Config, only: str) -> Vec<(str, str, Option<HubBundle>)> needs { Api, Web, Sys } {
+    let out: Vec<(str, str, Option<HubBundle>)> = []
+    let rows = match lock_rows(c) { .Ok(r) => r, .Err(_) => return out }
+    for r in rows {
+        if !only.is_empty() && r.0 != only { continue }
+        let rel = arg_str(r.1, "install_path", "")
+        if safe_rel(rel).is_empty() { out.push((r.0.clone(), "invalid_install", .None)) } else if !(std.sys.Fs.exists("${c.home}/skills/$rel") ?? false) { out.push((r.0.clone(), "orphaned", .None)) } else {
+            match hub_fetch(c, arg_str(r.1, "identifier", "")) {
+                .Ok(b) => {
+                    let same = files_hash(b.files) == arg_str(r.1, "content_hash", "")
+                    out.push((r.0.clone(), if same { "up_to_date" } else { "update_available" }, if same { .None } else { .Some(b) }))
+                }
+                .Err(e) => out.push((r.0.clone(), if e.contains("no longer sources") { "source_unsearched" } else { "unavailable" }, .None))
+            }
+        }
+    }
+    out
+}
+
+// Hermes's `skills/` folder, which the original copies at its installation. Here it is fetched on request.
+
+priv fn bundled_rows(c: Config) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for line in (std.sys.Fs.read_text("${c.home}/skills/.bundled_manifest") ?? "").lines() {
+        let at: Option<u64> = try line.find_from(":", 0)
+        if at is .Some(i) { out.push((line[0..i].clone(), line[i + 1..].clone())) }
+    }
+    out
+}
+
+priv fn save_bundled(c: Config, rows: Vec<(str, str)>) needs { std.sys.Fs } {
+    let text = ""
+    for r in rows { text.push("${r.0}:${r.1}\n") }
+    let _: Option<()> = try store("${c.home}/skills/.bundled_manifest", text)
+}
+
+/// Copies Hermes's standard skills in, or brings them up to date. Edited and deleted ones stay as they are.
+priv fn sync_bundled(c: Config) -> std.Result<str, str> needs { Api, Sys } {
+    let all = match official_paths(c) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let rows = bundled_rows(c)
+    let copied: u64 = 0
+    let updated: u64 = 0
+    let kept: u64 = 0
+    for p in all {
+        if !p.starts_with("skills/") { continue }
+        let name = ends_part(p)
+        let b = match official_skill(c, p[7..].clone(), true) {
+            .Ok(b) => b
+            .Err(e) => {
+                save_bundled(c, rows)
+                return .Err("$name: $e")
+            }
+        }
+        let hash = files_hash(b.files)
+        let was = ""
+        for r in rows { if r.0 == name { was = r.1.clone() } }
+        let dir = "${c.home}/skills/${p[7..]}"
+        let here = std.sys.Fs.exists(dir) ?? false
+        if was == hash || !was.is_empty() && !here { continue }
+        if was.is_empty() && (here || skill_named(c, name) is .Some(_)) || !was.is_empty() && skill_hash(dir) != was {
+            kept += 1
+            continue
+        }
+        let no = bad_target(c, p[7..].clone())
+        if !no.is_empty() { return .Err(no) }
+        if here { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+        let wrong = write_bundle(b, dir)
+        if !wrong.is_empty() { return .Err(wrong) }
+        if was.is_empty() { copied += 1 } else { updated += 1 }
+        let next: Vec<(str, str)> = []
+        for r in rows { if r.0 != name { next.push(r.clone()) } }
+        next.push((name, hash))
+        rows = next
+    }
+    save_bundled(c, rows)
+    .Ok("$copied copied, $updated updated, $kept kept as they are")
+}
+
+priv fn bundled_edited(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for r in bundled_rows(c) { if skill_named(c, r.0) is .Some(s) && skill_hash(s.dir) != r.1 { out.push(r.0.clone()) } }
+    out
+}
+
+/// A pull request that adds a skill folder to a repository, from the person's own fork.
+priv fn publish_github(c: Config, dir: str, name: str, repo: str) -> std.Result<str, str> needs { Api, Sys } {
+    let key = github_token(c)
+    if key.is_empty() { return .Err("GitHub authentication required.\nSet GITHUB_TOKEN in ${c.home}/.env or run 'gh auth login'.") }
+    let api = "${github_api(c)}/repos"
+    let fork = match try Api.call(json_call("POST", "$api/$repo/forks", key, "{}")) { .Ok(r) => r, .Err(e) => return .Err("Network error forking repo: $e") }
+    if fork.status == 403 { return .Err("GitHub token lacks permission to fork repos") }
+    if fork.status != 200 && fork.status != 202 { return .Err("Failed to fork $repo: ${fork.status}") }
+    let mine = arg_str(fork.json(), "full_name", "")
+    if !is_repo(mine) { return .Err("GitHub answered without the name of the fork") }
+    let info = match hub_get(c, "$api/$repo", key, "") { .Ok(r) => r.json(), .Err(e) => return .Err(e) }
+    let base = arg_str(info, "default_branch", "main")
+    let ref = match hub_get(c, "$api/$mine/git/refs/heads/${url_path(base)}", key, "") { .Ok(r) => r.json(), .Err(e) => return .Err("Failed to get base branch: $e") }
+    let sha = arg_str(ref.get("object") ?? std.json.Value.Null, "sha", "")
+    let branch = "add-skill-$name"
+    let o = Obj.new()
+    o.text("ref", "refs/heads/$branch")
+    o.text("sha", sha)
+    // 422 when the branch is there from an earlier try.
+    match try Api.call(json_call("POST", "$api/$mine/git/refs", key, o.done())) { .Ok(r) => if r.status != 201 && r.status != 422 { return .Err("Failed to create branch: ${r.status}") }, .Err(e) => return .Err("Failed to create branch: $e") }
+    let files: Vec<(str, Vec<u8>)> = []
+    hash_files(dir, "", mut files)
+    for f in files {
+        if is_clutter(f.0) { continue }
+        let u = Obj.new()
+        u.text("message", "Add $name skill: ${f.0}")
+        u.text("content", std.enc.base64_str(f.1.view_of(), .Standard))
+        u.text("branch", branch)
+        match try Api.call(json_call("PUT", "$api/$mine/contents/skills/$name/${url_path(f.0)}", key, u.done())) { .Ok(r) => if r.status > 201 { return .Err("Failed to upload ${f.0}: ${r.status} ${clip(r.text(), 200)}") }, .Err(e) => return .Err("Failed to upload ${f.0}: $e") }
+    }
+    let p = Obj.new()
+    p.text("title", "Add skill: $name")
+    p.text("body", "Submitting the `$name` skill via bhermes. It was scanned for security problems before submission.")
+    p.text("head", "${(mine.split("/"))[0]}:$branch")
+    p.text("base", base)
+    match try Api.call(json_call("POST", "$api/$repo/pulls", key, p.done())) {
+        .Ok(r) => if r.status == 201 { .Ok("PR created: ${arg_str(r.json(), "html_url", "")}") } else { .Err("Failed to create PR: ${r.status} ${clip(r.text(), 200)}") }
+        .Err(e) => .Err("Network error creating PR: $e")
+    }
+}
+
+priv fn save_taps(c: Config, taps: Vec<str>) -> bool needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    for t in taps {
+        let p = t.split(" ")
+        rows.push("{\"repo\":${std.json.encode<str>(p[0])},\"path\":${std.json.encode<str>(p[1])}}")
+    }
+    let r: Option<()> = try store("${hub_dir(c)}/taps.json", "{\"taps\":[${std.text.join(rows, ",")}]}\n")
+    r is .Some(_)
+}
+
+priv fn add_tap(c: Config, raw: str, path: str) -> str needs { std.sys.Fs } {
+    let repo = without_tail(without_tail(raw.replace("https://github.com/", ""), "/"), ".git")
+    if !is_repo(repo) { return "'$raw' is not a repository (owner/repo)" }
+    let taps = own_taps(c)
+    for t in taps { if (t.split(" "))[0] == repo { return "$repo is already a tap" } }
+    taps.push("$repo $path")
+    if save_taps(c, taps) { "" } else { "Could not write ${hub_dir(c)}/taps.json" }
+}
+
+priv fn row_line(h: HubSkill) -> str { shown("${h.name}  [${h.source}/${h.trust}]  ${h.id}${if h.about.is_empty() { "" } else { "\n    ${clip(h.about.replace("\n", " "), 160)}" }}") }
+
+priv fn fail_line(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: $s")
+    1
+}
+
+priv fn install_one(c: Config, id: str, how: InstallHow) -> u8 needs { Api, Web, Sys, Front } {
+    let full = match full_identifier(c, id) { .Ok(x) => x, .Err(e) => return fail_line(e) }
+    say_line("Fetching: ${shown(full)}")
+    let b = match hub_fetch(c, full) { .Ok(x) => x, .Err(e) => return fail_line("Could not download '${shown(full)}'. ${shown(e)}") }
+    match install_bundle(c, b, how) {
+        .Ok(s) => {
+            say_line(s)
+            0
+        }
+        .Err(e) => fail_line(e)
+    }
+}
+
+pub fn skills_command(c: Config, args: Vec<str>) -> u8 needs { Sys, sql.Db, Api, Web, Front } {
+    let what = if args.is_empty() { "list" } else { args[0].clone() }
+    let rest = args[std.num.min(1, args.len())..].to_vec()
+    let words = plain_args(rest, ["--category", "--name", "--source", "--limit", "--page", "--size", "--to", "--repo", "--path", "--enable", "--disable"])
+    let word = if words.is_empty() { "" } else { words[0].clone() }
+    let yes = rest.contains("--yes") || rest.contains("-y")
+    let force = rest.contains("--force")
+    match what {
+        "list" => {
+            let kind = flag_or(rest, "--source", "all")
+            let n: [u64; 3] = [0, 0, 0]
+            let base: Vec<str> = []
+            for r in bundled_rows(c) { base.push(r.0.clone()) }
+            let off: Vec<str> = c.names("skills.disabled")
+            for s in skills_with(c, true) {
+                let hub = hub_record(c, s.name)
+                let from = if hub is .Some(_) { "hub" } else if base.contains(s.name) { "builtin" } else { "local" }
+                let disabled = off.contains(s.name)
+                if kind != "all" && kind != from || disabled && rest.contains("--enabled-only") { continue }
+                match from { "hub" => n[0] += 1, "builtin" => n[1] += 1, _ => n[2] += 1 }
+                let mark = if hub is .Some(h) { "${arg_str(h, "source", "hub")}/${arg_str(h, "trust_level", "community")}" } else if s.place == "home" { from } else { s.place.clone() }
+                say_line(shown("${s.name}  [$mark]${if disabled { "  disabled" } else { "" }}  ${clip(s.about, 100)}"))
+            }
+            say_line("${n[0]} hub-installed, ${n[1]} builtin, ${n[2]} local")
+        }
+        "search" | "browse" => {
+            let query = if what == "browse" { "" } else { std.text.join(words, " ") }
+            let size = parsed_u64(flag_or(rest, if what == "browse" { "--size" } else { "--limit" }, if what == "browse" { "20" } else { "10" })) ?? 10
+            let page = std.num.max(parsed_u64(flag_or(rest, "--page", "1")) ?? 1, 1)
+            let (rows, bad) = hub_search(c, query, flag_or(rest, "--source", "all"), if what == "browse" { 100_000 } else { size })
+            if rest.contains("--json") {
+                let out: Vec<str> = []
+                for h in rows {
+                    let o = Obj.new()
+                    o.text("name", h.name)
+                    o.text("description", h.about)
+                    o.text("source", h.source)
+                    o.text("identifier", h.id)
+                    o.text("trust_level", h.trust)
+                    out.push(o.done())
+                }
+                say_line("[${std.text.join(out, ",")}]")
+                return 0
+            }
+            let from = if what == "browse" { (page - 1) * size } else { 0 }
+            for i in from..std.num.max(from, std.num.min(from + size, rows.len())) { say_line(row_line(rows[i])) }
+            for b in bad { std.sys.Stdio.eprintln("note: ${shown(b)}") }
+            if what == "browse" { say_line("page $page of ${(rows.len() + size - 1) / std.num.max(size, 1)}, ${rows.len()} skills") }
+            if rows.is_empty() {
+                say_line("No skills found matching your query.")
+                return 1
+            }
+            say_line("Install with: bhermes skills install IDENTIFIER")
+        }
+        "inspect" => {
+            let full = match full_identifier(c, word) { .Ok(x) => x, .Err(e) => return fail_line(e) }
+            let b = match hub_fetch(c, full) { .Ok(x) => x, .Err(e) => return fail_line(shown(e)) }
+            let text = bundle_text(b, "SKILL.md")
+            let names: Vec<str> = []
+            for f in b.files { names.push(f.0.clone()) }
+            say_line(shown("Name: ${b.name}\nSource: ${b.source}\nTrust: ${b.trust}\nIdentifier: ${b.id}${if b.upstream.is_empty() { "" } else { "\nUpstream: ${b.upstream}" }}\nFiles: ${std.text.join(names, ", ")}\n\n${clip(text, 4000)}"))
+        }
+        "install" => {
+            if words.is_empty() { return fail_line("usage: bhermes skills install IDENTIFIER [--category C] [--name N] [--force] [--yes]") }
+            let code: u8 = 0
+            for w in words { code = std.num.max(code, install_one(c, w, InstallHow { category: flag_or(rest, "--category", ""), name: flag_or(rest, "--name", ""), force, yes })) }
+            return code
+        }
+        "check" => {
+            for s in hub_states(c, word) { say_line("${s.0}  ${s.1}") }
+        }
+        "update" => {
+            let n: u64 = 0
+            let code: u8 = 0
+            for s in hub_states(c, word) {
+                let .Some(b) = s.2 else {
+                    if s.1 != "up_to_date" { say_line("${s.0}: ${s.1}") }
+                    continue
+                }
+                let r = hub_record(c, s.0) ?? std.json.Value.Null
+                if has_edits(c, r) && !force {
+                    say_line("${s.0}: has local edits, not updated. Use --force to overwrite them.")
+                    continue
+                }
+                let rel = arg_str(r, "install_path", "").split("/")
+                match install_bundle(c, b, InstallHow { category: std.text.join(rel[0..rel.len() - 1].to_vec(), "/"), name: s.0.clone(), force, yes: true, again: true }) {
+                    .Ok(_) => n += 1
+                    .Err(e) => code = fail_line("${s.0}: $e")
+                }
+            }
+            say_line("$n skill(s) updated.")
+            return code
+        }
+        "audit" => {
+            let rows = match lock_rows(c) { .Ok(r) => r, .Err(e) => return fail_line(e) }
+            for r in rows {
+                if !word.is_empty() && r.0 != word { continue }
+                let rel = safe_rel(arg_str(r.1, "install_path", ""))
+                if rel.is_empty() || !(std.sys.Fs.exists("${c.home}/skills/$rel") ?? false) {
+                    say_line("${r.0}: path missing")
+                    continue
+                }
+                let src = arg_str(r.1, "source", "")
+                // The trust on record is not proof of anything; only the repository list is.
+                let parts = arg_str(r.1, "identifier", "").split("/")
+                let trust = if src == "official" { "builtin" } else if src == "github" && parts.len() > 1 { repo_trust("${parts[0]}/${parts[1]}") } else { "community" }
+                say_line("${scan_report(scan_skill("${c.home}/skills/$rel", r.0, src, trust), false)}${if has_edits(c, r.1) { "\nChanged since it was installed." } else { "" }}\n")
+            }
+            if rows.is_empty() { say_line("No hub-installed skills to audit.") }
+        }
+        "uninstall" => {
+            if word.is_empty() { return fail_line("usage: bhermes skills uninstall NAME") }
+            if !confirmed(rest, "Uninstall '$word'?") { return 1 }
+            let (ok, said) = hub_uninstall(c, word)
+            say_line(said)
+            return if ok { 0 } else { 1 }
+        }
+        "publish" => {
+            let dir = full_path(c, "${c.home}/skills", word)
+            let text = std.sys.Fs.read_text("$dir/SKILL.md") ?? ""
+            if word.is_empty() || text.is_empty() { return fail_line("No SKILL.md found at $dir") }
+            let (name, about) = skill_meta(text)
+            if name.is_empty() { name = ends_part(dir) }
+            if about.is_empty() { return fail_line("SKILL.md must have a 'description' in frontmatter.") }
+            if !hub_name(name) { return fail_line("'$name' is not a valid skill name") }
+            let scan = scan_skill(dir, name, "self", "community")
+            say_line(scan_report(scan, false))
+            if scan.verdict == "dangerous" { return fail_line("Cannot publish a skill with DANGEROUS verdict.") }
+            if flag_or(rest, "--to", "github") != "github" { return fail_line("ClawHub publishing is not yet supported. Submit manually at https://clawhub.ai/submit") }
+            let repo = flag_or(rest, "--repo", "")
+            if !is_repo(repo) { return fail_line("--repo required for GitHub publish.\nUsage: bhermes skills publish PATH --to github --repo owner/repo") }
+            match publish_github(c, dir, name, repo) { .Ok(s) => say_line(s), .Err(e) => return fail_line(e) }
+        }
+        "tap" => {
+            let repo = if words.len() > 1 { words[1].clone() } else { "" }
+            match word {
+                "add" => {
+                    let e = add_tap(c, repo, flag_or(rest, "--path", "skills/"))
+                    if !e.is_empty() { return fail_line(e) }
+                    say_line("Added tap: $repo")
+                }
+                "remove" => {
+                    let left: Vec<str> = []
+                    for t in own_taps(c) { if (t.split(" "))[0] != repo { left.push(t.clone()) } }
+                    if left.len() == own_taps(c).len() { return fail_line("Tap not found: $repo") }
+                    save_taps(c, left)
+                    say_line("Removed tap: $repo")
+                }
+                _ => {
+                    for t in own_taps(c) { say_line(t) }
+                    if own_taps(c).is_empty() { say_line("No custom taps configured. Using default sources only.") }
+                }
+            }
+        }
+        "snapshot" => {
+            let path = if words.len() > 1 { words[1].clone() } else { "" }
+            if word == "export" && !path.is_empty() {
+                let rows = match lock_rows(c) { .Ok(r) => r, .Err(e) => return fail_line(e) }
+                let list: Vec<str> = []
+                for r in rows {
+                    let o = Obj.new()
+                    o.text("name", r.0)
+                    o.text("source", arg_str(r.1, "source", ""))
+                    o.text("identifier", arg_str(r.1, "identifier", ""))
+                    let p = arg_str(r.1, "install_path", "").split("/")
+                    o.text("category", std.text.join(p[0..p.len() - 1].to_vec(), "/"))
+                    list.push(o.done())
+                }
+                let taps: Vec<str> = []
+                for t in own_taps(c) {
+                    let p = t.split(" ")
+                    taps.push("{\"repo\":${std.json.encode<str>(p[0])},\"path\":${std.json.encode<str>(p[1])}}")
+                }
+                let text = "{\"exported_at\":\"${now_text()}\",\"skills\":[${std.text.join(list, ",")}],\"taps\":[${std.text.join(taps, ",")}]}\n"
+                if path == "-" { say_line(text.trim()) } else {
+                    let r: std.Result<(), std.sys.IoError> = try store(full_path(c, std.sys.Fs.resolve(".") ?? "/", path), text)
+                    if r is .Err(e) { return fail_line("$e") }
+                    say_line("Snapshot exported: $path (${list.len()} skill(s), ${taps.len()} tap(s))")
+                }
+                return 0
+            }
+            if word != "import" { return fail_line("usage: bhermes skills snapshot export FILE|- | import FILE") }
+            let v: Option<std.json.Value> = try std.json.Value.parse(std.sys.Fs.read_text(path) ?? "")
+            let .Some(snap) = v else { return fail_line("File not found or not JSON: $path") }
+            let taps = snap.get("taps") ?? std.json.Value.Null
+            for i in 0..taps.len() { if taps.at_view(i) is .Some(t) { let _ = add_tap(c, arg_str(t, "repo", ""), arg_str(t, "path", "skills/")) } }
+            let list = snap.get("skills") ?? std.json.Value.Null
+            let code: u8 = 0
+            for i in 0..list.len() {
+                let .Some(s) = list.at_view(i) else { continue }
+                if !arg_str(s, "identifier", "").is_empty() { code = std.num.max(code, install_one(c, arg_str(s, "identifier", ""), InstallHow { category: arg_str(s, "category", ""), name: arg_str(s, "name", ""), force, yes })) }
+            }
+            return code
+        }
+        "trust" | "untrust" => {
+            let dir = if word.is_empty() { project_with_skills() } else { std.sys.Fs.resolve(word) ?? "" }
+            if dir.is_empty() { return fail_line("No project with skills (.hermes/skills or .agents/skills) here.") }
+            let p = "${c.home}/skills/.trusted-projects"
+            let left: Vec<str> = []
+            for l in (std.sys.Fs.read_text(p) ?? "").lines() { if l.trim() != dir && !l.trim().is_empty() { left.push(l.trim()) } }
+            if what == "trust" {
+                if !confirmed(rest, "Skills in $dir will be able to instruct the agent. Trust them?") { return 1 }
+                left.push(dir.clone())
+            }
+            let w: std.Result<(), std.sys.IoError> = try store(p, "${std.text.join(left, "\n")}\n")
+            if w is .Err(e) { return fail_line("$e") }
+            say_line(if what == "trust" { "Trusted: $dir" } else { "No longer trusted: $dir" })
+        }
+        "opt-in" | "sync" => {
+            let _: Option<()> = try std.sys.Fs.remove("${c.home}/.no-bundled-skills")
+            if what == "opt-in" && !rest.contains("--sync") {
+                say_line("Hermes's standard skills are wanted. Fetch them with: bhermes skills sync")
+                return 0
+            }
+            match sync_bundled(c) { .Ok(s) => say_line(s), .Err(e) => return fail_line(e) }
+        }
+        "opt-out" => {
+            let _: Option<()> = try store("${c.home}/.no-bundled-skills", "")
+            if !rest.contains("--remove") {
+                say_line("Existing skills on disk were left in place. Use --remove to also delete unmodified standard skills.")
+                return 0
+            }
+            let edited = bundled_edited(c)
+            let gone: Vec<str> = []
+            for r in bundled_rows(c) { if !edited.contains(r.0) && skill_named(c, r.0) is .Some(s) && s.place == "home" { gone.push(s.dir.clone()) } }
+            if gone.is_empty() || !confirmed(rest, "Delete ${gone.len()} unmodified standard skills?") { return 0 }
+            for d in gone { let _: Option<()> = try std.sys.Fs.remove_tree(d) }
+            save_bundled(c, [])
+            say_line("Removed ${gone.len()} skills.")
+        }
+        "list-modified" => for n in bundled_edited(c) { say_line(n) }
+        "reset" | "diff" | "repair-official" => {
+            let .Some(s) = skill_named(c, word) else { return fail_line("skill '$word' not found") }
+            let bundled = false
+            for r in bundled_rows(c) { if r.0 == word { bundled = true } }
+            let rec = hub_record(c, word) ?? std.json.Value.Null
+            let got: std.Result<HubBundle, str> = if bundled { official_skill(c, word, true) } else if arg_str(rec, "source", "") == "official" { hub_fetch(c, arg_str(rec, "identifier", "")) } else { std.Result.Err("'$word' did not come from Hermes's own skills") }
+            let b = match got { .Ok(b) => b, .Err(e) => return fail_line(e) }
+            let tmp = "${hub_dir(c)}/quarantine/${new_id()}"
+            defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
+            let wrong = write_bundle(b, tmp)
+            if !wrong.is_empty() { return fail_line(wrong) }
+            if what == "diff" {
+                let cmd = std.sys.command("diff")
+                cmd.args = ["-ruN", tmp.clone(), s.dir.clone()]
+                let r: Option<Ran> = try run_bounded(cmd, 20_000_000_000)
+                say_line(match r { .Some(x) => if x.out.trim().is_empty() { "No differences." } else { shown(x.out) }, .None => "The diff program could not be started." })
+                return 0
+            }
+            if what == "repair-official" || rest.contains("--restore") {
+                if !confirmed(rest, "This deletes your copy of '$word' and puts the original back. Go on?") { return 1 }
+                let _: Option<()> = try std.sys.Fs.remove_tree(s.dir)
+                if (try std.sys.Fs.rename(tmp, s.dir)) is .Err(e) { return fail_line("$e") }
+            }
+            if bundled {
+                let rows: Vec<(str, str)> = []
+                for r in bundled_rows(c) { if r.0 != word { rows.push(r.clone()) } }
+                rows.push((word.clone(), skill_hash(s.dir)))
+                save_bundled(c, rows)
+            }
+            say_line("Reset '$word'.")
+        }
+        "pending" | "approve" | "reject" | "diff-pending" | "approval" => say_line(pending_command(c, "skills", if what == "diff-pending" { ["diff"] } else { args.clone() }))
+        _ => {
+            say_line("""
+usage: bhermes skills COMMAND
+  list [--source hub|builtin|local] [--enabled-only]    search WORDS|https://SITE [--source official|github|index] [--limit N] [--json]
+  browse [--page N] [--size N]    inspect ID    install ID... [--category C] [--name N] [--force] [--yes]
+  check [NAME]    update [NAME] [--force]    audit [NAME]    uninstall NAME [--yes]
+  publish PATH --to github --repo OWNER/REPO    tap list | add OWNER/REPO | remove OWNER/REPO
+  sync    opt-out [--remove]    opt-in [--sync]    list-modified    diff NAME    reset NAME [--restore]    repair-official NAME
+  snapshot export FILE | import FILE    trust [DIR]    untrust [DIR]    pending | approve ID | reject ID
+IDs: official/CATEGORY/NAME, OWNER/REPO/PATH, https://.../SKILL.md, well-known:https://SITE/.well-known/skills/NAME, or just a name
+""")
+            return 2
+        }
+    }
+    0
+}
