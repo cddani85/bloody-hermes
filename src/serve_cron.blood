@@ -1,0 +1,217 @@
+/// The automations page: cron jobs, their runs, ready-made blueprints and delivery targets. Paths
+/// and shapes are Hermes Agent's `hermes_cli/web_routers/cron` (MIT, Nous Research).
+namespace bhermes
+
+priv fn cron_exec_json(r: ExecRow) -> str {
+    let o = Rec.new()
+    o.put("id", r.id)
+    o.put("status", r.status)
+    for x in [("claimed_at", r.claimed_at.clone()), ("started_at", r.started_at.clone()), ("finished_at", r.finished_at.clone()), ("delivery_outcome", r.delivery_outcome.clone()), ("error", r.error.clone())] { o.put_opt(x.0, x.1) }
+    o.done()
+}
+
+priv fn cron_execs(job: str, most: i64) -> Vec<ExecRow> needs { sql.Db } fails { CronError } {
+    cron_ok(try sql.exec_script(CRON_TABLES))?
+    cron_ok(try sql"SELECT id, job_id, source, pid, status, scheduled_instant, claimed_at, started_at, finished_at, error, delivery_outcome FROM cron_executions WHERE job_id = ${job} ORDER BY rowid DESC LIMIT ${most}".query_as<ExecRow>())?
+}
+
+/// A stored job with what the page adds to it.
+priv fn cron_web_row(c: Config, j: Rec) -> str needs { std.sys.Process, sql.Db } fails { CronError } {
+    let o = j.clone()
+    o.put("state", cron_state(j))
+    o.put("profile", profile_name(c))
+    let runs = cron_execs(j.str("id"), 5)?
+    o.put_raw("latest_execution", if runs.is_empty() { "null" } else { cron_exec_json(runs[0]) })
+    let live = "null"
+    for r in runs { if live == "null" && (r.status == "claimed" || r.status == "running") && cron_alive(r.pid) { live = cron_exec_json(r) } }
+    o.put_raw("live_execution", live)
+    o.done()
+}
+
+/// Runs `f` with the store of each profile that `who` names and gathers the jobs.
+priv fn cron_rows(c: Config, who: str) -> (Vec<str>, Vec<str>) needs { Sys } {
+    let (out, bad) = (Vec<str>.new(), Vec<str>.new())
+    for x in asked_profiles(c, who) {
+        try {
+            provide { sql.sqlite.Open(db_path(x), .{ trusted: true }) } { for j in cron_load(x)? { out.push(cron_web_row(x, j)?) } }
+        } catch { _ => bad.push("{\"profile\":${js(profile_name(x))},\"error\":\"Its jobs could not be read.\"}") }
+    }
+    (out, bad)
+}
+
+/// The fields of a job in a request, in the words the store uses.
+priv fn cron_wanted(v: std.json.Value) -> Rec {
+    let w = cron_asked(v)
+    for k in ["model", "provider", "repeat", "catch_up"] { if v.get_view(k) is .Some(x) { if x.is_null() { w.put_raw(k, "null") } else if x.as_str() is .Some(s) { w.put(k, s) } } }
+    w
+}
+
+/// Makes a job. Like any job from outside the program it may not run a script that is not there.
+priv fn cron_make(c: Config, w: Rec) -> Res needs { Sys, sql.Db } fails { CronError } {
+    let why = cron_prompt_refusal(w.str("prompt"), true)
+    if !why.is_empty() { fail cron_bad(why) }
+    Res.ok(cron_web_row(c, cron_create(c, w, .None, cron_now())?)?)
+}
+
+/// Starts a job now: by the scheduler when one runs, or else by a process of its own.
+pub fn cron_run_now(c: Config, id: str, extra: str) needs { Sys } fails { CronError } {
+    if cron_ticker(c) is .Some(_) {
+        let _ = cron_trigger(c, id, extra, cron_now())?
+        return
+    }
+    let call: Vec<str> = ["cron", "run", id.clone()]
+    if !extra.is_empty() {
+        call.push("--prompt")
+        call.push(extra.clone())
+    }
+    cron_start_apart(c, call)?
+}
+
+priv fn cron_rest_do(c: Config, r: Req) -> Option<Res> needs { Hub, Sys, sql.Db } fails { CronError } {
+    let get = r.method == "GET" || r.method == "HEAD"
+    let post = r.method == "POST"
+    let tail: str = r.path["/api/cron/".len()..].clone()
+    let parts = tail.split("/")
+    let now = cron_now()
+    if tail == "jobs" && get {
+        let (rows, bad) = cron_rows(c, if r.param("profile").is_empty() { "all" } else { r.param("profile") })
+        return .Some(Res.ok(if r.param("include_errors") == "true" { "{\"jobs\":${json_array(rows)},\"errors\":${json_array(bad)}}" } else { json_array(rows) }))
+    }
+    if tail == "jobs" && post { return .Some(cron_make(c, cron_wanted(r.json()))?) }
+    if tail == "delivery-targets" && get {
+        let rows: Vec<str> = ["{\"id\":\"local\",\"name\":\"Local (save only)\",\"home_target_set\":true,\"home_env_var\":null}"]
+        for p in chat_platforms() {
+            if !chat_enabled(c, p) { continue }
+            rows.push("{\"id\":${js(p)},\"name\":${js(chat_caps(p).label)},\"home_target_set\":${!home_channel(c, p).is_empty()},\"home_env_var\":${js("${std.text.ascii_upper_str(p)}_HOME_CHANNEL")}}")
+        }
+        return .Some(Res.ok("{\"targets\":${json_array(rows)}}"))
+    }
+    if tail == "blueprints" && get {
+        let rows: Vec<str> = []
+        for b in recs_of(blueprint_catalog()) {
+            let fields: Vec<str> = []
+            for f in recs_of(b.raw("slots")) {
+                let x = Rec.new()
+                for k in ["name", "type", "label", "help"] { x.put(k, f.str(k)) }
+                x.put_opt("default", f.str("default"))
+                x.put_strs("options", f.strs("options"))
+                x.put_bool("optional", f.bool("optional", false))
+                x.put_bool("strict", !f.bool("open", false))
+                fields.push(x.done())
+            }
+            let o = Rec.new()
+            for k in ["key", "title", "description", "category"] { o.put(k, b.str(k)) }
+            o.put_strs("tags", b.strs("tags"))
+            o.put_raw("fields", json_array(fields))
+            o.put("command", "/blueprint ${b.str("key")}")
+            o.put("appUrl", "")
+            o.put("source", "builtin")
+            let full: Option<Rec> = try blueprint_fill(b, [])
+            o.put_raw("prefill", match full { .Some(f) => f.done(), .None => "null" })
+            rows.push(o.done())
+        }
+        return .Some(Res.ok("{\"blueprints\":${json_array(rows)}}"))
+    }
+    if tail == "blueprints/instantiate" && post {
+        let v = r.json()
+        for b in recs_of(blueprint_catalog()) {
+            if b.str("key") != arg_str(v, "blueprint", "") { continue }
+            let values: Vec<(str, str)> = []
+            let given = json_member(v, "values")
+            for k in json_keys(given) { values.push((k.clone(), json_plain(json_member(given, k)))) }
+            return .Some(cron_make(c, blueprint_fill(b, values)?)?)
+        }
+        return .Some(Res.fail(404, "Unknown blueprint"))
+    }
+    if parts.len() < 2 || parts.len() > 3 || parts[0] != "jobs" { return .None }
+    let jobs = cron_load(c)?
+    let j = jobs[cron_find(jobs, parts[1])?].clone()
+    let id = j.str("id")
+    let verb = if parts.len() == 3 { parts[2].clone() } else { "" }
+    if verb == "runs" && get {
+        let rows: Vec<str> = []
+        for x in cron_execs(id, std.num.clamp(parsed_i64(r.param("limit")) ?? 20, 1, 200))? {
+            let s = cron_ok(try stored_sessions(Find { id: "cron_${id}_${x.id}", archived: 2, hidden: true, limit: 1 }))?
+            if s.is_empty() { continue }
+            let line = session_info_json(s[0], profile_name(c))
+            rows.push("${line[0..line.len() - 1]},\"execution_outcome\":${cron_exec_json(x)}}")
+        }
+        return .Some(Res.ok("{\"runs\":${json_array(rows)}}"))
+    }
+    let out = match verb {
+        "" if get => cron_web_row(c, j)?
+        "" if r.method == "PUT" || r.method == "PATCH" => {
+            let v = json_member(r.json(), "updates")
+            let w = cron_wanted(v)
+            let why = cron_prompt_refusal(w.str("prompt"), true)
+            if !why.is_empty() { fail cron_bad(why) }
+            let next = if w.keys().is_empty() { j } else { cron_update(c, id, w, now)? }
+            if has_arg(v, "enabled") { next = if arg_bool(v, "enabled", true) { cron_resume(c, id, "", now)? } else { cron_pause(c, id, "", now)? } }
+            cron_web_row(c, next)?
+        }
+        "" if r.method == "DELETE" => {
+            let _ = cron_remove(c, id, now)?
+            "{\"ok\":true}"
+        }
+        "pause" if post => cron_web_row(c, cron_pause(c, id, arg_str(r.json(), "reason", ""), now)?)?
+        "resume" if post => cron_web_row(c, cron_resume(c, id, "", now)?)?
+        "trigger" if post => {
+            cron_run_now(c, id, "")?
+            cron_web_row(c, j)?
+        }
+        "cancel" if post => {
+            let hit = cron_cancel(c, id, "asked for in the app")?
+            "{\"job_id\":${js(id)},\"cancelled\":$hit}"
+        }
+        _ => return .None
+    }
+    .Some(Res.ok(out))
+}
+
+/// `/api/cron/...`. `.None` for a path that is not there.
+pub fn cron_rest(c: Config, r: Req) -> Option<Res> needs { Hub, Sys, sql.Db } {
+    if !r.path.starts_with("/api/cron/") { return .None }
+    match try cron_rest_do(c, r) {
+        .Ok(a) => {
+            if a is .Some(x) && x.status == 200 && r.method != "GET" { Hub.cast("cron.changed", "{\"profile\":${js(profile_name(c))}}") }
+            a
+        }
+        // The app knows a job that is gone by these words.
+        .Err(e) => .Some(if e.why.contains("no job") || e.why.contains("not found") { Res.fail(404, "Job not found") } else { Res.fail(400, e.why) })
+    }
+}
+
+/// Runs one due job, with the settings as they are now.
+priv fn cron_one(next: std.sync.Channel<(Config, CronRun)>) needs { Chat, GwHub, Sys, Web, Api, http.Client } {
+    let got: Option<(Config, CronRun)> = try next.recv()
+    let .Some(j) = got else { return }
+    provide { Front.Nobody } { provide { Deliver.Gateway(j.0), Llm.Router(j.0) } { let _ = cron_execute_apart(j.0, j.1) } }
+}
+
+/// The scheduler of a server: runs the due jobs of every profile that no gateway or other scheduler
+/// looks after, so that a job made in the app runs while the app is open.
+pub fn cron_watch(c: Config) needs { Chat, Hub, Sys, Web, Api, http.Client } {
+    let next: std.sync.Channel<(Config, CronRun)> = std.sync.Channel.new(0)
+    provide { GwHub.Live } {
+        scope {
+            let busy = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            while !std.tasks.scope_cancelled() {
+                busy = reap(move busy)
+                for x in profile_configs(c.reload()) {
+                    if !(std.sys.Fs.exists("${cron_dir(x)}/jobs.json") ?? false) || x.at("cron.enabled", "true") == "false" { continue }
+                    if cron_ticker(x) is .Some(pid) && pid != std.sys.Process.pid().to_i64() { continue }
+                    cron_beat(x)
+                    let room = cron_room(x)
+                    if busy.len() >= room { continue }
+                    for r in cron_due_apart(x, room - busy.len()) {
+                        if next.try_send((x.clone(), r.clone())) is .Ok(_) { busy.push_linear(fork { cron_one(next) }) }
+                    }
+                }
+                let on: Option<()> = try std.tasks.sleep(std.time.seconds(5))
+                if on is .None { break }
+            }
+            Vec.drain_with(move busy) { move t => t.cancel() }
+        }
+    }
+    let _ = std.sync.Channel.into_vec(move next)
+}

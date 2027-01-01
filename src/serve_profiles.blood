@@ -1,0 +1,395 @@
+/// Profiles over RPC and REST, and the session lists that reach over all of them. Shapes are Hermes
+/// Agent's `tui_gateway/methods_profiles` and `hermes_cli/web_routers/profiles` (MIT, Nous Research).
+namespace bhermes
+
+/// A stored session and the profile it belongs to.
+pub struct OwnedRow { pub who: str, pub row: StoredRow }
+
+/// Stored sessions of one profile, or of `all` of them, last used first, with their number per
+/// profile and the profiles whose store could not be read.
+pub fn owned_sessions(c: Config, who: str, f: Find) -> (Vec<OwnedRow>, Map<str, i64>, Vec<str>) needs { Sys } {
+    let out: Vec<OwnedRow> = []
+    let totals: Map<str, i64> = Map.new()
+    let bad: Vec<str> = []
+    let most = f.limit + f.offset
+    for x in asked_profiles(c, who) {
+        let name = profile_name(x)
+        if !(std.sys.Fs.exists(db_path(x)) ?? false) { continue }
+        try {
+            provide { sql.sqlite.Open(db_path(x), .{ trusted: true }) } {
+                open_serve_store()?
+                let g = f.clone()
+                g.limit = 1_000_000
+                g.offset = 0
+                let rows = stored_sessions(g)?
+                totals.insert(name.clone(), rows.len().to_i64())
+                for i in 0..rows.len() { if i.to_i64() < most { out.push(OwnedRow { who: name.clone(), row: rows[i].clone() }) } }
+            }
+        } catch { _ => bad.push("{\"profile\":${js(name)},\"error\":\"Could not read the session store.\"}") }
+    }
+    out.sort_by({ a, b => b.row.active.cmp(a.row.active) })
+    let page: Vec<OwnedRow> = []
+    for i in 0..out.len() { if i.to_i64() >= f.offset && i.to_i64() < most { page.push(out[i].clone()) } }
+    (page, totals, bad)
+}
+
+priv fn owned_json(rows: Vec<OwnedRow>) -> str needs { Hub, std.sys.Clock } {
+    let out: Vec<str> = []
+    for r in rows { out.push(session_info_json(r.row, r.who)) }
+    json_array(out)
+}
+
+priv fn count_json(m: Map<str, i64>) -> str {
+    let o = Obj.new()
+    for (k, v) in m.entries() { o.num(json_name(k), v) }
+    o.done()
+}
+
+priv fn sidebar_part(c: Config, who: str, f: Find, mut bad: Vec<str>) -> str needs { Hub, Sys } {
+    let (rows, totals, errors) = owned_sessions(c, who, f)
+    for e in errors { if !bad.contains(e) { bad.push(e.clone()) } }
+    let cut = Obj.new()
+    for (k, v) in totals.entries() {
+        let n: i64 = 0
+        for r in rows { if r.who == k { n += 1 } }
+        cut.flag(json_name(k), v > n)
+    }
+    "{\"sessions\":${owned_json(rows)},\"profile_totals\":${count_json(totals)},\"profiles_truncated\":${cut.done()}}"
+}
+
+// ── What describes a profile ────────────────────────────────────────────────────────────────────
+
+/// `profile.yaml`: description, display name and what the app keeps with a profile.
+priv fn profile_meta(c: Config) -> std.json.Value needs { std.sys.Fs } { yaml_to_json(std.sys.Fs.read_text("${c.home}/profile.yaml") ?? "") ?? std.json.Value.Null }
+
+priv fn save_profile_meta(c: Config, parts: Vec<(Vec<str>, Option<str>)>) -> str needs { std.sys.Fs } {
+    let file = "${c.home}/profile.yaml"
+    let r: std.Result<str, EditError> = try {
+        let text = std.sys.Fs.read_text(file) ?? ""
+        if text.is_empty() && (std.sys.Fs.exists(file) ?? true) && (std.sys.Fs.stat(file) catch { _ => fail EditError { why: "profile.yaml cannot be read" } }).len > 0 { fail EditError { why: "profile.yaml cannot be read" } }
+        for p in parts { text = yaml_edit(text, p.0, p.1)? }
+        write_private_server(file, text)
+    }
+    match r { .Ok(s) => s, .Err(e) => e.why }
+}
+
+const ASSET_TYPES: [(str, str); 4] = [("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp"), ("gif", "image/gif")]
+
+priv fn profile_asset(c: Config) -> (str, str) needs { std.sys.Fs } {
+    for t in ASSET_TYPES { if std.sys.Fs.exists("${c.home}/assets/avatar.${t.0}") ?? false { return ("${c.home}/assets/avatar.${t.0}", t.1.clone()) } }
+    ("", "")
+}
+
+/// One row of the profile list.
+priv fn profile_row(x: Config) -> Obj needs { std.sys.Fs } {
+    let m = profile_meta(x)
+    let name = profile_name(x)
+    let o = Obj.new()
+    o.text("name", name)
+    o.text("path", x.home)
+    o.flag("is_default", name == "default")
+    if x.model.is_empty() { o.raw("model", "null") } else { o.text("model", x.model) }
+    o.text("provider", provider_name(x))
+    o.text("description", arg_str(m, "description", ""))
+    o.text("display_name", arg_str(m, "display_name", ""))
+    o.num("skill_count", all_skills(x).len().to_i64())
+    o.flag("has_env", std.sys.Fs.exists("${x.home}/.env") ?? false)
+    o.flag("has_avatar", !profile_asset(x).0.is_empty())
+    o.raw("ui_meta_revisions", json_object(json_member(m, "_ui_meta_revisions").encode()))
+    let ui = json_member(m, "ui_meta")
+    if ui.is_object() { o.raw("ui_meta", ui.encode()) }
+    let bot = arg_str(json_member(ui, "hermes-bots"), "title", "")
+    if !bot.is_empty() { o.text("bot_title", bot) }
+    o
+}
+
+priv fn last_session_json(x: Config) -> str needs { Sys } {
+    let (rows, _t, _b) = owned_sessions(x, "current", Find { limit: 1, min_messages: 1, skip_source: ",cron,kanban,subagent," })
+    if rows.is_empty() { return "null" }
+    let r = rows[0].row.clone()
+    let o = Obj.new()
+    o.text("id", r.id)
+    o.text("title", r.title)
+    o.text("preview", r.preview)
+    o.num("started_at", r.started)
+    o.num("last_active", r.active)
+    o.num("message_count", r.count)
+    o.done()
+}
+
+priv fn note_fault(mut all: Vec<str>, bad: str) { if !bad.is_empty() { all.push(bad.clone()) } }
+priv fn part_done(mut done: Obj, ok: bool, part: str, bad: str) -> bool { done.flag(part, bad.is_empty()); ok && bad.is_empty() }
+
+/// Makes a profile as the create dialog asks for it. Without a source it starts empty, but takes
+/// the keys and the model of this one, so that it can answer at once.
+priv fn make_profile(c: Config, p: std.json.Value) -> str needs { Sys } fails { RpcError } {
+    let name = arg_str(p, "name", "").trim()
+    if name.is_empty() { fail rpc_err(4061, "name required") }
+    if arg_bool(p, "clone_all", false) { fail rpc_err(4062, "A full copy of a profile is not available; use clone_from") }
+    let from = arg_str(p, "clone_from", "")
+    let source = if arg_bool(p, "clone_from_default", false) { "default" } else { from }
+    let copies = !source.is_empty() || arg_bool(p, "clone_config", false)
+    let .Some(src) = profile_config(c, source) else { fail rpc_err(4062, "There is no profile '$source'.") }
+    let (said, code) = profile_command(src, if copies { ["create", name.clone(), "--clone"] } else { ["create", name.clone()] }, true)
+    if code != 0 { fail rpc_err(4062, said) }
+    let .Some(x) = profile_config(c, name) else { fail rpc_err(5062, "The profile was made but cannot be read") }
+    let warn: Vec<str> = []
+    let keys = !copies && arg_bool(p, "mirror_credentials", true)
+    if keys {
+        for f in [".env", "auth.json"] { if std.sys.Fs.exists("${src.home}/$f") ?? false { note_fault(mut warn, write_private_server("${x.home}/$f", if f == ".env" { env_without_chats(std.sys.Fs.read_text("${src.home}/.env") ?? "") } else { std.sys.Fs.read_text("${src.home}/$f") ?? "" })) } }
+        for k in ["model", "providers", "custom_providers"] {
+            let v = src.section([k.clone()])
+            if !v.is_null() { note_fault(mut warn, save_setting_server(x, k, v.encode())) }
+        }
+    }
+    let soul = arg_str(p, "soul", "")
+    if !soul.trim().is_empty() { note_fault(mut warn, write_private_server("${x.home}/SOUL.md", soul)) }
+    let about = arg_str(p, "description", "").trim()
+    if !about.is_empty() { note_fault(mut warn, save_profile_meta(x, [(["description"], .Some(js(about)))])) }
+    let model = arg_str(p, "model", "")
+    if !model.is_empty() { note_fault(mut warn, save_model(x.reload(), model, arg_str(p, "provider", ""))) }
+    let o = Obj.new()
+    o.flag("ok", true)
+    o.text("name", name)
+    o.text("path", x.home)
+    o.flag("soul_written", !soul.trim().is_empty())
+    o.flag("soul_set", !soul.trim().is_empty())
+    o.flag("model_set", !model.is_empty())
+    o.raw("mirrored", "{\"env\":$keys,\"auth\":$keys,\"model_inherited\":${keys && model.is_empty()}}")
+    o.raw("warnings", std.json.encode<Vec<str>>(warn))
+    o.done()
+}
+
+/// Ends what is open in a profile's home folder. False when a turn is running there.
+priv fn leave_profile(c: Config, home: str) -> bool needs { Hub, Sys } {
+    let (busy, rids) = (false, Vec<str>.new())
+    Hub.edit({ mut h => for l in h.live { if l.cfg.home == home { rids.push(l.rid.clone()); if l.running { busy = true } } } })
+    if busy || !gateway_pid(Config { home: home.clone(), user_home: "", base_url: "", model: "", api_key: "" }).is_empty() { return false }
+    for r in rids { close_live(c, r) }
+    true
+}
+
+priv fn describe_profile(x: Config) -> str needs { std.sys.Fs } {
+    let o = Obj.new()
+    o.text("name", profile_name(x))
+    o.text("description", arg_str(profile_meta(x), "description", ""))
+    o.text("soul", std.sys.Fs.read_text("${x.home}/SOUL.md") ?? "")
+    o.raw("model", "{\"provider\":${js(provider_name(x))},\"default\":${js(x.model)}}")
+    let off: Vec<str> = x.names("skills.disabled")
+    let skills: Vec<str> = []
+    for s in skills_with(x, true) { skills.push("{\"name\":${js(s.name)},\"enabled\":${!off.contains(s.name)}}") }
+    o.raw("skills", json_array(skills))
+    let sets: Vec<str> = []
+    for t in toolset_rows(x) { sets.push("{\"name\":${js(t.name)},\"enabled\":${t.on},\"label\":${js(t.label)},\"tool_count\":${t.tools.len()}}") }
+    o.raw("toolsets", json_array(sets))
+    o.flag("toolsets_pinned", !x.section(["platform_toolsets", "cli"]).is_null())
+    let servers: Vec<str> = []
+    for s in mcp_servers(x) { servers.push("{\"name\":${js(s.name)},\"enabled\":${s.enabled},\"transport\":\"${if s.url.is_empty() { "stdio" } else { "http" }}\"}") }
+    o.raw("mcp_servers", json_array(servers))
+    o.done()
+}
+
+/// Saves any part of a profile and says for each whether it worked.
+priv fn configure_profile(x: Config, p: std.json.Value) -> str needs { std.sys.Fs } {
+    let done = Obj.new()
+    let ok = true
+    let ui = json_member(p, "ui_meta")
+    if ui.is_object() {
+        let m = profile_meta(x)
+        let now = json_member(m, "_ui_meta_revisions")
+        let want = json_member(p, "ui_meta_expected_revisions")
+        let clash = Obj.new()
+        let parts: Vec<(Vec<str>, Option<str>)> = []
+        let next = Obj.new()
+        let hit = false
+        for k in json_keys(ui) {
+            let n = arg_i64(now, k, 0)
+            if has_arg(want, k) && arg_i64(want, k, -1) != n {
+                hit = true
+                clash.raw(json_name(k), "{\"expected\":${json_member(want, k).encode()},\"actual\":$n}")
+            }
+            let v = json_member(ui, k)
+            parts.push((["ui_meta", k.clone()], if v.is_null() { .None } else { .Some(v.encode()) }))
+            parts.push((["_ui_meta_revisions", k.clone()], .Some("${n + 1}")))
+            next.num(json_name(k), if hit { n } else { n + 1 })
+        }
+        let bad = if hit { "changed elsewhere" } else if ui.encode().len() > 65_536 { "too large" } else { save_profile_meta(x, parts) }
+        ok = part_done(mut done, ok, "ui_meta", bad)
+        if hit { done.raw("ui_meta_conflicts", clash.done()) }
+        done.raw("ui_meta_revisions", next.done())
+    }
+    if opt_text(p, "soul") is .Some(s) { ok = part_done(mut done, ok, "soul", write_private_server("${x.home}/SOUL.md", s)) }
+    if opt_text(p, "description") is .Some(s) { ok = part_done(mut done, ok, "description", save_profile_meta(x, [(["description"], .Some(js(s.trim())))])) }
+    if opt_text(p, "model") is .Some(s) && !s.is_empty() { ok = part_done(mut done, ok, "model", save_model(x, s, arg_str(p, "provider", ""))) }
+    if json_member(p, "disabled_skills") is .List { .. } { ok = part_done(mut done, ok, "skills", save_setting_server(x, "skills.disabled", json_member(p, "disabled_skills").encode())) }
+    if json_member(p, "enabled_toolsets") is .List { .. } {
+        let on = json_strings(json_member(p, "enabled_toolsets"))
+        let gone: Vec<str> = []
+        for t in toolset_rows(x) { if t.on && !on.contains(t.name) { gone.push(t.name.clone()) } }
+        let bad = switch_toolsets(x, gone, false)
+        ok = part_done(mut done, ok, "toolsets", if bad.is_empty() { switch_toolsets(x.reload(), on, true) } else { bad })
+    }
+    if json_member(p, "enabled_mcp_servers") is .List { .. } {
+        let on = json_strings(json_member(p, "enabled_mcp_servers"))
+        let bad = ""
+        for s in mcp_servers(x) { if s.enabled != on.contains(s.name) { let b = set_server_on(x, s.name, !s.enabled); if !b.is_empty() { bad = b } } }
+        ok = part_done(mut done, ok, "mcp_servers", bad)
+    }
+    "{\"ok\":$ok,\"applied\":${done.done()}}"
+}
+
+pub fn profiles_rpc(w: Caller, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys } fails { RpcError } {
+    if !method.starts_with("profiles.") { return .None }
+    let c = w.cfg
+    if method == "profiles.list" {
+        let rows: Vec<str> = []
+        for x in profile_configs(c) {
+            let o = profile_row(x)
+            if arg_bool(p, "include_sessions", true) { o.raw("last_session", last_session_json(x)) }
+            rows.push(o.done())
+        }
+        return .Some("{\"profiles\":${json_array(rows)},\"bot_mode_protocol\":false,\"install_id\":\"\"}")
+    }
+    if method == "profiles.create" {
+        let r = make_profile(c, p)?
+        Hub.cast("sessions.changed", "{\"full_refresh\":true}")
+        return .Some(r)
+    }
+    let name = arg_str(p, "name", "")
+    let .Some(x) = profile_config(c, name) else { fail rpc_err(4064, "unknown profile: ${clip(name, 80)}") }
+    .Some(match method {
+        "profiles.describe" => describe_profile(x)
+        "profiles.configure" => configure_profile(x, p)
+        "profiles.get_asset" | "profiles.set_asset" if arg_str(p, "asset", "avatar") != "avatar" => fail rpc_err(4066, "unknown asset (supported: avatar)")
+        "profiles.get_asset" => {
+            let (path, kind) = profile_asset(x)
+            let url = if path.is_empty() { "" } else { image_url(path) }
+            if url.is_empty() { "{\"found\":false}" } else { "{\"found\":true,\"mime\":${js(kind)},\"data\":${js(url)}}" }
+        }
+        "profiles.set_asset" => {
+            let n: i64 = 0
+            let b = if arg_bool(p, "clear", false) { Vec<u8>.new() } else {
+                let .Some(b) = decode_upload(arg_str(p, "data", "")) else { fail rpc_err(4067, "the picture is not valid base64") }
+                if b.len() > 2_000_000 { fail rpc_err(4069, "asset too large (max 2MB)") }
+                if image_kind(b.view_of()).is_empty() { fail rpc_err(4068, "unsupported picture type") }
+                b
+            }
+            for t in ASSET_TYPES { if (try std.sys.Fs.remove("${x.home}/assets/avatar.${t.0}")) is .Ok(_) { n += 1 } }
+            if !b.is_empty() {
+                let kind = image_kind(b.view_of())
+                let end = "png"
+                for t in ASSET_TYPES { if t.1 == kind { end = t.0.clone() } }
+                let r: Option<()> = try { make_private_dir("${x.home}/assets")?; std.sys.Fs.write_atomic("${x.home}/assets/avatar.$end", b.view_of())? }
+                if r is .None { fail rpc_err(5065, "the picture could not be stored") }
+            }
+            "{\"ok\":true,\"asset\":\"avatar\",\"size\":${b.len()},\"removed\":$n}"
+        }
+        _ => return .None
+    })
+}
+
+priv fn size_arg(r: Req, name: str, most: i64) -> i64 { std.num.clamp(parsed_i64(r.param(name)) ?? most, 1, 1000) }
+
+/// `/api/profiles` and the lists below it. `.None` for a path that is not there.
+pub fn profiles_rest(c: Config, r: Req) -> Option<Res> needs { Hub, Sys } fails { RpcError, sql.Error } {
+    let get = r.method == "GET" || r.method == "HEAD"
+    let p = r.path
+    if !p.starts_with("/api/profiles") { return .None }
+    .Some(match p {
+        "/api/profiles" if get => {
+            let rows: Vec<str> = []
+            for x in profile_configs(c) { rows.push(profile_row(x).done()) }
+            Res.ok("{\"profiles\":${json_array(rows)},\"locate_sessions\":true,\"unfinished_deletes\":[]}")
+        }
+        "/api/profiles" if r.method == "POST" => Res.ok(make_profile(c, r.json())?)
+        "/api/profiles/active" if get => {
+            let now = (std.sys.Fs.read_text("${main_home(c.home)}/active_profile") ?? "").trim()
+            Res.ok("{\"active\":${js(if now.is_empty() { "default" } else { now })},\"current\":${js(profile_name(c))}}")
+        }
+        "/api/profiles/active" if r.method == "POST" || r.method == "PUT" => {
+            let (said, code) = profile_command(c, ["use", arg_str(r.json(), "name", "")], false)
+            if code == 0 { Res.ok("{\"ok\":true,\"active\":${js(arg_str(r.json(), "name", ""))}}") } else { Res.fail(404, said) }
+        }
+        "/api/profiles/sessions" if get => {
+            let f = page_args(r)
+            let who = if r.param("profile").is_empty() { "all" } else { r.param("profile") }
+            let (rows, totals, bad) = owned_sessions(c, who, f)
+            let n: i64 = 0
+            for (_k, v) in totals.entries() { n += v }
+            Res.ok("{\"sessions\":${owned_json(rows)},\"total\":$n,\"limit\":${f.limit},\"offset\":${f.offset},\"profile_totals\":${count_json(totals)},\"errors\":${json_array(bad)}}")
+        }
+        "/api/profiles/sessions/sidebar" if get => {
+            let who = if r.param("recents_profile").is_empty() { "all" } else { r.param("recents_profile") }
+            let bad: Vec<str> = []
+            let recent = sidebar_part(c, who, Find { skip_source: ",cron,kanban,${r.param("recents_exclude")},", min_messages: 1, limit: size_arg(r, "recents_limit", 20) }, mut bad)
+            let cron = sidebar_part(c, who, Find { source: "cron", limit: size_arg(r, "cron_limit", 50) }, mut bad)
+            let chats = sidebar_part(c, who, Find { only_sources: if r.param("messaging_sources").is_empty() { ",${std.text.join(chat_platforms(), ",")}," } else { ",${r.param("messaging_sources")}," }, skip_source: ",${r.param("messaging_exclude")},", limit: size_arg(r, "messaging_limit", 50) }, mut bad)
+            Res.ok("{\"recents\":$recent,\"cron\":$cron,\"messaging\":$chats,\"errors\":${json_array(bad)}}")
+        }
+        "/api/profiles/sessions/locate" if r.method == "POST" => {
+            let v = r.json()
+            let ids = json_strings(json_member(v, "ids"))
+            if ids.len() > 200 { return .Some(Res.fail(400, "At most 200 ids at once")) }
+            let (agents, bad) = (Vec<str>.new(), Vec<str>.new())
+            let found: Map<str, Vec<str>> = Map.new()
+            let rows: Map<str, Obj> = Map.new()
+            for x in profile_configs(c) {
+                let who = profile_name(x)
+                if !(std.sys.Fs.exists(db_path(x)) ?? false) { continue }
+                try {
+                    provide { sql.sqlite.Open(db_path(x), .{ trusted: true }) } {
+                        open_serve_store()?
+                        for id in ids {
+                            let hit = stored_sessions(Find { id: id.clone(), archived: 2, hidden: true, limit: 1 })?
+                            if hit.is_empty() { continue }
+                            let have = found.get(id) ?? []
+                            have.push(who.clone())
+                            found.insert(id.clone(), have)
+                            let o = rows.get(id) ?? Obj.new()
+                            o.raw(json_name(who), session_info_json(hit[0], who))
+                            rows.insert(id.clone(), o)
+                        }
+                        agents.push(who.clone())
+                    }
+                } catch { _ => bad.push("{\"profile\":${js(who)},\"error\":\"Could not read the session store.\"}") }
+            }
+            let (f, all, gone) = (Obj.new(), Obj.new(), Vec<str>.new())
+            for id in ids {
+                let held = found.get(id) ?? []
+                if !held.is_empty() { f.raw(json_name(id), std.json.encode<Vec<str>>(held)) } else if bad.is_empty() { gone.push(id.clone()) }
+                if !held.is_empty() { all.raw(json_name(id), (rows.get(id) ?? Obj.new()).done()) }
+            }
+            Res.ok("{\"found\":${f.done()},\"missing\":${std.json.encode<Vec<str>>(gone)},\"agents\":${std.json.encode<Vec<str>>(agents)},\"errors\":${json_array(bad)}${if arg_bool(v, "rows", false) { ",\"rows\":${all.done()}" } else { "" }}}")
+        }
+        "/api/profiles/sessions/pull-requests" => Res.ok("{\"pull_requests\":{},\"scanned\":${std.json.encode<Vec<str>>(json_strings(json_member(r.json(), "ids")))}}")
+        "/api/profiles/projects/tree" if get => {
+            let who = if r.param("profile").is_empty() { "current" } else { r.param("profile") }
+            Res.ok(trees_of(c, who, parsed_i64(r.param("preview_limit")) ?? 3))
+        }
+        _ => {
+            let rest: str = p["/api/profiles/".len() - 1..].clone()
+            let parts = rest.split("/")
+            if parts.len() < 2 || parts.len() > 3 { return .None }
+            let name = parts[1].clone()
+            let tail = if parts.len() == 3 { parts[2].clone() } else { "" }
+            let .Some(x) = profile_config(c, name) else { return .Some(Res.fail(404, "Profile '${clip(name, 80)}' does not exist.")) }
+            if tail == "soul" && get { return .Some(Res.ok("{\"content\":${js(std.sys.Fs.read_text("${x.home}/SOUL.md") ?? "")},\"exists\":${std.sys.Fs.exists("${x.home}/SOUL.md") ?? false}}")) }
+            if tail == "soul" && r.method == "PUT" {
+                let bad = write_private_server("${x.home}/SOUL.md", arg_str(r.json(), "content", ""))
+                return .Some(if bad.is_empty() { Res.ok("{\"ok\":true}") } else { Res.fail(400, bad) })
+            }
+            if tail == "setup-command" && get { return .Some(Res.ok("{\"command\":${js(if name == "default" { "bhermes setup" } else { "bhermes -p $name setup" })}}")) }
+            if tail == "describe" && get { return .Some(Res.ok(describe_profile(x))) }
+            if !tail.is_empty() { return .None }
+            if get { return .Some(Res.ok(profile_row(x).done())) }
+            if r.method != "PATCH" && r.method != "DELETE" { return .Some(Res.fail(405, "Method Not Allowed")) }
+            if !leave_profile(c, x.home) { return .Some(Res.fail(409, "A session or the gateway of this profile is running. Stop it first.")) }
+            let to = arg_str(r.json(), "new_name", "").trim()
+            let (said, code) = profile_command(c, if r.method == "PATCH" { ["rename", name.clone(), to.clone()] } else { ["delete", name.clone()] }, true)
+            if code != 0 { return .Some(Res.fail(400, said)) }
+            Hub.cast("sessions.changed", "{\"full_refresh\":true}")
+            let now = if r.method == "PATCH" { to } else { name }
+            Res.ok("{\"ok\":true,\"name\":${js(now)},\"path\":${js("${main_home(c.home)}/profiles/$now")}}")
+        }
+    })
+}

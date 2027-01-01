@@ -3,15 +3,15 @@
 namespace bhermes
 
 const SERVE_SCHEMA: str = """
+CREATE INDEX IF NOT EXISTS usage_by_time ON usage_log(at);
 CREATE TABLE IF NOT EXISTS srv_meta(id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT '', archived INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 0, read_at INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS srv_usage(id INTEGER PRIMARY KEY, session TEXT NOT NULL, at INTEGER NOT NULL, model TEXT NOT NULL, calls INTEGER NOT NULL, tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS srv_usage_at ON srv_usage(at);
 CREATE TABLE IF NOT EXISTS srv_prefs(name TEXT PRIMARY KEY, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS srv_responses(id TEXT PRIMARY KEY, at INTEGER NOT NULL, conversation TEXT NOT NULL, session TEXT NOT NULL, upto INTEGER NOT NULL, instructions TEXT NOT NULL, json TEXT NOT NULL);
 """
 
 pub fn open_serve_store() needs { sql.Db } fails { sql.Error } {
-    open_store()?
+    gw_open()?
+    open_usage()?
     sql.exec_script(SERVE_SCHEMA)?
 }
 
@@ -174,8 +174,6 @@ priv fn run_prompt(j: Job, c: Config, num: u64, p: Prompt) -> TurnEnd
     end.tokens_out = ag.tokens_out - tout
     let last = ag.last_prompt
     Hub.edit({ mut h => let i = h.at(j.rid); if i < h.live.len() { h.live[i].last_prompt = last; h.live[i].cwd = ag.cwd.clone() } })
-    let now = now_s()
-    let _ = sql"INSERT INTO srv_usage(session, at, model, calls, tokens_in, tokens_out) VALUES(${j.key}, ${now}, ${c.model}, ${end.calls}, ${end.tokens_in}, ${end.tokens_out})".exec()?
     touch_session(j.key, j.source, "")?
     Hub.give_agent(j.rid, ag)
     end
@@ -200,7 +198,13 @@ priv fn watch_due(c: Config) needs { Hub, Sys } {
             while !std.tasks.scope_cancelled() {
                 let idle: Vec<(str, str, Config)> = []
                 Hub.edit({ mut h => for l in h.live { if l.stored && !l.running && l.queue.is_empty() { idle.push((l.rid.clone(), l.key.clone(), l.cfg.clone())) } } })
-                for x in idle { if due_for(x.2, x.1) is .Some(d) { send_due(x.0, d) } }
+                for x in idle {
+                    if x.2.home == c.home { if due_for(x.2, x.1) is .Some(d) { send_due(x.0, d) } } else {
+                        // A session of another profile lives in that profile's store.
+                        let d: Option<Due> = try { provide { sql.sqlite.Open(db_path(x.2), .{ trusted: true }) } { due_for(x.2, x.1) } } catch { _ => .None }
+                        if d is .Some(d) { send_due(x.0, d) }
+                    }
+                }
                 let on: Option<()> = try std.tasks.sleep(std.time.millis(1000))
                 if on is .None { break }
             }
@@ -305,7 +309,7 @@ priv fn live_info_as(rid: str, running: bool) -> str needs { Hub } {
         if i < h.live.len() {
             o.text("model", h.live[i].cfg.model)
             o.text("provider", provider_name(h.live[i].cfg))
-            o.text("reasoning_effort", h.live[i].effort)
+            o.text("reasoning_effort", h.live[i].cfg.at("agent.reasoning_effort", ""))
             o.text("service_tier", "")
             o.flag("fast", false)
             o.flag("yolo", h.live[i].mode == .Yolo)
@@ -325,7 +329,7 @@ priv fn live_info_as(rid: str, running: bool) -> str needs { Hub } {
             o.text("version", SERVE_VERSION)
             o.text("release_date", "")
             o.raw("usage", usage)
-            o.text("profile_name", "default")
+            o.text("profile_name", profile_name(h.live[i].cfg))
             o.raw("mcp_servers", "[]")
         }
     })
@@ -342,9 +346,10 @@ pub fn provider_name(c: Config) -> str {
 }
 
 /// Starts a task for every session that gets a prompt, until the hub stops.
-pub fn run_jobs(c: Config) needs { Hub, Sys, Web, Api, http.Client } {
+pub fn run_jobs(c: Config, cron: bool) needs { Chat, Hub, Sys, Web, Api, http.Client } {
     scope {
         let due = fork { watch_due(c) }
+        let jobs = fork { if cron { cron_watch(c) } }
         let busy = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while !std.tasks.scope_cancelled() {
             let .Some(num) = Hub.take_job() else { break }
@@ -353,6 +358,7 @@ pub fn run_jobs(c: Config) needs { Hub, Sys, Web, Api, http.Client } {
         }
         Vec.drain_with(move busy) { move t => t.cancel() }
         due.cancel()
+        jobs.cancel()
     }
 }
 
