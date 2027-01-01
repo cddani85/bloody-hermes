@@ -1,0 +1,183 @@
+/// `bhermes proxy`: a local OpenAI-compatible endpoint that adds the configured provider's key, so
+/// that other programs never see it. The checks, the headers that stay behind, the error codes and
+/// the repaired end of a stream are Hermes Agent's `hermes_cli/proxy` (MIT, Nous Research).
+namespace bhermes
+
+const PROXY_FILE: str = "proxy_token"
+
+priv fn proxy_fail(status: u16, why: str, code: str) -> Res {
+    Res.json(status, "{\"error\":{\"message\":${js(why)},\"type\":\"$code\",\"code\":\"$code\"}}")
+}
+
+/// Headers that never go on: they belong to one connection, or may hold a secret of the caller.
+priv fn stays_here(name: str) -> bool {
+    match name {
+        "host" | "content-length" | "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "te" | "trailers" | "transfer-encoding" | "upgrade" | "expect" | "authorization" | "x-api-key" | "api-key" | "x-goog-api-key" | "x-api-token" | "x-auth-token" | "x-access-token" | "apikey" | "cookie" | "set-cookie" | "accept-encoding" | "content-encoding" => true
+        _ => false
+    }
+}
+
+/// Why a request may not use the key, or "". A web page in the user's browser must not be able to
+/// spend it, whatever name points here.
+priv fn proxy_refusal(s: Site, r: Req) -> str {
+    let any = s.bound == "0.0.0.0" || s.bound == "::"
+    let .Some(h) = split_authority(r.header("host")) else { return "host_not_allowed" }
+    if !any && !is_loopback(h.0) && h.0 != s.bound { return "host_not_allowed" }
+    let origin = r.header("origin")
+    if !origin.is_empty() && (any || !std.text.ascii_lower_str(origin).starts_with("http://") || !origin_allowed(origin, r.header("host"), "", "")) { return "origin_not_allowed" }
+    let site = std.text.ascii_lower_str(r.header("sec-fetch-site"))
+    if !site.is_empty() && site != "none" && (any || site != "same-origin") { return "origin_not_allowed" }
+    ""
+}
+
+/// Watches a stream to see whether its last line is missing.
+priv struct StreamEnd { done: bool = false, last: bool = false, broken: bool = false }
+
+priv fn watch_event(mut e: StreamEnd, data: str) {
+    if data == "[DONE]" {
+        e.done = true
+        return
+    }
+    let v: Option<std.json.Value> = try std.json.Value.parse(data)
+    let .Some(v) = v else {
+        e.broken = true
+        return
+    }
+    if v.get_view("error") is .Some(x) { if !x.is_null() { e.broken = true } }
+    if arg_bool(v, "lastOne", false) { e.last = true }
+    if v.get_view("choices") is .Some(c) { for i in 0..c.len() { if c.at_view(i) is .Some(x) { if !arg_str(x, "finish_reason", "").is_empty() { e.last = true } } } }
+}
+
+/// One request to the proxy. False when the connection is used up.
+pub fn proxy_request(s: Site, fd: std.os.Fd, r: Req) -> bool needs { Sys, http.Client } {
+    let why = proxy_refusal(s, r)
+    if !why.is_empty() { return send_res(fd, proxy_fail(403, "Request refused: browser requests and foreign Host names are not accepted by this proxy.", why), false) && false }
+    if !same_secret(bearer_of(r), s.token) { return send_res(fd, proxy_fail(401, "invalid or missing proxy bearer token", "unauthorized"), false) && false }
+    let c = s.cfg.reload()
+    if r.path == "/health" { return send_res(fd, Res.ok("{\"status\":\"ok\",\"upstream\":${js(provider_name(c))},\"authenticated\":${!c.api_key.is_empty()}}"), r.keep) && r.keep }
+    let path = if r.path.starts_with("/v1/") { r.path[3..].clone() } else { "" }
+    let known: Vec<str> = ["/chat/completions", "/completions", "/embeddings", "/models", "/responses"]
+    if !known.contains(path) { return send_res(fd, proxy_fail(404, "Path ${clip(r.path, 100)} is not forwarded by this proxy. Allowed: ${std.text.join(known, ", ")}", "path_not_allowed"), r.keep) && r.keep }
+    let url = "${c.base_url}$path${if r.query.is_empty() { "" } else { "?${r.query}" }}"
+    let req = match r.method { "GET" => http.ClientRequest.get(url), "POST" => http.ClientRequest.post(url), _ => return send_res(fd, proxy_fail(405, "Method not allowed", "method_not_allowed"), r.keep) && r.keep }
+    if !r.body.is_empty() { req = http.ClientRequest.with_bytes_body(move req, r.body.clone()) }
+    for h in r.headers {
+        if stays_here(h.0) { continue }
+        req = match try http.ClientRequest.with_header(move req, h.0, h.1) { .Ok(x) => x, .Err(_) => return send_res(fd, proxy_fail(400, "A header cannot be forwarded: ${clip(h.0, 60)}", "bad_header"), false) && false }
+    }
+    if !c.api_key.is_empty() {
+        req = match try req.with_bearer(c.api_key) { .Ok(x) => x, .Err(_) => return send_res(fd, proxy_fail(401, "The configured API key has characters that cannot go in a header", "upstream_auth_failed"), false) && false }
+    }
+    let opened = match try http.Client.open(req.with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 300_000, total_ms: 3_600_000, idle_ms: 300_000 })) {
+        .Ok(o) => o
+        .Err(e) => return send_res(fd, proxy_fail(502, "upstream connection failed: $e", "upstream_unreachable"), r.keep) && r.keep
+    }
+    let (status, headers, stream) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move stream)
+    let sse = (headers.get("content-type") ?? "").contains("event-stream")
+    let head = "HTTP/1.1 $status ${status_word(status)}\r\nConnection: close\r\n"
+    for h in headers.entries() {
+        let name = std.text.ascii_lower_str(h.name)
+        let value = std.text.from_utf8_lossy(h.value)
+        if !stays_here(name) && !value.contains("\n") && !value.contains("\r") { head.push("${h.name}: $value\r\n") }
+    }
+    if !send_all(fd, "$head\r\n") { return false }
+    let p = http.SseParser.new()
+    let e = StreamEnd {}
+    loop {
+        let chunk = match try http.Client.read_body(mut stream, 65536) { .Ok(x) => x, .Err(_) => return false }
+        let bytes = chunk.data.view_of()
+        if bytes.len() > 0 {
+            let sent: Option<()> = try std.sys.Net.send(fd, bytes)
+            if sent is .None { return false }
+        }
+        let at: u64 = 0
+        while sse && !e.broken && at < bytes.len() {
+            match try p.step(bytes, mut at) {
+                .Ok(.Some(ev)) => watch_event(mut e, ev.data)
+                .Ok(.None) => break
+                .Err(_) => e.broken = true
+            }
+        }
+        if chunk.done { break }
+    }
+    // Strict clients take a stream without this line for a broken one.
+    if sse && e.last && !e.done && !e.broken { let _ = send_all(fd, "data: [DONE]\n\n") }
+    false
+}
+
+priv fn sendable(t: str) -> bool {
+    if t.is_empty() { return false }
+    for i in 0..t.len() { if t.byte(i) <= 32 || t.byte(i) > 126 { return false } }
+    true
+}
+
+/// The callers' token: from `HERMES_PROXY_TOKEN`, else the one in the home folder, else a new one.
+priv fn proxy_token(c: Config) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    let pinned = c.secret("HERMES_PROXY_TOKEN")
+    if !pinned.is_empty() && !sendable(pinned) { return .Err("HERMES_PROXY_TOKEN holds characters that clients cannot send") }
+    let path = "${c.home}/$PROXY_FILE"
+    let old = if pinned.is_empty() { (std.sys.Fs.read_text(path) ?? "").trim() } else { pinned.clone() }
+    if pinned.is_empty() && old.len() >= 16 && sendable(old) { return .Ok(old) }
+    let fresh: Option<str> = if old.is_empty() || pinned.is_empty() { random_secret() } else { .Some(pinned) }
+    let .Some(word) = fresh else { return .Err("the system gives no random numbers") }
+    let bad = write_private(path, "$word\n")
+    if bad.is_empty() { .Ok(word) } else { .Err("the token could not be stored: $bad") }
+}
+
+pub fn proxy_command(c: Config, args: Vec<str>, sig: i32) -> u8 needs { Sys, Web, Api, http.Client } {
+    let what = if args.is_empty() { "" } else { args[0].clone() }
+    match what {
+        "start" => {
+            let rest = args[1..].to_vec()
+            let stray = stray_arg(rest, [], ["--host", "--port", "--provider"])
+            let port = parsed_u64(flag_value(rest, "--port", "8645"))
+            if !stray.is_empty() || port is .None || (port ?? 0) > 65535 {
+                std.sys.Stdio.eprintln("bhermes proxy start: bad argument ${std.text.escape_term_hazards(stray)}")
+                return 2
+            }
+            let at = c.clone()
+            let provider = flag_value(rest, "--provider", "")
+            if !provider.is_empty() && provider != provider_name(c) {
+                std.sys.Stdio.eprintln("bhermes proxy: only the configured provider (${provider_name(c)}) can be used")
+                return 2
+            }
+            if at.api_key.is_empty() {
+                std.sys.Stdio.eprintln("bhermes proxy: no API key is set for ${c.base_url}, so there is nothing to add")
+                return 2
+            }
+            let host = flag_value(rest, "--host", "127.0.0.1")
+            match proxy_token(c) {
+                .Ok(token) => run_site(Site { cfg: at, kind: "proxy", bound: if host == "localhost" { "127.0.0.1" } else { host }, port: (port ?? 0).to_u16(), token, public_host: "", dev: "", cwd: "/", page: false }, sig)
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("bhermes proxy: $why")
+                    1
+                }
+            }
+        }
+        "status" | "providers" | "list" => {
+            say("  ${provider_name(c)}  ${c.base_url}  ${if c.api_key.is_empty() { "no key" } else { "ready" }}\n\nStart the proxy with: bhermes proxy start\n")
+            0
+        }
+        _ => {
+            say("bhermes proxy: a local OpenAI-compatible endpoint that adds your provider's key\n\n  bhermes proxy start [--host 127.0.0.1] [--port 8645]   run it in the foreground\n  bhermes proxy status                                  show whether a key is set\n")
+            if what.is_empty() || what == "-h" || what == "--help" { 0 } else { 2 }
+        }
+    }
+}
+
+priv fn asked_with(s: Site, hs: Vec<(str, str)>) -> str { proxy_refusal(s, Req { method: "GET", path: "/", query: "", headers: hs.clone(), body: [], upgrade: false, keep: true }) }
+
+test "the proxy serves programs, not web pages" {
+    let s = Site { cfg: test_config("proxy"), kind: "proxy", bound: "127.0.0.1", port: 1, token: "t", public_host: "", dev: "", cwd: "/", page: false }
+    assert asked_with(s, [("host", "127.0.0.1:1")]) == "" && asked_with(s, [("host", "evil.com")]) == "host_not_allowed" && asked_with(s, []) == "host_not_allowed"
+    assert asked_with(s, [("host", "localhost:1"), ("origin", "https://evil.com")]) == "origin_not_allowed" && asked_with(s, [("host", "localhost:1"), ("sec-fetch-site", "cross-site")]) == "origin_not_allowed"
+}
+
+test "a stream without its last line is seen" {
+    let e = StreamEnd {}
+    watch_event(mut e, r#"{"choices":[{"finish_reason":"stop"}]}"#)
+    assert e.last && !e.done && !e.broken
+    watch_event(mut e, "[DONE]")
+    assert e.done
+}

@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS srv_meta(id TEXT PRIMARY KEY, source TEXT NOT NULL DE
 CREATE TABLE IF NOT EXISTS srv_usage(id INTEGER PRIMARY KEY, session TEXT NOT NULL, at INTEGER NOT NULL, model TEXT NOT NULL, calls INTEGER NOT NULL, tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS srv_usage_at ON srv_usage(at);
 CREATE TABLE IF NOT EXISTS srv_prefs(name TEXT PRIMARY KEY, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS srv_responses(id TEXT PRIMARY KEY, at INTEGER NOT NULL, conversation TEXT NOT NULL, session TEXT NOT NULL, upto INTEGER NOT NULL, instructions TEXT NOT NULL, json TEXT NOT NULL);
 """
 
 pub fn open_serve_store() needs { sql.Db } fails { sql.Error } {
@@ -111,26 +112,31 @@ priv fn run_live(num: u64) needs { Hub, Sys, Web, Api, http.Client } {
                 Llm.Http("${c.base_url}/chat/completions", c.api_key)
             } { run_prompt(j, c, num, p)? }
         } catch { e => TurnEnd { status: "error", error: "The session store could not be opened: $e" } }
-        finish_turn(j.rid, end)
+        finish_turn(j.rid, p.run, end)
     }
 }
 
 priv fn run_prompt(j: Job, c: Config, num: u64, p: Prompt) -> TurnEnd
     needs { Hub, Sys, sql.Db, Llm, Web, Api, Front } fails { sql.Error } {
     open_serve_store()?
-    let ag = match Hub.take_agent(j.rid) {
+    if p.history is .Some(rows) { set_history(j, c, rows)? }
+    let held = Hub.take_agent(j.rid)
+    if p.history is .Some(_) { held = .None }
+    let ag = match held {
         .Some(a) => a
         .None => {
             let a = Agent.new(c, j.key, j.cwd, j.mode, system_prompt(c, j.cwd))
             a.live = true
-            if j.stored { a.load()? }
+            if j.stored || p.history is .Some(_) { a.load()? }
             a
         }
     }
     ag.cfg = c.clone()
     ag.mode = j.mode
     ag.images = p.images.clone()
-    if !j.stored {
+    let system = ag.system.clone()
+    if !p.extra.is_empty() { ag.system.push("\n\n${p.extra}") }
+    if !j.stored && p.history is .None {
         let title = if j.title.is_empty() { clip(p.text.replace("\n", " ").trim(), 80) } else { j.title.clone() }
         ag.start(title)
         let o = Obj.new()
@@ -153,6 +159,7 @@ priv fn run_prompt(j: Job, c: Config, num: u64, p: Prompt) -> TurnEnd
             }
         }
     }
+    ag.system = system
     end.calls = ag.api_calls - calls
     end.tokens_in = ag.tokens_in - tin
     end.tokens_out = ag.tokens_out - tout
@@ -165,8 +172,41 @@ priv fn run_prompt(j: Job, c: Config, num: u64, p: Prompt) -> TurnEnd
     end
 }
 
-priv fn finish_turn(rid: str, end: TurnEnd) needs { Hub, std.sys.Clock } {
+/// Replaces what is stored of a session by the history a client sent.
+priv fn set_history(j: Job, c: Config, rows: Vec<(str, str, str)>) needs { Hub, sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !j.stored {
+        let title = clip((if rows.is_empty() { match j.prompt { .Some(p) => p.text, .None => "" } } else { rows[0].1 }).replace("\n", " ").trim(), 80)
+        add_session(j.key, j.cwd, c.model, title, "")?
+        Hub.edit({ mut h => let i = h.at(j.rid); if i < h.live.len() { h.live[i].stored = true; h.live[i].title = title.clone() } })
+    }
+    let _ = sql"DELETE FROM messages WHERE session = ${j.key}".exec()?
+    let _ = sql"DELETE FROM compactions WHERE session = ${j.key}".exec()?
+    for r in rows { let _ = add_message(j.key, r.0, r.1, r.2)? }
+}
+
+/// Notes how an API run ended. The wire's words for it are the run API's.
+priv fn end_run(id: str, end: TurnEnd) needs { Hub, std.sys.Clock } {
+    if id.is_empty() { return }
     let now = now_s()
+    Hub.edit({ mut h =>
+        for i in 0..h.runs.len() {
+            if h.runs[i].id == id {
+                h.runs[i].status = if end.status == "interrupted" { "cancelled" } else if end.status == "error" { "failed" } else { "completed" }
+                h.runs[i].last_event = "run.${h.runs[i].status}"
+                h.runs[i].output = end.text.clone()
+                h.runs[i].error = end.error.clone()
+                h.runs[i].tokens_in = end.tokens_in
+                h.runs[i].tokens_out = end.tokens_out
+                h.runs[i].calls = end.calls
+                h.runs[i].updated = now
+            }
+        }
+    })
+}
+
+priv fn finish_turn(rid: str, run: str, end: TurnEnd) needs { Hub, std.sys.Clock } {
+    let now = now_s()
+    end_run(run, end)
     Hub.edit({ mut h =>
         let i = h.at(rid)
         if i < h.live.len() {

@@ -1,0 +1,461 @@
+/// The web server process: `bhermes serve` and `bhermes dashboard`, the same calls over standard
+/// input and output, and the accept loop that the API server and the proxy share.
+/// Flags, ready lines, paths and close codes are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const WEB_BODY: u64 = 300_000_000
+const API_BODY: u64 = 10_000_000
+
+/// A one-use pass: a browser's launch code, or a ticket for one WebSocket.
+pub struct Pass { pub word: str, pub kind: str, pub until: i64 }
+
+/// Makes a one-use pass that lives `secs` seconds. `.None` without randomness.
+pub fn new_pass(kind: str, secs: i64) -> Option<str> needs { Hub, std.sys.Random, std.sys.Clock } {
+    let .Some(word) = random_secret() else { return .None }
+    let now = now_s()
+    Hub.edit({ mut h =>
+        let left: Vec<Pass> = []
+        for p in h.passes { if p.until > now { left.push(p.clone()) } }
+        // Nobody needs this many at once.
+        if left.len() > 500 { left = [] }
+        left.push(Pass { word: word.clone(), kind: kind.clone(), until: now + secs })
+        h.passes = move left
+    })
+    .Some(word)
+}
+
+/// Uses up a pass.
+pub fn take_pass(kind: str, word: str) -> bool needs { Hub, std.sys.Clock } {
+    let now = now_s()
+    let ok = false
+    Hub.edit({ mut h =>
+        let left: Vec<Pass> = []
+        for p in h.passes { if p.kind == kind && same_secret(word, p.word) && p.until > now { ok = true } else { left.push(p.clone()) } }
+        h.passes = move left
+    })
+    ok
+}
+
+// ── Connections ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn end_fds(move c: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move c) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// Serves every connection in its own task until `sig` is readable.
+priv fn accept_all(s: Site, listener: std.os.Fd, sig: i32) needs { Hub, Sys, Web, Api, http.Client } {
+    let fds: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    let raw = std.os.Fd.borrow(listener).raw_fd()
+    let watched: Vec<i32> = if sig >= 0 { [raw, sig] } else { [raw] }
+    scope {
+        let live = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !std.tasks.scope_cancelled() {
+            if wait_for(watched) != .Some(0) { break }
+            match try std.sys.Net.accept(listener) {
+                .Ok(fd) => {
+                    live = reap(move live)
+                    if live.len() >= 1000 {
+                        let _ = send_res(fd, Res.fail(503, "Too many connections"), false)
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                    match fds.try_send(move fd) { .Ok(_) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item) }
+                    live.push_linear(fork { one_client(s, fds) })
+                }
+                // Out of file descriptors, or a client that left again: wait instead of spinning.
+                .Err(_) => { let _: Option<()> = try std.tasks.sleep(std.time.millis(50)) }
+            }
+        }
+        Hub.edit({ mut h => for i in 0..h.live.len() { h.live[i].stop = true; h.live[i].queue = [] } })
+        Hub.stop()
+        Vec.drain_with(move live) { move t => t.cancel() }
+    }
+    end_fds(move fds)
+}
+
+priv fn one_client(s: Site, fds: std.sync.Channel<std.os.Fd>) needs { Hub, Sys, Web, Api, http.Client } {
+    let got: std.Result<std.os.Fd, std.sync.ChannelClosed> = try fds.recv()
+    match got {
+        .Ok(fd) => {
+            let rx = std.bytes.Bytes.new()
+            loop {
+                match next_req(fd, mut rx, if s.kind == "web" { WEB_BODY } else { API_BODY }, 75_000) {
+                    .Gone => break
+                    .One { req } => if !one_request(s, fd, mut rx, req) { break }
+                }
+            }
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Answers one request. False when the connection is used up.
+priv fn one_request(s: Site, fd: std.os.Fd, mut rx: std.bytes.Bytes, r: Req) -> bool needs { Hub, Sys, Web, Api, http.Client } {
+    match s.kind {
+        "api" => openai_request(s, fd, r)
+        "proxy" => proxy_request(s, fd, r)
+        _ => web_request(s, fd, mut rx, r)
+    }
+}
+
+/// Paths that answer without the token. None of them tells anything private.
+priv fn is_open_path(p: str) -> bool { p == "/api/health" || p == "/api/status" || p == "/api/auth/launch" }
+
+/// Headers that let the desktop app's and the configured page's own scripts read an answer.
+priv fn cors_lines(s: Site, r: Req) -> str {
+    let o = r.header("origin")
+    if o.is_empty() || o == "null" || !origin_allowed(o, r.header("host"), s.public_host, s.dev) { return "" }
+    for i in 0..o.len() { if o.byte(i) <= 32 || o.byte(i) > 126 { return "" } }
+    "Access-Control-Allow-Origin: $o\r\nVary: Origin\r\nAccess-Control-Allow-Headers: authorization, content-type, x-hermes-session-token\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n"
+}
+
+const PAGE_RULES: str = "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nCache-Control: no-store\r\n"
+
+priv fn web_request(s: Site, fd: std.os.Fd, mut rx: std.bytes.Bytes, r: Req) -> bool needs { Hub, Sys, Web, Api, http.Client } {
+    if !host_allowed(r.header("host"), s.bound, s.public_host) {
+        return send_res(fd, Res.fail(400, "Invalid Host header. Dashboard requests must use the hostname the server was bound to."), false) && false
+    }
+    let fine = origin_allowed(r.header("origin"), r.header("host"), s.public_host, s.dev)
+    if r.path == "/api/ws" {
+        web_socket(s, fd, mut rx, r, fine)
+        return false
+    }
+    if !fine { return send_res(fd, Res.fail(403, "Origin not allowed"), false) && false }
+    let cors = cors_lines(s, r)
+    let res = if r.method == "OPTIONS" { Res { status: 204 } } else { web_answer(s, r) }
+    if !cors.is_empty() { res.extra.push(cors) }
+    if r.method == "HEAD" { res.body = [] }
+    send_res(fd, res, r.keep) && r.keep
+}
+
+priv fn web_answer(s: Site, r: Req) -> Res needs { Hub, Sys, Web, Api, http.Client } {
+    match r.path {
+        "/api/health" => return Res.ok("{\"status\":\"ok\",\"version\":\"$SERVE_VERSION\"}")
+        "/api/status" => return Res.ok(status_json(s))
+        "/api/auth/launch" if r.method == "POST" => {
+            if !take_pass("launch", arg_str(r.json(), "code", "")) { return Res.fail(401, "This link was used already. Start the dashboard again for a new one, or paste the token.") }
+            return Res.ok("{\"token\":${js(s.token)}}")
+        }
+        _ => {}
+    }
+    if !r.path.starts_with("/api/") && !r.path.starts_with("/auth/") {
+        if !s.page { return Res.fail(404, "No web page here: this is the headless backend. Use `bhermes dashboard` for the page.") }
+        return match r.path {
+            "/" | "/index.html" => Res { status: 200, kind: "text/html; charset=utf-8", extra: PAGE_RULES, body: std.bytes.of_str(PAGE) }
+            "/app.js" => Res { status: 200, kind: "text/javascript; charset=utf-8", extra: "Cache-Control: no-store\r\n", body: std.bytes.of_str(PAGE_SCRIPT) }
+            "/app.css" => Res { status: 200, kind: "text/css; charset=utf-8", extra: "Cache-Control: no-store\r\n", body: std.bytes.of_str(PAGE_STYLE) }
+            _ => Res.fail(404, "Not Found")
+        }
+    }
+    let word = r.header("x-hermes-session-token")
+    if word.is_empty() { word = bearer_of(r) }
+    if !same_secret(word, s.token) { return Res.fail(401, "Unauthorized") }
+    if r.path == "/api/auth/ws-ticket" {
+        if r.method != "POST" { return Res.fail(405, "Method Not Allowed") }
+        return match new_pass("ws", 30) { .Some(t) => Res.ok("{\"ticket\":${js(t)},\"ttl_seconds\":30}"), .None => Res.fail(500, "No randomness") }
+    }
+    try {
+        provide { sql.sqlite.Open(db_path(s.cfg), .{ trusted: true }) } {
+            let ready: Option<()> = try open_serve_store()
+            if ready is .None { Res.fail(500, "Database error") } else { rest_call(s, r) }
+        }
+    } catch { _ => Res.fail(500, "The session store could not be opened") }
+}
+
+// ── JSON-RPC over a WebSocket ───────────────────────────────────────────────────────────────────
+
+/// Marks a line for the writer that is not text for the client but data for a pong.
+const PONG: str = "\u{1}"
+
+priv fn web_socket(s: Site, fd: std.os.Fd, mut rx: std.bytes.Bytes, r: Req, fine: bool) needs { Hub, Sys, Web, Api, http.Client } {
+    if !ws_accept(fd, r) { return }
+    if !fine {
+        ws_close(fd, 4403, "host/origin mismatch")
+        return
+    }
+    let word = r.param("token")
+    if word.is_empty() { word = r.header("x-hermes-session-token") }
+    if word.is_empty() { word = bearer_of(r) }
+    let ok = if r.param("ticket").is_empty() { same_secret(word, s.token) } else { take_pass("ws", r.param("ticket")) }
+    if !ok {
+        ws_close(fd, 4401, "auth: invalid token")
+        return
+    }
+    let .Some(me) = Hub.join() else {
+        ws_close(fd, 1013, "too many clients")
+        return
+    }
+    let w = Caller { cfg: s.cfg.clone(), slot: me.0, gen: me.1, cwd: s.cwd.clone() }
+    let later: std.sync.Channel<str> = std.sync.Channel.new(0)
+    scope {
+        let out = fork { ws_writer(fd, me.0, me.1) }
+        Hub.tell(w.slot, ready_line())
+        try {
+            provide { sql.sqlite.Open(db_path(s.cfg), .{ trusted: true }) } {
+                open_serve_store()?
+                scope {
+                    let side = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    let part = std.bytes.Bytes.new()
+                    while !out.is_finished() {
+                        match ws_next(fd, mut rx, mut part) {
+                            .Gone { .. } => break
+                            .Pong { data } => Hub.tell(w.slot, "$PONG${std.enc.base64_str(data.view_of(), .Standard)}")
+                            .Text { s: text } => for line in text.split("\n") {
+                                if line.trim().is_empty() { continue }
+                                let before = later.len()
+                                rpc_take(w, line, later)
+                                if later.len() > before {
+                                    side = reap(move side)
+                                    side.push_linear(fork { rpc_run_later(w, later) })
+                                }
+                            }
+                        }
+                    }
+                    // Slow calls still hold the connection's slot; end them before it is given away.
+                    Vec.drain_with(move side) { move t => t.cancel() }
+                }
+            }
+        } catch { e => Hub.tell(w.slot, event_line("error", "", "{\"message\":${js("The session store could not be opened: $e")}}", 0)) }
+        Hub.leave(me.0)
+        out.join_ok()
+    }
+    let _ = std.sync.Channel.into_vec(move later)
+    end_brief(s.cfg)
+}
+
+/// The only task that sends on a connection after its handshake.
+priv fn ws_writer(fd: std.os.Fd, slot: u64, gen: u64) needs { Hub, std.sys.Net } {
+    loop {
+        let .Some(line) = Hub.next(slot, gen) else { break }
+        let on = if line.starts_with(PONG) {
+            let data: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(line[1..]).view_of(), .Standard)
+            let sent: Option<()> = try std.sys.Net.send(fd, http.ws_encode_frame(true, 0xa, (data ?? []).view_of(), .None).view_of())
+            sent is .Some(_)
+        } else { ws_send(fd, line) }
+        if !on { break }
+    }
+    ws_close(fd, 1000, "")
+    // Ends the reader, which waits for the client.
+    let _: Option<()> = try std.sys.Net.shutdown_write(fd)
+}
+
+/// Closes sessions that were opened for one client only and have none any more.
+priv fn end_brief(c: Config) needs { Hub, Sys } {
+    let gone: Vec<str> = []
+    Hub.edit({ mut h => for l in h.live { if l.brief && l.clients.is_empty() { gone.push(l.rid.clone()) } } })
+    for rid in gone { close_live(c, rid) }
+}
+
+/// The first frame of a connection. `session_authority` is left out on purpose: without it the
+/// desktop app speaks the plain protocol that this server has.
+pub fn ready_line() -> str needs { Hub } {
+    event_line("gateway.ready", "", "{\"skin\":{\"name\":\"default\",\"colors\":{},\"branding\":{\"agent_name\":\"Bloody Hermes\"}},\"change_events\":true,\"replay_epoch\":${js(serve_epoch())},\"heartbeat\":true}", 0)
+}
+
+// ── The same over standard input and output ─────────────────────────────────────────────────────
+
+priv fn stdio_writer(slot: u64, gen: u64) needs { Hub, std.sys.Stdio } {
+    loop {
+        let .Some(line) = Hub.next(slot, gen) else { return }
+        say("$line\n")
+    }
+}
+
+/// JSON-RPC over standard input and output, one message per line, for a terminal UI.
+priv fn stdio_rpc(c: Config, cwd: str, sig: i32) -> u8 needs { Sys, Web, Api, http.Client, sql.Db } {
+    provide { Hub.Live } {
+        if !start_hub() { return 1 }
+        let .Some(me) = Hub.join() else { return 1 }
+        let w = Caller { cfg: c.clone(), slot: me.0, gen: me.1, cwd: cwd.clone() }
+        let later: std.sync.Channel<str> = std.sync.Channel.new(0)
+        scope {
+            let jobs = fork { run_jobs() }
+            let out = fork { stdio_writer(me.0, me.1) }
+            Hub.tell(me.0, ready_line())
+            scope {
+                let side = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                let left = std.bytes.Bytes.new()
+                loop {
+                    let .Some(line) = read_line(mut left, sig) else { break }
+                    if line.trim().is_empty() { continue }
+                    let before = later.len()
+                    rpc_take(w, line, later)
+                    if later.len() > before {
+                        side = reap(move side)
+                        side.push_linear(fork { rpc_run_later(w, later) })
+                    }
+                }
+                Vec.drain_with(move side) { move t => t.cancel() }
+            }
+            Hub.edit({ mut h => for i in 0..h.live.len() { h.live[i].stop = true; h.live[i].queue = [] } })
+            Hub.stop()
+            jobs.join_ok()
+            Hub.leave(me.0)
+            out.join_ok()
+        }
+        let _ = std.sync.Channel.into_vec(move later)
+        0
+    }
+}
+
+// ── Commands ────────────────────────────────────────────────────────────────────────────────────
+
+/// Names this process's event numbers. False when there is no randomness.
+pub fn start_hub() -> bool needs { Hub, std.sys.Random } {
+    let .Some(id) = random_secret() else { return false }
+    Hub.edit({ mut h => h.epoch = clip(id, 16) })
+    true
+}
+
+/// The address to listen on for a host name or number.
+pub fn listen_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if host == "localhost" || host == "127.0.0.1" { return .Some(std.sys.SocketAddr.localhost(port)) }
+    let a: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(host, port)
+    a
+}
+
+/// `host` as it stands in a URL.
+pub fn url_host(host: str) -> str { if host.contains(":") { "[$host]" } else { host.clone() } }
+
+/// `--name value` or `--name=value`, or `fallback`.
+pub fn flag_value(args: Vec<str>, name: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == name { return if i + 1 < args.len() { args[i + 1].clone() } else { "" } }
+        if args[i].starts_with("$name=") { return args[i][name.len() + 1..].clone() }
+    }
+    fallback.clone()
+}
+
+/// The first argument that is neither one of `flags` nor the value of one of `values`. "" if none.
+pub fn stray_arg(args: Vec<str>, flags: Vec<str>, values: Vec<str>) -> str {
+    let i: u64 = 0
+    while i < args.len() {
+        let at: Option<u64> = try args[i].find("=")
+        let name = match at { .Some(n) => args[i][0..n].clone(), .None => args[i].clone() }
+        if values.contains(name) { i += if at is .Some(_) { 1 } else { 2 } } else if flags.contains(args[i]) { i += 1 } else { return args[i].clone() }
+    }
+    ""
+}
+
+/// Listens and serves until a signal. `ready` lines go to standard output once the port is open.
+pub fn run_site(s: Site, sig: i32) -> u8 needs { Sys, Web, Api, http.Client } {
+    let .Some(addr) = listen_addr(s.bound, s.port) else {
+        std.sys.Stdio.eprintln("bhermes: '${s.bound}' is not an IP address of this machine")
+        return 2
+    }
+    match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
+        .Err(e) => {
+            if s.kind == "web" { say("BACKEND_PORT_IN_USE port=${s.port}\n") }
+            std.sys.Stdio.eprintln("bhermes: could not listen on ${s.bound}:${s.port}: $e. Another program may use the port; choose one with --port.")
+            75
+        }
+        .Ok(listener) => {
+            let at = s.clone()
+            at.port = std.sys.Net.local_port(listener) ?? s.port
+            let code: u8 = 0
+            provide { Hub.Live } {
+                if start_hub() && announce_site(at) {
+                    scope {
+                        let jobs = fork { run_jobs() }
+                        accept_all(at, listener, sig)
+                        jobs.join_ok()
+                    }
+                } else { code = 1 }
+            }
+            std.sys.Net.close_quiet(move listener)
+            code
+        }
+    }
+}
+
+/// Tells whoever started the server where it is. False when it must not run.
+priv fn announce_site(s: Site) -> bool needs { Hub, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let url = "http://${url_host(if s.bound == "0.0.0.0" { "127.0.0.1" } else { s.bound })}:${s.port}"
+    serve_log(s.cfg, "${s.kind} server listening on ${s.bound}:${s.port}")
+    match s.kind {
+        "api" => say("API server listening on $url/v1 (model: ${s.cfg.model})\n")
+        "proxy" => {
+            let to = if std.sys.Stdio.is_tty(2) { s.token.clone() } else { "(not printed: read ${s.cfg.home}/$PROXY_FILE)" }
+            std.sys.Stdio.eprintln("Proxy for ${s.cfg.base_url}\n  Listening on:  $url/v1\n  API key:       $to\n\nPress Ctrl+C to stop.")
+        }
+        _ => {
+            if s.page {
+                let .Some(code) = new_pass("launch", 1_000_000_000) else { return false }
+                say("HERMES_DASHBOARD_READY port=${s.port}\n  Dashboard: $url/?launch=$code\n  The link works once. Keep it to yourself.\n")
+            } else {
+                say("HERMES_BACKEND_READY port=${s.port}\nHERMES_DASHBOARD_READY port=${s.port}\n  Backend listening on ${s.bound}:${s.port}\n")
+            }
+        }
+    }
+    if !is_loopback(s.bound) { std.sys.Stdio.eprintln("bhermes: warning: ${s.bound} can be reached from other machines, the connection is not encrypted, and whoever has the key can run commands here.") }
+    true
+}
+
+/// The token for this run: given by whoever started us, or new. `.Err` with the reason when a token
+/// was named but cannot be used: never a server that is open by accident.
+priv fn session_token(c: Config, file: str) -> std.Result<(str, bool), str> needs { std.sys.Fs, std.sys.Random } {
+    let given = if file.is_empty() { c.secret("HERMES_DASHBOARD_SESSION_TOKEN") } else { "file:$file" }
+    if given.starts_with("file:") {
+        let path: str = given[5..].clone()
+        let text: Option<str> = try std.sys.Fs.read_text(path)
+        // The file of an SSH start is for one use.
+        if !file.is_empty() { let _: Option<()> = try std.sys.Fs.remove(path) }
+        let .Some(t) = text else { return .Err("the token file $path cannot be read") }
+        let word = t.replace("\u{feff}", "").trim()
+        return if word.is_empty() { .Err("the token file $path is empty") } else { .Ok((word, true)) }
+    }
+    if !given.is_empty() { return .Ok((given, true)) }
+    match random_secret() { .Some(t) => .Ok((t, false)), .None => .Err("the system gives no random numbers") }
+}
+
+/// The host name of `dashboard.public_url`, which a reverse proxy may send as `Host`.
+priv fn public_name(c: Config) -> str {
+    let url = c.at("dashboard.public_url", "")
+    let rest = if url.starts_with("https://") { url[8..].clone() } else if url.starts_with("http://") { url[7..].clone() } else { return "" }
+    match split_authority(rest.split("/")[0]) { .Some(x) => x.0, .None => "" }
+}
+
+pub fn serve_command(c: Config, name: str, args: Vec<str>, sig: i32) -> u8 needs { Sys, Web, Api, http.Client, sql.Db } {
+    if args.contains("-h") || args.contains("--help") {
+        say("usage: bhermes $name [--host ADDRESS] [--port N]\n\n${if name == "serve" { "Backend for the desktop app: JSON-RPC on /api/ws and REST under /api, no page." } else { "The dashboard in your browser." }}\n\n  --host ADDRESS   address to listen on (127.0.0.1). Another address needs a token of 16 or\n                   more characters in HERMES_DASHBOARD_SESSION_TOKEN.\n  --port N         port (9119; 0 takes a free one)\n")
+        return 0
+    }
+    let stray = stray_arg(args, ["--no-open", "--skip-build", "--isolated", "--insecure", "--tui", "--external-supervisor", "--stdio"], ["--host", "--port", "--open-profile", "--ssh-session-token-file", "--ssh-owner-nonce"])
+    if !stray.is_empty() {
+        std.sys.Stdio.eprintln("bhermes $name: unknown argument ${std.text.escape_term_hazards(stray)}")
+        return 2
+    }
+    let ready: Option<()> = try open_serve_store()
+    if ready is .None {
+        std.sys.Stdio.eprintln("bhermes: the session store in ${c.home} cannot be used")
+        return 1
+    }
+    let cwd = full_path(c, std.sys.Fs.resolve(".") ?? "/", c.at("terminal.cwd", "."))
+    if args.contains("--stdio") { return stdio_rpc(c, cwd, sig) }
+    let host = flag_value(args, "--host", "127.0.0.1").trim()
+    let port = parsed_u64(flag_value(args, "--port", "9119"))
+    if port is .None || (port ?? 0) > 65535 {
+        std.sys.Stdio.eprintln("bhermes $name: --port needs a number from 0 to 65535")
+        return 2
+    }
+    let (token, given) = match session_token(c, flag_value(args, "--ssh-session-token-file", "")) {
+        .Ok(t) => t
+        .Err(why) => {
+            std.sys.Stdio.eprintln("bhermes $name: $why")
+            return 1
+        }
+    }
+    if !is_loopback(host) && (!given || token.len() < 16) {
+        std.sys.Stdio.eprintln("bhermes $name: refusing to listen on $host without a token of your own. Put 16 or more random characters into HERMES_DASHBOARD_SESSION_TOKEN first.")
+        return 1
+    }
+    let dev = std.text.ascii_lower_str(c.secret("HERMES_DESKTOP_DEV_SERVER"))
+    run_site(Site { cfg: c.clone(), kind: "web", bound: if host == "localhost" { "127.0.0.1" } else { host }, port: (port ?? 0).to_u16(), token, public_host: public_name(c), dev, cwd, page: name == "dashboard" }, sig)
+}
+
+test "command line flags" {
+    let a: Vec<str> = ["--port", "0", "--host=::1", "--no-open"]
+    assert flag_value(a, "--port", "9") == "0" && flag_value(a, "--host", "") == "::1" && flag_value(a, "--x", "d") == "d"
+    assert stray_arg(a, ["--no-open"], ["--port", "--host"]) == "" && stray_arg(["--what"], [], []) == "--what"
+}
