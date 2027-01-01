@@ -99,7 +99,8 @@ The benchmark ran after these were fixed.
 17. Skills for other operating systems were listed.
 18. A broken output pipe made the command loop spin.
 19. Image links were dropped from web pages, against the tool's own description.
-20. The credential check slowed search by half (found by the first benchmark run).
+20. The credential check more than doubled search time. The first benchmark run showed it, so every
+    scenario was run again after the fix.
 
 ## Known limits
 
