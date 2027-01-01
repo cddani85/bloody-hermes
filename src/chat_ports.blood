@@ -137,6 +137,8 @@ pub fn chat_file(c: Config, to: Source, path: str, caption: str, voice: bool, as
         "bluebubbles" => bb_file(c, to, path, caption, voice)?
         "teams" => tm_file(c, to, path, caption)?
         "email" => em_file(c, to, path, caption)?
+        "line" => ln_file(c, to, path, caption)?
+        "google_chat" => gc_file(c, to, path, caption)?
         _ => fail ChatError { why: "${to.platform} takes no files" }
     }
 }
@@ -223,7 +225,7 @@ fn queue_work(c0: Config, platform: str) needs { Chat, Api, GwHub } {
 
 /// For platforms that only call us.
 fn hook_listen(c: Config, platform: str) needs { Chat, Api, GwHub } {
-    for s in chat_spots(c) { if s.platform == platform { chat_up(platform, "webhook on port ${s.port}") } }
+    for s in chat_spots(c) { if s.platform == platform && !s.path.contains("{") { chat_up(platform, "webhook on port ${s.port}") } }
     queue_work(c, platform)
 }
 
@@ -231,20 +233,78 @@ fn hook_listen(c: Config, platform: str) needs { Chat, Api, GwHub } {
 
 pub fn chat_up(platform: str, who: str) needs { GwHub, std.sys.Stdio, std.sys.Clock } {
     GwHub.set("up:$platform", "connected")
+    let _ = GwHub.take("tries:$platform")
     gw_log("$platform: connected${if who.is_empty() { "" } else { " as $who" }}")
 }
 
-/// Notes a lost connection and waits before the next try, longer each time.
+/// Notes a lost connection and waits before the next try, longer each time. `/platforms pause` makes
+/// the wait last until `/platforms resume`.
 pub fn chat_down(platform: str, e: ChatError, mut wait: u64) needs { GwHub, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     if std.tasks.scope_cancelled() { return }
-    GwHub.set("up:$platform", "retrying: ${clip(e.why, 200)}")
+    let down = "retrying: ${clip(e.why, 200)}"
+    GwHub.set("tries:$platform", "${(parsed_u64(GwHub.get("tries:$platform")) ?? 0) + 1}")
+    GwHub.set("up:$platform", down)
     let ms = std.num.max(wait, e.wait_ms)
     gw_log("$platform: ${e.why}. Next try in ${std.num.max(ms / 1000, 1)} s")
     let left = ms
-    while left > 0 && !std.tasks.scope_cancelled() {
-        let step = std.num.min(left, 500)
+    while !std.tasks.scope_cancelled() {
+        if GwHub.take("resume:$platform") == "1" { break }
+        let held = !GwHub.get("hold:$platform").is_empty()
+        GwHub.set("up:$platform", if held { "paused via /platforms pause" } else { down })
+        if !held && left == 0 { break }
+        let step = if held { 500 } else { std.num.min(left, 500) }
         gw_nap(step)
-        left -= step
+        left -= std.num.min(step, left)
     }
     wait = std.num.min(wait * 2, 300_000)
+}
+
+/// `/platforms [list|pause NAME|resume NAME]`
+pub fn platforms_command(c: Config, args: str) -> str needs { GwHub } {
+    let words = std.text.split_whitespace(std.text.ascii_lower_str(args))
+    let what = if words.is_empty() { "list" } else { words[0].clone() }
+    if what == "list" {
+        let up: Vec<str> = []
+        let down: Vec<str> = []
+        for p in chat_platforms() {
+            if GwHub.get("up:$p") == "connected" { up.push(p.clone()) } else if !GwHub.get("hold:$p").is_empty() { down.push("  · $p — PAUSED (paused via /platforms pause). Resume with `/platforms resume $p`.") } else if !GwHub.get("up:$p").is_empty() { down.push("  · $p — retrying (attempt ${GwHub.get("tries:$p")})") } else if chat_enabled(c, p) { down.push("  · $p — connecting") }
+        }
+        return "**Gateway platforms**\nConnected: ${if up.is_empty() { "(none)" } else { std.text.join(up, ", ") }}\n${if down.is_empty() { "Failed/paused: (none)" } else { std.text.join(down, "\n") }}"
+    }
+    if what != "pause" && what != "resume" { return "Usage: /platforms <list|pause|resume> [name]\n  /platforms list — show platform status\n  /platforms pause <name> — stop retrying a failing platform\n  /platforms resume <name> — re-queue a paused platform" }
+    if words.len() < 2 { return "Usage: /platforms $what <name>" }
+    let p = words[1].clone()
+    if !chat_platforms().contains(p) { return "Unknown platform: ${clip(p, 40)}" }
+    let down = !GwHub.get("up:$p").is_empty() && GwHub.get("up:$p") != "connected"
+    let held = !GwHub.get("hold:$p").is_empty()
+    if what == "pause" {
+        if !down { return "$p is not in the retry queue (it's either connected or not enabled)." }
+        if held { return "$p is already paused." }
+        GwHub.set("hold:$p", "1")
+        return "✓ $p paused. Resume with `/platforms resume $p` or `bhermes gateway restart` to reset."
+    }
+    if !held { return if down { "$p is already retrying — no resume needed." } else { "$p is not in the retry queue — nothing to resume." } }
+    let _ = GwHub.take("hold:$p")
+    GwHub.set("resume:$p", "1")
+    "✓ $p resumed — retrying now."
+}
+
+test "a platform that is down can be put on hold" {
+    provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, GwHub.Live } {
+        let c = test_config("hold-platform")
+        GwHub.set("up:slack", "connected")
+        GwHub.set("up:matrix", "retrying: no route")
+        assert platforms_command(c, "pause slack").contains("not in the retry queue") && platforms_command(c, "pause nope").starts_with("Unknown")
+        assert platforms_command(c, "Pause Matrix").starts_with("✓") && platforms_command(c, "").contains("matrix — PAUSED") && platforms_command(c, "pause matrix").contains("already")
+        scope {
+            let t = fork {
+                let w: u64 = 1
+                chat_down("matrix", ChatError { why: "x" }, mut w)
+            }
+            gw_nap(700)
+            assert GwHub.get("up:matrix").starts_with("paused")
+            assert platforms_command(c, "resume matrix").starts_with("✓")
+            t.join_ok()
+        }
+    }
 }

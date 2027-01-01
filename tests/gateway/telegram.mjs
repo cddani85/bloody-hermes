@@ -15,7 +15,7 @@ http.createServer((q,r)=>{const b=[];q.on('data',d=>b.push(d));q.on('end',()=>{c
   if(ct.startsWith('application/json'))a=JSON.parse(raw); else if(ct.startsWith('multipart')){const s=raw.toString('latin1'); for(const x of s.matchAll(/name="([^"]+)"(?:; filename="([^"]+)")?[^]*?\r\n\r\n([^]*?)\r\n--/g))a[x[1]]=x[2]?{file:x[2],size:x[3].length}:x[3]}
   if(k!=='getUpdates')log.push({t:Date.now(),k,a})
   const f=fail.findIndex(x=>x.k===k); if(f>=0){const x=fail.splice(f,1)[0];return J({ok:false,error_code:x.s,description:x.d,parameters:x.p},x.s)}
-  if(k==='getMe')return J({ok:true,result:{id:1,is_bot:true,username:'My_Bot'}})
+  if(k==='getMe')return J({ok:true,result:{id:1,is_bot:true,username:'My_Bot',has_topics_enabled:true,allows_users_to_create_topics:true}})
   if(k==='getUpdates'){ const give=()=>J({ok:true,result:ups.filter(x=>x.update_id>=a.offset)}); ups=ups.filter(x=>x.update_id>=a.offset)
     if(ups.length||!a.timeout)return give(); const t=setTimeout(()=>{waiters=waiters.filter(w=>w!==g);give()},a.timeout*1000); const g=()=>{clearTimeout(t);give()}; waiters.push(g); return }
   if(k==='getFile')return J({ok:true,result:{file_path:`photos/${a.file_id}.${a.file_id.startsWith('img')?'jpg':'txt'}`}})

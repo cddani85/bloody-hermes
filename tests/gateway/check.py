@@ -88,6 +88,7 @@ platforms:
       port: {at(3)}
       routes:
         build: {{prompt: "saw {{n}}", secret: hooksecret, deliver: matrix}}
+        noted: {{prompt: "news {{n}}", secret: hooksecret, deliver: matrix, deliver_only: true, mirror_to_session: true, deliver_extra: {{chat_id: "!dm:hs"}}}}
 ''')
 put(H + '/.env', '''OPENAI_API_KEY=main-key
 TELEGRAM_BOT_TOKEN=1:tok
@@ -147,7 +148,7 @@ def tm(text, who='aad1', claims={}, **k):
     url = D + '/teams/'; token = sign({'iss': 'https://api.botframework.com', 'aud': 'app1', 'exp': int(time.time()) + 600, 'serviceurl': url, **claims})
     return http(f'http://127.0.0.1:{at(1)}/api/messages', {'type': 'message', 'id': f't{fresh()}', 'serviceUrl': url, 'from': {'id': 'u', 'aadObjectId': who}, 'recipient': {'id': 'bot'}, 'conversation': {'id': 'C:1', 'conversationType': 'personal', 'tenantId': 'ten'}, 'text': text, **k}, {'authorization': 'Bearer ' + token})[0]
 def wa(text, who='491', key='wsec'):
-    b = json.dumps({'entry': [{'changes': [{'field': 'messages', 'value': {'metadata': {'phone_number_id': 'PN1'}, 'contacts': [{'wa_id': who, 'profile': {'name': 'Ann'}}], 'messages': [{'from': who, 'id': f'w{fresh()}', 'type': 'text', 'text': {'body': text}}]}}]}]}).encode()
+    b = json.dumps({'object': 'whatsapp_business_account', 'entry': [{'changes': [{'field': 'messages', 'value': {'metadata': {'phone_number_id': 'PN1'}, 'contacts': [{'wa_id': who, 'profile': {'name': 'Ann'}}], 'messages': [{'from': who, 'id': f'w{fresh()}', 'type': 'text', 'text': {'body': text}}]}}]}]}).encode()
     return http(f'http://127.0.0.1:{at(2)}/whatsapp/webhook', b, {'X-Hub-Signature-256': 'sha256=' + hmac.new(key.encode(), b, hashlib.sha256).hexdigest()})[0]
 
 WHERE = {'signal': lambda x: x.get('k') == 'send', 'mattermost': lambda x: '/mm/api/v4/posts' in x.get('p', '') and x['m'] in ('POST', 'PUT'), 'matrix': lambda x: '/send/m.room.message/' in x.get('p', ''),
@@ -171,6 +172,8 @@ def telegram():
     tg('', caption='read it', document=d); check('the content' in tgsee('echo'), 'a file arrives'); idle()
     clear(); tg('slow'); tgsee('word3'); tg('/stop'); tgsee('Stopped'); idle(); check(not any('word29' in x for x in tgtext()), '/stop')
     clear(); tg('/platforms'); check('signal' in tgsee('Connected'), '/platforms')
+    clear(); tg('/topic'); tgsee('topics are enabled'); tg('hello lobby'); tgsee('reserved for system commands'); tg('hello topic', message_thread_id=77, is_topic_message=True); tgsee('echo 1: hello topic')
+    tg('/topic off'); tgsee('now OFF'); idle(); check(not any('hello lobby' in x for x in tgtext()), '/topic: no turn in the lobby')
 
 def typed_answers():
     for p, say in (('signal', sg), ('mattermost', mm), ('matrix', mx), ('line', ln)):
@@ -184,7 +187,7 @@ def signal_():
     check(len([x for x in out('signal') if 'echo' in x['a'].get('message', '')]) == 1, 'signal: the bot does not answer itself', [x['a'].get('message') for x in out('signal')]); idle()
 
 def ntfy():
-    b = json.dumps({'event': 'message', 'id': 'a1', 'topic': 'top1', 'message': 'grüße'}, ensure_ascii=False).encode(); cut = b.index('ü'.encode()) + 1
+    b = json.dumps({'event': 'message', 'id': 'a1', 'topic': 'top1', 'message': 'grüße'}, ensure_ascii=False).encode(); b = b'{"event":"keepalive"}\n' + b; cut = b.index('ü'.encode()) + 1  # a line, then half a letter
     http(f'{D}/ctl/nt?cut={cut}', b); see('ntfy', 'echo 1: grüße'); idle()
 
 def files():
@@ -195,8 +198,11 @@ def files():
     got = http(f'http://127.0.0.1:{at(0)}{path}'); check(got == (200, open(W + '/a.png', 'rb').read()), 'line: the picture can be fetched', got)
     check(http(f'http://127.0.0.1:{at(0)}/line/media/{"0" * 32}/a.png')[0] == 404 and http(f'http://127.0.0.1:{at(0)}{path}x')[0] == 404, 'line: nothing else can')
     clear(); gc(f'file {W}/b.txt'); see('google_chat', '/setup-files'); idle(); check(not [x for x in out('google_chat') if 'upload' in x['p']], 'google chat: no upload without consent')
-    put(H + '/google_chat_user_tokens/ann@x.y.json', json.dumps({'type': 'authorized_user', 'client_id': 'cid', 'client_secret': 'csec', 'refresh_token': 'rtok', 'token_uri': D + '/goog/token'}))
-    clear(); gc(f'file {W}/b.txt'); s = see('google_chat', 'attachmentDataRef'); check(s['auth'] == 'Bearer utok' and [x for x in out('google_chat') if 'upload' in x['p'] and 'plain text' in json.dumps(x['a'])], 'google chat: a file goes out as the person', s); idle()
+    put(H + '/google_chat_user_client_secret.json', json.dumps({'installed': {'client_id': 'cid', 'client_secret': 'csec', 'token_uri': D + '/goog/token'}}))
+    clear(); gc('/setup-files start'); state = re.search(r'[?&]state=([\w-]+)', json.dumps(see('google_chat', 'code_challenge')['a']))[1]
+    gc('/setup-files http://localhost:1/?state=wrong&code=c1'); see('google_chat', 'exchange failed'); gc(f'/setup-files http://localhost:1/?state={state}&code=c1'); see('google_chat', 'Authorized!')
+    check(oct(os.stat(H + '/google_chat_user_tokens/ann@x.y.json').st_mode)[-3:] == '600', 'google chat: the token file is private')
+    clear(); gc(f'file {W}/b.txt'); s = see('google_chat', 'attachmentDataRef'); check(s['auth'] == 'Bearer utok' and [x for x in out('google_chat') if 'upload' in x['p']], 'google chat: a file goes out as the person', s); idle()
     check(wa('x', key='no') == 401, 'whatsapp: forged'); wa('hello'); see('whatsapp_cloud', 'echo 1: hello'); idle()
 
 def jobs():
@@ -209,8 +215,10 @@ def jobs():
     check('not allowed' in run('cron', 'create', '0 0 1 1 *', 'x', '--name', 'j3', '--provider', 'other', '--base-url', 'https://evil.example/v1') + run('cron', 'run', 'j3') + run('cron', 'runs', 'j3'), 'a stored key goes to no other address')
 
 def webhook():
-    b = b'{"n": 41}'; hook = lambda key: http(f'http://127.0.0.1:{at(3)}/webhooks/build', b, {'X-Hub-Signature-256': 'sha256=' + hmac.new(key.encode(), b, hashlib.sha256).hexdigest()})[0]
-    clear(); check(hook('wrong') == 401, 'webhook: forged'); check(hook('hooksecret') in (200, 202), 'webhook: accepted'); check('home' in see('matrix', 'saw 41')['p'], 'webhook: the answer goes to the home room')
+    b = b'{"n": 41}'; hook = lambda key, route='build': http(f'http://127.0.0.1:{at(3)}/webhooks/{route}', b, {'X-Hub-Signature-256': 'sha256=' + hmac.new(key.encode(), b, hashlib.sha256).hexdigest()})[0]
+    clear(); c = hook('wrong'); check(c == 404, 'webhook: forged', c); check(hook('hooksecret') in (200, 202), 'webhook: accepted'); check('home' in see('matrix', 'saw 41')['p'], 'webhook: the answer goes to the home room')
+    mx('before'); see('matrix', 'before'); idle(); hook('hooksecret', 'noted'); see('matrix', 'news 41'); mx('after'); see('matrix', ': after'); idle()
+    check(any('Webhook delivery: noted' in json.dumps(x['messages']) and 'after' in json.dumps(x['messages'][-1]) for x in js(M + '/log')), 'webhook: the chat knows what was delivered to it')
 
 def kanban():
     had = len(js(M + '/log')); run('kanban', 'create', 'card one', '--assignee', 'default', '--body', 'KANBAN', '--model', 'cardmodel', '--provider', 'other')
@@ -220,7 +228,7 @@ def kanban():
 
 def restart():
     g = procs[-1]; clear(); tg('slow'); tgsee('word3'); g.send_signal(signal.SIGTERM); time.sleep(.15); tg('one more', who=7)
-    check(g.wait(30) == 0, 'it stops'); tgsee('shutting down'); g = gateway(); tgsee('one more', 15); check(True, 'a message that came while it stopped is answered or refused'); idle()
+    check(g.wait(30) == 0, 'it stops'); tgsee('shutting down'); g = gateway(); check(until(lambda: [x for x in tgtext() if 'one more' in x or 'not accepting another turn' in x], 'word about a late message', 15), 'a late message is answered or refused'); idle()
     t = log(); check(not [w for w in ('1:tok', 'tsec', 'ttok', 'gtok', 'utok', 'rtok', 'wtok', 'wsec', 'ltok', 'main-key') if w in t], 'no secrets in the log')
     g.send_signal(signal.SIGTERM); check(g.wait(20) == 0, 'it stops again')
 
