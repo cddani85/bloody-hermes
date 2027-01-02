@@ -1,0 +1,123 @@
+/// The page of a plugin in the app's window. A page of Hermes is web code that wants the dashboard
+/// around it, so this server opens its dashboard on a port of this computer while the page is shown,
+/// and shows it in a browser of its own: the agent's tools drive another one and cannot press a
+/// button here. `/api/desktop-plugins/…` tells which plugins bring code for the window of Hermes's
+/// own app; that code needs its web view and is only listed.
+namespace bhermes
+
+const PLUG_SID: str = "plugin-page"
+pub struct PlugSite { pub num: u64 = 0, pub cfg: Option<Config> = .None, pub base: Option<Config> = .None, pub port: u16 = 0, pub bad: str = "", pub end: bool = false }
+
+/// Whether this plugin has a page to show, and whether it is switched on.
+fn plug_has_page(c: Config, name: str) -> bool needs { std.sys.Fs } { for p in dash_plugins(c) { if p.name == name { return true } }; false }
+
+/// `page.plugin {name}`: shows the page of an enabled plugin.
+fn plug_page_open(w: Caller, c: Config, name: str) -> str needs { Hub, Sys, Api } fails { RpcError } {
+    let page = ""
+    for p in dash_plugins(c) { if p.name == name { page = dash_name(p) } }
+    if page.is_empty() { fail rpc_err(4004, if installed_plugins(c).any({ p => p.name == name }) { "The plugin '${clip(name, 60)}' has no page, or is switched off." } else { "There is no plugin '${clip(name, 60)}'." }) }
+    // One at a time. The one before ends, with its port and its token.
+    close_browsers(w.cfg, PLUG_SID)
+    let num: u64 = 0
+    Hub.edit({ mut h => h.opened += 1; num = h.opened })
+    Hub.edit({ mut h => if h.plug.num != 0 { h.plug.end = true } })
+    let t = now_ms() + 4000
+    loop {
+        let free = false
+        Hub.edit({ mut h => if h.plug.num == 0 { h.plug = PlugSite { num, cfg: .Some(c.clone()), base: .Some(w.cfg.clone()) }; free = true } })
+        if free { break }
+        if now_ms() > t || std.tasks.scope_cancelled() { fail rpc_err(5300, "The page before this one does not end. Try again.") }
+        mcp_pause(50)
+    }
+    Hub.job(num)
+    let port: u16 = 0
+    while port == 0 {
+        let why = ""
+        Hub.edit({ mut h => if h.plug.num == num { port = h.plug.port; why = h.plug.bad.clone() } })
+        if !why.is_empty() || now_ms() > t + 4000 { Hub.edit({ mut h => if h.plug.num == num { h.plug.end = true } }); fail rpc_err(5300, if why.is_empty() { "The page did not start." } else { why }) }
+        if port == 0 { mcp_pause(30) }
+    }
+    let .Some(code) = new_pass("launch", 60) else { fail rpc_err(5300, "no randomness") }
+    match pg_open(w.cfg, "http://127.0.0.1:$port/?launch=$code#plugin=${url_part(page)}", PLUG_SID) {
+        .Ok(_) => "{\"ok\":true}"
+        .Err(e) => { Hub.edit({ mut h => if h.plug.num == num { h.plug.end = true } }); fail rpc_err(5300, e) }
+    }
+}
+fn plug_page_close(c: Config) needs { Hub, Sys } { Hub.edit({ mut h => if h.plug.num != 0 { h.plug.end = true } }); close_browsers(c, PLUG_SID) }
+
+/// Runs the page that job `num` stands for, until its browser is gone. False when `num` is none.
+pub fn plug_page_job(num: u64) -> bool needs { Hub, Sys, Web, Api, http.Client } {
+    let (c, base): (Option<Config>, Option<Config>) = (.None, .None)
+    Hub.edit({ mut h => if h.plug.num == num { c = h.plug.cfg.clone(); base = h.plug.base.clone() } })
+    let (.Some(c), .Some(base)) = (c, base) else { return false }
+    match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Err(e) => Hub.edit({ mut h => if h.plug.num == num { h.plug.bad = "$e" } })
+        .Ok(listener) => {
+            let port = std.sys.Net.local_port(listener) ?? 0
+            if port != 0 && random_secret() is .Some(token) {
+                let s = Site { cfg: c.clone(), kind: "web", bound: "127.0.0.1", port, token, public_host: "", dev: "", cwd: full_path(c, c.user_home, c.at("terminal.cwd", ".")), page: true }
+                Hub.edit({ mut h => if h.plug.num == num { h.plug.port = port } })
+                plug_serve(s, base, listener, num)
+            }
+            std.sys.Net.close_quiet(move listener)
+        }
+    }
+    Hub.edit({ mut h => if h.plug.num == num { h.plug = PlugSite {} } })
+    true
+}
+priv fn plug_serve(s: Site, base: Config, listener: std.os.Fd, num: u64) needs { Hub, Sys, Web, Api, http.Client } {
+    let p = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return }
+    let fds: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    let raw = std.os.Fd.borrow(listener).raw_fd()
+    let born = now_ms()
+    scope {
+        let live = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let on: Option<()> = try std.sys.Poll.register(mut p, raw, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+        let out: Vec<std.sys.PollEvent> = []
+        let look = born + 30_000
+        while on is .Some(_) && !std.tasks.scope_cancelled() {
+            let end = false
+            Hub.edit({ mut h => end = h.plug.end || h.plug.num != num })
+            if end { break }
+            if now_ms() > look { look = now_ms() + 2000; if pg_running(base, PLUG_SID) is .None { break } }
+            let n: Option<u64> = try std.sys.Poll.wait(mut p, mut out, .Some(200_000_000))
+            let .Some(n) = n else { break }
+            if n == 0 { continue }
+            match try std.sys.Net.accept(listener) {
+                .Ok(fd) => {
+                    live = reap(move live)
+                    if live.len() >= 64 { std.sys.Net.close_quiet(move fd); continue }
+                    match fds.try_send(move fd) { .Ok(_) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item) }
+                    live.push_linear(fork { one_client(s, fds) })
+                }
+                .Err(_) => mcp_pause(50)
+            }
+        }
+        let _: Option<()> = try std.sys.Poll.close(mut p)
+        Vec.drain_with(move live) { move t => t.cancel() }
+    }
+    end_fds(move fds)
+}
+
+/// The folder where Hermes's own app looks for plugins of its window.
+fn window_plugins(c: Config) -> str { "${c.home}/desktop-plugins" }
+/// `GET /api/desktop-plugins…`: which are there, and the text of one. Nothing here runs them.
+pub fn window_plugins_rest(c: Config, r: Req) -> Option<Res> needs { std.sys.Fs } {
+    if r.path != "/api/desktop-plugins" && !r.path.starts_with("/api/desktop-plugins/") || r.method != "GET" { return .None }
+    let root = window_plugins(c)
+    let rest: str = if r.path.len() > 20 { r.path[20..].clone() } else { "" }
+    if rest == "/root" { return .Some(Res.ok("{\"root\":${js(root)},\"runs\":false}")) }
+    if rest.is_empty() {
+        let out: Vec<str> = []
+        for e in (try std.sys.Fs.list(root)).ok() ?? [] { if e.kind is .Dir && rx_hit("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", e.name) && (std.sys.Fs.exists("$root/${e.name}/plugin.js") ?? false) { out.push("{\"id\":${js(e.name)},\"path\":${js("$root/${e.name}/plugin.js")},\"source\":\"disk\",\"runs\":false}") } }
+        for p in active_plugins(c) { if std.sys.Fs.exists("${p.dir}/desktop/plugin.js") ?? false { out.push("{\"id\":${js(p.name)},\"path\":${js("${p.dir}/desktop/plugin.js")},\"source\":\"plugin\",\"runs\":false}") } }
+        return .Some(Res.ok("{\"plugins\":${json_array(out)}}"))
+    }
+    let id: str = rest[1..].clone()
+    if !rx_hit("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", id) { return .Some(Res.fail(400, "Invalid plugin id")) }
+    let file = "$root/$id/plugin.js"
+    for p in active_plugins(c) { if p.name == id && (std.sys.Fs.exists("${p.dir}/desktop/plugin.js") ?? false) { file = "${p.dir}/desktop/plugin.js" } }
+    let b: Option<std.bytes.Bytes> = if (resolved(file) ?? "") == "${resolved(path_parent(file) ?? "") ?? "x"}/plugin.js" { try std.sys.Fs.read_regular_bounded(file, 2_000_000) } else { .None }
+    let .Some(b) = b else { return .Some(Res.fail(404, "Plugin not found")) }
+    .Some(Res.ok("{\"id\":${js(id)},\"code\":${js(std.text.from_utf8_lossy(b.view_of()))},\"runs\":false}"))
+}
