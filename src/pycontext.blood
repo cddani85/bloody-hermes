@@ -1,0 +1,141 @@
+/// What Python plugins may put in the place of our own parts of a conversation: a context engine
+/// (`context.engine: NAME`), which decides when a long conversation is shortened and how, and
+/// `@prefix:` references. The calls, their order and what follows a failure are Hermes Agent's (MIT,
+/// Nous Research). An engine that fails or hangs is passed over, and our own summary does the work.
+namespace bhermes
+
+/// The engine of a plugin that the settings choose, or "".
+pub fn engine_name(c: Config) -> str {
+    if c.plugin_kinds.is_empty() { return "" }
+    let n = c.at("context.engine", "").trim()
+    if n.is_empty() || n == "compressor" || !svc_has(c, "context_engine", n) { "" } else { n }
+}
+
+priv fn engine_json(ag: Agent, system: bool) -> str {
+    let rows: Vec<str> = if system { [text_message("system", ag.system)] } else { [] }
+    for m in ag.msgs { rows.push(m.json.clone()) }
+    // A plugin sees no keys that a tool happened to print.
+    redact(ag.cfg, json_array(rows))
+}
+
+priv fn engine_args(ag: Agent, name: str, op: str) -> Obj {
+    let o = Obj.new()
+    o.text("op", op)
+    o.text("sid", ag.sid)
+    o.text("name", name)
+    o.text("model", ag.cfg.model)
+    o.num("context", ag.cfg.context_length.to_i64())
+    o.text("base_url", ag.cfg.base_url)
+    o.text("provider", ag.cfg.at("model.provider", "custom"))
+    o.num("depth", ag.depth)
+    o.text("parent", ag.parent)
+    o.text("platform", ag.cfg.platform)
+    o
+}
+
+priv fn engine_failed(ag: Agent, name: str, why: str) needs { Sys, Front } {
+    log_line(ag.cfg, "WARNING", ag.sid, "context engine $name failed: $why")
+    if ag.live { Front.note("[the context engine '${visible_text(name)}' failed, so the usual summary is used: ${clip(visible_text(why), 200)}]") }
+}
+
+/// Whether the engine wants to shorten now. `.None` when it does not answer.
+pub fn engine_due(ag: Agent, name: str, tokens: u64) -> Option<bool> needs { Sys, Front } {
+    let o = engine_args(ag, name, "due")
+    o.num("tokens", tokens.to_i64())
+    let .Ok(v) = py_call(ag.cfg, "engine", o.done(), ag.sid, ag.cwd, 20_000) else { return .None }
+    if arg_bool(v, "due", false) { return .Some(true) }
+    if !arg_bool(v, "preflight", false) { return .Some(false) }
+    let p = engine_args(ag, name, "preflight")
+    p.raw("messages", engine_json(ag, false))
+    match py_call(ag.cfg, "engine", p.done(), ag.sid, ag.cwd, 30_000) { .Ok(x) => .Some(arg_bool(x, "due", false)), .Err(_) => .Some(false) }
+}
+
+/// What the engine made of the conversation: new messages for the start of it, and how many of the
+/// last ones stay as they are. `.None` when it failed.
+pub fn engine_shortened(ag: Agent, name: str, tokens: u64, forced: bool) -> Option<(Vec<str>, u64)> needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let o = engine_args(ag, name, "compress")
+    o.num("tokens", tokens.to_i64())
+    o.text("focus", ag.focus)
+    o.flag("force", forced)
+    o.text("memory", clip(mem_before_cut(ag, ag.msgs.len()), 6000))
+    let rows: Vec<str> = []
+    for m in ag.msgs { rows.push(m.json.clone()) }
+    o.raw("messages", json_array(rows))
+    let x = tool_ctx(ag)
+    match py_call_with(x, "engine", o.done(), 610_000) {
+        .Ok(v) => {
+            let head: Vec<str> = []
+            for m in json_items(json_member(v, "head")) { head.push(m.encode()) }
+            .Some((head, arg_i64(v, "keep", 0).to_u64()))
+        }
+        .Err(e) => { engine_failed(ag, name, e); .None }
+    }
+}
+
+/// The messages of one request as the engine chose them, with the system prompt first. `.None`: as they are.
+pub fn engine_selected(ag: Agent, name: str) -> Option<Vec<str>> needs { Sys, Front } {
+    if !arg_bool(svc_of(ag.cfg, "context_engine", name), "selects", false) { return .None }
+    let o = engine_args(ag, name, "select")
+    let rows: Vec<str> = [text_message("system", ag.system)]
+    for m in ag.msgs { rows.push(m.json.clone()) }
+    o.raw("messages", json_array(rows))
+    match py_call(ag.cfg, "engine", o.done(), ag.sid, ag.cwd, 60_000) {
+        .Ok(v) => {
+            let out: Vec<str> = []
+            for m in json_items(v) {
+                if !one_of(["system", "user", "assistant", "tool"], arg_str(m, "role", "")) { engine_failed(ag, name, "select_context gave something that is no message"); return .None }
+                out.push(m.encode())
+            }
+            if out.is_empty() { .None } else { .Some(out) }
+        }
+        .Err(e) => { engine_failed(ag, name, e); .None }
+    }
+}
+
+priv fn engine_usage(r: Reply) -> str { "{\"prompt_tokens\":${r.tokens_in},\"completion_tokens\":${r.tokens_out},\"total_tokens\":${r.tokens_in + r.tokens_out},\"cache_read_tokens\":${r.cached},\"cache_write_tokens\":${r.cache_write}}" }
+
+pub fn engine_used(ag: Agent, name: str, r: Reply) needs { Sys } {
+    let o = engine_args(ag, name, "usage")
+    o.raw("usage", engine_usage(r))
+    py_tell(ag.cfg, "engine", o.done())
+}
+
+pub fn engine_turn_over(ag: Agent, name: str, stopped: bool, failed: bool) needs { Sys } {
+    if !arg_bool(svc_of(ag.cfg, "context_engine", name), "turns", false) { return }
+    let o = engine_args(ag, name, "turn")
+    o.raw("messages", engine_json(ag, false))
+    o.raw("turn", "{\"turn_id\":${js(ag.turn_id)},\"task_id\":${js(ag.sid)},\"interrupted\":$stopped,\"failed\":$failed}")
+    py_tell(ag.cfg, "engine", o.done())
+}
+
+/// The session is over.
+pub fn engine_close(c: Config, sid: str) needs { Sys } {
+    let n = engine_name(c)
+    if !n.is_empty() { py_tell(c, "engine", "{\"op\":\"end\",\"sid\":${js(sid)},\"name\":${js(n)}}") }
+}
+
+/// What `@prefix:target` of a plugin stands for.
+pub fn plugin_reference(c: Config, r: Ref) -> std.Result<str, str> needs { Sys } {
+    match py_call(c, "reference", "{\"prefix\":${js(r.kind)},\"target\":${js(r.target)}}", "", "", 60_000) {
+        .Ok(v) => match v.as_str() {
+            .Some(t) => .Ok("📌 ${r.raw} (${tokens_of(t)} tokens)\n$t")
+            .None => .Err("${r.raw}: unsupported reference type")
+        }
+        .Err(e) => .Err("${r.raw}: plugin expansion error: ${mcp_clean_error(e)}")
+    }
+}
+
+/// What a plugin offers after `@prefix:`, as items for the list under the field.
+pub fn plugin_reference_list(c: Config, word: str) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    for k in svc_names(c, "context_reference") {
+        if word.starts_with("@$k:") {
+            let v = py_call(c, "reference", "{\"prefix\":${js(k)},\"complete\":${js(word[k.len() + 2..])}}", "", "", 6000)
+            if v is .Ok(rows) { for r in json_items(rows) {
+                let t = arg_str(r, "text", "")
+                if !t.is_empty() { out.push("{\"text\":${js(if t.starts_with("@") { t } else { "@$k:$t" })},\"display\":${js(arg_str(r, "display", t))},\"meta\":${js(arg_str(r, "meta", ""))},\"kind\":\"plugin\"}") }
+            } }
+        } else if "@$k:".starts_with(word) { out.push("{\"text\":${js("@$k:")},\"display\":${js("@$k:")},\"meta\":${js(arg_str(svc_of(c, "context_reference", k), "about", ""))},\"kind\":\"plugin\"}") }
+    }
+    out
+}

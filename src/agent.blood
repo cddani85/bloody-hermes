@@ -850,7 +850,12 @@ priv fn transcript_line(json: str) -> str {
 
 /// Replaces the older part of a long conversation with a summary the model writes. The user's last
 /// request and the open to-do items stay word for word. Recent messages stay up to `budget` bytes.
-pub fn Agent.compact(mut ag: Agent, budget: u64) -> bool needs { Sys, Llm, sql.Db, Front } {
+pub fn Agent.compact(mut ag: Agent, budget: u64, forced: bool = false) -> bool needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    let engine = engine_name(ag.cfg)
+    if !engine.is_empty() && ag.msgs.len() > 1 {
+        ag.compact_after = ag.msgs.len() + COMPACT_GAP
+        if engine_shortened(ag, engine, estimated_tokens(ag), forced) is .Some(x) { return ag.take_short(x.0, x.1) }
+    }
     let cut = keep_from(ag.msgs, budget)
     if cut < 2 { return false }
     // If shortening fails, do not ask again on every step.
@@ -889,19 +894,42 @@ pub fn Agent.compact(mut ag: Agent, budget: u64) -> bool needs { Sys, Llm, sql.D
     ag.last_prompt = 0
     ag.compact_after = 0
     warn_db(try add_compaction(ag.sid, upto, json))
-    gate_compressed(ag)
-    if has_hook(ag, "post_compaction") {
-        let o = Obj.new()
-        o.text("session_id", ag.sid)
-        o.text("old_session_id", "")
-        o.text("kind", "summary")
-        o.text("reason", if ag.focus.is_empty() { "threshold" } else { "manual" })
-        o.num("before_tokens", was.to_i64())
-        o.num("after_tokens", estimated_tokens(ag).to_i64())
-        o.num("messages_removed", cut.to_i64() - 1)
-        let _ = emit(ag, "post_compaction", o.done())
-    }
+    told_compacted(ag, was, cut)
     true
+}
+
+/// Puts what a context engine made in the place of everything but the last `keep` messages.
+priv fn Agent.take_short(mut ag: Agent, head: Vec<str>, keep: u64) -> bool needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    if keep >= ag.msgs.len() { return false }
+    let was = estimated_tokens(ag)
+    let cut = ag.msgs.len() - keep
+    let upto = ag.msgs[cut - 1].id
+    let kept: Vec<Msg> = []
+    for h in head { kept.push(Msg { id: upto, role: arg_str(json_value(h), "role", "user"), json: h.clone() }) }
+    for i in cut..ag.msgs.len() { kept.push(ag.msgs[i].clone()) }
+    if kept.is_empty() { return false }
+    ag.msgs = move kept
+    ag.mend()
+    ag.pages = Map.new()
+    ag.last_prompt = 0
+    ag.compact_after = 0
+    warn_db(try add_compaction(ag.sid, upto, if head.len() == 1 { head[0].clone() } else { json_array(head) }))
+    told_compacted(ag, was, cut)
+    true
+}
+
+priv fn told_compacted(ag: Agent, was: u64, cut: u64) needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    gate_compressed(ag)
+    if !has_hook(ag, "post_compaction") { return }
+    let o = Obj.new()
+    o.text("session_id", ag.sid)
+    o.text("old_session_id", "")
+    o.text("kind", "summary")
+    o.text("reason", if ag.focus.is_empty() { "threshold" } else { "manual" })
+    o.num("before_tokens", was.to_i64())
+    o.num("after_tokens", estimated_tokens(ag).to_i64())
+    o.num("messages_removed", cut.to_i64() - 1)
+    let _ = emit(ag, "post_compaction", o.done())
 }
 
 priv fn estimated_tokens(ag: Agent) -> u64 {
@@ -911,7 +939,7 @@ priv fn estimated_tokens(ag: Agent) -> u64 {
 }
 
 /// Shortens hard: for a server that refused the history, or a user who asked.
-pub fn Agent.compact_hard(mut ag: Agent) -> bool needs { Sys, Llm, sql.Db, Front } {
+pub fn Agent.compact_hard(mut ag: Agent) -> bool needs { Sys, sql.Db, Llm, Web, Api, Front } {
     let n: u64 = 0
     for m in ag.msgs { n += message_weight(m.json) }
     ag.compact(n / 4)
@@ -952,17 +980,38 @@ pub fn Agent.mend(mut ag: Agent) {
     ag.msgs = move out
 }
 
+/// One request, with the messages that a context engine chose for it alone.
+priv fn ask_chosen(mut ag: Agent, engine: str) -> Reply needs { Sys, sql.Db, Llm, Web, Api, Front } fails { LlmError } {
+    let chosen: Option<Vec<str>> = if engine.is_empty() { .None } else { engine_selected(ag, engine) }
+    let .Some(rows) = chosen else { return ask(mut ag, true)? }
+    let (msgs, system) = (ag.msgs.clone(), ag.system.clone())
+    ag.msgs = []
+    for i in 0..rows.len() {
+        let v = json_value(rows[i])
+        let role = arg_str(v, "role", "")
+        if role == "system" { if i == 0 { ag.system = content_text(v) } } else { ag.msgs.push(Msg { id: 0, role, json: rows[i].clone() }) }
+    }
+    ag.mend()
+    let r: std.Result<Reply, LlmError> = try ask(mut ag, true)
+    ag.msgs = move msgs
+    ag.system = system
+    match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+
 /// One model answer. Shortens the history once if the server says that it is too long.
-priv fn ask_fitting(mut ag: Agent) -> Reply needs { Sys, Llm, sql.Db, Front } fails { LlmError } {
-    if ag.msgs.len() >= ag.compact_after && estimated_tokens(ag) > ag.cfg.context_length / 2 {
+priv fn ask_fitting(mut ag: Agent) -> Reply needs { Sys, Llm, sql.Db, Front, bhermes.Web, bhermes.Api } fails { LlmError } {
+    let engine = engine_name(ag.cfg)
+    let due: Option<bool> = if engine.is_empty() || ag.msgs.len() < ag.compact_after { .None } else { engine_due(ag, engine, estimated_tokens(ag)) }
+    if due is .Some(now) { if now { let _ = ag.compact(ag.cfg.context_length / 2) } } else if ag.msgs.len() >= ag.compact_after && estimated_tokens(ag) > ag.cfg.context_length / 2 {
         // Old results go first. When that frees a good part, the conversation itself can stay.
         let saved = prune_results(mut ag, keep_from(ag.msgs, ag.cfg.context_length / 2))
         if saved > 0 { ag.last_prompt = 0 }
         if saved < ag.cfg.context_length / 2 || estimated_tokens(ag) > ag.cfg.context_length * 2 / 5 { let _ = ag.compact(ag.cfg.context_length / 2) }
     }
-    match try ask(mut ag, true) {
+    match try ask_chosen(mut ag, engine) {
         .Ok(r) => {
             note_usage(ag.sid, ag.cfg.model, r)
+            if !engine.is_empty() { engine_used(ag, engine, r) }
             r
         }
         .Err(e) => {
@@ -1078,6 +1127,7 @@ pub fn Agent.turn(mut ag: Agent, text: str) -> str
         }
     }
     let stopped = std.tasks.scope_cancelled()
+    if !engine_name(ag.cfg).is_empty() { engine_turn_over(ag, engine_name(ag.cfg), stopped, end is .Err(_) && !stopped) }
     let o = event_base(ag)
     o.flag("completed", end is .Ok(_))
     o.flag("failed", end is .Err(_) && !stopped)
@@ -1187,13 +1237,21 @@ priv fn steps(mut ag: Agent) -> str
     r.content
 }
 
+/// The messages that stand for the older part: one, or a list that a context engine made.
+pub fn compacted(json: str) -> Vec<str> {
+    if !json.starts_with("[") { return [json.clone()] }
+    let out: Vec<str> = []
+    for m in json_items(json_value(json)) { out.push(m.encode()) }
+    out
+}
+
 /// Loads a stored session.
 pub fn Agent.load(mut ag: Agent) needs { sql.Db } fails { sql.Error } {
     let after: i64 = 0
     let past = last_compaction(ag.sid)?
     if past is .Some(c) {
         after = c.upto
-        ag.msgs.push(Msg { id: c.upto, role: "user", json: c.json.clone() })
+        for json in compacted(c.json) { ag.msgs.push(Msg { id: c.upto, role: arg_str(json_value(json), "role", "user"), json: json.clone() }) }
     }
     for m in messages_after(ag.sid, after)? { ag.msgs.push(Msg { id: m.id, role: m.role.clone(), json: m.json.clone() }) }
     ag.request = last_request(ag.sid)?
@@ -1271,7 +1329,7 @@ test "a history cut off in the middle of a tool call is repaired" {
 }
 
 test "compaction keeps recent messages and never splits a tool pair" {
-    provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, sql.sqlite.Memory, Front.Nobody, Llm.Script([]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Web.Fake, Api.Off, Front.Nobody, Llm.Script([]) } {
         open_store()?
         let ag = test_agent("compact")
         ag.start("x")
@@ -1296,7 +1354,7 @@ test "the summary writer sees plain text, not JSON" {
 }
 
 test "a few huge messages are shortened too, and the request survives" {
-    provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, sql.sqlite.Memory, Front.Nobody, Llm.Script([]) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Web.Fake, Api.Off, Front.Nobody, Llm.Script([]) } {
         open_store()?
         let ag = test_agent("huge")
         ag.tools = "[]"

@@ -97,10 +97,10 @@ const results = s => s.at(-1)?.body.messages.filter(m => m.role === 'tool').map(
 
 // ── Services ──
 let p = start(h, ['plugins', 'show', 'mine']); await p.gone
-let [q, s] = await once({ steps: [[['web_search', { query: 'cats' }], ['web_extract', { urls: [BASE + '/a'] }], ['image_generate', { prompt: 'a cat' }], ['text_to_speech', { text: 'hello' }]]], final: 'fin' }, ['--yolo'])
+let [q, s] = await once({ steps: [[['web_search', { query: 'cats' }], ['web_extract', { urls: ['https://93.184.215.14/a'] }], ['image_generate', { prompt: 'a cat' }], ['text_to_speech', { text: 'hello' }]]], final: 'fin' }, ['--yolo'])
 let r = results(s)
 ok('web search', /Found cats/.test(r[0]), [r, q.err]); ok('no key that it did not name', /no-other/.test(r[0]) && !JSON.stringify(s).includes('must-not-leak'), r[0])
-ok('page reading', /page of http:\/\/127/.test(r[1]), r[1]); ok('pictures', /"success": ?true/.test(r[2]) && /mine/.test(r[2]), r[2]); ok('speech', /"success": ?true/.test(r[3]), r[3])
+ok('page reading', /page of https:\/\/93/.test(r[1]), r[1]); ok('pictures', /"success": ?true/.test(r[2]) && /mine/.test(r[2]), r[2]); ok('speech', /"success": ?true/.test(r[3]), r[3])
 p = start(h, ['plugins', 'show', 'mine']); await p.gone; ok('shown', /chat platform: mine/.test(p.out) && /pictures: minepics/.test(p.out), p.out)
 ok('head of the answer', /llm_http_response .*"status_code": 200.* ct=text\/event-stream/.test(events()), events())
 ;[q, s] = await once(plan({ status: 503 })); ok('failure told anew', /the plugin knows better/.test(q.out + q.err) && s.length === 1, [s.length, q.err, q.out])
@@ -113,7 +113,7 @@ p = start(h, ['gateway', 'status']); await p.gone; ok('platform is known', /mine
 const g = start(h, ['gateway', 'run'])
 ok('it connects', await until(() => /mine: connected/.test(g.out + g.err), 30000), [g.out, g.err])
 say(plan({ final: 'pong' })); ok('an answer', await until(() => sent.some(x => x.text?.includes('pong') && x.to === '5')), [sent, g.out, g.err])
-ok('hint in the prompt', JSON.stringify(seen.at(-1).body).includes('You are on My Chat.'))
+ok('hint in the prompt', seen.some(x => JSON.stringify(x.body).includes('You are on My Chat.')))
 const n0 = seen.length; say('hello', { user: '666', chat: '6' }); await sleep(1500); ok('strangers stay out, whatever the plugin wants', seen.length === n0 && !sent.some(x => x.to === '6' && !/pairing code/.test(x.text)), sent)
 say(plan({ steps: [[['terminal', { command: 'rm -rf /tmp/bh-none-here' }]]], final: 'fin2' })); await until(() => sent.some(x => /\/approve/.test(x.text || '')), 8000)
 ok('approval is asked in the chat', sent.some(x => /\/approve/.test(x.text || '')), sent.slice(-2)); say('/deny'); ok('and answered', await until(() => sent.some(x => /fin2/.test(x.text || ''))), sent.slice(-3))

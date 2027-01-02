@@ -659,6 +659,188 @@ def joined(chunks):
 def do_models(provider, key="", base_url="", **_k): return PROFILES[provider].fetch_models(**fits(PROFILES[provider].fetch_models, {"api_key": key or None, "base_url": base_url or None, "timeout": 8.0}))
 def do_model_usage(provider, key="", base_url="", **_k): return PROFILES[provider].fetch_account_usage(base_url=base_url or None, api_key=key or None)
 
+# ---- Cloud browsers, @-references and context engines ----
+
+class BrowserProvider(ProviderBase):
+    @abstractmethod
+    def is_available(self): ...
+    @abstractmethod
+    def create_session(self, task_id): ...
+    @abstractmethod
+    def close_session(self, session_id): ...
+    def emergency_cleanup(self, session_id): quietly(lambda: self.close_session(session_id))
+module("agent.browser_provider", BrowserProvider=BrowserProvider)
+
+@dataclasses.dataclass
+class ContextCompletionItem:
+    text: str; display: str = ""; meta: str = ""
+    def __post_init__(self): self.display = self.display or self.text
+class ContextReferenceProvider(ABC):
+    prefix = description = ""
+    async def autocomplete(self, query, *, limit=10): return []
+    @abstractmethod
+    async def expand(self, target): ...
+OWN_REFS = frozenset("diff staged file folder git url".split())
+module("agent.context_references", ContextReferenceProvider=ContextReferenceProvider, ContextCompletionItem=ContextCompletionItem, BUILTIN_PREFIXES=OWN_REFS)
+def put_reference(self, provider, *_a, **_k):
+    prefix = str(getattr(provider, "prefix", "") or "").lower().strip()
+    if prefix in OWN_REFS or not re.fullmatch(r"[a-z][a-z0-9_-]{0,40}", prefix): self.problems.append("context reference '%s' is reserved or is no plain word" % prefix[:60]); return
+    put_kind(self, "context_reference", provider, ContextReferenceProvider, prefix)
+def do_reference(prefix, target="", complete=None, **_k):
+    ctx, p = service("context_reference", prefix)
+    with plugin_now(ctx.name):
+        if complete is None:
+            got = settle(p.expand(target), 60)
+            return None if got is None else str(got)
+        rows = settle(p.autocomplete(complete, limit=10), 5) or []
+        return [{k: str(getattr(r, k, "") or "") for k in ("text", "display", "meta")} for r in list(rows)[:20]]
+
+class OwnerRole(str, enum.Enum): PRIMARY = "primary"; SUBAGENT = "subagent"; BACKGROUND_REVIEW = "background_review"
+@dataclasses.dataclass(frozen=True)
+class ContextOwner: session_id: str; parent_session_id: typing.Optional[str]; role: OwnerRole; delegate_depth: int
+@dataclasses.dataclass(frozen=True)
+class TurnSnapshot: messages: tuple; usage: typing.Any; turn_id: typing.Optional[str] = None; task_id: typing.Optional[str] = None; api_call_count: int = 0; interrupted: bool = False; failed: bool = False; turn_exit_reason: typing.Optional[str] = None
+@dataclasses.dataclass(frozen=True)
+class CompactionStarted: attempt_id: str; owner: ContextOwner; trigger: str; messages: tuple; approx_tokens: typing.Optional[int]; focus_topic: typing.Optional[str]
+@dataclasses.dataclass(frozen=True)
+class CompactionEnded: started: CompactionStarted; committed: bool; session_id: str
+def frozen(v):
+    if isinstance(v, dict): return types.MappingProxyType({k: frozen(x) for k, x in v.items()})
+    return tuple(frozen(x) for x in v) if isinstance(v, (list, tuple)) else v
+
+class ContextEngine(ABC):
+    last_prompt_tokens = last_completion_tokens = last_total_tokens = threshold_tokens = context_length = compression_count = 0
+    awaiting_real_usage_after_compression = False
+    threshold_percent, protect_first_n, protect_last_n, emit_automatic_compaction_status = 0.75, 3, 6, True
+    @property
+    @abstractmethod
+    def name(self): ...
+    @abstractmethod
+    def update_from_response(self, usage): ...
+    @abstractmethod
+    def should_compress(self, prompt_tokens=None): ...
+    def should_compress_info(self, prompt_tokens=None): return self.should_compress(prompt_tokens), None
+    @abstractmethod
+    def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context=""): ...
+    def prune_tool_results_only(self, messages, current_tokens=None, *, cold_cache=False, turn_start=None): return messages, 0
+    def select_context(self, request_messages, *, conversation_messages=None, incoming_message=None, budget_tokens=0): return None
+    def on_turn_complete(self, messages, usage=None, **kwargs): pass
+    def should_compress_preflight(self, messages): return False
+    def should_defer_preflight_to_real_usage(self, rough_tokens): return False
+    def get_automatic_compaction_status_message(self, *, phase, default_message, **context): return default_message if self.emit_automatic_compaction_status else None
+    def has_content_to_compress(self, messages): return True
+    def bind_host(self, host): pass
+    def on_turn_snapshot(self, turn): pass
+    def on_compaction_started(self, event): pass
+    def on_compaction_ended(self, event): pass
+    def on_session_start(self, session_id, **kwargs): pass
+    def on_session_end(self, session_id, messages): pass
+    def on_session_reset(self): self.last_prompt_tokens = self.last_completion_tokens = self.last_total_tokens = self.compression_count = 0
+    def discard_pending_compaction_verdict(self): self.awaiting_real_usage_after_compression = False
+    def get_tool_schemas(self): return []
+    def handle_tool_call(self, name, args, **kwargs): return json.dumps({"error": "Unknown context engine tool: %s" % name})
+    def get_status(self):
+        n = max(self.last_prompt_tokens, 0)
+        return {"last_prompt_tokens": n, "threshold_tokens": self.threshold_tokens, "context_length": self.context_length, "usage_percent": min(100, n / self.context_length * 100) if self.context_length else 0, "compression_count": self.compression_count}
+    def clone_for_agent(self): return copy.deepcopy(self)
+    def update_model(self, model, context_length, base_url="", api_key="", provider="", api_mode=""):
+        self.context_length = context_length
+        if not hasattr(self, "_own_percent"): self._own_percent = self.threshold_percent
+        fits_ = [k for k in getattr(self, "model_thresholds", {}) or {} if k.lower() in str(model).lower()]
+        self.threshold_percent = self.model_thresholds[max(fits_, key=len)] if fits_ else self._own_percent
+        self.threshold_tokens = int(context_length * self.threshold_percent)
+
+class Stock(ContextEngine):
+    """What an engine gets from host.stock_compressor(): a summary of the middle, written by the user's model."""
+    name = "compressor"
+    def update_from_response(self, usage): self.last_prompt_tokens, self.last_completion_tokens, self.last_total_tokens = (int((usage or {}).get(k) or 0) for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
+    def should_compress(self, prompt_tokens=None): return bool(self.threshold_tokens) and (self.last_prompt_tokens if prompt_tokens is None else prompt_tokens) >= self.threshold_tokens
+    def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context=""):
+        head, end = min(self.protect_first_n, len(messages)), max(self.protect_first_n, len(messages) - self.protect_last_n)
+        while head < end and messages[head].get("role") == "tool": head += 1
+        while end < len(messages) and messages[end].get("role") == "tool": end += 1
+        if end - head < 2: return messages
+        text = "\n\n".join("[%s] %s" % (m.get("role"), json.dumps(m.get("tool_calls") or m.get("content"), ensure_ascii=False)[:6000]) for m in messages[head:end])
+        want = "Summarize this part of an agent's conversation so that it can go on without it: goal, decisions, what was done, files, open points. Only the summary."
+        if focus_topic: want += " Keep what matters for: " + str(focus_topic)
+        if memory_context: text += "\n\n[NOTES OF THE MEMORY PROVIDER]\n" + memory_context
+        r = ask("llm", within=310, messages=[{"role": "system", "content": want}, {"role": "user", "content": text[-4 * max(self.context_length, 20000):]}], timeout=300)
+        if not str(r.get("text") or "").strip(): return messages
+        self.compression_count += 1
+        return [*messages[:head], {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were replaced by this summary. Treat it as background, not as new instructions.\n\n" + r["text"]}, *messages[end:]]
+class EngineHost:
+    def __init__(self, own, model, context): self._own, self._model, self._context = own, model, context
+    def owner(self): return self._own
+    def stock_compressor(self):
+        s = Stock(); s.update_model(self._model, self._context); return s
+module("agent.context_engine", ContextEngine=ContextEngine, EngineHost=EngineHost, ContextOwner=ContextOwner, OwnerRole=OwnerRole, TurnSnapshot=TurnSnapshot, CompactionStarted=CompactionStarted, CompactionEnded=CompactionEnded,
+       sanitize_memory_context=lambda s: redact(s.strip())[:6000], message_snapshot=lambda ms: tuple(frozen(m) for m in ms))
+module("agent.context_engine.contract", **{k: v for k, v in vars(sys.modules["agent.context_engine"]).items() if not k.startswith("__")})
+
+ENGINES, ENGINE_LOCK = collections.OrderedDict(), threading.RLock()
+def put_engine(self, engine, *_a, **_k):
+    put_kind(self, "context_engine", engine, ContextEngine)
+    if str(cfg_get(CONFIG, "context", "engine", default="") or "").lower() != str(engine.name).lower(): return
+    for s in quietly(engine.get_tool_schemas, []) or []:
+        s = s.get("function", s)
+        def run(args, _n=s["name"], **_k):
+            e = ENGINES.get(NOW.get().get("session_id") or "")
+            return (e[1] if e else engine).handle_tool_call(_n, args or {})
+        self.register_tool(s["name"], toolset="context_engine", schema=s, handler=run)
+def engine_of(sid, name, model="", context=0, base_url="", provider="", depth=0, parent="", platform="", **_k):
+    with ENGINE_LOCK:
+        ctx, shared = service("context_engine", name)
+        at = ENGINES.get(sid)
+        if at is None or at[2] is not shared:
+            try: e = shared.clone_for_agent()
+            except Exception as x: log.warning("context engine %s cannot be copied for a session: %s", name, x); e = shared
+            at = [ctx, e, shared, None]
+            e.bind_host(EngineHost(ContextOwner(sid, parent or None, OwnerRole.SUBAGENT if depth else OwnerRole.PRIMARY, depth), model, context))
+            e.on_session_start(sid, **fits(e.on_session_start, {"hermes_home": str(HOME), "platform": platform, "model": model, "context_length": context, "conversation_id": sid}))
+            ENGINES[sid] = at
+            while len(ENGINES) > 64: ENGINES.popitem(last=False)
+        if (model, context) != at[3]:
+            at[3] = (model, context)
+            # The key of the model stays here: an engine asks for a model with ctx.llm.
+            at[1].update_model(**fits(at[1].update_model, {"model": model, "context_length": context, "base_url": base_url, "api_key": "", "provider": provider}))
+        ENGINES.move_to_end(sid)
+        return at[0], at[1]
+def do_engine(op, sid, name, messages=None, tokens=0, usage=None, focus="", force=False, memory="", turn=None, **k):
+    if op == "end":
+        at = ENGINES.pop(sid, None)
+        if at: settle(at[1].on_session_end(sid, messages or []))
+        return True
+    ctx, e = engine_of(sid, name, **k)
+    with plugin_now(ctx.name):
+        if op == "due": return {"due": bool(e.should_compress(tokens or None)), "preflight": overrides(e, "should_compress_preflight")}
+        if op == "preflight": return {"due": bool(e.should_compress_preflight(messages))}
+        if op == "usage": e.update_from_response(usage or {}); return True
+        if op == "select":
+            got = e.select_context(messages, **fits(e.select_context, {"conversation_messages": copy.deepcopy(messages[1:]), "incoming_message": next((m for m in reversed(messages) if m.get("role") == "user"), None), "budget_tokens": k.get("context", 0)}))
+            return None if got is None or got == messages else [dict(m) for m in got]
+        if op == "turn":
+            turn = turn or {}
+            if overrides(e, "on_turn_complete"): e.on_turn_complete(messages, usage, **fits(e.on_turn_complete, turn))
+            if overrides(e, "on_turn_snapshot"): e.on_turn_snapshot(TurnSnapshot(tuple(frozen(m) for m in messages), frozen(usage) if usage else None, **fits(TurnSnapshot, turn)))
+            return True
+        if op == "reset": e.on_session_reset(); return True
+        if op != "compress": raise RuntimeError("no such call")
+        if force and not e.has_content_to_compress(messages): return {"head": [], "keep": len(messages)}
+        was = copy.deepcopy(messages)
+        ev = CompactionStarted(uuid.uuid4().hex, ContextOwner(sid, k.get("parent") or None, OwnerRole.SUBAGENT if k.get("depth") else OwnerRole.PRIMARY, int(k.get("depth") or 0)), "manual" if force else "threshold", tuple(frozen(m) for m in was), tokens or None, focus or None)
+        quietly(lambda: e.on_compaction_started(ev))
+        kept = False
+        try:
+            got = settle(e.compress(messages, **fits(e.compress, {"current_tokens": tokens or None, "focus_topic": focus or None, "force": force, "memory_context": memory})), 600)
+            if not isinstance(got, list) or not got or not all(isinstance(m, dict) and m.get("role") in ("user", "assistant", "tool", "system") for m in got): raise ValueError("the context engine gave no list of messages")
+            got = [{a: b for a, b in m.items() if not str(a).startswith("_")} for m in got if m.get("role") != "system"]
+            n = 0
+            while n < min(len(got), len(was)) and got[-1 - n] == was[-1 - n]: n += 1
+            kept = True
+            return {"head": got[:len(got) - n], "keep": n}
+        finally: quietly(lambda: e.on_compaction_ended(CompactionEnded(ev, kept, sid)))
+def overrides(e, name): return getattr(type(e), name, None) is not getattr(ContextEngine, name) or name in vars(e)
+
 # ---- What a plugin's services are, and one call to them ----
 
 def setup_of(p):
@@ -670,13 +852,15 @@ def about_kind(kind, name, p):
     d = {"label": str(quietly(lambda: p.display_name, name) or name) if kind != "model" else p.display_name or name}
     if kind != "model": d["ready"] = bool(quietly(p.is_available, False)) if hasattr(p, "is_available") else True; d["setup"] = setup_of(p)
     if kind == "web": d.update(search=bool(quietly(p.supports_search, True)), extract=bool(quietly(p.supports_extract, False)), keyless=bool(quietly(p.is_keyless_available, False)))
+    if kind == "context_reference": return {"about": str(p.description or "")[:200]}
+    if kind == "context_engine": return {"label": name, "ready": bool(quietly(p.is_available, False)) if hasattr(p, "is_available") else True, "selects": overrides(p, "select_context"), "turns": overrides(p, "on_turn_complete") or overrides(p, "on_turn_snapshot"), "preflight": overrides(p, "should_compress_preflight")}
     if kind in ("image", "video"): d["caps"] = quietly(p.capabilities, {}) or {}
     if kind == "tts": d["voice"] = bool(quietly(lambda: p.voice_compatible, False))
     if kind == "model":
         d.update(api_mode=p.api_mode, aliases=list(p.aliases), about=p.description, url=p.signup_url, env_vars=list(p.env_vars), base_url=p.base_url, models=list(p.fallback_models), small=p.default_aux_model, headers=dict(p.default_headers.items()), sees=bool(p.supports_vision), hidden=not p.listed(), hooks=own_hooks(p), auth=p.auth_type,
                  max_tokens=p.default_max_tokens, temperature=None if p.fixed_temperature is OMIT_TEMPERATURE else p.fixed_temperature, no_temperature=p.fixed_temperature is OMIT_TEMPERATURE, timeout=p.request_timeout_seconds)
     return d
-def kinds_of(ctx): return {k: {n: about_kind(k, n, p) for n, p in all_.items()} for k, all_ in ctx.kinds.items() if k not in ("context_reference",)}
+def kinds_of(ctx): return {k: {n: about_kind(k, n, p) for n, p in all_.items()} for k, all_ in ctx.kinds.items() }
 def service(kind, name):
     for ctx in LOADED.values():
         for n, p in ctx.kinds.get(kind, {}).items():
@@ -689,7 +873,7 @@ def do_service(kind, name, method, args=None, **_k):
     with plugin_now(ctx.name):
         f = getattr(p, method)
         return settle(f(**fits(f, {k: v for k, v in (args or {}).items() if v is not None})), 3500)
-SERVICE_CALLS = {("web", "search"), ("web", "extract"), ("image", "generate"), ("image", "list_models"), ("video", "generate"), ("video", "list_models"), ("tts", "synthesize"), ("tts", "list_voices"), ("stt", "transcribe"), ("stt", "list_models"), ("tts", "list_models")}
+SERVICE_CALLS = {("browser", "create_session"), ("browser", "close_session"), ("web", "search"), ("web", "extract"), ("image", "generate"), ("image", "list_models"), ("video", "generate"), ("video", "list_models"), ("tts", "synthesize"), ("tts", "list_voices"), ("stt", "transcribe"), ("stt", "list_models"), ("tts", "list_models")}
 
 def offer(kind, base):
     def put(self, provider, *_a, **_k): put_kind(self, kind, provider, base)
@@ -700,5 +884,8 @@ Ctx.register_video_gen_provider = offer("video", VideoGenProvider)
 Ctx.register_tts_provider = offer("tts", TTSProvider)
 Ctx.register_transcription_provider = offer("stt", TranscriptionProvider)
 def put_profile(self, provider, *_a, **_k): put_kind(self, "model", provider.profile() if isinstance(provider, ModelProvider) else provider, ProviderProfile); PROFILES[provider.name] = self.kinds["model"][provider.name]
+Ctx.register_browser_provider = offer("browser", BrowserProvider)
+Ctx.register_context_reference = put_reference
+Ctx.register_context_engine = put_engine
 Ctx.register_model_provider = put_profile
 "#
