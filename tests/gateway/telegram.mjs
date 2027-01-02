@@ -25,6 +25,7 @@ http.createServer((q,r)=>{const b=[];q.on('data',d=>b.push(d));q.on('end',()=>{c
   if(k.endsWith('Draft'))return J({ok:true,result:true})
   if(k==='getFile')return J({ok:true,result:{file_path:`photos/${a.file_id}.${a.file_id.startsWith('img')?'jpg':/^v\d/.test(a.file_id)?'oga':'txt'}`}})
   if(k==='sendMessage'&&[...(a.text||'').replace(/<[^>]+>/g,'')].length>4096+200)return J({ok:false,error_code:400,description:'Bad Request: message is too long'},400)
+  if(k==='createForumTopic')return String(a.chat_id).startsWith('-100')?J({ok:true,result:{message_thread_id:77,name:a.name}}):J({ok:false,error_code:400,description:'Bad Request: not a forum'},400)
   if(k.startsWith('send')&&k!=='sendChatAction')return J({ok:true,result:{message_id:++mid}})
   J({ok:true,result:true})
 })}).listen(PORT,'127.0.0.1')
