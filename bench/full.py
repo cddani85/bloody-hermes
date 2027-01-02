@@ -81,11 +81,12 @@ shutil.copyfile(src, BIN['bhermes'] + '.new'); os.chmod(BIN['bhermes'] + '.new',
 
 # ---- The fence ----
 REAL_HERMES = os.path.realpath(os.environ.get('HERMES_HOME') or HOME + '/.hermes')
+HERMES_DIRS = list(dict.fromkeys([REAL_HERMES, os.path.realpath(HOME + '/.hermes')]))  # settings, and where Hermes itself is installed
 def sb(p): return '"' + p.replace('\\', '\\\\').replace('"', '\\"') + '"'
 def profile():
     sub = lambda ps: ' '.join(f'(subpath {sb(p)})' for p in ps)
-    roots = [RUN, BASE + '/py', BASE + '/python', BASE + '/bin', REAL_HERMES, HOME + '/.local', os.path.dirname(os.path.realpath(hermes))]
-    private = [f'{REAL_HERMES}/{n}' for n in ('auth.json', '.env', 'config.yaml', 'state.db', 'state.db-wal', 'sessions', 'memories', 'logs', 'profiles')]
+    roots = [RUN, BASE + '/py', BASE + '/python', BASE + '/bin', *HERMES_DIRS, HOME + '/.local', os.path.dirname(os.path.realpath(hermes))]
+    private = [f'{d}/{n}' for d in HERMES_DIRS for n in ('auth.json', '.env', 'config.yaml', 'state.db', 'state.db-wal', 'sessions', 'memories', 'logs', 'profiles')]
     return '\n'.join(['(version 1)', '(allow default)', '(deny file-write*)', f'(allow file-write* {sub([RUN, "/private/tmp", "/private/var/folders", "/dev"])})',
         f'(deny file-read-data {sub([HOME, "/Volumes"])})', f'(allow file-read-data {sub(roots)} (literal {sb(HOME)}))', f'(deny file-read-data {sub(private)})', '(deny appleevent-send)'])
 fenced = sys.platform == 'darwin' and not a.no_fence
@@ -204,11 +205,11 @@ def ask(agent, h, where, work, prompt, effort):
 def warm(agent, h, where, effort):
     """One prompt that is not counted: it starts Hermes's background process and fills both settings folders."""
     w = where + '/warm'; os.makedirs(w, exist_ok=True); r = {}
-    for wait in (0, 5, *[300] * 150):
+    for wait in (0, 5, *([] if REHEARSAL else [300] * 150)):
         if wait: say(f'{agent} did not answer the warm-up: {clean((r["err"] or r["out"]).strip())[-300:]}\n          Next try in {wait} s. Ctrl+C stops; the same command goes on later.'); time.sleep(wait)
         r = ask(agent, h, where, w, SMALL['answer'].prompts[0], effort)
         if r['code'] == 0 and 'READY' in r['out']: return
-    stop(f'{agent} does not answer.')
+    stop(f'{agent} does not answer: ' + clean((r['err'] or r['out']).strip())[-1500:])
 
 rows = []
 def load():
@@ -293,7 +294,7 @@ def check_fence():
     d = RUN + '/fence'; os.makedirs(d, exist_ok=True); mine = f'{HOME}/.bloody-hermes-fence-{os.getpid()}'; put(mine, 'x')
     sh = lambda c, *x: subprocess.run(inside(['/bin/sh', '-c', c, 'sh', *x]), capture_output=True, text=True, cwd=d)
     try:
-        good = sh('echo x > "$1/a" && cat "$1/a" && "$2" --version && "$3" -c "import pytest"', d, BIN['bhermes'], BASE + '/py/bin/python3')
+        good = sh('echo x > "$1/a" && cat "$1/a" && "$2" --version && "$3" -c "import pytest" && HERMES_HOME="$1" "$4" --version', d, BIN['bhermes'], BASE + '/py/bin/python3', BIN['hermes'])
         if good.returncode: stop('The fence blocks too much: ' + good.stderr[-400:])
         secret = [mine, *(p for p in (REAL_HERMES + '/auth.json', HOME + '/.codex/auth.json', HOME + '/.zsh_history') if os.path.exists(p))]
         if any(sh('cat "$1"', p).returncode == 0 for p in secret) or sh('echo y > "$1"', mine).returncode == 0 or sh('echo y > "$1"', BASE + '/fence-test').returncode == 0: stop('The fence does not hold, so nothing was started.')
