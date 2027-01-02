@@ -71,7 +71,7 @@ Claude works with API keys only. bhermes tells every provider its real name, so 
 
 ### The desktop app
 
-<img src="assets/desktop.png" width="720" alt="The desktop app on its page for accounts: a list of providers with a button to sign in to each">
+<img src="assets/desktop.png" width="720" alt="The desktop app: a chat where the agent fixed an export and asks before it runs a command">
 
 ```
 cd desktop
@@ -79,7 +79,11 @@ blood build -o bhermes-desktop --release
 ./bhermes-desktop
 ```
 
-It starts `bhermes` itself or connects to a running `bhermes serve`. See [desktop/README.md](desktop/README.md) for what it needs and
+Ready-made downloads for Windows and for Macs with Apple silicon, and how to open them, are in [docs/install.md](docs/install.md).
+A ChatGPT plan is used through [Codex](https://github.com/openai/codex) on the same computer: the app finds its sign-in, or starts it for you
+(`bhermes auth codex` in a terminal).
+
+The app starts `bhermes` itself or connects to a running `bhermes serve`. See [desktop/README.md](desktop/README.md) for what it needs and
 [desktop/SCREENS.md](desktop/SCREENS.md) for its screens.
 
 ## What works
@@ -116,7 +120,7 @@ Settings keep the names Hermes uses. Files on LINE need `LINE_PUBLIC_URL` (https
 - **Desktop app**: group chats of agents, downloading and running local models, the remote display, wake word and live voice, moving a whole setup to another machine, pets, the app's own plugins, web pages inside the window (they open in the browser).
 - **Voice**: real-time speech models and live transcription.
 - **Browser**: copying a real Chrome profile, Camofox, Lightpanda.
-- **Small things**: achievements, reading pictures of text, Windows and launchd specifics.
+- **Small things**: achievements, reading pictures of text.
 - Hermes's original web app and its session hand-off between machines.
 
 ## Benchmark
@@ -260,7 +264,8 @@ The newer parts (accounts, desktop app, more of chats, MCP and memory) had their
 - The check of risky commands was compared with 7,357 commands from Hermes's own tests. PowerShell commands and scripts piped
   into a remote shell still run without asking.
 - **No account sign-in was tried with a real provider.** They ran against stand-ins that follow Hermes's code.
-- Only Linux was tested. The desktop app was drawn with software Vulkan; on macOS and Windows it has never run.
+- Linux, Windows x64 and macOS on Apple silicon are tested on GitHub's machines, not on anybody's own computer. On Windows, commands need Git for Windows,
+  and starting its bash makes each command slower than on the other systems.
 - Blood is at version 0.0.30 and calls itself pre-alpha, so expect breaking changes. Two gaps needed
   workarounds: its SQLite has no `snippet()`, and a database connection cannot be shared between tasks.
 - Blood downloads its TLS library from `anoma.ly`. That host was blocked on the build machine, so the

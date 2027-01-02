@@ -98,6 +98,7 @@ fn webhooks_draw(a: App, mut v: ui.View<Msg>) {
 - **Long lists**: keep a `Rows`, name it in `lists`, draw with `rows` or `table`.
 - **Parts of a page**: `settings/model` is the route `settings`; `route_rest(a.route)` is `model`. Panels on the right have `place: .Panel`.
 - **Kept between runs**: `a.keep("webhooks.sort", "name")` and `a.prefs.kept("webhooks.sort")`.
+- Ink (`act`) is what can be pressed: main buttons, switches, ticks. Red (`link`, `brand`) is what is alive: where one is, the caret, what runs, the send button. Rust (`pick`, `chosen`) is the ground of what is chosen and of the user's messages. Cards have no border, fields do.
 - Colours only from `a.t`, icons only from `widgets/icon.blood`, one primary button in a view. Look at it in dark, light and 520 points wide.
 
 A new screen that is not in the table yet needs one line in each of `screens.blood` (two places), `msg.blood` and `app.blood`.
@@ -128,7 +129,7 @@ node desktop/shot.mjs chat out.png --do 'type Hello {{"final":"Good **day**."}}'
 node desktop/shot.mjs --window                         # the real window, on $DISPLAY
 ```
 
-`tests/server/settings.mjs` and `signin.mjs` drive the app in the same way through the settings, the first start and the sign-in, and look at the files that come out.
+`tests/server/settings.mjs` and `signin.mjs` drive the app in the same way through the settings, the first start and the sign-in, and look at the files that come out. `tests/server/planlist.mjs` is an invented ChatGPT plan with sign-in, model list and answers, and `speed.mjs` checks Fast, Ultrafast and the levels of thinking with it.
 
 `SHOT_HOME=DIR` keeps the home folder for the next run, `PORT` is the model's port. What stands in `{{…}}` in a prompt decides what the model does:
 `{"think":"…","steps":[[["terminal",{"command":"ls"}]]],"final":"…","wait":50}`, `wait` in ms before each word.
