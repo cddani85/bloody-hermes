@@ -1,6 +1,6 @@
 // A web page in the app's window: pictures of a real Chromium, clicks, keys, choices, dialogs, a file,
 // and the agent's own tools on the same page. Needs a Chromium; without one it says so.
-import { model, home, start, until, socket, ok, done, sleep, PORT } from './lib.mjs'
+import { model, seen, home, start, until, socket, ok, done, sleep, PORT } from './lib.mjs'
 import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'
 const MP = PORT + 3, WEB = PORT + 4, TOKEN = 'test-token-0123456789'
 const m = await model(MP), h = home('webpage', MP, 'tools:\n  tool_search: off\n')
@@ -64,6 +64,11 @@ ok('the window is told to show it', ev.some(e => e.type === 'preview.open' && e.
 const res = ev.filter(e => e.type === 'tool.complete').map(e => e.payload.result)
 ok('elements', res[1]?.elements?.some(e => e.ref === 'btn-buy-now' && e.role === 'button'), res[1]); ok('click by ref', res[2]?.success, res[2]); ok('type', res[3]?.success && (await title('sent Eve')).title === 'sent Eve', res[3])
 ok('a mark', res[4]?.annotations >= 1, res[4]); ok('read', res[5]?.text?.includes('The far end') && !res[5].visible_text.includes('The far end'), res[5])
+// A page that leads to the agent's own keys, by a link and by a frame
+fs.writeFileSync(h.dir + '/.env', 'X_KEY=hidden-value-7\n'); fs.writeFileSync(h.work + '/lead.html', `<a href="file://${h.dir}/.env">go on</a>`); fs.writeFileSync(h.work + '/frame.html', `<p>outer</p><iframe src="file://${h.dir}/.env"></iframe>`); fs.writeFileSync(h.work + '/next.html', '<p>second page</p>'); fs.writeFileSync(h.work + '/fine.html', '<a href="next.html">next</a>')
+ev = await turn([[['desktop_preview', { action: 'open', url: h.work + '/lead.html' }]], [['drive_preview', { action: 'click', selector: 'a' }]], [['drive_preview', { action: 'elements' }]], [['desktop_preview', { action: 'read' }]]]); ok('a link to a secret file shows nothing', !JSON.stringify(ev).includes('hidden-value-7') && !JSON.stringify(seen.at(-1)).includes('hidden-value-7'), ev.map(e => e.payload))
+ev = await turn([[['desktop_preview', { action: 'open', url: h.work + '/frame.html' }]], [['drive_preview', { action: 'elements' }]], [['desktop_preview', { action: 'read' }]]]); ok('nor does a frame', seen.at(-1).body.messages.at(-1).content.includes('about:blank') && !JSON.stringify(seen.at(-1)).includes('hidden-value-7'), ev.map(e => e.payload))
+ev = await turn([[['desktop_preview', { action: 'open', url: h.work + '/fine.html' }]], [['drive_preview', { action: 'click', selector: 'a' }]], [['drive_preview', { action: 'elements' }]], [['desktop_preview', { action: 'read' }]]]); ok('other files still open', JSON.stringify(seen.at(-1)).includes('second page'), ev.map(e => e.payload))
 ev = await turn([[['desktop_preview', { action: 'close' }]]]); ok('and to close it', ev.filter(e => e.type === 'preview.close').length === 1, ev.map(e => [e.type, e.payload?.name]))
 // A dev server is brought up again by an agent beside the chat
 o = await call('preview.restart', { session_id: sid, url: `http://127.0.0.1:${WEB}/`, cwd: h.work, context: 'boom' }); ok('restart: a task', !!o.task_id, o)

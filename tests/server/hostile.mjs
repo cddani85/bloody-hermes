@@ -31,6 +31,8 @@ ok('no package manager was called', !fs.existsSync(h.dir + '/installed'), (() =>
 // Files
 fs.symlinkSync(h.dir + '/config.yaml', h.work + '/innocent.txt'); fs.writeFileSync(h.dir + '/.env', 'X_KEY=hidden-value\n'); fs.symlinkSync(h.dir + '/.env', h.work + '/b.txt'); fs.symlinkSync(h.dir, h.work + '/dir')
 for (const p of [h.work + '/b.txt', h.work + '/dir/.env', h.work + '/x/../dir/.env', h.dir + '/../' + h.dir.split('/').pop() + '/.env']) for (const k of ['read-text', 'read-data-url', 'download']) { const t = await (await get(`/api/fs/${k}?path=${encodeURIComponent(p)}`)).text(); ok(`${k} ${p}`, !t.includes('hidden-value') && !t.includes(Buffer.from('X_KEY=hidden-value\n').toString('base64')), t.slice(0, 100)) }
+fs.mkdirSync(h.dir + '/bot-desktop/browser/Default', { recursive: true }); fs.writeFileSync(h.dir + '/bot-desktop/browser/Default/Cookies', 'hidden-value')
+ok('sign-ins on the bot\'s screen are not readable', (await get(`/api/fs/read-text?path=${encodeURIComponent(h.dir + '/bot-desktop/browser/Default/Cookies')}`)).status === 403)
 ok('a pipe or device does not block', await Promise.race([get('/api/fs/read-text?path=/dev/zero').then(r => r.status >= 400), sleep(3000)]))
 // A client that never reads, and many that say nothing
 const lazy = net.connect(port, '127.0.0.1').on('error', () => {}); lazy.write(key); lazy.pause(); const idle = Array.from({ length: 200 }, () => net.connect(port, '127.0.0.1').on('error', () => {})); await sleep(300); ok('with 200 silent clients', await fine())
