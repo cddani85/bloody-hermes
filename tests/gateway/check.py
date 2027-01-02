@@ -11,7 +11,7 @@ M, T, D = (f'http://127.0.0.1:{PORT + i}' for i in range(3))
 at = lambda n: PORT + 3 + n
 TMP = tempfile.mkdtemp(prefix='bhermes-gateway-'); H = TMP + '/home'; W = TMP + '/work'
 env = {k: v for k, v in os.environ.items() if not re.search('proxy|_KEY$|_TOKEN$|^B?HERMES_', k, re.I)}
-env.update(BHERMES_HOME=H, HOME=TMP)
+env.update(BHERMES_HOME=H, HOME=TMP, XAI_BASE_URL=D + '/xai/v1')
 procs, good, bad = [], 0, []
 
 def finish():
@@ -110,6 +110,7 @@ platforms:
         noted: {{prompt: "news {{n}}", secret: hooksecret, deliver: matrix, deliver_only: true, mirror_to_session: true, deliver_extra: {{chat_id: "!dm:hs"}}}}
 ''')
 put(H + '/.env', '''OPENAI_API_KEY=main-key
+XAI_API_KEY=xkey
 TELEGRAM_BOT_TOKEN=1:tok
 DISCORD_BOT_TOKEN=dtok
 DISCORD_ALLOWED_USERS=31
@@ -435,6 +436,32 @@ def voice():
     check('66>' not in json.dumps(out('discord')), 'voice: a stranger is not heard'); check(any('Voice channel now' in json.dumps(x['messages']) for x in js(M + '/log')), 'voice: the model knows who is there')
     clear(); dc('<@900> /voice leave', ch='70', guild='G1'); see('discord', 'Left voice channel'); until(lambda: js(D + '/ctl/dcstate')['call'] is None, 'the end of the call')
 
+def live():
+    if not shutil.which('ffmpeg'): return
+    x = lambda *e: js(D + '/ctl/xai', list(e)); got = lambda: [e['xai'] for e in sent() if 'xai' in e]; items = lambda t: [e['item'] for e in got() if e.get('item', {}).get('type') == t]
+    said = lambda: [i['content'][0]['text'] for i in items('force_message')]; outs = lambda: [json.loads(i['output']) for i in items('function_call_output')]
+    def heard(u, text=None, **call):
+        x({'type': 'input_audio_buffer.speech_started', 'item_id': u}, {'type': 'input_audio_buffer.speech_stopped', 'item_id': u}, {'type': 'response.created', 'response': {'id': 'R' + u}})
+        if call: x({'type': 'response.output_item.done', 'item': {'type': 'function_call', 'status': 'completed', 'call_id': 'c' + u, 'name': call['name'], 'arguments': json.dumps(call['args'])}})
+        if text: x({'type': 'conversation.item.input_audio_transcription.completed', 'item_id': u, 'transcript': text})
+        x({'type': 'response.done', 'response': {'id': 'R' + u, 'status': 'completed'}})
+    run('config', 'set', 'voice.grok_live.discord', 'true'); js(D + '/ctl/dc', {'t': 'GUILD_CREATE', 'd': {'id': 'G1', 'voice_states': [{'user_id': '31', 'channel_id': '80'}, {'user_id': '66', 'channel_id': '80'}], 'members': [{'user': {'id': '31', 'username': 'ann'}}]}})
+    clear(); dc('<@900> /voice join', ch='70', guild='G1', who='31'); see('discord', 'realtime supervisor', 20); until(lambda: 'Hey, what can I do?' in said(), 'the greeting'); g = got()
+    check(g[0]['as'].startswith('xai-client-secret.eph-') and 'grok-voice-latest' in g[0]['open'] and 'xkey' not in json.dumps(g) and [t['name'] for t in g[1]['session']['tools']] == ['ask_hermes', 'steer_hermes', 'cancel_hermes'], 'live: the session', g[:2])
+    clear(); js(D + '/ctl/q/voice', '66'); time.sleep(.8); check(not [e for e in got() if 'loud' in e], 'live: a stranger is not sent to xAI'); js(D + '/ctl/q/voice', '31'); until(lambda: [e for e in got() if 'loud' in e], 'the voice of an allowed person')
+    clear(); heard('u1', 'what is up', name='ask_hermes', args={'request': 'say one'}); until(lambda: outs(), 'the answer to a call'); check(outs()[0]['status'] == 'ignored' and [e for e in got() if e.get('type') == 'response.cancel'], 'live: words to others start nothing', outs())
+    clear(); heard('u2', 'Hermes, say two', name='ask_hermes', args={'request': '/yolo two'}); until(lambda: said(), 'the answer aloud'); check(outs()[0]['status'] == 'working' and 'two' in said()[0] and quiet('discord', 'two'), 'live: the answer is said and not written, and a request is no command', (outs(), said())); idle()
+    check(any('/yolo two' in json.dumps(m['messages'][-1]) for m in js(M + '/log')), 'live: the request is a turn of the chat')
+    clear(); heard('u3', None, name='ask_hermes', args={'request': 'say three'}); until(lambda: outs(), 'a call without words', 5); check(outs()[0]['status'] == 'ignored', 'live: without words the request is looked at', outs())
+    clear(); heard('u4', 'Hermes slow', name='ask_hermes', args={'request': 'slow'}); until(lambda: outs(), 'the slow one'); time.sleep(.5); heard('u5', 'Hermes change', name='ask_hermes', args={'request': 'say four'}); until(lambda: len(outs()) > 1, 'busy'); heard('u6', 'go on', name='steer_hermes', args={'message': 'say five'})
+    until(lambda: said(), 'the changed answer', 15); check([o.get('status') for o in outs()] == ['working', 'busy', 'steered'] and 'say five' in said()[0] and len(said()) == 1 and 'word' not in said()[0], 'live: one task at a time, and a change cuts it', (outs(), said())); idle()
+    clear(); x({'type': 'response.output_audio.delta', 'item_id': 'a1', 'delta': base64.b64encode(b'\x10\x20' * 12000).decode()}); s = until(lambda: [e for e in sent() if e.get('p') == '/dv/play'], 'sound'); check(s[0]['a']['loud'] and 24 <= s[0]['a']['frames'] <= 45, 'live: its voice is heard', s)
+    clear(); x({'type': 'response.output_audio.delta', 'item_id': 'a2', 'delta': base64.b64encode(b'\x10\x20' * 240000).decode()}); time.sleep(.3); heard('u7'); t = until(lambda: [e for e in got() if e.get('type') == 'conversation.item.truncate'], 'the cut')[-1]; check(t['item_id'] == 'a2' and 100 < t['audio_end_ms'] < 3000, 'live: who speaks interrupts it', t)
+    clear(); dc('<@900> typed words', ch='70', guild='G1', who='31'); see('discord', 'typed words'); idle(); check(not said() and not [e for e in sent() if e.get('p') == '/dv/play'], 'live: typed words are answered in writing alone')
+    clear(); x('drop'); until(lambda: [e for e in got() if 'open' in e], 'a new connection', 15); check('Hey, what can I do?' not in said(), 'live: it connects again without another greeting')
+    clear(); js(D + '/ctl/fail', {'p': '/xai/v1/realtime/client_secrets', 'm': 'POST', 's': 401, 'b': {}}); x('drop'); see('discord', 'Realtime voice lost', 15); js(D + '/ctl/q/voice', '31'); see('discord', '<@31>: spoken words'); check(True, 'live: the usual way goes on when it ends')
+    clear(); dc('<@900> /voice leave', ch='70', guild='G1'); see('discord', 'Left voice channel'); run('config', 'set', 'voice.grok_live.discord', 'false'); check('eph-' not in log() and 'xkey' not in log(), 'live: no secrets in the log')
+
 def whatsapp():
     clear(); wp('hello'); s = see('whatsapp', 'echo 1: hello'); check(s['a']['chat'] == '491@s.whatsapp.net', 'whatsapp: the chat', s)
     wp('by hidden id', who='777', chat='777@lid'); see('whatsapp', 'echo 2: by hidden id'); idle()
@@ -503,7 +530,7 @@ def restart():
 node('model.mjs', PORT); node('telegram.mjs', PORT + 1); node('telegram.mjs', at(6), TOKEN='2:tok'); node('platforms.mjs', PORT + 2, CERTS=CERTS); time.sleep(.5)
 began = time.time(); gateway()
 for p in ('telegram', 'discord', 'slack', 'signal', 'mattermost', 'matrix', 'ntfy', 'line', 'google_chat', 'teams', 'whatsapp_cloud', 'whatsapp', 'buzz', 'photon', 'msgraph_webhook'): until(lambda: p + ': connected' in log(), f'{p} to connect; the log says {log()}', 15)
-for f in (telegram, tgapp, picker, typed_answers, signal_, ntfy, files, discord, slack, matrix, whatsapp, line, buzz, photon, msgraph, meetings, signin, voice, extras, profiles, jobs, webhook, kanban, restart):
+for f in (telegram, tgapp, picker, typed_answers, signal_, ntfy, files, discord, slack, matrix, whatsapp, line, buzz, photon, msgraph, meetings, signin, voice, live, extras, profiles, jobs, webhook, kanban, restart):
     if ONLY and f.__name__.strip('_') != ONLY: continue
     t = time.time()
     try: f()

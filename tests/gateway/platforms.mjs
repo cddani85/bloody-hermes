@@ -1,7 +1,7 @@
 // Fake endpoints of every platform but Telegram, all on one port, told apart by path prefix.
 // `/ctl/...` is how the test makes messages arrive and reads what the gateway sent.
 import http from 'node:http'; import {accept,body,parse} from './ws.mjs'; import * as apps from './apps.mjs'
-const Q={},BZ=[]
+const Q={},BZ=[];let X=[]
 const PORT=+(process.env.PORT||18450); let log=[],n=100,mm=[],sse=[],nt=[],mxq=[],mxw=[],since=0,fail=[]
 const mxev=[],waq=[];let waw=[]
 const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=200,h={})=>{r.writeHead(s,{'content-type':'application/json',...h});r.end(JSON.stringify(o))}
@@ -34,6 +34,9 @@ const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=20
   if(g.endsWith('/onlineMeetings'))return J({value:[{id:'M1'}]}); if(/onlineMeetings\/M\d$/.test(g))return J({id:'M',subject:g.endsWith('M1')?'Weekly <sync>':'Talk',startDateTime:'2026-02-01T10:00:00Z'})
   if(g==='v1.0/subscriptions'&&q.method==='GET')return J({value:[{id:'OLD',resource:'r',expirationDateTime:new Date(Date.now()+36e5).toISOString()},{id:'FAR',resource:'r',expirationDateTime:new Date(Date.now()+60*36e5).toISOString()}]})
   if(g.includes('/subscriptions'))return J({id:'NEW',expirationDateTime:a.expirationDateTime}); return J({id:'msg1',webUrl:'https://teams.example/1'},201)}
+ // xAI's live voice: what comes in over the socket is logged, sound only as loud or not
+ if(p==='/xai/v1/realtime/client_secrets'){rec();return auth==='Bearer xkey'?J({value:'eph-'+(++n)}):J({error:'no'},401)}
+ if(p==='/ctl/xai'){for(const e of JSON.parse(raw))if(e==='drop'){X.forEach(c=>c.drop())}else X.forEach(c=>c.send(e));return J({n:X.length})}
  // a server of one's own that makes Telegram bots, and Photon's pages
  if(p.startsWith('/tgo/')){rec();if(q.method==='POST')return J({pairing_id:'pp/1',poll_token:'polltok',suggested_username:'ann_bot',deep_link:'https://t.me/newbot/mgr/ann_bot?name=x',expires_at:'2099-01-01T00:00:00Z'})
   if(auth!=='Bearer polltok'||p!=='/tgo/v1/telegram/pairings/pp%2F1')return J({},401);Q.tgo=(Q.tgo||0)+1;return J(Q.tgo<2?{status:'waiting'}:{status:'ready',token:'1:tok',bot_username:'ann_bot',owner_user_id:77})}
@@ -80,5 +83,6 @@ const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=20
  // bluebubbles
  if(p.startsWith('/bb/')){if(u.searchParams.get('password')!=='bpw'&&u.searchParams.get('guid')!=='bpw')return J({status:401},401);rec();if(p.includes('/attachment/')&&p.endsWith('/download'))return r.end('bb file');if(p.endsWith('/webhook')&&q.method==='GET')return J({status:200,data:[]});return J({status:200,data:{guid:'B'+(++n)}})}
  rec();J({},404)})
-srv.on('upgrade',(q,s)=>{if(apps.upgrade(q,s,PORT))return;const c=accept(q,s,{text:t=>{const m=JSON.parse(t);log.push({ws:m});if(m.action==='authentication_challenge'){c.send({status:m.data.token==='mtok'?'OK':'FAIL',seq_reply:m.seq});c.send({event:'hello'})}},close:()=>{mm=mm.filter(x=>x!==c)}});mm.push(c)})
+srv.on('upgrade',(q,s)=>{if(q.url.startsWith('/xai/')){log.push({xai:{open:q.url,as:q.headers['sec-websocket-protocol']}});const c=accept(q,s,{text:t=>{const m=JSON.parse(t);if(m.type==='input_audio_buffer.append'){const b=Buffer.from(m.audio,'base64');if(b.some(x=>x))log.push({xai:{loud:b.length}});return}log.push({xai:m});if(m.type==='session.update')c.send({type:'session.updated'});if(m.type==='response.create'||m.item?.type==='force_message'){const id='r'+(++n);c.send({type:'response.created',response:{id}});c.send({type:'response.done',response:{id,status:'completed'}})}},close:()=>{X=X.filter(x=>x!==c)}});X.push(c);return}
+ if(apps.upgrade(q,s,PORT))return;const c=accept(q,s,{text:t=>{const m=JSON.parse(t);log.push({ws:m});if(m.action==='authentication_challenge'){c.send({status:m.data.token==='mtok'?'OK':'FAIL',seq_reply:m.seq});c.send({event:'hello'})}},close:()=>{mm=mm.filter(x=>x!==c)}});mm.push(c)})
 srv.listen(PORT,'127.0.0.1')

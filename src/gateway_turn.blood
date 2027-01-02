@@ -84,7 +84,7 @@ layer ChatTalk.Live: ChatTalk {
 }
 
 /// How much a chat shows, from `display.platforms.NAME`, `display` and the platform's own level.
-pub struct ChatLook { pub stream: bool, pub every_ms: i64, pub least: u64, pub cursor: str, pub tools: str, pub preview: u64, pub interim: bool, pub detail: bool, pub group: str = "accumulate", pub tidy: bool = false, pub thoughts: bool = false, pub long_ms: i64 = 0 }
+pub struct ChatLook { pub stream: bool, pub every_ms: i64, pub least: u64, pub cursor: str, pub tools: str, pub preview: u64, pub interim: bool, pub detail: bool, pub group: str = "accumulate", pub tidy: bool = false, pub thoughts: bool = false, pub quiet: bool = false, pub long_ms: i64 = 0 }
 
 fn look_opt(c: Config, platform: str, key: str, fallback: str) -> str { c.at("display.platforms.$platform.$key", if key == "streaming" { fallback.clone() } else { c.at("display.$key", fallback) }) }
 
@@ -196,7 +196,7 @@ fn talk_pump(c: Config, to: Source, key: str, k: ChatLook, reply_to: str, turn: 
     let beat = ""
     let drafts = k.stream && tg_drafts(c, to)
     let drafted: u64 = 0
-    defer { if caps.typing_ms > 0 { chat_typing_end(c, to) } }
+    defer { if caps.typing_ms > 0 && !k.quiet { chat_typing_end(c, to) } }
     loop {
         if !GwHub.get("cancel:$key").is_empty() {
             turn.cancel()
@@ -216,7 +216,7 @@ fn talk_pump(c: Config, to: Source, key: str, k: ChatLook, reply_to: str, turn: 
                 if k.tidy && !beat.is_empty() { GwHub.set("beat:$key", beat) }
             }
         }
-        if caps.typing_ms > 0 && now - typed >= caps.typing_ms.to_i64() && GwHub.get("pause:$key").is_empty() {
+        if caps.typing_ms > 0 && !k.quiet && now - typed >= caps.typing_ms.to_i64() && GwHub.get("pause:$key").is_empty() {
             typed = now
             chat_typing(c, to)
         }
@@ -584,6 +584,10 @@ pub fn lane_worker(c: Config, key: str, job: u64) needs { Chat, Api, GwHub, Llm,
             next = GwHub.follow(key)
             continue
         }
+        if !dl_begins(e, key) {
+            next = GwHub.follow(key)
+            continue
+        }
         let done: Option<()> = try {
             provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { if e.op == "ask" { asked_outside(c, key, e)? } else { chat_turn(c, key, e)? } }
         }
@@ -699,6 +703,14 @@ fn chat_turn(c0: Config, key: str, e: Event) needs { Chat, Api, GwHub, Llm, Web,
         k.interim = false
         k.tools = "off"
     }
+    let silent = dl_quiet(c, e)
+    if silent {
+        k.quiet = true
+        k.stream = false
+        k.interim = false
+        k.tools = "off"
+        k.long_ms = 0
+    }
     let mine = e.op == "again" || e.op == "slash" || e.op.starts_with("due:")
     let text = if mine { e.text.clone() } else { "${dv_note(e.src, key)}${heard_text(c, e, incoming_text(c, e))}" }
     let kind = if e.op.starts_with("due:") { e.op[4..].clone() } else { "user" }
@@ -792,11 +804,17 @@ fn chat_turn(c0: Config, key: str, e: Event) needs { Chat, Api, GwHub, Llm, Web,
             gw_tell(c, "agent:end", ended)
             if ok { let _ = sql"DELETE FROM gw_meta WHERE name = ${"resumed:${g.sid}"}".exec()? }
             match end {
-                .Ok(said) => if is_silent(said) || says_silence(c, said) { gw_log("$key: the model chose not to answer") } else {
+                .Ok(said) => if is_silent(said) || says_silence(c, said) {
+                    let _ = dl_done(e, "", false, true)
+                    gw_log("$key: the model chose not to answer")
+                } else {
                     let foot = answer_footer(c, to.platform, ag.cfg.model, ag.last_prompt, ag.cfg.context_length.to_i64(), cwd)
                     let full = "${if k.thoughts { thoughts_block(c, to.platform, ChatTalk.think("")) } else { "" }}$said${if foot.is_empty() { "" } else { "\n\n$foot" }}"
                     let note = if to.platform == "a2a" { 0 } else { outbox_put(to, full) }
-                    let sent = give_answer(c, e, open, full)
+                    let sent = if silent && dl_done(e, said, false, false) { give_files(c, e, said) } else {
+                        if !silent { let _ = dl_done(e, said, false, true) }
+                        give_answer(c, e, open, full)
+                    }
                     if note != 0 { outbox_end(note, sent) }
                     // The list of tool calls goes once the answer is there.
                     if k.tidy && sent {
@@ -810,12 +828,13 @@ fn chat_turn(c0: Config, key: str, e: Event) needs { Chat, Api, GwHub, Llm, Web,
                 .Err(x) => {
                     // What was written so far stays, without the cursor.
                     if open is .Some(i) && !all[i].ids.is_empty() { let _ = show_bubble(c, to, i, all[i], hide_media(c, all[i].text), true, false, e.id) }
-                    if why.is_empty() {
+                    if why.is_empty() && silent && dl_done(e, failure_text(x.why), false, false) { gw_log("$key: the turn failed: ${x.why}") } else if why.is_empty() {
                         gw_log("$key: the turn failed: ${x.why}")
                         let _: Option<Vec<str>> = try send_text(c, to, failure_text(x.why), e.id, [])
                     }
                 }
             }
+            if end is .Err(_) && !why.is_empty() { let _ = dl_done(e, "", true, true) }
             // A goal or loop goes on with a turn of its own, after whatever people wrote meanwhile.
             if why.is_empty() && e.op != "compress" && to.platform != "a2a" {
                 let next = turn_done(ag, kind, text, end, ag.api_calls - before)
@@ -862,6 +881,14 @@ fn give_answer(c: Config, e: Event, open: Option<u64>, said: str) -> bool needs 
     let bad = send_files(c, e.src, a.files, a.as_voice, a.as_document)
     if !bad.is_empty() { let _: Option<Vec<str>> = try send_text(c, e.src, std.text.join(bad, "\n"), "", []) }
     good
+}
+
+/// Only the files of an answer whose words go elsewhere.
+fn give_files(c: Config, e: Event, said: str) -> bool needs { Chat, Api, GwHub } {
+    let a = take_media(c, said)
+    let bad = send_files(c, e.src, a.files, a.as_voice, a.as_document)
+    if !bad.is_empty() { let _: Option<Vec<str>> = try send_text(c, e.src, std.text.join(bad, "\n"), "", []) }
+    true
 }
 
 pub fn reactions_on(c: Config, platform: str) -> bool {
