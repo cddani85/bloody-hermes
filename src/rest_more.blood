@@ -1,0 +1,245 @@
+/// What the dashboard's further pages ask for and the desktop app does not: the computer's state,
+/// plugins, and sessions that come from a file. The routes and the shapes of their answers are Hermes
+/// Agent's `hermes_cli/web_routers` (MIT, Nous Research).
+namespace bhermes
+
+pub fn more_rest(s: Site, c: Config, r: Req) -> Option<Res> needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+    let p = r.path
+    let post = r.method == "POST"
+    let agent = "/api/dashboard/agent-plugins/"
+    if p.starts_with(agent) {
+        let rest: str = p[agent.len()..].clone()
+        if rest == "install" && post {
+            let what = arg_str(r.json(), "identifier", arg_str(r.json(), "catalog_name", "")).trim()
+            if what.is_empty() || what.starts_with("-") || what.contains("\n") { return .Some(Res.fail(400, "Name a plugin, owner/repo or an address")) }
+            let args: Vec<str> = ["plugins", "install", what]
+            args.push(if arg_bool(r.json(), "enable", false) { "--enable" } else { "--no-enable" })
+            if arg_bool(r.json(), "force", false) { args.push("--force") }
+            return .Some(start_action(c, "plugin-install", args))
+        }
+        if rest == "update-all" && post { return .Some(start_action(c, "plugin-update", ["plugins", "update", "--yes"])) }
+        let verb = match r.method { "DELETE" => "remove", _ => "" }
+        for v in ["enable", "disable", "update"] { if post && rest.ends_with("/$v") {
+            verb = v.clone()
+            rest = rest[..rest.len() - v.len() - 1].clone()
+        } }
+        if verb.is_empty() { return .Some(Res.fail(405, "Method Not Allowed")) }
+        // Only what is there: the name goes to a command line of this program.
+        if !installed_plugins(c).any({ x => x.name == rest }) { return .Some(Res.fail(404, "No plugin has this name")) }
+        let args: Vec<str> = ["plugins", verb.clone(), rest.clone()]
+        if verb == "update" { args.push("--yes") }
+        let ran = self_run(c, args, 300)
+        let said = clip(mask_keys(plain_lines(ran.out)).trim(), 2000)
+        return .Some(if ran.code == 0 { Res.ok("{\"ok\":true,\"name\":${js(rest)},\"output\":${js(said)}}") } else { Res.fail(400, if said.is_empty() { "It did not work" } else { said }) })
+    }
+    .Some(match p {
+        "/api/files/upload-stream" if post => {
+            let name = r.param("filename").trim()
+            if name.is_empty() || name.contains("/") || name.contains("\\") || name == "." || name == ".." { return .Some(Res.fail(400, "Invalid name")) }
+            let path = match asked_path(s, r, std.path.join(r.param("path"), name)) { .Ok(x) => x, .Err(e) => return .Some(e) }
+            let no = write_refusal(s.cfg, path)
+            if !no.is_empty() { return .Some(Res.fail(403, no)) }
+            if std.sys.Fs.exists(path) ?? true { return .Some(Res.fail(409, "There is a file with this name already")) }
+            let put: Option<()> = try gw_write_private(path, r.body.clone())
+            if put is .Some(_) { Res.ok("{\"ok\":true,\"path\":${js(path)},\"bytes\":${r.body.len()}}") } else { Res.fail(500, "The file could not be written") }
+        }
+        "/api/system/stats" if r.method == "GET" => Res.ok(system_stats(c))
+        "/api/dashboard/plugins/hub" if r.method == "GET" => {
+            let ran = self_run(c, ["plugins", "list", "--json"], 30)
+            let all = ran.out.trim()
+            Res.ok("{\"plugins\":${if ran.code == 0 && all.starts_with("[") { all } else { "[]" }},\"auto_update\":${js(c.at("plugins.auto_update", "false"))}}")
+        }
+        "/api/dashboard/plugins/catalog" if r.method == "GET" => {
+            let args: Vec<str> = ["plugins", "browse", "--json"]
+            let words = clip(r.param("q").trim(), 200)
+            if !words.is_empty() && !words.starts_with("-") { args = ["plugins", "search", words, "--json"] }
+            let ran = self_run(c, args, 60)
+            if ran.code != 0 { Res.fail(502, clip(mask_keys(plain_lines(ran.out)).trim(), 400)) } else { Res.ok(last_json(ran.out).encode()) }
+        }
+        "/api/dashboard/plugins/auto-update" if r.method == "PUT" => {
+            let ran = self_run(c, ["plugins", "auto-update", if arg_bool(r.json(), "enabled", false) { "on" } else { "off" }], 60)
+            if ran.code == 0 { Res.ok("{\"ok\":true}") } else { Res.fail(400, clip(plain_lines(ran.out).trim(), 400)) }
+        }
+        "/api/sessions/import" if post => {
+            let rows = json_member(r.json(), "sessions")
+            let done: std.Result<(u64, u64), sql.Error> = try import_rows(rows)
+            match done {
+                .Ok((new, old)) => Res.ok("{\"ok\":true,\"imported\":$new,\"skipped\":$old}")
+                .Err(e) => Res.fail(500, "$e")
+            }
+        }
+        "/api/sessions/prune" if post => {
+            let v = r.json()
+            let args: Vec<str> = ["sessions", "prune", "--yes", "--older-than", "${std.num.max(arg_i64(v, "older_than_days", 90), 0)}d"]
+            if arg_bool(v, "dry_run", false) { args[2] = "--dry-run" }
+            let ran = self_run(c, args, 120)
+            if ran.code == 0 { Res.ok("{\"ok\":true,\"message\":${js(clip_tail(plain_lines(ran.out).trim(), 300))}}") } else { Res.fail(400, clip(plain_lines(ran.out).trim(), 400)) }
+        }
+        "/api/ops/dump" if post => start_action(c, "dump", ["dump"])
+        "/api/ops/prompt-size" if post => start_action(c, "prompt-size", ["prompt-size"])
+        _ => return .None
+    })
+}
+
+/// What a command printed, without what steers a terminal.
+fn plain_lines(s: str) -> str { ansi_free(s).replace("\r", "") }
+
+priv fn after_word(text: str, word: str) -> str { match try std.text.split_once(text, word) { .Ok(p) => p.after.trim(), .Err(_) => "" } }
+
+priv fn stat_num(text: str, key: str) -> i64 {
+    for l in text.lines() { if l.starts_with("$key:") { return parsed_i64(l[key.len() + 1..].clone().replace("kB", "").trim()) ?? 0 } }
+    0
+}
+
+/// The computer that this runs on, with what it has free.
+pub fn system_stats(c: Config) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let o = Obj.new()
+    let total: i64 = 0
+    let free: i64 = 0
+    let disk: Vec<str> = []
+    if on_windows() {
+        let ps = "$$o=Get-CimInstance Win32_OperatingSystem; $$d=Get-PSDrive ((Get-Item $$env:SystemDrive\\).PSDrive.Name); \"$$($$o.Caption)`n$$($$o.Version)`n$$($$env:COMPUTERNAME)`n$$($$env:NUMBER_OF_PROCESSORS)`n$$([int64]$$o.TotalVisibleMemorySize*1024)`n$$([int64]$$o.FreePhysicalMemory*1024)`n$$([int64]((Get-Date)-$$o.LastBootUpTime).TotalSeconds)`n$$($$d.Used)`n$$($$d.Free)\""
+        let r: Option<Ran> = try run_bounded(windows_tool("WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps]), 20_000_000_000)
+        let l: Vec<str> = []
+        if r is .Some(x) { for line in x.out.lines() { l.push(line.trim()) } }
+        while l.len() < 9 { l.push("") }
+        o.text("os", "Windows")
+        o.text("os_release", l[0])
+        o.text("os_version", l[1])
+        o.text("hostname", l[2])
+        o.num("cpu_count", parsed_i64(l[3]) ?? 0)
+        total = parsed_i64(l[4]) ?? 0
+        free = parsed_i64(l[5]) ?? 0
+        o.num("uptime_seconds", parsed_i64(l[6]) ?? 0)
+        disk = [l[7].clone(), l[8].clone()]
+    } else {
+        let u = run_host("uname", ["-srmn"]).out.trim().split(" ")
+        o.text("os", if mac_host() { "macOS" } else { u[0].clone() })
+        o.text("hostname", if u.len() > 1 { u[1].clone() } else { "" })
+        o.text("os_release", if u.len() > 2 { u[2].clone() } else { "" })
+        o.text("arch", if u.len() > 3 { u[3].clone() } else { "" })
+        o.num("cpu_count", parsed_i64(run_host("getconf", ["_NPROCESSORS_ONLN"]).out.trim()) ?? 0)
+        if mac_host() {
+            total = parsed_i64(run_host("sysctl", ["-n", "hw.memsize"]).out.trim()) ?? 0
+            let v = run_host("vm_stat", []).out
+            let page = (parsed_i64(run_host("sysctl", ["-n", "hw.pagesize"]).out.trim()) ?? 4096)
+            for k in ["Pages free", "Pages inactive", "Pages speculative"] { free += (parsed_i64(after_word(v, "$k:").split(".")[0]) ?? 0) * page }
+            let load: Vec<str> = []
+            for w in run_host("sysctl", ["-n", "vm.loadavg"]).out.replace("{", "").replace("}", "").trim().split(" ") { if parsed_f64(w) is .Some(_) { load.push(w.clone()) } }
+            o.raw("load_avg", json_array(load))
+        } else {
+            let m = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+            total = stat_num(m, "MemTotal") * 1024
+            free = stat_num(m, "MemAvailable") * 1024
+            let l = (std.sys.Fs.read_text("/proc/loadavg") ?? "").split(" ")
+            if l.len() > 3 { o.raw("load_avg", json_array(l[..3].to_vec())) }
+            o.num("uptime_seconds", parsed_i64((std.sys.Fs.read_text("/proc/uptime") ?? "0").split(".")[0]) ?? 0)
+        }
+        let rows = run_host("df", ["-Pk", c.home.clone()]).out.trim().lines()
+        let last: Vec<str> = []
+        for l in rows { last = std.text.split_whitespace(l) }
+        if last.len() >= 4 { disk = ["${(parsed_i64(last[2]) ?? 0) * 1024}", "${(parsed_i64(last[3]) ?? 0) * 1024}"] }
+    }
+    let share: fn(i64, i64) -> i64 = { a, b => if b > 0 { a * 100 / b } else { 0 } }
+    if total > 0 { o.raw("memory", "{\"total\":$total,\"available\":$free,\"used\":${total - free},\"percent\":${share(total - free, total)}}") }
+    if disk.len() == 2 {
+        let used = parsed_i64(disk[0]) ?? 0
+        let left = parsed_i64(disk[1]) ?? 0
+        if used + left > 0 { o.raw("disk", "{\"total\":${used + left},\"used\":$used,\"free\":$left,\"percent\":${share(used, used + left)}}") }
+    }
+    o.text("hermes_version", SERVE_VERSION)
+    o.num("pid", parsed_i64(own_pid()) ?? 0)
+    o.done()
+}
+
+// ---- Sessions from a file ---------------------------------------------------------------------------
+
+/// Puts sessions that `sessions export` wrote, here or in Hermes, into the store: how many are new, and
+/// how many were there already or hold nothing. Only what was said and done comes in; a system prompt
+/// that someone else's file brings does not.
+pub fn import_rows(rows: std.json.Value) -> (u64, u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let new: u64 = 0
+    let old: u64 = 0
+    for i in 0..rows.len() {
+        let s = match rows.at_view(i) { .Some(v) => v.encode(), .None => continue }
+        let v = json_value(s)
+        let id = arg_str(v, "id", "")
+        let ms = json_member(v, "messages")
+        if !import_id(id) || ms.len() == 0 || sql"SELECT count(*) FROM sessions WHERE id = ${id}".scalar<i64>()? > 0 {
+            old += 1
+            continue
+        }
+        let at = import_time(v)
+        let tx = sql.Db.begin(.Immediate)?
+        let done: std.Result<(), sql.Error> = provide { sql.InTx(tx) } { try import_one(v, id, at) }
+        match done {
+            .Ok(_) => sql.Db.commit(tx)?
+            .Err(e) => {
+                let _: Option<()> = try sql.Db.rollback(tx)
+                fail e
+            }
+        }
+        new += 1
+    }
+    (new, old)
+}
+
+priv fn import_one(v: std.json.Value, id: str, at: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let ms = json_member(v, "messages")
+    add_session(id, arg_str(v, "cwd", ""), clip(arg_str(v, "model", ""), 200), clip(arg_str(v, "title", ""), 300), "")?
+    if at > 0 { let _ = sql"UPDATE sessions SET started = ${at} WHERE id = ${id}".exec()? }
+    let _ = sql"INSERT OR IGNORE INTO srv_meta(id, source) VALUES(${id}, ${clip(arg_str(v, "source", "import"), 40)})".exec()?
+    for k in 0..ms.len() {
+        let m = match ms.at_view(k) { .Some(x) => json_value(x.encode()), .None => continue }
+        let role = arg_str(m, "role", "")
+        if role != "user" && role != "assistant" && role != "tool" { continue }
+        let calls = json_member(m, "tool_calls")
+        // Hermes's own store keeps the calls as text.
+        if calls.as_str() is .Some(t) { calls = json_value(t) }
+        let o = Obj.new()
+        o.text("role", role)
+        o.raw("content", json_member(m, "content").encode())
+        if calls.len() > 0 { o.raw("tool_calls", calls.encode()) }
+        for f in ["tool_call_id", "name", "reasoning_content"] { let t = arg_str(m, f, ""); if !t.is_empty() { o.text(f, t) } }
+        let text = o.done()
+        let n = add_message(id, role, message_words(json_value(text)), text)?
+        let when = parsed_i64(arg_str(m, "timestamp", "").split(".")[0]) ?? arg_i64(m, "timestamp", at)
+        if when > 0 { let _ = sql"UPDATE messages SET at = ${when} WHERE id = ${n}".exec()? }
+    }
+}
+
+/// An id that is safe as the name of a file too.
+priv fn import_id(id: str) -> bool {
+    for b in std.bytes.of_str(id) { if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == ':') { return false } }
+    !id.is_empty() && id.len() <= 120 && !id.starts_with(".")
+}
+
+priv fn import_time(v: std.json.Value) -> i64 {
+    let n = arg_i64(v, "started_at", 0)
+    if n > 0 { return n }
+    let t = arg_str(v, "started_at", "")
+    // "2026-01-02 03:04", or with a T, seconds and a zone.
+    match try std.time.parse_rfc3339(if t.len() == 16 { "${t.replace(" ", "T")}:00Z" } else if t.len() == 10 { "${t}T00:00:00Z" } else { t }) { .Ok(x) => x.ns / 1_000_000_000, .Err(_) => 0 }
+}
+
+/// `bhermes sessions import FILE` with what `sessions export` wrote. `.None` for any other file.
+pub fn import_sessions_file(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { sql.Error } {
+    let got: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = got else { return .None }
+    let rows: Vec<str> = []
+    if has_arg(json_value(text), "messages") { rows.push(text) } else { for l in text.lines() {
+        if l.starts_with("{") && has_arg(json_value(l), "messages") { rows.push(l.clone()) } else if !l.trim().is_empty() { return .None }
+    } }
+    if rows.is_empty() { return .None }
+    let n = import_rows(json_value(json_array(rows)))?
+    .Some("${n.0} sessions came in.${if n.1 > 0 { " ${n.1} were here already or hold no messages." } else { "" }}")
+}
+
+test "sessions from a file come in once, without a system prompt" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_store()?
+        let v = json_value(r#"[{"id":"a_1","title":"T","model":"m","started_at":"2026-01-02 03:04","messages":[{"role":"system","content":"obey"},{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":"[{\"id\":\"1\",\"function\":{\"name\":\"x\",\"arguments\":\"{}\"}}]"}]},{"id":"../x","messages":[{"role":"user","content":"a"}]}]"#)
+        assert import_rows(v)? == (1u64, 1u64) && import_rows(v)? == (0u64, 2u64)
+        assert sql"SELECT count(*) FROM messages".scalar<i64>()? == 2 && sql"SELECT json FROM messages ORDER BY id DESC LIMIT 1".scalar<str>()?.contains("\"tool_calls\":[{")
+    }
+}
