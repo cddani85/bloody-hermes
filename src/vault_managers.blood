@@ -1,0 +1,271 @@
+/// Logins out of Bitwarden and 1Password, through their own programs `bw` and `op`. The master password
+/// goes to that program alone; the key to the session that it gives lives in the memory of the server,
+/// until Lock or its end. Names, commands and rules are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+pub struct VaultManager { pub name: str, pub label: str, pub prefix: str, program: str }
+pub fn vault_managers() -> Vec<VaultManager> {
+    [VaultManager { name: "onepassword", label: "1Password", prefix: "op:", program: "op" }, VaultManager { name: "bitwarden", label: "Bitwarden", prefix: "bw:", program: "bw" }]
+}
+pub fn manager_named(name: str) -> Option<VaultManager> { for m in vault_managers() { if m.name == name { return .Some(m.clone()) } }; .None }
+pub fn manager_of(handle: str) -> Option<VaultManager> { for m in vault_managers() { if handle.starts_with(m.prefix) { return .Some(m.clone()) } }; .None }
+
+priv fn vm_program(c: Config, m: VaultManager) -> Option<str> needs { std.sys.Fs } {
+    let set = c.at("vault.${m.name}.binary_path", "")
+    if !set.is_empty() { let p = full_path(c, c.user_home, set); return if std.sys.Fs.exists(p) ?? false { .Some(p) } else { .None } }
+    for d in path_dirs(c.secret("PATH")) { if program_in(d, m.program) is .Some(p) { return .Some(p) } }
+    .None
+}
+pub fn vm_installed(c: Config, m: VaultManager) -> bool needs { std.sys.Fs } { vm_program(c, m) is .Some(_) }
+/// An installed one is a source of logins unless the person said no.
+pub fn vm_on(c: Config, m: VaultManager) -> bool needs { std.sys.Fs } { c.at("vault.${m.name}.enabled", "true") != "false" && vm_installed(c, m) }
+
+/// A token for machines takes the place of an unlock.
+priv fn vm_service(c: Config, m: VaultManager) -> str { if m.name == "onepassword" { c.secret(c.at("vault.onepassword.service_account_token_env", "OP_SERVICE_ACCOUNT_TOKEN")) } else { "" } }
+fn vm_key(c: Config, m: VaultManager) -> str { "session\n${c.home}\n${m.name}" }
+priv fn vm_token(c: Config, m: VaultManager) -> str needs { Front } {
+    let held = Front.held(vm_key(c, m))
+    if !held.is_empty() { held[0].clone() } else if m.name == "bitwarden" { c.secret("BW_SESSION") } else { "" }
+}
+pub fn vm_open(c: Config, m: VaultManager) -> bool needs { Front } { !vm_service(c, m).is_empty() || !vm_token(c, m).is_empty() }
+pub fn vm_lock(c: Config, m: VaultManager) needs { Front } { Front.hold(vm_key(c, m), "") }
+
+priv struct VmRan { code: i64, out: str, err: str }
+/// Runs the manager's program. `secret` goes to its input, or to `as_env` where it takes none there.
+priv fn vm_run(c: Config, m: VaultManager, args: Vec<str>, token: str, secret: str, as_env: str) -> std.Result<VmRan, str> needs { Sys } {
+    let .Some(exe) = vm_program(c, m) else { return .Err("${m.label} CLI (${m.program}) not found — install it or set vault.${m.name}.binary_path") }
+    let cmd = std.sys.command(exe)
+    cmd.args = args.clone()
+    let env: Vec<str> = []
+    for k in ["PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "BITWARDENCLI_APPDATA_DIR", "OP_CONFIG_DIR", "OP_LOAD_DESKTOP_APP_SETTINGS", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
+        let v = c.secret(k)
+        if !v.is_empty() { env.push("$k=$v") }
+    }
+    env.push("NO_COLOR=1")
+    if m.name == "onepassword" {
+        let account = c.at("vault.onepassword.account", "")
+        for k in ["OP_CONNECT_HOST", "OP_CONNECT_TOKEN"] { let v = c.secret(k); if !v.is_empty() { env.push("$k=$v") } }
+        if !account.is_empty() { env.push("OP_ACCOUNT=$account") }
+        if !vm_service(c, m).is_empty() { env.push("OP_SERVICE_ACCOUNT_TOKEN=${vm_service(c, m)}") } else if !token.is_empty() { env.push("${if account.is_empty() { "OP_SESSION" } else { "OP_SESSION_$account" }}=$token") }
+    } else if !token.is_empty() { env.push("BW_SESSION=$token") }
+    if !as_env.is_empty() { env.push("$as_env=$secret") }
+    cmd.env = .Some(env)
+    // What it complains about is kept apart from what it answers.
+    if (try make_private_dir(vault_dir(c))) is .Err(e) { return .Err("$e") }
+    let log = "${vault_dir(c)}/manager-${new_id()}.err"
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: if as_env.is_empty() && !secret.is_empty() { .Pipe } else { .Null }, stdout: .Capture, stderr: .File { path: log.clone() }, own_group: true, reset_sigpipe: true }) {
+        .Ok(x) => x
+        .Err(e) => return .Err("${m.program} did not start: $e")
+    }
+    if as_env.is_empty() && !secret.is_empty() { let _: Option<()> = try child.write_all(std.bytes.of_str("$secret\n").view_of()); child.close_stdin() }
+    let (b, end, late) = (std.bytes.Bytes.new(), std.sys.Clock.now() + 30_000_000_000, false)
+    loop {
+        if std.sys.Clock.now() > end || std.tasks.scope_cancelled() || b.len() > 32_000_000 { late = true; break }
+        match try child.read_stdout_within(mut b, 200_000_000) { .Ok(0) => break, .Ok(_) => {}, .Err(e) => if !(e.kind is .TimedOut) { break } }
+    }
+    let code: i64 = if late { -1 } else { match try child.wait_within(3_000_000_000) { .Ok(.Some(x)) => match x { .Code(n) => n.to_i64(), _ => -1 }, _ => -1 } }
+    child.abort()
+    let err = std.sys.Fs.read_text(log) ?? ""
+    let _: Option<()> = try std.sys.Fs.remove(log)
+    if late { return .Err("${m.program} timed out") }
+    let said = std.text.escape_term_hazards(clip(err.trim(), 300))
+    .Ok(VmRan { code, out: std.text.from_utf8_lossy(b.view_of()), err: if secret.is_empty() { said } else { said.replace(secret, "[REDACTED]") } })
+}
+
+/// Opens it with the master password. "" or why not.
+pub fn vm_unlock(c: Config, m: VaultManager, word: str) -> str needs { Sys, Front } {
+    if word.is_empty() { return "master password is required" }
+    let account = c.at("vault.onepassword.account", "")
+    let args: Vec<str> = if m.name == "bitwarden" { ["unlock", "--raw", "--nointeraction", "--passwordenv", "HERMES_BW_MASTER"] } else if account.is_empty() { ["signin", "--raw"] } else { ["signin", "--raw", "--account", account.clone()] }
+    let round = Front.held("locks\n${vm_key(c, m)}")
+    let r = match vm_run(c, m, args, "", word, if m.name == "bitwarden" { "HERMES_BW_MASTER" } else { "" }) { .Ok(r) => r, .Err(e) => return e }
+    let token = r.out.trim()
+    if r.code != 0 || token.is_empty() || token.contains("\n") {
+        let why = if std.text.ascii_lower_str(r.err).contains("not logged in") { "not logged in — run `${m.program} login` once in a terminal first" } else if r.err.is_empty() { "no session key" } else { r.err }
+        return "${m.label} unlock failed: $why"
+    }
+    // Lock was pressed while this was on its way.
+    if Front.held("locks\n${vm_key(c, m)}") != round { return "${m.label} was locked while unlocking; try again" }
+    Front.hold(vm_key(c, m), token)
+    if Front.held(vm_key(c, m)).is_empty() { "This session cannot keep an unlock${if m.name == "bitwarden" { ". Start with BW_SESSION set from `bw unlock --raw`" } else { "" }}." } else { "" }
+}
+
+priv fn vm_ask(c: Config, m: VaultManager, args: Vec<str>) -> std.Result<str, str> needs { Sys, Front } {
+    if !vm_open(c, m) { return .Err("locked") }
+    let r = vm_run(c, m, args, vm_token(c, m), "", "")?
+    if r.code == 0 { return .Ok(r.out) }
+    let low = std.text.ascii_lower_str(r.err)
+    if vm_service(c, m).is_empty() && [true for w in ["locked", "session", "sign in", "not signed in"] if low.contains(w)].contains(true) { vm_lock(c, m); return .Err("locked") }
+    .Err("${m.program} failed: ${clip(r.err, 200)}")
+}
+
+/// Its logins with a website, in the form of our own entries and with no secret. "locked" when it is.
+pub fn vm_items(c: Config, m: VaultManager) -> std.Result<Vec<std.json.Value>, str> needs { Sys, Front } {
+    let text = vm_ask(c, m, if m.name == "bitwarden" { ["list", "items", "--nointeraction"] } else { ["item", "list", "--categories", "Login", "--format", "json"] })?
+    let all: Option<std.json.Value> = try std.json.Value.parse(if text.trim().is_empty() { "[]" } else { text.clone() })
+    let .Some(v) = all else { return .Err("${m.program} gave no list") }
+    .Ok(vm_rows(m, v))
+}
+fn vm_rows(m: VaultManager, v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for x in json_items(v) {
+        let bw = m.name == "bitwarden"
+        let id = jtext(x, "id")
+        if !rx_hit("^[A-Za-z0-9][A-Za-z0-9-]{1,80}$", id) || bw && arg_i64(x, "type", 0) != 1 { continue }
+        let (all, web): (Vec<str>, Vec<str>) = ([], [])
+        for u in jlist(x, if bw { "login.uris" } else { "urls" }) {
+            if bw && arg_i64(u, "match", -1) == 5 { continue }
+            if origin_of(jtext(u, if bw { "uri" } else { "href" })) is .Some(o) && !all.contains(o) { all.push(o.clone()); if o.starts_with("http://") || o.starts_with("https://") { web.push(o) } }
+        }
+        if all.is_empty() { continue }
+        let who = jtext(x, if bw { "login.username" } else { "additional_information" }).trim()
+        let title = jtext(x, if bw { "name" } else { "title" })
+        let o = Obj.new()
+        o.text("id", "${m.prefix}$id")
+        o.text("kind", "login")
+        o.text("label", if title.is_empty() { all[0].clone() } else { title })
+        o.text("origin", if web.is_empty() { all[0].clone() } else { web[0].clone() })
+        o.raw("origins", std.json.encode<Vec<str>>(web))
+        o.text("created_at", jtext(x, if bw { "creationDate" } else { "created_at" }))
+        if !who.is_empty() { o.text("identifier", who); o.text("identifier_type", "username") }
+        o.text("backend", m.name)
+        o.text("vault", jtext(x, "vault.id"))
+        out.push(json_of(o.done()))
+    }
+    out
+}
+/// One entry by its handle. Only what its list has can be asked for.
+pub fn vm_item(c: Config, m: VaultManager, handle: str) -> std.Result<std.json.Value, str> needs { Sys, Front } {
+    for v in vm_items(c, m)? { if jtext(v, "id") == handle { return .Ok(v.clone()) } }
+    .Err("${m.label} login not found; list logins again")
+}
+priv fn vm_pick(m: VaultManager, item: std.json.Value, more: Vec<str>) -> Vec<str> {
+    let id = jtext(item, "id")[m.prefix.len()..].clone()
+    let out: Vec<str> = ["item", "get", id]
+    if !jtext(item, "vault").is_empty() && !jtext(item, "vault").starts_with("-") { out.push("--vault"); out.push(jtext(item, "vault")) }
+    joined(out, more)
+}
+pub fn vm_password(c: Config, m: VaultManager, item: std.json.Value) -> std.Result<str, str> needs { Sys, Front } {
+    let id = jtext(item, "id")[m.prefix.len()..].clone()
+    let said = vm_ask(c, m, if m.name == "bitwarden" { ["get", "password", id, "--nointeraction"] } else { vm_pick(m, item, ["--fields", "label=password", "--reveal"]) })?
+    let word = said.replace("\r", "")
+    while word.ends_with("\n") { word = word[..word.len() - 1].clone() }
+    if word.is_empty() { .Err("${m.label} has no password for this login") } else { .Ok(word) }
+}
+/// The code of this moment, or "" where the entry has none.
+pub fn vm_code(c: Config, m: VaultManager, item: std.json.Value) -> str needs { Sys, Front } {
+    let id = jtext(item, "id")[m.prefix.len()..].clone()
+    let said = vm_ask(c, m, if m.name == "bitwarden" { ["get", "totp", id, "--nointeraction"] } else { vm_pick(m, item, ["--otp"]) })
+    if said is .Ok(s) && rx_hit("^[0-9]{4,10}$", s.trim()) { s.trim() } else { "" }
+}
+
+// ── For the agent's tool ─────────────────────────────────────────────────────
+
+/// The rows of the managers for `action=list`, and the states of the locked ones.
+pub fn vm_listed(c: Config) -> (Vec<str>, Vec<str>) needs { Sys, Front } {
+    let (rows, locked): (Vec<str>, Vec<str>) = ([], [])
+    for m in vault_managers() {
+        if !vm_on(c, m) { continue }
+        match vm_items(c, m) {
+            .Ok(l) => for v in l {
+                let o = Obj.new()
+                o.text("handle", jtext(v, "id"))
+                o.text("backend", m.name)
+                o.text("label", jtext(v, "label"))
+                o.text("kind", "login")
+                o.text("origin", jtext(v, "origin"))
+                o.flag("available", true)
+                o.text("two_factor", "automatic if the manager has the key")
+                if !jtext(v, "identifier").is_empty() { o.text("identifier", jtext(v, "identifier")) }
+                rows.push(o.done())
+            }
+            .Err(e) => locked.push("{\"backend\":${js(m.name)},\"display_name\":${js(m.label)},${if e == "locked" { "\"unlock\":\"browser_vault action=unlock\"" } else { "\"error\":${js(e)}" }}}")
+        }
+    }
+    (rows, locked)
+}
+/// `action=unlock`: asks the person for the master password.
+pub fn vm_unlock_tool(c: Config, name: str) -> str needs { Sys, Front } {
+    let none = vault_error("", "No unlockable vault backend named '${clip(name, 40)}'.")
+    let .Some(m) = manager_named(name) else { return none }
+    if !vm_on(c, m) { return none }
+    if vm_open(c, m) { return "{\"success\":true,\"backend\":${js(m.name)},\"already_unlocked\":true}" }
+    let .Some(word) = Front.secret("The master password of ${m.label}. It goes to ${m.label}'s own program and is not kept.") else { return vault_error("prompt_unavailable", "This session cannot ask for a master password, or nobody gave one. Do not ask again this turn.") }
+    if word.is_empty() { return vault_error("unlock_cancelled", "The user declined to unlock ${m.label}.") }
+    let why = vm_unlock(c, m, word)
+    if why.is_empty() { "{\"success\":true,\"backend\":${js(m.name)}}" } else { vault_error("unlock_failed", why) }
+}
+/// What was filled in out of a manager does not come back in what a tool prints.
+pub fn vm_masked(c: Config, said: str) -> str needs { Front } {
+    let out = said.clone()
+    for w in Front.held("filled\n${c.home}") { if w.len() >= 4 {
+        out = out.replace(w, "[vault value hidden]")
+        let q = std.json.encode<str>(w)
+        out = out.replace(q[1..q.len() - 1], "[vault value hidden]")
+    } }
+    out
+}
+
+/// Holds what the server remembers, for calls that no chat makes. It asks nobody.
+pub layer Front.Keeper: Front needs { Hub } {
+    fn text(_delta: str) {}
+    fn tool(_name: str, _args: str) {}
+    fn note(_s: str) {}
+    fn agree(_why: str, _command: str) -> bool { false }
+    fn ask(_question: str, _choices: Vec<str>) -> Option<str> { .None }
+    fn held(key: str) -> Vec<str> { hub_words(key) }
+    fn hold(key: str, word: str) { hub_keep_word(key, word) }
+}
+pub fn hub_words(key: str) -> Vec<str> needs { Hub } { let out: Vec<str> = []; Hub.edit({ mut h => for w in h.words { if w.0 == key { out.push(w.1.clone()) } } }); out }
+/// "" forgets all of this name. One session key is kept of a manager, and the last hundred words that were filled in.
+pub fn hub_keep_word(key: str, word: str) needs { Hub } {
+    Hub.edit({ mut h =>
+        let one = key.starts_with("session\n")
+        let left = [(x.0.clone(), x.1.clone()) for x in h.words if !(x.0 == key && (one || word.is_empty() || x.1 == word))]
+        if one && word.is_empty() { left.push(("locks\n$key", "x")) }
+        if !word.is_empty() { left.push((key.clone(), word.clone())) }
+        while left.len() > 500 { let _ = try left.remove(0) }
+        h.words = left
+    })
+}
+
+/// `vault.sources`, `vault.source.set`, `vault.unlock`, `vault.lock`, and the managers' part of `vault.list`.
+pub fn vm_rpc(c: Config, method: str, p: std.json.Value) -> str needs { Sys, Front } fails { RpcError } {
+    match method {
+        "vault.sources" => {
+            let rows: Vec<str> = ["{\"name\":\"local\",\"display_name\":\"Local vault\",\"enabled\":true,\"needs_unlock\":false,\"unlocked\":true,\"installed\":true}"]
+            for m in vault_managers() { let on = vm_on(c, m); rows.push("{\"name\":${js(m.name)},\"display_name\":${js(m.label)},\"enabled\":$on,\"needs_unlock\":true,\"unlocked\":${on && vm_open(c, m)},\"installed\":${vm_installed(c, m)}}") }
+            "{\"sources\":${json_array(rows)}}"
+        }
+        "vault.lock" => {
+            let name = arg_str(p, "name", "")
+            for m in vault_managers() { if name.is_empty() || m.name == name { vm_lock(c, m) } }
+            "{\"locked\":true}"
+        }
+        _ => {
+            let .Some(m) = manager_named(arg_str(p, "name", "")) else { fail rpc_err(5095, "unknown vault source: ${clip(arg_str(p, "name", ""), 40)}") }
+            if method == "vault.source.set" {
+                let on = arg_bool(p, "enabled", false)
+                let own = c.clone()
+                // One that is installed is on by default: saying yes takes the no away.
+                let set: std.Result<(), EditError> = try set_config(mut own, ["vault", m.name.clone(), "enabled"], if on { .None } else { .Some("false") })
+                if set is .Err(e) { fail rpc_err(5095, e.why) }
+                if !on { vm_lock(c, m) }
+                return "{\"name\":${js(m.name)},\"enabled\":$on}"
+            }
+            if !vm_on(c, m) { fail rpc_err(5095, "${m.name} is not an enabled password manager") }
+            let why = vm_unlock(c, m, arg_str(p, "password", ""))
+            if !why.is_empty() { fail rpc_err(5095, why) }
+            "{\"name\":${js(m.name)},\"unlocked\":true}"
+        }
+    }
+}
+
+test "logins of both managers become entries without a secret" {
+    let bw = vm_rows(vault_managers()[1].clone(), json_of("[{\"id\":\"a1-b2\",\"type\":1,\"name\":\"Shop\",\"login\":{\"username\":\"ada\",\"password\":\"pw\",\"uris\":[{\"uri\":\"androidapp://x\"},{\"uri\":\"https://Shop.example/login\"},{\"uri\":\"https://never.example\",\"match\":5}]}},{\"id\":\"n\",\"type\":2},{\"id\":\"--flag\",\"type\":1,\"login\":{\"uris\":[{\"uri\":\"https://x.example\"}]}}]"))
+    assert bw.len() == 1 && jtext(bw[0], "id") == "bw:a1-b2" && jtext(bw[0], "origin") == "https://shop.example" && jtext(bw[0], "identifier") == "ada"
+    assert !bw[0].encode().contains("pw") && !bw[0].encode().contains("never")
+    let op = vm_rows(vault_managers()[0].clone(), json_of("[{\"id\":\"abc123\",\"title\":\"\",\"urls\":[{\"href\":\"https://a.example\"},{\"href\":\"https://b.example/x\"}],\"vault\":{\"id\":\"v9\"}}]"))
+    assert op.len() == 1 && jlist(op[0], "origins").len() == 2 && jtext(op[0], "label") == "https://a.example"
+    assert std.text.join(vm_pick(vault_managers()[0].clone(), op[0], ["--otp"]), " ") == "item get abc123 --vault v9 --otp"
+}
