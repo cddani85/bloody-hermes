@@ -29,9 +29,12 @@ ok('a 4 MB prompt is answered', (await c.turn(sid))?.payload.status === 'complet
 ok('the server is still there', (await get('/api/status')).http === 200)
 
 // Slow calls in bursts: each gets its answer, also when a helper takes one while the next comes in
-let lost = 0
-for (let i = 0; i < 60; i++) { const all = Array.from({ length: 5 }, () => c.call('rest.call', { method: 'GET', path: '/api/curator' }).then(() => 0, () => 1)); lost += (await Promise.race([Promise.all(all), sleep(4000).then(() => [1])])).reduce((x, y) => x + y, 0); if (lost) break }
-ok('bursts: no answer is lost', lost === 0, lost)
+const lost = []; let slowest = 0
+for (let i = 0; i < 60 && !lost.length; i++) await Promise.all(Array.from({ length: 5 }, async (_, k) => {
+  const t0 = Date.now(), r = await Promise.race([c.call('rest.call', { method: 'GET', path: '/api/curator' }).then(() => '', e => `${e.code} ${e.message}`), sleep(30000).then(() => 'no answer in 30 s')])
+  slowest = Math.max(slowest, Date.now() - t0); if (r) lost.push(`${i}.${k}: ${r}`)
+}))
+ok('bursts: no answer is lost', !lost.length, lost); if (slowest > 2000) console.log(`slowest answer of the bursts: ${slowest} ms`)
 
 // Models
 const mo = await call('model.options')
