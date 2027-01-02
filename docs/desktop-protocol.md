@@ -236,7 +236,7 @@ that only the original's contract has it. The status comes from calling each one
 | mcp.servers.set_api_key | 1 | yes |
 | mcp.servers.test | 1 | yes |
 | media.attach_bytes | 1 | no |
-| message.react | 1 | no |
+| message.react | 1 | yes |
 | onboarding.set_run | 1 | no |
 | onboarding.skip | 1 | no |
 | pdf.attach | 1 | no |
@@ -410,7 +410,7 @@ that only the original's contract has it. The status comes from calling each one
 | turn.finishing | 3 | no |
 | connection.update | 2 | no |
 | free_tier.challenge | 2 | no |
-| message.reaction | 2 | no |
+| message.reaction | 2 | yes |
 | moa.aggregating | 2 | no |
 | moa.phase | 2 | no |
 | moa.progress | 2 | no |
@@ -553,7 +553,7 @@ that only the original's contract has it. The status comes from calling each one
 | /api/mcp/servers/{}/auth | 2 | yes |
 | /api/mcp/servers/{}/enabled | 2 | yes |
 | /api/memory/providers/{}/config | 2 | yes |
-| /api/messaging/telegram/onboarding/{} | 2 | no (signing in to a chat platform from the app) |
+| /api/messaging/telegram/onboarding/{} | 2 | yes (needs a server of one's own in TELEGRAM_ONBOARDING_URL) |
 | /api/model/auxiliary | 2 | yes |
 | /api/model/moa | 2 | yes |
 | /api/model/set | 2 | yes |
@@ -662,8 +662,8 @@ that only the original's contract has it. The status comes from calling each one
 | /api/messaging/relay/link/{} | 1 | no (signing in to a chat platform from the app) |
 | /api/messaging/relay/{}/accounts/{} | 1 | no (signing in to a chat platform from the app) |
 | /api/messaging/relay/{}/link | 1 | no (signing in to a chat platform from the app) |
-| /api/messaging/telegram/onboarding/start | 1 | no (signing in to a chat platform from the app) |
-| /api/messaging/telegram/onboarding/{}/apply | 1 | no (signing in to a chat platform from the app) |
+| /api/messaging/telegram/onboarding/start | 1 | yes (needs a server of one's own in TELEGRAM_ONBOARDING_URL) |
+| /api/messaging/telegram/onboarding/{}/apply | 1 | yes (needs a server of one's own in TELEGRAM_ONBOARDING_URL) |
 | /api/model/info | 1 | yes |
 | /api/model/recommended-default | 1 | fixed answer |
 | /api/ops/debug-share | 1 | no (maintenance actions) |
