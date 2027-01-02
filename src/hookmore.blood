@@ -1,0 +1,108 @@
+/// Hook events around the model's answers and the questions to people: `llm_http_response`,
+/// `transform_api_error_classification`, `on_steer_drained`, `on_session_prompt` and
+/// `on_session_prompt_settled`. Names, fields and what an answer may change are Hermes Agent's (MIT,
+/// Nous Research).
+namespace bhermes
+
+/// The events that only a plugin in Python can take, as in Hermes: their values are not plain data.
+pub const HOOKS_PYTHON: str = "llm_http_response transform_api_error_classification pre_background_review"
+
+/// The Python hooks of the active plugins as " a b c ", so that asking for one costs nothing.
+pub fn python_events(c: Config, all: Vec<Plugin>) -> str needs { std.sys.Fs } {
+    let out = " "
+    // Until a plugin was loaded once, nobody knows what it listens to.
+    if all.any({ p => p.python && !p.web_only }) { for p in all { if p.python && py_about(c, p.name).is_null() && out == " " { out.push("llm_http_response transform_api_error_classification ") } } }
+    for p in all { if p.python { for h in p.hooks { if !out.contains(" ${h.event} ") { out.push("${h.event} ") } } } }
+    if out == " " { "" } else { out }
+}
+
+pub fn py_hears(c: Config, event: str) -> bool { !c.plugin_events.is_empty() && c.plugin_events.contains(" $event ") }
+
+/// The head of a model server's answer, for plugins that read rate limits or the served model. Nobody
+/// waits for them.
+pub fn tell_http_head(c: Config, status: u64, heads: Vec<(str, str)>) needs { Sys } {
+    let o = Obj.new()
+    for h in heads { if h.0.len() <= 128 && h.1.len() <= 4096 { o.text(json_name(std.text.ascii_lower_str(h.0)), h.1) } }
+    py_tell(c, "hook", "{\"event\":\"llm_http_response\",\"kw\":{\"status_code\":$status,\"headers\":${o.done()}}}")
+}
+
+/// What a plugin makes of a failed call: another kind of failure, whether to try again, other words.
+/// The first answer with a reason that exists counts.
+pub fn told_failure(c: Config, r: Route, e: LlmError, body: str, window: i64) -> LlmError needs { Sys } {
+    if !py_hears(c, "transform_api_error_classification") { return e.clone() }
+    let o = Obj.new()
+    o.text("provider", r.id)
+    o.text("model", r.model)
+    o.raw("status_code", if e.status > 0 { "${e.status}" } else { "null" })
+    o.text("error_type", "LlmError")
+    o.text("error_code", "")
+    o.text("error_message", e.why)
+    o.raw("error_body", "{}")
+    o.raw("error", "null")
+    o.num("approx_tokens", (body.len() / 4).to_i64())
+    o.num("context_length", window)
+    o.num("num_messages", json_items(json_member(json_value(body), "messages")).len().to_i64())
+    for s in py_hook(c, "transform_api_error_classification", o.done(), "", "") {
+        let v = json_value(s.raw)
+        let kind = failure_kind(std.text.ascii_lower_str(arg_str(v, "reason", "").trim()))
+        if kind.is_empty() { continue }
+        let out = e.clone()
+        out.kind = if arg_bool(v, "should_compress", false) { "long" } else if arg_bool(v, "should_rotate_credential", false) && kind != "auth" && kind != "billing" { "rate" } else if arg_bool(v, "should_fallback", false) && ts_words("bad soft long").contains(kind) { "model" } else { kind.clone() }
+        out.retry = if has_arg(v, "retryable") { arg_bool(v, "retryable", e.retry) } else { kind == "soft" || kind == "rate" }
+        let words = arg_str(v, "message", "").trim()
+        if !words.is_empty() { out.why = visible_text(clip(words, 500)) }
+        return out
+    }
+    e.clone()
+}
+
+/// Our word for one of Hermes's reasons, "" for one that it does not have.
+priv fn failure_kind(reason: str) -> str {
+    match reason {
+        "auth" | "auth_permanent" => "auth"
+        "billing" => "billing"
+        "rate_limit" => "rate"
+        "upstream_rate_limit" | "upstream_blocked" | "region_blocked" | "model_not_found" | "provider_policy_blocked" | "data_policy_denied" | "content_policy_blocked" | "guardrail_blocked" | "model_entitlement" | "incomplete_response" => "model"
+        "overloaded" | "server_error" | "timeout" | "unknown" => "soft"
+        "context_overflow" | "payload_too_large" | "long_context_tier" => "long"
+        "image_too_large" | "image_corrupt" | "too_many_images" => "image"
+        "thinking_signature" | "invalid_encrypted_content" => "think"
+        "reasoning_mandatory" | "reasoning_configuration" => "effort"
+        "ssl_cert_verification" | "format_error" | "role_alternation" | "multimodal_tool_content_unsupported" | "oauth_long_context_beta_forbidden" | "llama_cpp_grammar_pattern" => "bad"
+        _ => ""
+    }
+}
+
+/// What the user said into a running turn has just become part of it.
+pub fn tell_steer(ag: Agent, text: str) needs { Sys } {
+    if !has_hook(ag, "on_steer_drained") { return }
+    let o = Obj.new()
+    o.text("session_id", ag.sid)
+    o.text("turn_id", ag.turn_id)
+    o.text("platform", ag.cfg.platform)
+    o.text("text", text)
+    o.text("stage", "after_tools")
+    let _ = emit(ag, "on_steer_drained", o.done())
+}
+
+/// A question to the people of a session opened (`why` is "") or is over. Never holds the answer.
+pub fn tell_prompt(c: Config, sid: str, method: str, id: str, params: str, why: str) needs { Sys } {
+    let event = if why.is_empty() { "on_session_prompt" } else { "on_session_prompt_settled" }
+    let o = Obj.new()
+    o.text("session_id", sid)
+    o.text("kind", match method { "approval" => "approval.request", "clarify" => "clarify.request", _ => method })
+    o.text("prompt_id", id)
+    o.raw("execution_generation", "null")
+    if why.is_empty() {
+        let safe = c.clone()
+        safe.redact_secrets = true
+        o.raw("params", post_masked(safe, json_value(params), ""))
+    } else { o.text("reason", why) }
+    tell_hooks(c, event, o.done(), "")
+}
+
+test "a plugin's reasons are ours" {
+    for r in ["rate_limit", "timeout", "context_overflow", "model_not_found", "format_error"] { assert !failure_kind(r).is_empty() }
+    assert failure_kind("nonsense") == "" && failure_kind("auth") == "auth"
+    assert error_kind(LlmError { why: "x", retry: false, status: 500, kind: "long" }) == "long"
+}

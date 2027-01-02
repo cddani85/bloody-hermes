@@ -51,10 +51,10 @@ Missing of these: downloading and running local models (`/api/local-models/…`)
 | Agent settings `agents/NAME` | `screens/agents_page` | Picture, colour, description, instructions (SOUL), model, memory, folder, approvals; ways to its skills, tools, chat apps and routines | `profiles.configure` `.set_asset`, `/api/profiles/ID/soul`, `/api/config` |
 | Agents overlay `agents/@now` | `screens/agents_live` | Subagents of all open chats as a tree with time, model, last words and last steps; read, steer, stop, hold new ones; background commands | `agents.board` (our own), `subagent.tail` `.interrupt` `.steer`, `delegation.pause`, `process.kill` |
 | Profiles `profiles` | `screens/profiles` | List beside the details and the instructions of one | the same |
-| Skills and the hub `capabilities/skills` `/hub` | `screens/capabilities` `capabilities_skills` `_hub` | Installed ones by category or use, switch, read, edit, new, lock, put away; search, preview, scan, install, update | `/api/skills…`, `/api/skills/hub/…` |
+| Skills and the hub `capabilities/skills` `/hub` | `screens/capabilities` `capabilities_skills` `_hub` | Installed ones by category or use, switch, read, edit, new, lock, put away; changes that wait, with their differences; search, preview, scan, install, update | `/api/skills…`, `/api/skills/hub/…` |
 | Tools `capabilities/tools` | `capabilities_tools` | Tool sets, switch, service, model and keys of each | `/api/tools/toolsets/ID/…` |
 | MCP servers `capabilities/mcp` | `capabilities_mcp` | List, add, test, sign in, tools of each, edit as JSON, log | `/api/mcp/…`, `reload.mcp` |
-| Plugins `capabilities/plugins` | `capabilities_plugins` | What one may run before it is switched on, its keys, install, update, remove | `/api/dashboard/agent-plugins…` |
+| Plugins `capabilities/plugins` | `capabilities_plugins` `_waiting` | What one may run before it is switched on, its keys and its settings, install, update, remove | `/api/dashboard/agent-plugins…` |
 | Learning `learning` | `screens/learning` | Notes: change, forget; what waits: keep, drop; upkeep of skills: pause, run, take back | `/api/memory…`, `/api/curator…`, `/api/learning/node`, `/api/skills/archived` `restore` (our own) |
 | Star map `starmap` | `screens/starmap` | Skills and memories over time; zoom, play, read, change, forget, share as a code | `/api/learning/graph` `node` |
 

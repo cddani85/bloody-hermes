@@ -4,7 +4,7 @@ import fs from 'node:fs'; import http from 'node:http'
 // The last question of a chat. A look back at it may follow at once by itself.
 const question = () => seen.filter(x => !JSON.stringify(x.body.messages?.at(-1)).includes('Review the conversation above')).at(-1)
 const MP = PORT + 1, TOKEN = 'test-token-0123456789'
-const m = await model(MP), h = home('ws', MP)
+const m = await model(MP), h = home('ws', MP, 'memory: {nudge_interval: 0}\nskills: {creation_nudge_interval: 0}\n')
 const s = start(h, ['serve', '--host', '127.0.0.1', '--port', '0'], { HERMES_DASHBOARD_SESSION_TOKEN: TOKEN })
 const line = await until(() => /^HERMES_BACKEND_READY port=(\d+)$/m.exec(s.out))
 if (!line) { console.log(s.out, s.err); process.exit(1) }

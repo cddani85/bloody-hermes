@@ -29,7 +29,7 @@ priv fn memo<R>(m: RouterMemo, f: |mut RouterState| -> R from { f }) -> R { std.
 
 /// Answers every model request according to the settings. The `model` in the body is a route as
 /// `resolve_route` reads it; `bhermes_task` right after it names a side job.
-pub layer Llm.Router(c: Config): Llm needs { http.Client, Front, Api, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+pub layer Llm.Router(c: Config): Llm needs { http.Client, Front, Api, Sys } {
     let conf: std.json.Value = conf_value(c)
     let state: RouterMemo = RouterMemo.new()
     defer RouterMemo.release(move state)
@@ -78,7 +78,7 @@ priv fn string_end(s: str, at: u64) -> u64 {
 }
 
 priv fn route_send(c: Config, conf: std.json.Value, state: RouterMemo, body: str, live: bool) -> Reply
-    needs { http.Client, Front, Api, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { LlmError } {
+    needs { http.Client, Front, Api, Sys } fails { LlmError } {
     let .Some(h) = read_head(body) else { fail LlmError { why: "The request names no model", retry: false } }
     let routes: Vec<Route> = []
     if !h.task.is_empty() && task_route(c, conf, h.task, h.model) is .Some(r) { routes.push(r) }
@@ -209,6 +209,7 @@ pub fn task_route(c: Config, conf: std.json.Value, task: str, main_model: str) -
 
 /// "long", "image", "think", "effort", "auth", "billing", "rate", "model", "soft" or "bad".
 pub fn error_kind(e: LlmError) -> str {
+    if !e.kind.is_empty() { return e.kind.clone() }
     let w = std.text.ascii_lower_str(e.why)
     let s = e.status
     if s == 413 || (s == 400 || s == 0 || s == 422) && has_any(w, ["context length", "context_length", "context window", "prompt is too long", "maximum context", "too many tokens", "input is too long", "exceeds the maximum number of tokens", "input token count"]) { return "long" }
@@ -227,7 +228,7 @@ pub fn error_kind(e: LlmError) -> str {
 
 /// Tries one route with each of its keys.
 priv fn one_route(c: Config, conf: std.json.Value, state: RouterMemo, r: Route, h: Head, body: str, mut parsed: Option<std.json.Value>, live: bool, more: bool) -> Reply
-    needs { http.Client, Front, Api, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { LlmError } {
+    needs { http.Client, Front, Api, Sys } fails { LlmError } {
     let now = unix_now()
     let stamp = r.stamp()
     let turn = memo<u64>(state, |mut s: RouterState| {
@@ -288,6 +289,7 @@ priv fn one_route(c: Config, conf: std.json.Value, state: RouterMemo, r: Route, 
             last = e
             last.why = told_error(last.why, k.value)
             if last.why.ends_with(SHOWN) || std.tasks.scope_cancelled() { fail last }
+            last = told_failure(c, r, last, body, a.window)
             let kind = error_kind(last)
             // Three things a provider may refuse can be left out.
             if is_one(kind, ["think", "image", "effort"]) && repairs < 3 {
@@ -464,6 +466,7 @@ pub fn build_ask(c: Config, conf: std.json.Value, r: Route) -> Ask needs { std.s
         let x = at_path(b, "extra_body")
         for k in json_keys_providers(x) { a.extra = with_field(a.extra, k, std.json.encode<std.json.Value>(x.get(k) ?? std.json.Value.Null)) }
     }
+    plugin_ask_defaults(mut a)
     if a.temperature.is_empty() && r.task == "vision" { a.temperature = "0.1" }
     if a.max_tokens == 0 { a.max_tokens = if r.id == "nvidia" || r.id == "meta-ai" { 16_384 } else { if r.id.starts_with("kimi") && r.api == "chat" { 32_000 } else { 0 } } }
     if r.task.is_empty() {
@@ -502,22 +505,31 @@ pub fn route_headers(a: Ask, key: str) -> Vec<(str, str)> {
 }
 
 /// One request and its answer.
-pub struct Wire { pub url: str, pub headers: Vec<(str, str)>, pub body: str, pub api: str, pub timeout: http.ClientTimeout }
+pub struct Wire { pub url: str, pub headers: Vec<(str, str)>, pub body: str, pub api: str, pub timeout: http.ClientTimeout, pub watch: Option<Config> = .None }
 
 priv fn send_ask(c: Config, mut a: Ask, key: str, h: Head, body: str, mut parsed: Option<std.json.Value>, live: bool) -> Reply
-    needs { http.Client, Front, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    needs { http.Client, Front, Sys } fails { LlmError } {
+    if !(plugin_profile(a.route) is .Null) {
+        if parsed is .None { parsed = .Some(json_of(body)) }
+        fill_ask(mut a, parsed ?? std.json.Value.Null)
+        plugin_shapes(c, mut a, key)?
+        if plugin_overrides(a.route, "client") { return plugin_client_send(c, a, key, live)? }
+    }
     let w = Wire { url: "", headers: route_headers(a, key), body: "", api: a.route.api.clone(), timeout: THINKING }
     let secs = at_path(a.route.task_conf, "timeout").as_i64() ?? (at_path(a.route.conf, "request_timeout_seconds").as_i64() ?? (match a.route.task { "" => 0, "vision" => 120, "title_generation" => 30, _ => 0 }))
     if secs > 0 { w.timeout = http.ClientTimeout { connect_ms: 15_000, headers_ms: secs.to_u64() * 1000, total_ms: secs.to_u64() * 1000, idle_ms: secs.to_u64() * 1000 } }
-    if w.api == "chat" && !chat_needs_work(a, body) {
+    let shaped = plugin_overrides(a.route, "messages")
+    if w.api == "chat" && !shaped && !chat_needs_work(a, body) {
         // The common case: the agent's own body with a few fields put in front.
         let f = chat_fields(a)
         f.set("model", quoted(a.route.model))
         let front = f.done()
         w.body = "${front[0..front.len() - 1]}${body[h.rest..]}"
     } else {
-        if parsed is .None { parsed = .Some(json_of(body)) }
-        fill_ask(mut a, parsed ?? std.json.Value.Null)
+        if !shaped {
+            if parsed is .None { parsed = .Some(json_of(body)) }
+            fill_ask(mut a, parsed ?? std.json.Value.Null)
+        }
         w.body = match w.api { "anthropic" => claude_body(a), "responses" => responses_body(a), "gemini" => gemini_body(a), "bedrock" => bedrock_body(a), _ => chat_body(a) }
     }
     w.url = match w.api {
@@ -537,6 +549,7 @@ priv fn send_ask(c: Config, mut a: Ask, key: str, h: Head, body: str, mut parsed
         let area = if parts.len() > 1 && parts[0] == "bedrock-runtime" { parts[1].clone() } else { let x = aws_region(c, conf_value(c)); if x.is_empty() { "us-east-1" } else { x } }
         for x in aws_sign(k, area, "bedrock", authority_of(a.route.base), bedrock_path(a.route.model), w.body, stamp) { w.headers.push(x.clone()) }
     }
+    if py_hears(c, "llm_http_response") { w.watch = .Some(c.clone()) }
     let r = wire_send(w, live)?
     r.route = a.route.stamp()
     if r.cost < 0.0 { r.cost = cost_of(a.route, find_row(cached_models(c, a.route), a.route.model), r) }
@@ -598,7 +611,7 @@ priv fn account_address(c: Config, r: Route, k: Key) -> str {
 }
 
 /// Sends a request and puts the streamed answer together. Text goes to the user as it comes.
-pub fn wire_send(w: Wire, live: bool) -> Reply needs { http.Client, Front } fails { LlmError } {
+pub fn wire_send(w: Wire, live: bool) -> Reply needs { http.Client, Front, Sys } fails { LlmError } {
     let req = http.ClientRequest.post(w.url).with_json_body(w.body).with_timeout(w.timeout)
     for h in w.headers {
         req = match try req.with_header(h.0, h.1) {
@@ -613,6 +626,11 @@ pub fn wire_send(w: Wire, live: bool) -> Reply needs { http.Client, Front } fail
     let wait = opened.retry_after_secs() ?? 0
     let (status, headers, stream) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move stream)
+    if w.watch is .Some(c) {
+        let heads: Vec<(str, str)> = []
+        for h in headers.entries() { heads.push((h.name.clone(), std.text.from_utf8_lossy(h.value.view_of()))) }
+        tell_http_head(c, status.to_u64(), heads)
+    }
     let kind = headers.get("content-type") ?? ""
     let sse = status == 200 && kind.contains("event-stream")
     let framed = status == 200 && kind.contains("amazon.eventstream")
