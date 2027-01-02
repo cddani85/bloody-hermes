@@ -1,0 +1,545 @@
+/// Moving a setup to another machine, and a backup's way to the app and back. The routes, their
+/// limits and the rules (messaging off, routines paused, an undo) are Hermes Agent's
+/// `hermes_cli/web_routers/transfer.py` (MIT, Nous Research). The package is our own: a zip with a
+/// plain part, made from a list of what may travel, and a part with the keys that exists only when
+/// the person asked for it, closed with AES-256-GCM under a passphrase. No service is between the
+/// two machines: the app fetches the package here and gives it to the other server, or a file does.
+namespace bhermes
+
+/// What of an agent's home folder travels without asking. Anything else is left behind or goes into the closed part.
+priv const MOVE_PARTS: Vec<str> = ["config.yaml", "profile.yaml", "SOUL.md", "AGENTS.md", "HERMES.md", "assets", "skills", "skill-bundles", "memories", "cron", "plugins", "hooks", "skins", "dashboard-themes", "scripts", "knowledge", "preferences", "desktop.json", "sessions", "uploads", "images", "rooms", "pets", "kanban", ".hermes_history"]
+/// What belongs to this machine, can be made again, or is another program's.
+priv const MOVE_NEVER: Vec<str> = ["profiles", "active_profile", "restore.next", "restore.done", "cache", "bin", "lsp", "browser", "sandboxes", "chrome-debug", "gateway", "gateway.parked", "gateway_state.json", "state", "migration", "models", "webapp", "install_id", "plugin-env", "procs", "repo", "channel_directory.json"]
+const MOVE_MOST: u64 = 2_000_000_000
+const MOVE_FILE: u64 = 500_000_000
+const MOVE_CHUNK: u64 = 8_388_608
+const MOVE_ROUNDS: u32 = 600_000
+const MOVE_HOUR: i64 = 3600
+
+/// An archive of our own may hold a large database, which the library's usual limits refuse.
+pub fn big_zip() -> zip.Options { zip.Options { max_entries: 200_000, max_archive_bytes: MOVE_MOST, max_entry_bytes: MOVE_FILE, max_inflated_bytes: MOVE_MOST * 2, max_inflate_bytes: MOVE_FILE } }
+
+priv fn move_tmp(c: Config) -> str { "${main_home(c.home)}/tmp/moves" }
+
+/// Uploads and packages that nobody came back for.
+priv fn move_prune(c: Config) needs { std.sys.Fs, std.sys.Clock } {
+    for d in [move_tmp(c), "${main_home(c.home)}/backups"] {
+        for e in std.sys.Fs.list(d) ?? [] {
+            if !(e.kind is .File) || !(e.name.starts_with("up-") || e.name.starts_with("answer-") || e.name.starts_with("bhermes-move-")) { continue }
+            let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("$d/${e.name}")
+            if st is .Some(s) && now_s() - s.modified.ns / 1_000_000_000 > MOVE_HOUR { let _: Option<()> = try std.sys.Fs.remove("$d/${e.name}") }
+        }
+    }
+}
+
+/// A file below `<home>/backups`, or why it is none.
+priv fn move_archive(c: Config, path: str) -> std.Result<str, Res> needs { std.sys.Fs } {
+    if !is_whole_path(path) || !path.ends_with(".zip") { return .Err(Res.fail(400, "archive must be the whole path of a backup")) }
+    let at = real_path(path)
+    if !strictly_under(at, real_path("${c.home}/backups")) && !strictly_under(at, real_path("${main_home(c.home)}/backups")) { return .Err(Res.fail(403, "Only backups can be downloaded")) }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(at)
+    if !(st is .Some(s) && s.kind == .File) { return .Err(Res.fail(404, "Backup not found")) }
+    .Ok(at)
+}
+
+priv fn move_slice(path: str, at: u64, len: u64) -> std.Result<(Vec<u8>, u64), str> needs { std.sys.Fs } {
+    let r: std.Result<(Vec<u8>, u64), std.sys.IoError> = try {
+        let f = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move f)
+        let (size, got) = (std.sys.Fs.size(f)?, std.bytes.Bytes.new())
+        let end = std.num.min(size, at + len)
+        while at + got.len() < end { if std.sys.Fs.read_at(f, at + got.len(), end - at - got.len(), mut got)? == 0 { break } }
+        (got.view_of().to_vec(), size)
+    }
+    match move r { .Ok(x) => .Ok(x), .Err(e) => .Err("$e") }
+}
+
+// ── Packing ─────────────────────────────────────────────────────────────────────────────────────
+
+struct MoveList { plain: Vec<str>, keys: Vec<str>, left: Vec<str> }
+
+priv fn move_walk(home: str, rel: str, secret: bool, mut out: MoveList) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(if rel.is_empty() { home } else { "$home/$rel" })? {
+        let r = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if left_out(r) || rel.is_empty() && (MOVE_NEVER.contains(r) || e.name.ends_with(".bak")) { continue }
+        // Databases of the home folder hold conversations, tasks and projects.
+        let open = !rel.is_empty() || MOVE_PARTS.contains(r) || r.ends_with(".db")
+        let hidden = secret || !open || share_private(e.name)
+        if e.kind is .Dir { move_walk(home, r, hidden, mut out)?; continue }
+        if !(e.kind is .File) { out.left.push("$r (a link)"); continue }
+        if std.sys.Fs.stat("$home/$r")?.len > MOVE_FILE { out.left.push("$r (too large)"); continue }
+        if hidden { out.keys.push(r) } else { out.plain.push(r) }
+    }
+}
+
+/// config.yaml without the values that are secrets, and how many there were.
+priv fn move_config(c: Config, text: str) -> std.Result<(str, u64), str> {
+    let .Some(v) = yaml_to_json(text) else { return .Err("config.yaml is not valid, so its keys cannot be taken out") }
+    let (found, t) = (Vec<Vec<str>>.new(), text.clone())
+    share_secrets(v, [], mut found)
+    for p in found { t = match try yaml_edit(t, p, .None) { .Ok(s) => s, .Err(e) => return .Err("${std.text.join(p, ".")} could not be taken out of config.yaml: ${e.why}") } }
+    let open = c.clone()
+    open.redact_secrets = true
+    .Ok((redact(open, t), found.len()))
+}
+
+/// The links between machines are keys to other people's agents.
+priv fn move_rooms(path: str) -> str needs { Sys } {
+    let bytes: Vec<u8> = []
+    let r: std.Result<(), sql.Error> = try {
+        provide { sql.sqlite.Open(path, .{ trusted: true }) } {
+            if sql"SELECT count(*) FROM sqlite_master WHERE name = 'room_links'".scalar<i64>()? > 0 { let _ = sql"DELETE FROM room_links".exec()? }
+            if sql"SELECT count(*) FROM sqlite_master WHERE name = 'room_grants'".scalar<i64>()? > 0 { let _ = sql"DELETE FROM room_grants".exec()? }
+            let _ = sql"VACUUM".exec()?
+            bytes = sql.sqlite.Sqlite.export_bytes()?
+        }
+    }
+    if r is .Err(e) { return "$e" }
+    for x in ["", "-wal", "-shm", "-journal"] { let _: Option<()> = try std.sys.Fs.remove("$path$x") }
+    match try write_secret_file(path, bytes) { .Ok(_) => "", .Err(e) => "$e" }
+}
+
+priv fn move_put(mut z: zip.Archive, name: str, b: Vec<u8>, mut total: u64) -> str {
+    total += b.len()
+    if total > MOVE_MOST { return "the package would be larger than 2 GB" }
+    match try z.put(name, b.view_of(), .Deflated) { .Ok(_) => "", .Err(e) => "$name: $e" }
+}
+
+/// What the parts of a package must add up to.
+priv fn move_digest(z: zip.Archive) -> std.Result<str, str> {
+    let lines = ""
+    for i in 0..z.entries().len() {
+        let path = z.entries()[i].path.clone()
+        if path == "mover.json" || path == "keys.enc" { continue }
+        match try z.bytes_at(i, big_zip()) { .Ok(b) => lines.push("$path\n${std.text.to_hex(std.crypto.sha256(b.view_of()).to_vec())}\n"), .Err(e) => return .Err("$path is damaged: $e") }
+    }
+    .Ok(std.text.to_hex(std.crypto.sha256(std.bytes.of_str(lines)).to_vec()))
+}
+
+priv fn move_key(pass: str, salt: Vec<u8>, rounds: u32) -> std.Result<Vec<u8>, str> needs { crypto.Crypto } {
+    match try crypto.pbkdf2.sha256(std.bytes.of_str(pass), salt.view_of(), rounds, 32) { .Ok(k) => .Ok(k), .Err(e) => .Err("The passphrase could not be used: $e") }
+}
+
+priv fn move_crypt(key: Vec<u8>, nonce: Vec<u8>, head: str, data: Vec<u8>, seal: bool) -> Option<Vec<u8>> needs { crypto.Crypto } {
+    let out: std.Result<Vec<u8>, crypto.Error> = try {
+        let n = crypto.aes_gcm.Nonce.from_bytes(nonce.view_of())?
+        let k = crypto.aes_gcm.Key.from_bytes(key.view_of())?
+        let r: std.Result<Vec<u8>, crypto.Error> = if seal { try k.seal(n, std.bytes.of_str(head), data.view_of()) } else { try k.open(n, std.bytes.of_str(head), data.view_of()) }
+        k.wipe()
+        match move r { .Ok(b) => b, .Err(e) => fail e }
+    }
+    move out.ok()
+}
+
+/// What the keys of an agent open, in words.
+priv fn move_signins(x: Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for l in (std.sys.Fs.read_text("${x.home}/.env") ?? "").lines() {
+        if l.trim().starts_with("#") || !l.contains("=") { continue }
+        let at = l.find("=") ?? 0
+        if !(l[at + 1..].trim().is_empty()) { let k: str = l[0..at].clone(); out.push(k.replace("export ", "").trim()) }
+    }
+    let auth: Option<std.json.Value> = try std.json.Value.parse(std.sys.Fs.read_text("${x.home}/auth.json") ?? "{}")
+    if auth is .Some(a) { for k in json_keys(json_member(a, "providers")) { out.push("sign-in: $k") } }
+    out
+}
+
+/// Writes the package of `who` and answers its description. `pass` is "" when the keys stay here.
+priv fn move_pack(c: Config, who: Vec<Config>, whole: bool, pass: str) -> std.Result<str, str> needs { Sys, crypto.Crypto } {
+    let (top, stamp) = (main_home(c.home), clip(new_id(), 8))
+    let (tmp, to) = ("${move_tmp(c)}/pack-$stamp", "$top/backups/bhermes-move-${now_s()}-$stamp.zip")
+    defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
+    if (try { make_private_dir(tmp)?; make_private_dir("$top/backups")? }) is .Err(e) { return .Err("$e") }
+    let (z, inner, agents, rows) = (zip.Archive.new(), zip.Archive.new(), Vec<str>.new(), Vec<str>.new())
+    let (total, kept, left, private) = (0u64, 0u64, Vec<str>.new(), Vec<str>.new())
+    for x in who {
+        let (name, list) = (profile_name(x), MoveList { plain: [], keys: [], left: [] })
+        if (try move_walk(x.home, "", false, mut list)) is .Err(e) { return .Err("$name: $e") }
+        for (files, closed) in [(list.plain.clone(), false), (list.keys.clone(), true)] {
+            for f in files {
+                if closed { private.push("$name/$f") }
+                if closed && pass.is_empty() { continue }
+                let (from, at) = ("${x.home}/$f", "agents/$name/$f")
+                if f.ends_with(".db") {
+                    from = "$tmp/x.db"
+                    let _: Option<()> = try std.sys.Fs.remove(from)
+                    let bad = whole_db("${x.home}/$f", from)
+                    if !bad.is_empty() { return .Err("$name/$f: $bad") }
+                }
+                let raw: Option<Vec<u8>> = try std.sys.Fs.read(from)
+                let .Some(data) = raw else { return .Err("$name/$f cannot be read") }
+                if !closed && f == "config.yaml" {
+                    let (t, n) = match move_config(x, std.text.from_utf8_lossy(data)) { .Ok(r) => r, .Err(e) => return .Err("$name: $e") }
+                    if n > 0 || t != std.text.from_utf8_lossy(data) {
+                        private.push("$name/config.yaml: ${if n == 1 { "one value" } else { "$n values" }}")
+                        if !pass.is_empty() { kept += 1; let bad = move_put(mut inner, at, data, mut total); if !bad.is_empty() { return .Err(bad) } }
+                        data = std.bytes.of_str(t)
+                    }
+                }
+                if !closed && f == "rooms.db" {
+                    if !pass.is_empty() { kept += 1; let bad = move_put(mut inner, at, data, mut total); if !bad.is_empty() { return .Err(bad) } }
+                    let bad = move_rooms(from)
+                    if !bad.is_empty() { return .Err("$name/$f: $bad") }
+                    let clean: Option<Vec<u8>> = try std.sys.Fs.read(from)
+                    data = match move clean { .Some(b) => b, .None => return .Err("$name/$f cannot be read") }
+                }
+                if closed { kept += 1 }
+                let bad = if closed { move_put(mut inner, at, data, mut total) } else { move_put(mut z, at, data, mut total) }
+                if !bad.is_empty() { return .Err(bad) }
+            }
+        }
+        for l in list.left { left.push("$name/$l") }
+        let m = profile_meta(x)
+        let o = Obj.new()
+        o.text("name", name)
+        o.text("display_name", arg_str(m, "display_name", ""))
+        o.text("archive_root", "agents/$name")
+        o.raw("sign_ins", std.json.encode<Vec<str>>(if pass.is_empty() { [] } else { move_signins(x) }))
+        rows.push(o.done())
+        agents.push(name)
+    }
+    let h = Obj.new()
+    h.text("format", "bhermes-move")
+    h.num("version", 1)
+    h.num("made_at", now_s())
+    h.flag("whole", whole)
+    h.raw("agents", json_array(rows))
+    h.text("digest", match move_digest(z) { .Ok(d) => d, .Err(e) => return .Err(e) })
+    let (head, lock) = (h.done(), "null")
+    if !pass.is_empty() {
+        let (salt, nonce) = (std.sys.Random.bytes(16) ?? [], std.sys.Random.bytes(12) ?? [])
+        if salt.len() != 16 || nonce.len() != 12 { return .Err("There are no random numbers for the key") }
+        let key = match move_key(pass, salt, MOVE_ROUNDS) { .Ok(k) => k, .Err(e) => return .Err(e) }
+        let .Some(closed) = move_crypt(key, nonce, head, inner.to_bytes(), true) else { return .Err("The keys could not be closed, so nothing was packed") }
+        let bad = match try z.put("keys.enc", closed.view_of(), .Stored) { .Ok(_) => "", .Err(e) => "$e" }
+        if !bad.is_empty() { return .Err(bad) }
+        lock = "{\"kdf\":\"pbkdf2-sha256\",\"rounds\":$MOVE_ROUNDS,\"cipher\":\"aes-256-gcm\",\"salt\":\"${std.text.to_hex(salt)}\",\"nonce\":\"${std.text.to_hex(nonce)}\",\"files\":$kept}"
+    }
+    let bad = match try z.put("mover.json", std.bytes.of_str("{\"head\":${js(head)},\"keys\":$lock}"), .Deflated) { .Ok(_) => "", .Err(e) => "$e" }
+    if !bad.is_empty() { return .Err(bad) }
+    let bytes = z.to_bytes()
+    let size = bytes.len()
+    if (try write_secret_file(to, bytes)) is .Err(e) { return .Err("$e") }
+    .Ok("{\"archive\":${js(to)},\"size\":$size,\"profiles\":${json_array(rows)},\"keys\":${!pass.is_empty()},\"private\":${std.json.encode<Vec<str>>(private)},\"left_out\":${std.json.encode<Vec<str>>(left)}}")
+}
+
+// ── Receiving ───────────────────────────────────────────────────────────────────────────────────
+
+struct Moved { z: zip.Archive, head: std.json.Value, closed: bool, keys: Option<zip.Archive> }
+
+/// Opens a package. Everything in it is checked before anything of it is used; with a passphrase
+/// the description and, through it, every file is known to come from someone who knows it.
+priv fn move_open(path: str, pass: str) -> std.Result<Moved, str> needs { std.sys.Fs, crypto.Crypto } {
+    let raw: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(data) = raw else { return .Err("The upload cannot be read") }
+    let z = match try zip.Archive.from_bytes_with(data.view_of(), big_zip()) { .Ok(z) => z, .Err(e) => return .Err("This is not a package: $e") }
+    let note: Option<Vec<u8>> = try z.bytes("mover.json", zip.Options.default())
+    let .Some(note) = note else { return .Err("This is not a package of bhermes: it says nothing about what it holds. A backup is put back under Backup.") }
+    let m: Option<std.json.Value> = try std.json.Value.parse(std.text.from_utf8_lossy(note))
+    let .Some(m) = m else { return .Err("The package is damaged") }
+    let text = arg_str(m, "head", "")
+    let h: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(head) = h else { return .Err("The package is damaged") }
+    if arg_str(head, "format", "") != "bhermes-move" || arg_i64(head, "version", 0) != 1 { return .Err("The package was made by a version that this one does not know") }
+    let bad = move_members(z)
+    if !bad.is_empty() { return .Err(bad) }
+    match move_digest(z) { .Ok(d) => if d != arg_str(head, "digest", "") { return .Err("The package is damaged or was changed") }, .Err(e) => return .Err(e) }
+    let lock = json_member(m, "keys")
+    if !lock.is_object() || pass.is_empty() { return .Ok(Moved { z, head, closed: lock.is_object(), keys: .None }) }
+    let rounds = arg_i64(lock, "rounds", 0)
+    if rounds < 100_000 || rounds > 5_000_000 || arg_str(lock, "kdf", "") != "pbkdf2-sha256" || arg_str(lock, "cipher", "") != "aes-256-gcm" { return .Err("The keys were closed in a way that this version does not know") }
+    let salt: Option<Vec<u8>> = try std.text.from_hex(arg_str(lock, "salt", ""))
+    let nonce: Option<Vec<u8>> = try std.text.from_hex(arg_str(lock, "nonce", ""))
+    let closed: Option<Vec<u8>> = try z.bytes("keys.enc", big_zip())
+    let (.Some(salt), .Some(nonce), .Some(closed)) = (salt, nonce, closed) else { return .Err("The package is damaged") }
+    let key = match move_key(pass, salt, rounds.to_u32()) { .Ok(k) => k, .Err(e) => return .Err(e) }
+    let .Some(plain) = move_crypt(key, nonce, text, closed, false) else { return .Err("The passphrase is wrong, or the package was changed") }
+    let inner = match try zip.Archive.from_bytes_with(plain.view_of(), big_zip()) { .Ok(x) => x, .Err(e) => return .Err("The keys are damaged: $e") }
+    let bad = move_members(inner)
+    if !bad.is_empty() { return .Err(bad) }
+    .Ok(Moved { z, head, closed: true, keys: .Some(inner) })
+}
+
+priv fn move_members(z: zip.Archive) -> str {
+    for e in z.entries() {
+        let kind = (e.external_attrs >> 28) & 15
+        if !safe_member(e.path) || kind != 0 && kind != 8 || e.path != "mover.json" && e.path != "keys.enc" && !e.path.starts_with("agents/") { return "The package holds '${std.text.escape_term_hazards(clip(e.path, 200))}', which does not belong there. Nothing was changed." }
+    }
+    ""
+}
+
+/// The files of one agent, unpacked into a new folder.
+priv fn move_stage(m: Moved, root: str, to: str) -> str needs { std.sys.Fs } {
+    if (try make_private_dir(to)) is .Err(e) { return "$e" }
+    let bad = move_unpack(m.z, root, to)
+    if !bad.is_empty() { return bad }
+    match m.keys { .Some(k) => move_unpack(k, root, to), .None => "" }
+}
+priv fn move_unpack(z: zip.Archive, root: str, to: str) -> str needs { std.sys.Fs } {
+    for i in 0..z.entries().len() {
+        let path = z.entries()[i].path.clone()
+        if !path.starts_with("$root/") || path.ends_with("/") { continue }
+        let rel: str = path[root.len() + 1..].clone()
+        if left_out(rel) || MOVE_NEVER.contains(rel.split("/")[0]) { continue }
+        let b = match try z.bytes_at(i, big_zip()) { .Ok(b) => b, .Err(e) => return "$path is damaged: $e" }
+        let w: std.Result<(), std.sys.IoError> = try {
+            make_private_dir(path_parent("$to/$rel") ?? to)?
+            if std.sys.Fs.exists("$to/$rel")? { std.sys.Fs.remove("$to/$rel")? }
+            write_secret_file("$to/$rel", b)?
+        }
+        if w is .Err(e) { return "$rel could not be unpacked: $e" }
+    }
+    ""
+}
+
+/// What came in does not answer chats or run routines until someone says so. Without the passphrase
+/// nobody knows who made the package, so it does not bring trust along either.
+priv fn move_settle(c: Config, dir: str, known: bool, mut out: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let file = "$dir/config.yaml"
+    if std.sys.Fs.exists(file) ?? true {
+        let text: Option<str> = try std.sys.Fs.read_text(file)
+        let .Some(t) = text else { return "its config.yaml cannot be read" }
+        if !known { t = match calm_config(t, mut out) { .Ok(s) => s, .Err(e) => return e } }
+        let here = json_member(json_member(yaml_to_json(t) ?? std.json.Value.Null, "terminal"), "cwd").as_str() ?? ""
+        if is_whole_path(here) && !(std.sys.Fs.exists(here) ?? false) {
+            t = match try yaml_edit(t, ["terminal", "cwd"], .None) { .Ok(s) => s, .Err(e) => return e.why }
+            out.push("terminal.cwd ($here is not on this machine)")
+        }
+        for p in chat_platforms() { t = match try yaml_edit(t, ["platforms", p.clone(), "enabled"], .Some("false")) { .Ok(s) => s, .Err(e) => return e.why } }
+        let wrong = write_private_server(file, t)
+        if !wrong.is_empty() { return wrong }
+    }
+    pause_routines(c, dir, "Moved from another machine; awaiting your go-ahead.", mut out)
+}
+
+priv fn move_agents(head: std.json.Value) -> Vec<str> {
+    let (list, out) = (json_member(head, "agents"), Vec<str>.new())
+    for i in 0..list.len() { if (try list.at(i)) is .Ok(a) { let n = arg_str(a, "name", ""); if n == "default" || good_profile(n) { out.push(n) } } }
+    out
+}
+
+/// The package over this setup: an archive that the next start puts in place.
+priv fn move_whole(c: Config, m: Moved) -> std.Result<(str, Vec<str>), str> needs { Sys } {
+    let (top, id, out) = (main_home(c.home), clip(new_id(), 12), Vec<str>.new())
+    if c.home != top { return .Err("Start the default agent's server for this") }
+    let agents = move_agents(m.head)
+    if !agents.contains("default") { return .Err("The package does not hold a whole setup. Its agents can be added beside the ones here.") }
+    let tmp = "${move_tmp(c)}/whole-$id"
+    defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
+    let (z, total) = (zip.Archive.new(), 0u64)
+    for a in agents {
+        let dir = "$tmp/$a"
+        let bad = move_stage(m, "agents/$a", dir)
+        if !bad.is_empty() { return .Err("$a: $bad") }
+        let said: Vec<str> = []
+        let bad = move_settle(c, dir, !(m.keys is .None), mut said)
+        if !bad.is_empty() { return .Err("$a: $bad") }
+        for s in said { out.push("$a: $s") }
+        let names: Vec<str> = []
+        if (try files_below(dir, "", mut names)) is .Err(e) { return .Err("$e") }
+        for n in names {
+            let raw: Option<Vec<u8>> = try std.sys.Fs.read("$dir/$n")
+            let .Some(b) = raw else { return .Err("$a/$n cannot be read") }
+            let bad = move_put(mut z, if a == "default" { n } else { "profiles/$a/$n" }, b, mut total)
+            if !bad.is_empty() { return .Err(bad) }
+        }
+    }
+    // The name tells the start to remove it: it may hold keys.
+    let to = "$top/tmp/moved-$id.zip"
+    if (try write_secret_file(to, z.to_bytes())) is .Err(e) { return .Err("$e") }
+    let bad = restore_later(c, to)
+    if bad.is_empty() { .Ok((to, out)) } else { .Err(bad) }
+}
+
+/// Agents of the package beside the ones that are here.
+priv fn move_beside(c: Config, m: Moved, wanted: Vec<(str, str)>) -> std.Result<(str, Vec<str>), str> needs { Sys } {
+    let (top, id, out) = (main_home(c.home), clip(new_id(), 12), Vec<str>.new())
+    let have = move_agents(m.head)
+    let names: Vec<str> = []
+    if wanted.is_empty() { return .Err("Choose at least one agent") }
+    for w in wanted {
+        if !w.0.starts_with("agents/") || !have.contains(w.0["agents/".len()..].clone()) { return .Err("The package holds no '${clip(w.0, 100)}'") }
+        if w.1 == "default" || !good_profile(w.1) { return .Err("'${clip(w.1, 80)}' cannot be an agent's name: lower-case letters, digits, - and _ only") }
+        if names.contains(w.1) || (std.sys.Fs.exists("$top/profiles/${w.1}") ?? true) { return .Err("There is already an agent '${w.1}'") }
+        names.push(w.1.clone())
+    }
+    let tmp = "${move_tmp(c)}/beside-$id"
+    defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
+    for w in wanted {
+        let dir = "$tmp/${w.1}"
+        let bad = move_stage(m, w.0, dir)
+        if !bad.is_empty() { return .Err("${w.1}: $bad") }
+        // The rooms, boards and projects of a setup belong to its first agent and are not merged.
+        for x in ["rooms", "rooms.db", "kanban", "kanban.db", "projects.db", "pets"] { let _: Option<()> = try { if std.sys.Fs.exists("$dir/$x")? { std.sys.Fs.remove_tree("$dir/$x")? } } }
+        let said: Vec<str> = []
+        let bad = move_settle(c, dir, !(m.keys is .None), mut said)
+        if !bad.is_empty() { return .Err("${w.1}: $bad") }
+        for s in said { out.push("${w.1}: $s") }
+        let r: std.Result<(), std.sys.IoError> = try {
+            for d in ["memories", "skills", "logs"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+            write_secret_file("$dir/.moved", std.bytes.of_str(id))?
+        }
+        if r is .Err(e) { return .Err("$e") }
+    }
+    let end: std.Result<(), std.sys.IoError> = try {
+        if !(std.sys.Fs.exists("$top/profiles")?) { make_private_dir("$top/profiles")? }
+        for n in names { std.sys.Fs.rename("$tmp/$n", "$top/profiles/$n")? }
+        make_private_dir("$top/state/moves")?
+    }
+    if end is .Err(e) {
+        for n in names { if (std.sys.Fs.read_text("$top/profiles/$n/.moved") ?? "") == id { let _: Option<()> = try std.sys.Fs.remove_tree("$top/profiles/$n") } }
+        return .Err("$e")
+    }
+    let wrong = write_private_server("$top/state/moves/$id.json", "{\"at\":${now_s()},\"names\":${std.json.encode<Vec<str>>(names)},\"lines\":${std.json.encode<Vec<str>>(out)}}")
+    if !wrong.is_empty() { out.push("The way back could not be kept: $wrong") }
+    .Ok((id, out))
+}
+
+priv fn move_id(s: str, n: u64) -> bool { s.len() == n && std.bytes.of_str(s).all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }) }
+
+/// The finished upload of a request, or why there is none.
+priv fn move_upload(c: Config, v: std.json.Value) -> std.Result<str, Res> needs { std.sys.Fs } {
+    let (id, size) = (arg_str(v, "upload_id", ""), arg_i64(v, "size", -1))
+    if !move_id(id, 24) { return .Err(Res.fail(400, "upload_id is not one of ours")) }
+    let path = "${move_tmp(c)}/up-$id.part"
+    if !(std.sys.Fs.exists(path) ?? false) { return .Err(Res.fail(404, "The upload is gone. Send the package again.")) }
+    if file_len(path).to_i64() != size { return .Err(Res.fail(409, "The upload is not complete: ${file_len(path)} of $size bytes")) }
+    .Ok(path)
+}
+
+priv fn move_chunk(c: Config, v: std.json.Value) -> Res needs { Sys } {
+    let (id, at) = (arg_str(v, "upload_id", ""), arg_i64(v, "offset", 0))
+    let .Some(data) = decode_upload(arg_str(v, "data", "")) else { return Res.fail(400, "data is not valid base64") }
+    if data.is_empty() || data.len() > MOVE_CHUNK || at < 0 { return Res.fail(400, "A piece has 1 byte to 8 MB") }
+    if id.is_empty() {
+        if at != 0 { return Res.fail(400, "A new upload starts at 0") }
+        move_prune(c)
+        let b = std.sys.Random.bytes(12) ?? []
+        if b.len() != 12 { return Res.fail(500, "There are no random numbers") }
+        id = std.text.to_hex(b)
+        if (try { make_private_dir(move_tmp(c))?; write_secret_file("${move_tmp(c)}/up-$id.part", [])? }) is .Err(e) { return Res.fail(500, "$e") }
+    }
+    if !move_id(id, 24) { return Res.fail(400, "upload_id is not one of ours") }
+    let path = "${move_tmp(c)}/up-$id.part"
+    if !(std.sys.Fs.exists(path) ?? false) { return Res.fail(404, "The upload is gone. Send the package again.") }
+    let (from, have) = (at.to_u64(), file_len(path))
+    if from + data.len() > MOVE_MOST { return Res.fail(413, "A package has at most 2 GB") }
+    if from > have { return Res.fail(409, "The next piece starts at $have") }
+    if from < have {
+        // The answer to a piece was lost and it comes again: it must be the same.
+        let same = move_slice(path, from, data.len()) is .Ok(old) && old.0 == data
+        return if same { Res.ok("{\"upload_id\":\"$id\",\"received\":$have}") } else { Res.fail(409, "The next piece starts at $have") }
+    }
+    let w: std.Result<(), std.sys.IoError> = try {
+        let f = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move f)
+        std.sys.Fs.write_all(f, data.view_of())?
+    }
+    match w { .Ok(_) => Res.ok("{\"upload_id\":\"$id\",\"received\":${have + data.len()}}"), .Err(e) => Res.fail(500, "$e") }
+}
+
+/// Puts the agents of a move away again. Only the folders that it made, and only for a day.
+priv fn move_undo(c: Config, id: str) -> Res needs { Hub, Sys } {
+    let top = main_home(c.home)
+    if !move_id(id, 12) { return Res.fail(400, "action_id is not one of ours") }
+    let v: Option<std.json.Value> = try std.json.Value.parse(std.sys.Fs.read_text("$top/state/moves/$id.json") ?? "")
+    let .Some(v) = v else { return Res.fail(404, "There is nothing to take back") }
+    if now_s() - arg_i64(v, "at", 0) > 24 * MOVE_HOUR { return Res.fail(409, "This was more than a day ago. Delete the agents one by one.") }
+    let (gone, failed, lines) = (Vec<str>.new(), Vec<str>.new(), Vec<str>.new())
+    for n in json_strings(json_member(v, "names")) {
+        let dir = "$top/profiles/$n"
+        if !good_profile(n) || (std.sys.Fs.read_text("$dir/.moved") ?? "") != id { lines.push("$n is not the one that was added, and stays"); continue }
+        if !leave_profile(c, dir) { failed.push(n.clone()); lines.push("$n is at work. Stop it first."); continue }
+        let (said, code) = profile_command(c, ["delete", n.clone()], true)
+        if code == 0 { gone.push(n.clone()) } else { failed.push(n.clone()); lines.push(said) }
+    }
+    if failed.is_empty() { let _: Option<()> = try std.sys.Fs.remove("$top/state/moves/$id.json") }
+    Hub.cast("sessions.changed", "{\"full_refresh\":true}")
+    Res.ok("{\"ok\":${failed.is_empty()},\"removed\":${std.json.encode<Vec<str>>(gone)},\"failed\":${std.json.encode<Vec<str>>(failed)},\"lines\":${std.json.encode<Vec<str>>(lines)}}")
+}
+
+/// A request that comes twice is done once.
+priv fn move_once(c: Config, key: str, res: Option<Res>) -> Option<Res> needs { std.sys.Fs } {
+    if key.is_empty() { return .None }
+    let file = "${move_tmp(c)}/answer-${clip(sha256_hex(std.bytes.of_str(key)), 32)}"
+    if res is .Some(r) { let _ = write_private_server(file, std.text.from_utf8_lossy(r.body)); return .None }
+    let was: Option<str> = try std.sys.Fs.read_text(file)
+    match was { .Some(t) => .Some(Res.ok(t)), .None => .None }
+}
+
+pub fn transfer_rest(c: Config, r: Req) -> Option<Res> needs { Hub, Sys, crypto.Crypto } {
+    let p = r.path
+    if !p.starts_with("/api/ops/transfer/") && !p.starts_with("/api/ops/backup/") { return .None }
+    let (get, post, v) = (r.method == "GET", r.method == "POST", r.json())
+    let pass = arg_str(v, "passphrase", "")
+    .Some(match p {
+        "/api/ops/backup/download" if get => match move_archive(c, r.param("archive")) {
+            .Err(e) => e
+            .Ok(path) => match try std.sys.Fs.read(path) { .Ok(b) => Res { status: 200, kind: "application/zip", extra: "Content-Disposition: attachment; filename=\"${plain_name(path)}\"\r\n", body: b }, .Err(e) => Res.fail(500, "$e") }
+        }
+        "/api/ops/backup/chunk" if get => match move_archive(c, r.param("archive")) {
+            .Err(e) => e
+            .Ok(path) => {
+                let (at, len) = (parsed_u64(r.param("offset")) ?? 0, std.num.min(parsed_u64(r.param("length")) ?? MOVE_CHUNK, MOVE_CHUNK))
+                match move_slice(path, at, len) {
+                    .Ok(x) => Res.ok("{\"data\":\"${std.enc.base64_str(x.0.view_of(), .Standard)}\",\"offset\":$at,\"size\":${x.1},\"done\":${at + x.0.len() >= x.1}}")
+                    .Err(e) => Res.fail(500, e)
+                }
+            }
+        }
+        "/api/ops/transfer/chunk" if post => move_chunk(c, v)
+        "/api/ops/transfer/profiles" if get => {
+            let names: Vec<str> = ["default"]
+            for n in profile_list(c) { names.push(n.clone()) }
+            Res.ok("{\"names\":${std.json.encode<Vec<str>>(names)},\"host\":${js((std.sys.Fs.read_text("/etc/hostname") ?? "").trim())}}")
+        }
+        "/api/ops/transfer/pack" if post => {
+            move_prune(c)
+            let keys = arg_bool(v, "keys", false)
+            if keys && pass.len() < 12 { return .Some(Res.fail(400, "Keys travel only behind a passphrase of at least 12 characters")) }
+            let (names, who) = (json_strings(json_member(v, "profiles")), Vec<Config>.new())
+            let whole = names.is_empty()
+            if whole { who = profile_configs(c) }
+            for n in names { match profile_config(c, n) { .Some(x) => who.push(x), .None => return .Some(Res.fail(404, "Profile '${clip(n, 80)}' does not exist.")) } }
+            match move_pack(c, who, whole, if keys { pass } else { "" }) { .Ok(t) => Res.ok(t), .Err(e) => Res.fail(400, e) }
+        }
+        "/api/ops/transfer/pack/discard" if post => match move_archive(c, arg_str(v, "archive", "")) {
+            .Err(e) => e
+            .Ok(path) => {
+                if !plain_name(path).starts_with("bhermes-move-") { return .Some(Res.fail(403, "Only a package can be thrown away here")) }
+                match try std.sys.Fs.remove(path) { .Ok(_) => Res.ok("{\"ok\":true}"), .Err(e) => Res.fail(500, "$e") }
+            }
+        }
+        // What is in an upload, and with the passphrase whether it opens the keys.
+        "/api/ops/transfer/look" if post => match move_upload(c, v) {
+            .Err(e) => e
+            .Ok(path) => match move_open(path, pass) {
+                .Err(e) => Res.fail(400, e)
+                .Ok(m) => Res.ok("{\"ok\":true,\"whole\":${move_agents(m.head).contains("default")},\"made_at\":${arg_i64(m.head, "made_at", 0)},\"profiles\":${json_member(m.head, "agents").encode()},\"keys\":${m.closed},\"opened\":${!(m.keys is .None)}}")
+            }
+        }
+        "/api/ops/transfer/restore" | "/api/ops/transfer/profiles" if post => {
+            let key = arg_str(v, "request_key", "")
+            if move_once(c, key, .None) is .Some(x) { return .Some(x) }
+            let path = match move_upload(c, v) { .Ok(x) => x, .Err(e) => return .Some(e) }
+            let m = match move_open(path, pass) { .Ok(x) => x, .Err(e) => return .Some(Res.fail(400, e)) }
+            if m.closed && m.keys is .None && !arg_bool(v, "without_keys", false) { return .Some(Res.fail(400, "The package holds keys. Give its passphrase, or say that they stay out.")) }
+            let res = if p.ends_with("/restore") {
+                match move_whole(c, m) { .Ok(x) => Res.ok("{\"ok\":true,\"archive\":${js(x.0)},\"restart\":true,\"lines\":${std.json.encode<Vec<str>>(x.1)}}"), .Err(e) => Res.fail(400, e) }
+            } else {
+                let (list, wanted) = (json_member(v, "profiles"), Vec<(str, str)>.new())
+                for i in 0..list.len() { if (try list.at(i)) is .Ok(a) { wanted.push((arg_str(a, "archive_root", ""), std.text.ascii_lower_str(arg_str(a, "name", "").trim()))) } }
+                match move_beside(c, m, wanted) { .Ok(x) => { Hub.cast("sessions.changed", "{\"full_refresh\":true}"); Res.ok("{\"ok\":true,\"name\":\"transfer-profiles\",\"action_id\":\"${x.0}\",\"lines\":${std.json.encode<Vec<str>>(x.1)}}") }, .Err(e) => Res.fail(400, e) }
+            }
+            if res.status == 200 { let _: Option<()> = try std.sys.Fs.remove(path); let _ = move_once(c, key, .Some(res.clone())) }
+            res
+        }
+        "/api/ops/transfer/profiles/status" if get => {
+            let id = r.param("action_id")
+            let text = if move_id(id, 12) { std.sys.Fs.read_text("${main_home(c.home)}/state/moves/$id.json") ?? "" } else { "" }
+            if text.is_empty() { Res.fail(404, "There is no such action") } else { Res.ok("{\"running\":false,\"exit_code\":0,\"lines\":${json_member(json_of(text), "lines").encode()},\"names\":${json_member(json_of(text), "names").encode()}}") }
+        }
+        "/api/ops/transfer/profiles/undo" if post => move_undo(c, arg_str(v, "action_id", ""))
+        _ => return .None
+    })
+}
