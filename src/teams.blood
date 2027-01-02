@@ -7,7 +7,8 @@ pub fn tm_caps() -> Caps { Caps { label: "Microsoft Teams", limit: 28_000, edits
 priv fn tm_opt(c: Config, key: str, fallback: str) -> str { chat_opt(c, "teams", key, "TEAMS_${std.text.ascii_upper_str(key)}", fallback) }
 
 pub fn tm_problem(c: Config) -> str {
-    for k in ["client_id", "client_secret", "tenant_id"] { if tm_opt(c, k, "").is_empty() { return "TEAMS_${std.text.ascii_upper_str(k)} is not set" } }
+    for k in ["client_id", "tenant_id"] { if tm_opt(c, k, "").is_empty() { return "TEAMS_${std.text.ascii_upper_str(k)} is not set" } }
+    if tm_opt(c, "client_secret", "").is_empty() && !tm_can_sign(c) { return "TEAMS_CLIENT_SECRET is not set (TEAMS_CLIENT_CERTIFICATE_PATH or TEAMS_MANAGED_IDENTITY_CLIENT_ID do as well)" }
     ""
 }
 
@@ -34,8 +35,50 @@ priv fn tm_service(c: Config, chat: str) -> str needs { GwHub, std.sys.Fs } {
 }
 
 priv fn tm_token(c: Config) -> str needs { Chat, Api, GwHub } fails { ChatError } {
-    let url = tm_opt(c, "token_url", "https://login.microsoftonline.com/${chat_url_part(tm_opt(c, "tenant_id", ""))}/oauth2/v2.0/token")
-    access_token("teams", url, [("grant_type", "client_credentials"), ("client_id", tm_opt(c, "client_id", "")), ("client_secret", tm_opt(c, "client_secret", "")), ("scope", "https://api.botframework.com/.default")])?
+    ms_token(c, "teams", tm_app(c), "https://api.botframework.com/.default")?
+}
+
+priv fn tm_can_sign(c: Config) -> bool { !tm_opt(c, "client_certificate_path", "").is_empty() || !tm_opt(c, "managed_identity_client_id", "").is_empty() }
+
+priv fn tm_app(c: Config) -> MsApp { MsApp { tenant: tm_opt(c, "tenant_id", ""), client: tm_opt(c, "client_id", ""), secret: tm_opt(c, "client_secret", ""), cert: chat_home_path(c, tm_opt(c, "client_certificate_path", "")), cert_password: tm_opt(c, "client_certificate_password", ""), identity: tm_opt(c, "managed_identity_client_id", ""), url: tm_opt(c, "token_url", "") } }
+
+const TM_FILE_HOSTS: str = "sharepoint.com sharepoint.us sharepoint-mil.us sharepoint.cn"
+
+/// A file that somebody shared. Microsoft's file server takes no token made with a secret, so a
+/// certificate or a managed identity signs in there. A link that carries its own right works without.
+/// Answers the kept file, or what the agent is told.
+priv fn tm_shared(c: Config, url: str, tenant: str, name: str) -> std.Result<str, str> needs { Chat, Api, GwHub } {
+    let host = url_host(url)
+    // `file_host` is for a test server; the owner alone can set it.
+    let ours = tm_opt(c, "file_host", "")
+    if !url_on(url, ours, TM_FILE_HOSTS.split(" ").map({ h => h.clone() })) {
+        if !url_on(url, "", ["svc.ms"]) { return .Err("") }
+        return match fetch_incoming(c, url, [], [], name, "") { .Some(p) => .Ok(p), .None => .Err("") }
+    }
+    let token = ""
+    if tm_can_sign(c) {
+        let a = tm_app(c)
+        a.secret = ""
+        // The file lies with the sender's organization.
+        if !tenant.is_empty() { a.tenant = tenant.clone() }
+        match try ms_token(c, "teams-files:$host:${a.tenant}", a, "${if ours.is_empty() { "https://$host" } else { ours.clone() }}/.default") { .Ok(t) => token = t, .Err(e) => gw_log("teams: no sign-in for a file on $host: ${e.why}") }
+    }
+    let own_right = std.text.ascii_lower_str(url).contains("tempauth=")
+    for bearer in [token.clone(), ""] {
+        if bearer.is_empty() && !token.is_empty() && !own_right { break }
+        let head: Vec<(str, str)> = if bearer.is_empty() { [] } else { [("Authorization", "Bearer $bearer")] }
+        match try chat_download(url, head, [bearer.clone()], media_most(c)) {
+            .Ok(r) => {
+                let kept: Option<str> = try keep_incoming(c, name, r.header("content-type"), r.body)
+                return match kept { .Some(p) => .Ok(p), .None => .Err("") }
+            }
+            .Err(e) => {
+                gw_log("An attachment could not be fetched: ${e.why}")
+                if !e.why.contains("401") && !e.why.contains("403") { return .Err("") }
+            }
+        }
+    }
+    .Err(if !token.is_empty() { "Microsoft did not accept the bot's sign-in for this file. The bot's administrator should check that the app manifest has the File.ReadSelected.User permission and that the updated app is installed" } else if tm_can_sign(c) { "the bot could not sign in to Microsoft with its certificate or managed identity. The bot's administrator can find the reason in the gateway log" } else { "Microsoft requires the bot to have a certificate or managed identity for files since March 1, 2027, and none is set. The bot's administrator has to set TEAMS_CLIENT_CERTIFICATE_PATH" })
 }
 
 priv fn tm_call(c: Config, method: str, to: Source, tail: str, body: str) -> std.json.Value needs { Chat, Api, GwHub } fails { ChatError } {
@@ -66,7 +109,12 @@ priv fn tm_activity(md: str, buttons: Vec<Button>) -> Obj {
 pub fn tm_send(c: Config, to: Source, md: str, reply_to: str, buttons: Vec<Button>) -> str needs { Chat, Api, GwHub } fails { ChatError } {
     let o = tm_activity(md, buttons)
     if !reply_to.is_empty() { o.text("replyToId", reply_to) }
-    json_text(tm_call(c, "POST", to, "", o.done())?, "id")
+    let id = json_text(tm_call(c, "POST", to, "", o.done())?, "id")
+    let sent = GwHub.get("tm:sent").split(" ").map({ x => x.clone() })
+    sent.push(id.clone())
+    if sent.len() > 500 { sent = sent.slice(sent.len() - 500, sent.len()) }
+    GwHub.set("tm:sent", std.text.join(sent, " "))
+    id
 }
 
 pub fn tm_edit(c: Config, to: Source, id: str, md: str) needs { Chat, Api, GwHub } fails { ChatError } { let _ = tm_call(c, "PUT", to, "/${chat_url_part(id)}", tm_activity(md, []).done())? }
@@ -124,6 +172,8 @@ pub fn tm_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
         return
     }
     let text = json_text(a, "text")
+    // An answer to one of our own messages is for us.
+    if !json_text(a, "replyToId").is_empty() && GwHub.get("tm:sent").split(" ").contains(json_text(a, "replyToId")) { e.to_me = true }
     for m in json_items(json_member(a, "entities")) { if json_text(m, "type") == "mention" && json_text(m, "mentioned.id") == bot { e.to_me = true } }
     while (try std.text.find(text, "<at>")).ok() is .Some(i) {
         let rest = text[i..].clone()
@@ -143,7 +193,15 @@ pub fn tm_event(c: Config, v: std.json.Value) needs { Chat, Api, GwHub } {
             if url.starts_with("$base/") {
                 let t: Option<str> = try tm_token(c)
                 if t is .Some(t) { got = fetch_incoming(c, url, [("Authorization", "Bearer $t")], [t.clone()], name, type_) }
-            } else if url_on(url, "", ["sharepoint.com", "svc.ms"]) { got = fetch_incoming(c, url, [], [], name, "") }
+            } else {
+                match tm_shared(c, url, json_text(a, "conversation.tenantId"), name) {
+                    .Ok(p) => got = .Some(p)
+                    .Err(why) => if !why.is_empty() {
+                        e.text = "[The user sent a file (${clip(name.replace("\n", " "), 80)}) that could not be downloaded: $why.]\n${e.text}".trim()
+                        continue
+                    }
+                }
+            }
             if got is .Some(p) { e.files.push(p.clone()) } else { e.text = "${lost_file(name)}\n${e.text}".trim() }
         }
     }

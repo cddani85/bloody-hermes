@@ -45,6 +45,15 @@ pub struct Plugin {
     pub clis: Vec<(str, str)> = []
     pub skills: Vec<(str, str)> = []
     pub sections: bool = false
+    /// Its services in words, such as `web search and page reading: NAME`.
+    pub services: Vec<str> = []
+    /// The settings it declares, and its `requires_env` as written.
+    pub schema: std.json.Value = std.json.Value.Null
+    pub asks: std.json.Value = std.json.Value.Null
+    /// `dashboard/manifest.json`, for one that adds a page to the dashboard.
+    pub dash: std.json.Value = std.json.Value.Null
+    /// Python code only for that page: no other program loads it.
+    pub web_only: bool = false
     /// Changes when its files do.
     pub stamp: str = ""
 }
@@ -77,12 +86,16 @@ pub fn read_plugin(c: Config, dir: str, name: str) -> Plugin needs { std.sys.Fs 
             return p
         }
     }
+    p.dash = dash_manifest(dir)
+    if m.is_null() && p.dash.is_object() { m = json_value("{\"version\":${js(json_plain(json_member(p.dash, "version")))},\"description\":${js(arg_str(p.dash, "description", ""))}}") }
     if m.is_null() {
         p.broken = "no plugin.yaml or plugin.json"
         return p
     }
     p.version = json_plain(json_member(m, "version"))
     p.description = arg_str(m, "description", "")
+    p.schema = plugin_schema(m)
+    p.asks = json_member(m, "requires_env")
     let env: Vec<(str, str)> = []
     for e in json_items(json_member(m, "requires_env")) {
         let k = if e.is_object() { arg_str(e, "name", "") } else { json_plain(e) }
@@ -91,6 +104,10 @@ pub fn read_plugin(c: Config, dir: str, name: str) -> Plugin needs { std.sys.Fs 
         if !v.is_empty() { env.push((k.clone(), v)) }
         p.wants_env.push(k)
     }
+    for k in schema_env(name, p.schema) { if !p.wants_env.contains(k) {
+        if !c.secret(k).is_empty() { env.push((k.clone(), c.secret(k))) }
+        p.wants_env.push(k.clone())
+    } }
     let tools = json_member(m, "tools")
     for t in json_items(tools) {
         let n = arg_str(t, "name", json_plain(t))
@@ -127,8 +144,12 @@ pub fn read_plugin(c: Config, dir: str, name: str) -> Plugin needs { std.sys.Fs 
         }
     }
     if std.sys.Fs.exists("$dir/mcp.json") ?? false { plugin_servers(c, mut p) }
-    if std.sys.Fs.exists("$dir/__init__.py") ?? false { plugin_python(c, mut p, m) }
-    if p.tools.is_empty() && p.commands.is_empty() && p.hooks.is_empty() && p.servers.is_empty() && !p.python {
+    if std.sys.Fs.exists("$dir/__init__.py") ?? false { plugin_python(c, mut p, m) } else if !dash_api(p.dash).is_empty() {
+        p.web_only = true
+        plugin_python(c, mut p, m)
+    }
+    if p.dash.is_object() { p.services.push("page of the dashboard: ${arg_str(p.dash, "label", p.name)}${if dash_api(p.dash).is_empty() { "" } else { " (with a backend in Python)" }}. Its script can do there what you can do") }
+    if p.tools.is_empty() && p.commands.is_empty() && p.hooks.is_empty() && p.servers.is_empty() && !p.python && !p.dash.is_object() {
         p.broken = if p.problems.is_empty() { "it declares no tools, commands, hooks or MCP servers that can run here" } else { p.problems[0].clone() }
     }
     p
@@ -140,7 +161,7 @@ priv fn plugin_python(c: Config, mut p: Plugin, m: std.json.Value) needs { std.s
     p.manifest = m.clone()
     // Lists of names say what Python registers. They are no programs that miss their command.
     p.problems = p.problems.filter({ w => !w.contains("has no 'command'") })
-    let st: Option<std.sys.Stat> = real_stat("${p.dir}/__init__.py")
+    let st: Option<std.sys.Stat> = real_stat("${p.dir}/${if p.web_only { "dashboard/${dash_api(p.dash)}" } else { "__init__.py" }}")
     let at = if st is .Some(x) { "${x.len} ${x.modified.ns}" } else { "" }
     p.stamp = "$at ${std.sys.Fs.read_text(plugin_note(c, p.name)) ?? ""}"
     let v = py_about(c, p.name)
@@ -172,6 +193,7 @@ priv fn plugin_python(c: Config, mut p: Plugin, m: std.json.Value) needs { std.s
     for t in json_items(json_member(v, "cli")) { p.clis.push((arg_str(t, "name", ""), arg_str(t, "help", ""))) }
     for t in json_items(json_member(v, "skills")) { p.skills.push((arg_str(t, "name", ""), arg_str(t, "path", ""))) }
     p.memory = arg_str(v, "memory", "")
+    p.services = kind_lines(c, json_member(v, "kinds"), mut p.problems)
     p.sections = !json_items(json_member(v, "sections")).is_empty()
 }
 
@@ -264,11 +286,19 @@ pub fn active_plugins(c: Config) -> Vec<Plugin> needs { std.sys.Fs } {
     installed_plugins(c).filter({ p => plugin_pulled(c, p.name).is_empty() && p.broken.is_empty() && (plugin_on(c, p.name) || p.python && p.name == provider && !off.contains(p.name)) })
 }
 
-/// The MCP servers of the active plugins as one JSON object, for `Config.plugin_mcp`.
-pub fn plugin_mcp(c: Config) -> str needs { std.sys.Fs } {
+/// Fills in what the active plugins add to the settings: their MCP servers and their services.
+pub fn plugin_parts(mut c: Config) needs { std.sys.Fs } {
+    let all = active_plugins(c)
+    c.plugin_mcp = plugin_mcp(all)
+    c.plugin_kinds = plugin_kinds(c, all)
+    c.plugin_events = python_events(c, all)
+}
+
+/// The MCP servers of these plugins as one JSON object, for `Config.plugin_mcp`.
+priv fn plugin_mcp(all: Vec<Plugin>) -> str {
     let o = Obj.new()
     let seen: Vec<str> = []
-    for p in active_plugins(c) { for s in p.servers { if !seen.contains(s.0) {
+    for p in all { for s in p.servers { if !seen.contains(s.0) {
         seen.push(s.0.clone())
         o.raw(json_key(s.0), s.1)
     } } }
@@ -371,7 +401,7 @@ usage: bhermes plugins list [--enabled] [--plain] [--json]
        bhermes plugins check-updates [--json] | update [NAME] [--yes] | auto-update on|off
        bhermes plugins adopt NAME      a folder that you cloned yourself gets updates from now on
        bhermes plugins trust-update-url NAME      accepts a new address for updates
-       bhermes plugins show NAME | validate PATH | doctor [NAME] | capabilities [NAME]
+       bhermes plugins show NAME | config NAME | validate PATH | doctor [NAME] | capabilities [NAME]
        bhermes plugins pack show FILE | install FILE | export [--enabled-only]
        bhermes plugins idle-tasks [NAME] [--pause TASK | --resume TASK]
 """
@@ -386,6 +416,7 @@ priv fn plugin_powers(p: Plugin) -> Vec<str> {
     for x in p.skills { out.push("skill ${p.name}:${x.0}") }
     if !p.memory.is_empty() { out.push("memory provider ${p.memory}") }
     if p.sections { out.push("text in the system prompt") }
+    for s in p.services { out.push(s.clone()) }
     for s in p.servers {
         let v = json_value(s.1)
         let words: Vec<str> = [arg_str(v, "url", arg_str(v, "command", ""))]
@@ -461,7 +492,7 @@ priv fn plugins_dispatch(mut c: Config, args: Vec<str>) -> u8 needs { Sys, Front
             set_config(mut c, names[0].split("."), if (v ?? std.json.Value.Null).is_null() { .None } else { .Some((v ?? std.json.Value.Null).encode()) })?
             return 0
         }
-        "install" | "enable" | "setup" | "disable" | "remove" | "rm" | "uninstall" | "show" | "info" | "validate" | "doctor" | "adopt" | "trust-update-url" if names.len() == 1 => {}
+        "install" | "enable" | "setup" | "disable" | "remove" | "rm" | "uninstall" | "show" | "info" | "config" | "validate" | "doctor" | "adopt" | "trust-update-url" if names.len() == 1 => {}
         _ => {
             put_line(PLUGINS_USAGE)
             return 2
@@ -471,7 +502,7 @@ priv fn plugins_dispatch(mut c: Config, args: Vec<str>) -> u8 needs { Sys, Front
     if verb == "install" { return plugin_install(mut c, name, flags, force, ref)? }
     if verb == "info" && plugin_found(c, name) is .None { return plug_lookup(c, verb, names, flags) }
     let as_path = name == "." || name.contains("/")
-    let found = if as_path && (verb == "validate" || verb == "doctor") { Option.Some(read_plugin(c, full_path(c, std.sys.Fs.resolve(".") ?? "/", name), last_part(name))) } else { plugin_found(c, name) }
+    let found = if as_path && (verb == "validate" || verb == "doctor") { Option.Some(read_plugin(c, full_path(c, resolved(".") ?? "/", name), last_part(name))) } else { plugin_found(c, name) }
     let .Some(p) = found else { fail EditError { why: "Plugin '$name' is not installed. See: bhermes plugins list" } }
     match verb {
         "adopt" => plugin_adopt(c, p)?
@@ -515,12 +546,14 @@ priv fn plugins_dispatch(mut c: Config, args: Vec<str>) -> u8 needs { Sys, Front
         }
         "remove" | "rm" | "uninstall" => {
             if !force && std.sys.Stdio.is_tty(0) && !mcp_sure("Remove plugin '$name' and its files?", false) { return 1 }
+            for s in p.servers { if !json_member(c.section(["plugins", "mcp_tools"]), s.0).is_null() { set_config(mut c, ["plugins", "mcp_tools", s.0.clone()], .None)? } }
             plugin_forget(mut c, name, false)?
             if (try std.sys.Fs.remove_tree("${plugins_dir(c)}/$name")) is .Err(e) { fail EditError { why: "Could not remove plugin '$name': $e" } }
             let _: Option<()> = try std.sys.Fs.remove_tree(plugin_note(c, name))
             put_line("✗ Plugin $name removed from ${plugins_dir(c)}")
             0
         }
+        "config" => plug_config(c, p)
         "show" | "info" => {
             put_line("${visible_text(p.name)}${if p.version.is_empty() { "" } else { " v${visible_text(p.version)}" }}")
             if !p.description.is_empty() { put_line(visible_text(p.description)) }
@@ -529,6 +562,8 @@ priv fn plugins_dispatch(mut c: Config, args: Vec<str>) -> u8 needs { Sys, Front
             if has_arg(note, "catalog") { put_line("Catalog: ${visible_text(arg_str(note, "catalog", ""))} (${visible_text(arg_str(note, "tier", ""))})") }
             put_line("Source: ${visible_text(arg_str(note, "source", "local folder"))}${if has_arg(note, "commit") { " @ ${visible_text(clip(arg_str(note, "commit", ""), 12))}" } else { "" }}")
             for w in plugin_powers(p) { put_line("  ${visible_text(w)}") }
+            let fields = plug_all_fields(c, p).len()
+            if fields > 0 { put_line("Settings: $fields — edit with bhermes plugins config ${p.name}") }
             for w in p.problems { mcp_warn(w) }
             0
         }
@@ -601,7 +636,7 @@ priv fn plugin_checkup(c: Config, p: Plugin) -> bool needs { Sys } {
 priv fn plugin_enable(mut c: Config, p: Plugin) needs { Sys, Front } fails { EditError } {
     if p.python {
         put_line("Plugin ${visible_text(p.name)} is Python code. It runs with your rights: it can read your files and use the network.")
-        let keys = py_env_names(c, p.dir, p.manifest).filter({ k => !c.secret(k).is_empty() })
+        let keys = py_env_names(c, p.name, p.dir, p.manifest).filter({ k => !c.secret(k).is_empty() })
         if !keys.is_empty() { put_line("  It gets these variables of yours: ${std.text.join(keys, ", ")}") }
     } else {
         put_line("Plugin ${visible_text(p.name)} runs these programs with your rights:")
@@ -666,8 +701,8 @@ pub fn plugin_source(s: str) -> Option<(str, str)> {
 
 /// Fetches `source`, at the commit `sha` if that is given, into `to`. Answers the commit, or "" for a local folder.
 priv fn plugin_fetch(c: Config, source: str, to: str, sha: str) -> str needs { Sys } fails { EditError } {
-    let here = std.sys.Fs.resolve(".") ?? "/"
-    let local = source.starts_with("/") || source.starts_with("./") || source.starts_with("../") || source.starts_with("~/") || source == "."
+    let here = resolved(".") ?? "/"
+    let local = is_whole_path(source) || source.starts_with("./") || source.starts_with("../") || source.starts_with("~/") || source == "."
     let tmp = "$to.repo"
     defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
     let from = ""
@@ -694,7 +729,7 @@ priv fn plugin_fetch(c: Config, source: str, to: str, sha: str) -> str needs { S
         from = if w.1.is_empty() { tmp.clone() } else { "$tmp/${w.1}" }
         if !(std.sys.Fs.exists(from) ?? false) { fail EditError { why: "Plugin subdirectory '${w.1}' does not exist in the repository." } }
         // The folder asked for may itself be a link that leads out.
-        if !"${std.sys.Fs.resolve(from) ?? "?"}/".starts_with("${std.sys.Fs.resolve(tmp) ?? "!"}/") { fail EditError { why: "Plugin subdirectory '${w.1}' escapes the repository." } }
+        if !under(resolved(from) ?? "?", resolved(tmp) ?? "!") { fail EditError { why: "Plugin subdirectory '${w.1}' escapes the repository." } }
     }
     match try plugin_copy(from, to, 0) { .Ok(_) => {}, .Err(e) => fail EditError { why: "Could not copy the plugin: $e" } }
     commit
@@ -745,7 +780,7 @@ priv fn plugin_install(mut c: Config, source0: str, flags: Vec<str>, force: bool
     let extra = Obj.new()
     let known: Vec<str> = []
     let (pin, from_catalog, listed) = (std.text.ascii_lower_str(ref), false, "")
-    let here = source.starts_with("/") || source.starts_with("./") || source.starts_with("../") || source.starts_with("~/") || source == "."
+    let here = is_whole_path(source) || source.starts_with("./") || source.starts_with("../") || source.starts_with("~/") || source == "."
     if !source.contains("/") && source != "." {
         let e = match cat_find(c, source) { .Ok(e) => e, .Err(w) => fail EditError { why: w } }
         put_line(visible_text("${e.name} [${e.tier}] ${e.version} @ ${clip(e.sha, 8)}\n${e.about}"))
@@ -792,7 +827,7 @@ priv fn plugin_install(mut c: Config, source0: str, flags: Vec<str>, force: bool
         if !https_only(feed) { fail EditError { why: "update_url must be an https:// URL, got '$feed'" } }
         extra.text("update_url", feed)
     }
-    let base = last_part(if plugin_source(source) is .Some(w) && !source.starts_with(".") && !source.starts_with("~") { if w.1.is_empty() { w.0 } else { w.1 } } else { full_path(c, std.sys.Fs.resolve(".") ?? "/", source) })
+    let base = last_part(if plugin_source(source) is .Some(w) && !source.starts_with(".") && !source.starts_with("~") { if w.1.is_empty() { w.0 } else { w.1 } } else { full_path(c, resolved(".") ?? "/", source) })
     let name = arg_str(m, "name", if base.ends_with(".git") { base[0..base.len() - 4].clone() } else { base })
     if !plugin_name_ok(name) { fail EditError { why: "Invalid plugin name '$name'" } }
     let no = plugin_admit(c, tmp, name, source, known, from_catalog, force)
@@ -817,15 +852,18 @@ priv fn plugin_install(mut c: Config, source0: str, flags: Vec<str>, force: bool
     if was_on && plugin_on(c, name) { return 0 }
     if flags.contains("--enable") {
         plugin_enable(mut c, now)?
+        plug_offer(c, now)
         return 0
     }
     if !flags.contains("--no-enable") && std.sys.Stdio.is_tty(0) {
         for w in plugin_powers(now) { put_line("  ${visible_text(w)}") }
         if mcp_sure("Enable '$name' now?", false) {
             plugin_enable(mut c, now)?
+            plug_offer(c, now)
             return 0
         }
     }
+    plug_offer(c, now)
     put_line("It is not enabled yet. Look at it with: bhermes plugins show $name\nSwitch it on with: bhermes plugins enable $name")
     0
 }
@@ -841,7 +879,7 @@ priv fn plugin_carry(old: str, fresh: str, rel: str) needs { std.sys.Fs } {
         if !(e.kind is .File) || (std.sys.Fs.exists("$fresh$p") ?? true) || ends_in(e.name, PLUG_CODE) || ends_in(e.name, [".zsh", ".mts", ".cts", ".pyc", ".lock", ".so"]) { continue }
         if has_word("plugin.yaml plugin.yml plugin.json mcp.json pyproject.toml package.json package-lock.json requirements.txt", e.name) { continue }
         let _: Option<()> = try {
-            std.sys.Fs.make_dir_all(std.path.parent("$fresh$p") ?? fresh)?
+            std.sys.Fs.make_dir_all(path_parent("$fresh$p") ?? fresh)?
             let _ = std.sys.Fs.copy_file("$old$p", "$fresh$p")?
         }
     }
@@ -853,7 +891,7 @@ priv fn plugin_place(c: Config, name: str, tmp: str, source: str, commit: str, m
     let to = "${plugins_dir(c)}/$name"
     let old = "${plugins_dir(c)}/.old-${new_id()}"
     let o = Obj.new()
-    o.text("source", if source.starts_with(".") || source.starts_with("~") { full_path(c, std.sys.Fs.resolve(".") ?? "/", source) } else { source })
+    o.text("source", if source.starts_with(".") || source.starts_with("~") { full_path(c, resolved(".") ?? "/", source) } else { source })
     o.text("commit", commit)
     o.text("installed_at", std.time.format_rfc3339(std.sys.Clock.wall()))
     let extra = json_value(more)
@@ -954,8 +992,8 @@ priv fn plugins_update(c: Config, names: Vec<str>, yes: bool, only_listed: bool)
                     for w in plugin_powers(next) { if !had.contains(w.replace(tmp, p.dir)) { more.push(w.clone()) } }
                     for w in wanted_capabilities(next) { if !wanted_capabilities(p).contains(w) { more.push("capability $w") } }
                     if p.python {
-                        let had = py_env_names(c, p.dir, p.manifest)
-                        for k in py_env_names(c, tmp, next.manifest) { if !had.contains(k) && !c.secret(k).is_empty() { more.push("gets $k from your environment") } }
+                        let had = py_env_names(c, p.name, p.dir, p.manifest)
+                        for k in py_env_names(c, p.name, tmp, next.manifest) { if !had.contains(k) && !c.secret(k).is_empty() { more.push("gets $k from your environment") } }
                     }
                     for w in more { put_line("  new: ${visible_text(w)}") }
                     if !next.broken.is_empty() {

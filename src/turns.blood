@@ -68,12 +68,16 @@ priv fn next_prompt(num: u64, again: bool) -> Job needs { Hub } {
             j.cwd = h.live[i].cwd.clone()
             j.mode = h.live[i].mode
             j.cfg = .Some(h.live[i].cfg.clone())
-            if h.live[i].queue.is_empty() && !h.live[i].nudges.is_empty() {
+            let rest = h.live[i].held && !h.live[i].queue.is_empty() && !h.live[i].queue[0].go
+            if (h.live[i].queue.is_empty() || rest) && !h.live[i].nudges.is_empty() {
                 // Words that came too late for the running turn start the next one.
-                h.live[i].queue.push(Prompt { text: h.live[i].nudges[0].clone() })
+                let next: Vec<Prompt> = [Prompt { text: h.live[i].nudges[0].clone(), go: true }]
+                for q in h.live[i].queue { next.push(q.clone()) }
+                h.live[i].queue = move next
+                rest = false
                 h.live[i].nudges = h.live[i].nudges[1..].to_vec()
             }
-            if h.live[i].queue.is_empty() {
+            if h.live[i].queue.is_empty() || rest {
                 h.live[i].running = false
                 h.live[i].asked = ""
                 h.live[i].said = ""
@@ -102,23 +106,27 @@ priv fn run_live(num: u64) needs { Hub, Sys, Web, Api, http.Client } {
         Hub.edit({ mut h => let i = h.at(j.rid); if i < h.live.len() { h.live[i].turn_at = now; h.live[i].active = now } })
         let start = Obj.new()
         if !p.hidden { start.text("user_text", p.text) }
+        start.text("admission_id", p.id)
         Hub.emit(j.rid, "message.start", start.done())
         Hub.emit(j.rid, "session.info", live_info(j.rid))
         let end = try {
             provide {
-                sql.sqlite.Open(db_path(c), .{ trusted: true })
+                sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c))
                 Front.Wire(j.rid)
                 Llm.Router(c)
             } {
                 let set = c.clone()
                 settle_window(mut set)
+                // The display of what is used counts against the same window.
+                let (model, window) = (set.model.clone(), set.context_length)
+                Hub.edit({ mut h => let i = h.at(j.rid); if i < h.live.len() && h.live[i].cfg.model == model { h.live[i].cfg.context_length = window } })
                 run_prompt(j, set, num, p)?
             }
         } catch { e => TurnEnd { status: "error", error: "The session store could not be opened: $e" } }
         serve_log(c, "turn of ${j.key} (${j.source}): ${end.status}, ${end.calls} model calls, ${end.tokens_in} tokens in, ${end.tokens_out} out")
         finish_turn(j.rid, p.run, end)
         if !p.report.is_empty() {
-            Hub.emit(p.report, "background.complete", "{\"task_id\":${js(p.run)},\"text\":${js(if end.text.is_empty() { end.error } else { end.text })}}")
+            Hub.emit(p.report, if p.run.starts_with("preview_") { "preview.restart.complete" } else { "background.complete" }, "{\"task_id\":${js(p.run)},\"text\":${js(if end.text.is_empty() { end.error } else { end.text })}}")
             Hub.edit({ mut h => let i = h.at(j.rid); if i < h.live.len() { h.live[i].running = false } })
             close_live(c, j.rid)
             return
@@ -160,7 +168,10 @@ priv fn run_prompt(j: Job, c: Config, num: u64, p: Prompt) -> TurnEnd
     touch_session(j.key, j.source, "")?
     let (calls, tin, tout) = (ag.api_calls, ag.tokens_in, ag.tokens_out)
     let end = TurnEnd {}
+    let news = reaction_news(c, j.key)
+    ag.aside = news.0
     let got = served_turn(mut ag, num, p.text)
+    if ag.api_calls > calls { reactions_told(news.1) }
     match got {
         .Ok(text) => end.text = text.clone()
         .Err(e) => {
@@ -201,10 +212,17 @@ priv fn send_due(rid: str, d: Due) needs { Hub } {
 /// Looks every second whether background work, a loop or a goal wants to go on in an idle session.
 priv fn watch_due(c: Config) needs { Hub, Sys } {
     let end = try {
-        provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+        provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } {
             open_serve_store()?
             let seen: Map<str, str> = Map.new()
+            let swept: i64 = 0
             while !std.tasks.scope_cancelled() {
+                // The gateway does the same. What is due is kept in the store, so it happens once.
+                if now_s() - swept >= 3600 {
+                    swept = now_s()
+                    rotate_logs(c)
+                    let _ = tend_sessions(c.reload())?
+                }
                 let idle: Vec<(str, str, Config)> = []
                 let shown: Vec<(str, str, Config)> = []
                 let old = now_s() - 1800
@@ -223,13 +241,13 @@ priv fn watch_due(c: Config) needs { Hub, Sys } {
                 })
                 for x in shown {
                     if x.2.home == c.home { tell_subagents(x.0, x.1, mut seen) } else {
-                        let _ = try { provide { sql.sqlite.Open(db_path(x.2), .{ trusted: true }) } { tell_subagents(x.0, x.1, mut seen) } } catch { _ => {} }
+                        let _ = try { provide { sql.sqlite.Open(held_path(db_path(x.2)), .{ trusted: true }), Brief(db_path(x.2)) } { tell_subagents(x.0, x.1, mut seen) } } catch { _ => {} }
                     }
                 }
                 for x in idle {
                     if x.2.home == c.home { if due_for(x.2, x.1) is .Some(d) { send_due(x.0, d) } } else {
                         // A session of another profile lives in that profile's store.
-                        let d: Option<Due> = try { provide { sql.sqlite.Open(db_path(x.2), .{ trusted: true }) } { due_for(x.2, x.1) } } catch { _ => .None }
+                        let d: Option<Due> = try { provide { sql.sqlite.Open(held_path(db_path(x.2)), .{ trusted: true }), Brief(db_path(x.2)) } { due_for(x.2, x.1) } } catch { _ => .None }
                         if d is .Some(d) { send_due(x.0, d) }
                     }
                     if x.2.home == c.home { follow_title(x.0, title_of(x.1)) }
@@ -312,7 +330,7 @@ priv fn finish_turn(rid: str, run: str, end: TurnEnd) needs { Hub, std.sys.Clock
     }
     Hub.emit(rid, "message.complete", o.done())
     let more = false
-    Hub.edit({ mut h => let i = h.at(rid); more = i < h.live.len() && (!h.live[i].queue.is_empty() || !h.live[i].nudges.is_empty()) })
+    Hub.edit({ mut h => let i = h.at(rid); more = i < h.live.len() && (!h.live[i].queue.is_empty() && !h.live[i].held || !h.live[i].nudges.is_empty()) })
     Hub.emit(rid, "session.info", live_info_as(rid, more))
     Hub.cast("sessions.changed", "{\"full_refresh\":true}")
 }
@@ -351,6 +369,7 @@ priv fn live_info_as(rid: str, running: bool) -> str needs { Hub } {
     let cfg: Option<Config> = .None
     Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { cfg = .Some(h.live[i].cfg.clone()) } })
     let (provider, model) = match cfg { .Some(c) => model_parts(c), .None => ("", "") }
+    let speed = match cfg { .Some(c) => speed_now(c), .None => "normal" }
     let o = Obj.new()
     Hub.edit({ mut h =>
         let i = h.at(rid)
@@ -358,8 +377,8 @@ priv fn live_info_as(rid: str, running: bool) -> str needs { Hub } {
             o.text("model", model)
             o.text("provider", provider)
             o.text("reasoning_effort", h.live[i].cfg.at("agent.reasoning_effort", ""))
-            o.text("service_tier", "")
-            o.flag("fast", false)
+            o.text("service_tier", match speed { "fast" => "priority", "normal" => "", _ => speed.clone() })
+            o.flag("fast", speed != "normal")
             o.flag("yolo", h.live[i].mode == .Yolo)
             o.text("approval_mode", if h.live[i].mode == .Yolo { "off" } else { "manual" })
             o.raw("tools", "{}")
@@ -373,6 +392,7 @@ priv fn live_info_as(rid: str, running: bool) -> str needs { Hub } {
             if running { o.num("turn_started_at", h.live[i].turn_at) } else { o.raw("turn_started_at", "null") }
             o.text("title", h.live[i].title)
             o.text("stored_session_id", h.live[i].key)
+            o.flag("message_reactions", reactions_wanted(h.live[i].cfg))
             o.num("desktop_contract", 8)
             o.text("version", SERVE_VERSION)
             o.text("release_date", "")
@@ -391,20 +411,22 @@ pub fn run_jobs(c: Config, cron: bool) needs { Chat, Hub, Sys, Web, Api, http.Cl
     scope {
         let due = fork { watch_due(c) }
         let jobs = fork { if cron { cron_watch(c) } }
+        let rooms = fork { rooms_run(c) }
         let busy = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while !std.tasks.scope_cancelled() {
             let .Some(num) = Hub.take_job() else { break }
             busy = reap(move busy)
-            busy.push_linear(fork { if !run_shell(num) { run_live(num) } })
+            busy.push_linear(fork { if !run_shell(num) && !run_talk(num) && !run_hark(num) && !bd_view_job(num) && !plug_page_job(num) { run_live(num) } })
         }
         Vec.drain_with(move busy) { move t => t.cancel() }
         due.cancel()
         jobs.cancel()
+        rooms.cancel()
     }
 }
 
 /// Forgets the tasks that have ended.
-priv fn reap(move v: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+fn reap(move v: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
     let keep = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
     let from = move v
     while true {
@@ -427,6 +449,10 @@ pub fn submit_prompt(rid: str, p: Prompt, first: bool) -> str needs { Hub } {
         if i < h.live.len() {
             num = h.live[i].num
             let next: Vec<Prompt> = []
+            h.live[i].asked_n += 1
+            let p = Prompt { id: if p.id.is_empty() { "p$num-${h.live[i].asked_n}" } else { p.id.clone() }, go: first || !h.live[i].running, ..p.clone() }
+            // Before those that wait for the word of the person, when nothing runs.
+            let first = first || h.live[i].held && !h.live[i].running
             if first { next.push(p.clone()) }
             for q in h.live[i].queue { next.push(q.clone()) }
             if !first { next.push(p.clone()) }

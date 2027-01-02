@@ -2,18 +2,18 @@
 // the window, then looked for in the files of the server.
 //   BHERMES=… PORT=18970 [OUT=folder for pictures] [ONLY=name] node tests/server/settings.mjs
 import fs from 'node:fs'; import path from 'node:path'; import { spawn, execFileSync } from 'node:child_process'; import { fileURLToPath } from 'node:url'
-import { PORT, BIN, ok, done, model, home } from './lib.mjs'
+import { PORT, BIN, ok, done, model, home, WIN, EXE } from './lib.mjs'
 const APP = process.env.DESKTOP || fileURLToPath(new URL('../../desktop/bhermes-desktop', import.meta.url))
 await model(PORT)
 const h = home('settings', PORT), out = process.env.OUT || fs.mkdtempSync(path.join(h.dir, 'out-'))
-const bin = path.join(h.dir, 'bin'); fs.mkdirSync(bin); for (const x of ['xdg-open', 'notify-send']) fs.writeFileSync(path.join(bin, x), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+const bin = path.join(h.dir, 'bin'); fs.mkdirSync(bin); for (const x of ['xdg-open', 'open', 'notify-send']) fs.writeFileSync(path.join(bin, x), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
 const desk = path.join(h.dir, 'desktop.json'); fs.writeFileSync(desk, JSON.stringify({ cwd: h.work }))
 const cfg = () => fs.readFileSync(path.join(h.dir, 'config.yaml'), 'utf8'), env = () => { try { return fs.readFileSync(path.join(h.dir, '.env'), 'utf8') } catch { return '' } }
 // No key or proxy of this machine: nothing here may look set up by chance, or reach the outside.
 const ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/TOKEN|KEY|SECRET|PROXY|^GIT_/i.test(k)))
 async function app(name, route, steps, more = {}) {
   if (process.env.ONLY && !process.env.ONLY.split(',').includes(name)) return false
-  const p = spawn(APP, ['--shot', route, path.join(out, name + '.png'), '--size', more.size || '1200x900', ...steps.flatMap(s => ['--do', s.replace('OUT', out)])], { env: { ...ENV, PATH: bin + ':' + process.env.PATH, HOME: h.dir, BHERMES_HOME: more.home || h.dir, BHERMES_BIN: more.bin || BIN, OPENROUTER_BASE_URL: `http://127.0.0.1:${PORT}/v1`, BHERMES_DESKTOP_CONFIG: desk } })
+  const p = spawn(APP, ['--shot', route, path.join(out, name + '.png'), '--size', more.size || '1200x900', ...steps.flatMap(s => ['--do', s.replace('OUT', out)])], { env: { ...ENV, PATH: bin + path.delimiter + process.env.PATH, HOME: h.dir, BHERMES_HOME: more.home || h.dir, BHERMES_BIN: more.bin || BIN, OPENROUTER_BASE_URL: `http://127.0.0.1:${PORT}/v1`, BHERMES_DESKTOP_CONFIG: desk } })
   let err = ''; p.stderr.on('data', d => err += d); const code = await new Promise(r => p.on('exit', r))
   ok(name, code === 0, err); return true
 }
@@ -53,19 +53,20 @@ if (await app('profile', 'settings/chat', ['until This profile', 'click This pro
 const empty = fs.mkdtempSync(path.join(h.dir, 'first-'))
 if (await app('first', 'chat', ["until Let's get you set up", 'shot OUT/first.png', 'click Enter a key', 'until Anthropic', 'shot OUT/first-key.png', 'click OpenRouter', 'wait 200', 'type sk-or-first-1234567890', 'key enter', 'until You are ready', 'shot OUT/first-ready.png', 'click Cho', 'until Main model', 'type some/model', 'until Use “some/model”', 'click Use “some/model”', 'until Start chatting', 'click Start chatting', 'gone You are ready'], { home: empty })) has('first: model kept', /some\/model/, fs.readFileSync(path.join(empty, 'config.yaml'), 'utf8'))
 // A copy away from its source cannot build itself.
-const alone = path.join(h.dir, 'alone'); fs.copyFileSync(BIN, alone); fs.chmodSync(alone, 0o755)
+const alone = path.join(h.dir, 'alone' + EXE); fs.copyFileSync(BIN, alone); fs.chmodSync(alone, 0o755)
 await app('updates', 'updates', ['until Update from your terminal', 'shot OUT/updates.png'], { bin: alone })
 // Updating from a source folder: a clone that is two commits behind, and a compiler that only copies.
 const src = path.join(h.dir, 'src'), up = path.join(h.dir, 'upstream'), git = (d, ...a) => execFileSync('git', ['-c', 'user.name=Ann', '-c', 'user.email=ann@example.org', '-c', 'init.defaultBranch=main', ...a], { cwd: d, stdio: 'pipe' })
 fs.mkdirSync(up); git(up, 'init'); fs.writeFileSync(path.join(up, 'package.blood'), ''); fs.writeFileSync(path.join(up, '.gitignore'), 'bhermes*\n'); git(up, 'add', '-A'); git(up, 'commit', '-m', 'Begin'); git(h.dir, 'clone', up, src)
 for (const m of ['Faster starts', 'A new theme']) git(up, 'commit', '--allow-empty', '-m', m)
-fs.copyFileSync(BIN, path.join(src, 'bhermes')); fs.chmodSync(path.join(src, 'bhermes'), 0o755)
-const blood = text => fs.writeFileSync(path.join(bin, 'blood'), `#!/bin/sh\n${text}\n`, { mode: 0o755 })
+fs.copyFileSync(BIN, path.join(src, 'bhermes' + EXE)); fs.chmodSync(path.join(src, 'bhermes' + EXE), 0o755)
+// On Windows a program is looked for as `blood.exe`; the shell then takes the script beside it.
+const blood = text => { for (const f of WIN ? ['blood', 'blood.exe'] : ['blood']) fs.writeFileSync(path.join(bin, f), `#!/bin/sh\n${text}\n`, { mode: 0o755 }) }
 blood('echo no compiler today; exit 3')
-if (await app('update fails', 'updates', ['until 2 changes since', 'until A new theme', 'shot OUT/updates1.png', 'click Update now', 'until Update now?', 'key enter', 'until The update did not finish', 'until no compiler today'], { bin: path.join(src, 'bhermes') })) ok('the old program stays', fs.existsSync(path.join(src, 'bhermes')) && !fs.existsSync(path.join(src, 'bhermes.new')))
+if (await app('update fails', 'updates', ['until 2 changes since', 'until A new theme', 'shot OUT/updates1.png', 'click Update now', 'until Update now?', 'key enter', 'until The update did not finish', 'until no compiler today'], { bin: path.join(src, 'bhermes' + EXE) })) ok('the old program stays', fs.existsSync(path.join(src, 'bhermes' + EXE)) && !fs.existsSync(path.join(src, 'bhermes.new' + EXE)))
 ok('the source is as it was', /Begin/.test(git(src, 'log', '-1', '--format=%s')))
 blood(`cp "${BIN}" "$4"; echo built`)
-const was = fs.statSync(path.join(src, 'bhermes')).ino
-if (await app('update', 'updates', ['until 2 changes since', 'click Update now', 'until Update now?', 'key enter', 'until Update complete', 'shot OUT/updates2.png', 'click Restart the server', 'wait 1500', 'until Connected', 'go settings/about', 'until Everything'], { bin: path.join(src, 'bhermes') })) ok('the new program is in place', fs.statSync(path.join(src, 'bhermes')).ino !== was)
+const was = fs.statSync(path.join(src, 'bhermes' + EXE), { bigint: true }).ino
+if (await app('update', 'updates', ['until 2 changes since', 'click Update now', 'until Update now?', 'key enter', 'until Update complete', 'shot OUT/updates2.png', 'click Restart the server', 'wait 1500', 'until Connected', 'go settings/about', 'until Everything'], { bin: path.join(src, 'bhermes' + EXE) })) ok('the new program is in place', fs.statSync(path.join(src, 'bhermes' + EXE), { bigint: true }).ino !== was)
 if (!process.env.OUT) fs.rmSync(h.dir, { recursive: true, force: true })
 done()

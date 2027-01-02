@@ -22,14 +22,16 @@ fi
 [ "$2" = "~" ] && set -- "$1" "$HOME" "$3" "$4" "$5"
 cd -- "$2" || exit 126
 umask 022
-if [ -n "$5" ]; then
+if [ -n "$7" ]; then
+  setsid "$7" pty-run "$4" "$3" > "$4/log" 2>&1 < /dev/null &
+elif [ -n "$5" ]; then
   command -v python3 >/dev/null || { echo "pty=true needs python3"; exit 127; }
   mkfifo -m 600 "$4/in"
   setsid python3 -I -c "$5" "$4" "$3" > "$4/log" 2>&1 < /dev/null &
 else
   setsid bash --norc --noprofile -c '__bh_d=$1; __bh_c=$2; set --; ( eval "$__bh_c"; __bh_r=$?; wait; exit $__bh_r ); echo $? > "$__bh_d/exit.part"; rm -f "$__bh_d/ask.pw"; mv "$__bh_d/exit.part" "$__bh_d/exit"' bhermes "$4" "$3" > "$4/log" 2>&1 < /dev/null &
 fi
-echo $! > "$4/pid"; sed 's/.*) //' /proc/$!/stat 2>/dev/null | cut -d' ' -f20 > "$4/born"
+echo $! > "$4/pid"; mark_born $! "$4"
 echo $!"#
 
 /// Runs a command on a terminal of its own. What arrives in the pipe `in` is typed there.
@@ -67,13 +69,13 @@ os.replace(d + '/exit.part', d + '/exit')
 /// Prints `exit|alive|size` of the process folder `$1`, then its output from byte `$2`, or the last
 /// `$2` bytes when it starts with a minus. With `$3`, first waits that many seconds for its end.
 const LOOK: str = r#"cd "$1" 2>/dev/null || { echo "gone|0|0"; exit 0; }
-alive() { p=$(cat pid 2>/dev/null); [ -n "$p" ] && kill -0 "$p" 2>/dev/null && [ "$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f20)" = "$(cat born 2>/dev/null)" ]; }
+alive() { p=$(cat pid 2>/dev/null); [ -n "$p" ] && kill -0 "$p" 2>/dev/null && [ "$(born_of "$p")" = "$(cat born 2>/dev/null)" ]; }
 if [ -n "$3" ]; then
   end=$((SECONDS + $3)); nap=0.01
   while [ ! -f exit ] && [ $SECONDS -lt $end ]; do alive || break; sleep $nap; nap=0.05; done
 fi
 a=0; alive && a=1
-[ $a = 0 ] && [ ! -f exit ] && sleep 0.1
+[ $a = 0 ] && [ ! -f exit ] && { sleep 0.1; [ ! -e /proc/self/winpid ] || { sleep 0.4; alive && a=1; }; }
 x=$(cat exit 2>/dev/null); [ -n "$x" ] && { a=0; rm -f ask.pw; }
 echo "$x|$a|$(wc -c < log | tr -d ' ')"
 case $2 in -*) tail -c "${2#-}" log;; *) tail -c "+$(($2 + 1))" log | head -c 400000;; esac"#
@@ -81,10 +83,10 @@ case $2 in -*) tail -c "${2#-}" log;; *) tail -c "+$(($2 + 1))" log | head -c 40
 const STOP_PROCESS: str = r#"cd "$1" 2>/dev/null || exit 0
 p=$(cat pid 2>/dev/null); [ -n "$p" ] || exit 0
 if kill -0 -- "-$p" 2>/dev/null; then
-  b=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f20)
+  b=$(born_of "$p")
   # The number may belong to somebody else by now.
   if [ -z "$b" ] || [ "$b" = "$(cat born 2>/dev/null)" ]; then
-    kill -TERM -- "-$p"
+    end_group "$p"; kill -TERM -- "-$p"
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 -- "-$p" 2>/dev/null || break; sleep 0.1; done
     kill -KILL -- "-$p" 2>/dev/null
   fi
@@ -177,6 +179,17 @@ priv fn session_procs(c: Config, sid: str) -> Vec<Proc> needs { std.sys.Fs } {
 
 priv struct Look { exit: Option<i64>, size: i64, out: str, lost: bool = false }
 
+/// Where the line `exit|alive|size` of LOOK starts in `out`. What bash says about itself may come first.
+priv fn look_line(out: str) -> Option<u64> {
+    let at: u64 = 0
+    for l in out.split("\n") {
+        let h = l.split("|")
+        if h.len() == 3 && (h[1] == "0" || h[1] == "1") && parsed_u64(h[2].trim()) is .Some(_) { return .Some(at) }
+        at += l.len() + 1
+    }
+    .None
+}
+
 /// The process as it is now. `from` is a byte position, or minus a count for the last bytes. Waits
 /// up to `wait` seconds for its end.
 priv fn look(c: Config, p: Proc, from: i64, wait: i64) -> Look needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
@@ -186,16 +199,25 @@ priv fn look(c: Config, p: Proc, from: i64, wait: i64) -> Look needs { std.sys.F
     let place: std.Result<Place, PlaceError> = if local { .Ok(Place { kind: "local", state: "", home: "", sid: p.sid.clone() }) } else { try open_place(c, p.sid) }
     let .Ok(at) = place else { return Look { exit: .None, size: 0, out: "[the sandbox cannot be reached]", lost: true } }
     let args: Vec<str> = [if local { here.clone() } else { p.dir.clone() }, "$from", if wait > 0 { "$wait" } else { "" }]
-    let r = match try in_place(c, mut at, LOOK, args, .None, (wait + 30).to_u64() * 1_000_000_000) { .Ok(r) => r, .Err(e) => return Look { exit: .None, size: 0, out: "[${e.why}]", lost: true } }
-    let cut = (try r.out.find("\n")).ok() ?? r.out.len()
-    let head = r.out[..cut].clone().split("|")
-    if head.len() < 3 { return Look { exit: .None, size: 0, out: "", lost: true } }
-    let text = ansi_free(r.out[std.num.min(cut + 1, r.out.len())..].clone())
+    let until = std.sys.Clock.now() + wait.to_u64() * 1_000_000_000
+    let out = ""
+    // On Windows the copy of itself that bash makes for a program fails now and then, and bash gives up.
+    for n in 0..3 {
+        if n > 0 && wait > 0 { let now = std.sys.Clock.now(); args[2] = "${if until > now + 1_000_000_000 { (until - now) / 1_000_000_000 } else { 1 }}" }
+        let r = match try in_place(c, mut at, "$BORN$LOOK", args, .None, (wait + 30).to_u64() * 1_000_000_000) { .Ok(r) => r, .Err(e) => return Look { exit: .None, size: 0, out: "[${e.why}]", lost: true } }
+        out = r.out.clone()
+        if look_line(out) is .Some(_) || !on_windows() || std.tasks.scope_cancelled() { break }
+    }
+    let .Some(from_) = look_line(out) else { return Look { exit: .None, size: 0, out: clip(out, 500), lost: true } }
+    out = out[from_..].clone()
+    let cut = (try out.find("\n")).ok() ?? out.len()
+    let head = out[..cut].clone().split("|")
+    let text = ansi_free(out[std.num.min(cut + 1, out.len())..].clone())
     if head[0] == "gone" { return Look { exit: .Some(-1), size: 0, out: "[the process folder is gone; its sandbox was replaced]" } }
     let exit: Option<i64> = if head[1] == "1" { .None } else { .Some(parsed_i64(head[0].trim()) ?? -1) }
     let size = parsed_i64(head[2].trim()) ?? 0
     if !local && exit is .Some(code) {
-        let all = match try in_place(c, mut at, LOOK, [p.dir.clone(), "-$LOG_KEEP", ""], .None, 60_000_000_000) { .Ok(r) => r.out, .Err(_) => "" }
+        let all = match try in_place(c, mut at, "$BORN$LOOK", [p.dir.clone(), "-$LOG_KEEP", ""], .None, 60_000_000_000) { .Ok(r) => r.out, .Err(_) => "" }
         let start = (try all.find("\n")).ok() ?? all.len()
         let _: Option<()> = try std.sys.Fs.write_atomic("$here/log", all[std.num.min(start + 1, all.len())..].clone())
         let _: Option<()> = try std.sys.Fs.write_atomic("$here/exit", "$code")
@@ -251,6 +273,7 @@ priv const SILENT_HINT: str = "background=true without notify=true means this pr
 
 pub fn start_background(c: Config, mut p: Place, sid: str, dir: str, command: str, l: Launch) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if !p.no_background.is_empty() { return tool_error(p.no_background) }
     let id = "proc_${new_id()}"
     let here = proc_dir(c, id)
     match try { make_private_dir(procs_dir(c))?; std.sys.Fs.make_dir_all(here)? } { .Ok(_) => {}, .Err(e) => return tool_error("$e") }
@@ -266,7 +289,15 @@ pub fn start_background(c: Config, mut p: Place, sid: str, dir: str, command: st
         b.push_str("${l.password}\n")
         input = .Some(move b)
     }
-    let r = match try in_place(c, mut p, BACKGROUND, [p.state.clone(), dir.clone(), command.clone(), run.dir.clone(), if pty { PTY_HELPER.clone() } else { "" }, if l.password.is_empty() { "" } else { "s" }], input, 60_000_000_000) {
+    let given = command.clone()
+    if on_windows() && p.is_local() && command.len() > LONG_COMMAND {
+        if (try std.sys.Fs.write_atomic("$here/command", command)) is .Err(e) { return tool_error("$e") }
+        given = ". ${sh_quote("$here/command")}"
+    }
+    // Its own helper where a Python with terminals may be missing.
+    let own = pty && own_terminals()
+    if own { let _: Option<()> = try std.sys.Fs.write_atomic("$here/in", "") }
+    let r = match try in_place(c, mut p, "$SETSID$BORN$BACKGROUND", [p.state.clone(), dir.clone(), given, run.dir.clone(), if pty && !own { PTY_HELPER.clone() } else { "" }, if l.password.is_empty() { "" } else { "s" }, if own { own_exe() } else { "" }], input, 60_000_000_000) {
         .Ok(r) => r
         .Err(e) => return tool_error(e.why)
     }
@@ -480,7 +511,7 @@ pub fn run_process(c: Config, sid: str, parent: str, a: std.json.Value) -> str n
             let b = std.bytes.Bytes.new()
             b.push_str(bytes)
             let at = Place { kind: "local", state: "", home: "", sid: sid.clone() }
-            let sent = try in_place(c, mut at, "exec 3<>\"$$1/in\" && cat >&3", [p.dir.clone()], .Some(b), 5_000_000_000)
+            let sent = if own_terminals() { type_apart(p.dir, bytes) } else { try in_place(c, mut at, "exec 3<>\"$$1/in\" && cat >&3", [p.dir.clone()], .Some(b), 5_000_000_000) }
             if sent is .Ok(r) && r.code == 0 {
                 o.text("status", "ok")
                 if action == "close" { o.text("message", "EOF sent") } else { o.num("bytes_written", bytes.len().to_i64()) }
@@ -495,7 +526,7 @@ pub fn run_process(c: Config, sid: str, parent: str, a: std.json.Value) -> str n
 
 priv fn stop_process(c: Config, p: Proc) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let place: std.Result<Place, PlaceError> = if p.kind == "local" { .Ok(Place { kind: "local", state: "", home: "", sid: p.sid.clone() }) } else { try open_place(c, p.sid) }
-    if place is .Ok(at) { let _ = try in_place(c, mut at, STOP_PROCESS, [p.dir.clone()], .None, 15_000_000_000) }
+    if place is .Ok(at) { let _ = try in_place(c, mut at, "$BORN$END_GROUP$STOP_PROCESS", [p.dir.clone()], .None, 15_000_000_000) }
 }
 
 /// Stops what a session left running, except what was asked to outlive it.
@@ -526,6 +557,18 @@ priv fn prune_processes(c: Config) needs { std.sys.Fs, std.sys.Clock } {
 
 priv fn age_text(secs: i64) -> str {
     if secs < 60 { "${secs}s" } else if secs < 3600 { "${secs / 60}m ${secs % 60}s" } else { "${secs / 3600}h ${secs % 3600 / 60}m" }
+}
+
+/// Background commands of a session that have ended and whose end the model has not read: id, command,
+/// exit code and the end of the output. Nothing is marked as read.
+pub fn ended_unread(c: Config, sid: str) -> Vec<(str, str, i64, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<(str, str, i64, str)> = []
+    for p in session_procs(c, sid) {
+        if p.told || !p.notify { continue }
+        let l = look(c, p, -2000, 0)
+        if l.exit is .Some(code) { out.push((p.id.clone(), p.command.clone(), code, l.out.clone())) }
+    }
+    out
 }
 
 /// The news from a session's background processes, each as a message for the model. What is
@@ -625,6 +668,11 @@ pub fn last_news(c: Config, sid: str) -> Vec<str> needs { std.sys.Fs, std.sys.Pr
         if !n.notices.is_empty() || n.running == 0 || std.tasks.scope_cancelled() || std.sys.Clock.now() - begun > limit * 1_000_000_000 { return n.notices.clone() }
         let _: Option<()> = try std.tasks.sleep(std.time.millis(300))
     }
+}
+
+test "the state of a process is found behind what bash says about itself" {
+    assert look_line("|1|12\na|0|3\n") == .Some(0) && look_line("bash: fork: retry\n4|0|3\nx") == .Some(18) && look_line("gone|0|0\n") == .Some(0)
+    assert look_line("") is .None && look_line("fork: a|b|c\n") is .None
 }
 
 test "control sequences are dropped from terminal output" {

@@ -110,6 +110,10 @@ pub struct Config {
     pub toolsets: str = ""
     /// The MCP servers of the enabled plugins, as a JSON object.
     pub plugin_mcp: str = ""
+    /// The services that enabled Python plugins registered, as JSON.
+    pub plugin_kinds: str = ""
+    /// The events their hooks take, as " a b ".
+    pub plugin_events: str = ""
     /// `auth.json`: stored API keys.
     pub auth_text: str = ""
     /// How much of `env_text` came from the environment.
@@ -156,11 +160,14 @@ pub fn dotenv_get(text: str, key: str) -> Option<str> {
 }
 
 pub fn load_config(profile: str = "") -> Config needs { std.sys.Fs, std.sys.Env } {
-    let user_home = std.sys.Env.var("HOME") ?? "/root"
-    let home = home_of(std.sys.Env.var("BHERMES_HOME") ?? std.path.join(user_home, ".bhermes"), profile)
+    let user_home = person_home()
+    let set = std.sys.Env.var("BHERMES_HOME") ?? ""
+    let home = home_of(if set.is_empty() { "$user_home/.bhermes" } else { plain_path(set) }, profile)
     let c = Config { home, user_home, base_url: "", model: "", api_key: "" }
     for v in std.sys.Env.vars_bytes() {
         let k = std.text.from_utf8_lossy(v.key.view_of())
+        // Names have no case there: `Path` is the PATH.
+        if on_windows() { k = std.text.ascii_upper_str(k) }
         let x = std.text.from_utf8_lossy(v.value.view_of())
         if !x.contains("\n") && !x.is_empty() { c.env_text.push("$k=$x\n") }
     }
@@ -171,6 +178,10 @@ pub fn load_config(profile: str = "") -> Config needs { std.sys.Fs, std.sys.Env 
 /// The same home folder with its files read again. For a server, whose settings change while it runs.
 pub fn Config.reload(old: Config) -> Config needs { std.sys.Fs } {
     let kept = Config { home: "", user_home: "", base_url: "", model: "", api_key: "", yaml_text: std.sys.Fs.read_text("${old.home}/config.yaml") ?? "" }
+    // Everything before the mark stays: the environment, and what secret stores added to it.
+    let head = (try old.env_text.find(ENV_MARK)).ok() ?? old.env_text.len()
+    let env = "${old.env_text[0..head]}$ENV_MARK${std.sys.Fs.read_text("${old.home}/.env") ?? ""}"
+    kept.yaml_text = with_env_settings(kept.yaml_text, env)
     for p in old.session_puts { kept.put(p.0, p.1) }
     let text = kept.yaml_text.clone()
     let c = Config { home: old.home.clone(), user_home: old.user_home.clone(), base_url: DEFAULT_BASE, model: "", api_key: "" }
@@ -181,7 +192,9 @@ pub fn Config.reload(old: Config) -> Config needs { std.sys.Fs } {
         c.api_key = yaml_at(d, ["model", "api_key"]) ?? ""
         c.context_length = std.num.parse_u64(yaml_at(d, ["model", "context_length"]) ?? "") ?? 0
         if c.context_length == 0 { c.context_length = 200_000 }
-        c.max_turns = std.num.parse_u64(yaml_at(d, ["agent", "max_turns"]) ?? "") ?? 500
+        let turns = yaml_at(d, ["agent", "max_turns"]) ?? ""
+        // Hermes' words for no limit.
+        c.max_turns = if is_one(std.text.ascii_lower_str(turns), ["none", "unlimited", "inf", "0", "-1"]) { 1_000_000 } else { std.num.parse_u64(turns) ?? 500 }
         c.allow_private_urls = (yaml_at(d, ["security", "allow_private_urls"]) ?? "") == "true"
         c.redact_secrets = (yaml_at(d, ["security", "redact_secrets"]) ?? "") != "false"
     }
@@ -189,13 +202,12 @@ pub fn Config.reload(old: Config) -> Config needs { std.sys.Fs } {
     c.platform = old.platform.clone()
     c.toolsets = old.toolsets.clone()
     c.session_puts = old.session_puts.clone()
-    // Everything before the mark stays: the environment, and what secret stores added to it.
-    let head = (try old.env_text.find(ENV_MARK)).ok() ?? old.env_text.len()
-    c.env_text = "${old.env_text[0..head]}$ENV_MARK${std.sys.Fs.read_text("${old.home}/.env") ?? ""}"
+    c.env_text = env
+    for k in ["HERMES_INFERENCE_MODEL", "HERMES_MODEL"] { if c.model.is_empty() { c.model = c.secret(k) } }
     for k in ["OPENAI_API_KEY", "OPENROUTER_API_KEY"] { if c.api_key.is_empty() { c.api_key = c.secret(k) } }
     if c.base_url.ends_with("/") { c.base_url = c.base_url[0..c.base_url.len() - 1].clone() }
     c.yaml_text = text
-    c.plugin_mcp = plugin_mcp(c)
+    plugin_parts(mut c)
     c.auth_text = std.sys.Fs.read_text("${c.home}/auth.json") ?? ""
     c
 }
@@ -243,11 +255,18 @@ pub fn Config.names(c: Config, path: str) -> Vec<str> {
 pub fn Config.secret(c: Config, name: str) -> str { dotenv_get(c.env_text, name) ?? "" }
 
 /// `p` as an absolute, normalized path: `~` is the user's home and a relative path starts at `cwd`.
-pub fn full_path(c: Config, cwd: str, p: str) -> str {
+pub fn full_path(c: Config, cwd: str, path: str) -> str {
+    // Kept from the disk: it cannot be a file's name.
+    if on_windows() && !device_path_refusal(path).is_empty() { return "C:/:device:" }
+    let p = plain_path(path)
     if p == "~" { return c.user_home.clone() }
-    if p.starts_with("~/") { return std.path.normalize("${c.user_home}/${p[2..]}") }
-    if p.starts_with("/") { return std.path.normalize(p) }
-    std.path.normalize("$cwd/$p")
+    if p.starts_with("~/") { return tidy_path("${c.user_home}/${p[2..]}") }
+    if on_windows() && p.starts_with("/") && !p.starts_with("//") {
+        // As in Git Bash, where /tmp is the folder for temporary files. Anything else is on this drive.
+        return tidy_path(if p == "/tmp" || p.starts_with("/tmp/") { "${temp_dir(c)}${p[4..]}" } else { "${if cwd.len() > 1 && cwd.byte(1) == ':' { cwd[..2].clone() } else { "C:" }}$p" })
+    }
+    if is_whole_path(p) { return tidy_path(p) }
+    tidy_path("$cwd/$p")
 }
 
 test "objects encode in order and escape text" {
@@ -289,7 +308,8 @@ test "dotenv values lose their quotes" {
 
 test "paths resolve against the working folder" {
     let c = Config { home: "/h", user_home: "/u", base_url: "", model: "", api_key: "" }
-    assert full_path(c, "/w/d", "../x") == "/w/x"
-    assert full_path(c, "/w", "~/y") == "/u/y"
-    assert full_path(c, "/w", "/z//q") == "/z/q"
+    // One letter alone is a drive in the bash of Windows.
+    assert full_path(c, "/work/d", "../x") == "/work/x"
+    assert full_path(c, "/work", "~/y") == "${if on_windows() { "U:" } else { "/u" }}/y"
+    assert full_path(c, "/work", "/zoo//q") == "${if on_windows() { "C:" } else { "" }}/zoo/q"
 }

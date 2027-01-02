@@ -35,7 +35,11 @@ priv fn cron_claim_rows() -> Vec<ClaimRow> needs { sql.Db } fails { CronError } 
     cron_ok(try sql"SELECT job_id, exec, pid, beat, cancel, why FROM cron_claims".query_as<ClaimRow>())?
 }
 
-pub fn cron_alive(pid: i64) -> bool needs { std.sys.Process } { pid > 0 && (try std.sys.Process.kill(pid.to_u64(), 0)).ok() is .Some(_) }
+/// A process of somebody else cannot be reached, but it runs (error 1).
+pub fn cron_alive(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0 { return false }
+    match try std.sys.Process.kill(pid.to_u64(), 0) { .Ok(_) => true, .Err(e) => e.code == 1 }
+}
 
 priv fn cron_book(id: str, job: str, source: str, status: str, slot: str, at: str) needs { sql.Db, std.sys.Process } fails { CronError } {
     let pid = std.sys.Process.pid().to_i64()
@@ -221,7 +225,7 @@ priv fn cron_guard(c: Config, run: CronRun, limit: i64, turn: std.tasks.CancelTo
             return
         }
         let stop = try {
-            provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+            provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } {
                 if n % 30 == 0 { let _ = sql"UPDATE cron_claims SET beat = ${now} WHERE exec = ${run.exec}".exec()? }
                 let rows = sql"SELECT job_id, exec, pid, beat, cancel, why FROM cron_claims WHERE exec = ${run.exec}".query_as<ClaimRow>()?
                 !rows.is_empty() && rows[0].cancel == 1
@@ -400,7 +404,7 @@ pub fn home_channel(c: Config, platform: str) -> str {
     let id = home_chat(c, platform)
     if id.is_empty() { return "" }
     let thread = if platform == "telegram" { c.secret("TELEGRAM_CRON_THREAD_ID") } else { "" }
-    for v in [c.secret("${home_var(platform)}_THREAD_ID"), c.at("platforms.$platform.home_channel.thread_id", "")] { if thread.is_empty() { thread = v.clone() } }
+    for v in [c.secret("${home_of_chat(c, platform)}_THREAD_ID"), c.at("platforms.$platform.home_channel.thread_id", "")] { if thread.is_empty() { thread = v.clone() } }
     if thread.is_empty() { "$platform:$id" } else { "$platform:$id:$thread" }
 }
 
@@ -417,11 +421,11 @@ pub fn cron_targets(c: Config, j: Rec, failure: bool) -> (Vec<str>, str) {
         if low == "origin" {
             let o = j.rec("origin")
             if !o.str("platform").is_empty() { found.push(Origin { platform: o.str("platform"), chat_id: o.str("chat_id"), thread_id: o.str("thread_id"), chat_name: "", user_id: "" }.target()) } else {
-                for p in chat_platforms() { if found.is_empty() && !home_channel(c, p).is_empty() { found.push(home_channel(c, p)) } }
+                for p in chat_names(c) { if found.is_empty() && !home_channel(c, p).is_empty() { found.push(home_channel(c, p)) } }
                 // Made in a terminal and no chat is set up: the saved output is the delivery.
                 if found.is_empty() { continue }
             }
-        } else if low == "all" { for p in chat_platforms() { if !home_channel(c, p).is_empty() { found.push(home_channel(c, p)) } } } else if t.contains(":") { found.push(t.clone()) } else if !home_channel(c, low).is_empty() { found.push(home_channel(c, low)) }
+        } else if low == "all" { for p in chat_names(c) { if !home_channel(c, p).is_empty() { found.push(home_channel(c, p)) } } } else if t.contains(":") { found.push(t.clone()) } else if !home_channel(c, low).is_empty() { found.push(home_channel(c, low)) }
         if found.is_empty() { bad = "no delivery target resolved for deliver=$t" }
         for f in found { if !out.contains(f) { out.push(f.clone()) } }
     }
@@ -439,7 +443,7 @@ pub fn cron_media(c: Config, text: str) -> (str, Vec<str>) needs { std.sys.Fs } 
             continue
         }
         let p = full_path(c, "/", t[6..].trim())
-        if (std.sys.Fs.exists(p) ?? false) && read_refusal(c, p).is_empty() { files.push(p) } else { keep.push("[File not sent: ${std.path.normalize(p)}]") }
+        if (std.sys.Fs.exists(p) ?? false) && read_refusal(c, p).is_empty() { files.push(p) } else { keep.push("[File not sent: ${tidy_path(p)}]") }
     }
     (std.text.join(keep, "\n").trim(), files)
 }
@@ -639,13 +643,13 @@ priv fn cron_wrap_up(c: Config, mut run: CronRun, e: CronEnd, ending: str) needs
 
 /// Runs a claimed job on a database connection of its own, as a task must.
 priv fn cron_execute_apart(c: Config, run: CronRun) -> CronEnd needs { Sys, Llm, Web, Api, Deliver } {
-    try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { cron_execute(c, run) } } catch { e => CronEnd { ok: false, error: "Could not open the database: $e" } }
+    try { provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } { cron_execute(c, run) } } catch { e => CronEnd { ok: false, error: "Could not open the database: $e" } }
 }
 
 priv fn cron_due_apart(c: Config, room: u64) -> Vec<CronRun> needs { Sys } {
     if is_paused(c) { return [] }
     try {
-        provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+        provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } {
             match try cron_claim_due(c, room, cron_now()) {
                 .Ok(r) => r
                 .Err(e) => {
@@ -774,17 +778,18 @@ test "a job runs its tools, and only those it may" {
 }
 
 test "a whole run: answer, silence, script, failure, no connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Web.Fake, Api.Off, Llm.Script([r#"{"content":"All good\nMEDIA:/etc/hostname"}"#]), Deliver.Kept("/tmp/bhermes-test-cronwhole/sent") } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Web.Fake, Api.Off, Llm.Script(["{\"content\":\"All good\\nMEDIA:${test_tmp()}/bhermes-test-media.txt\"}"]), Deliver.Kept("${test_tmp()}/bhermes-test-cronwhole/sent") } {
         let c = cron_test_home("cronwhole")
         c.model = "m"
-        provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+        provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } {
             open_store()?
+            std.sys.write_text("${test_tmp()}/bhermes-test-media.txt", "x")?
             let now = cron_now()
             let a = cron_create(c, cron_want(r#"{"name":"hello","prompt":"hi","schedule":"1h","deliver":"slack:C1"}"#), .None, now)?
             let e = cron_execute(c, cron_claim_one(c, "hello", "", now)?)
             assert e.ok && !e.silent
             let sent = cron_sent(c, "slack_C1")
-            assert sent.len() == 1 && sent[0].contains("Cronjob Response: hello") && sent[0].contains("All good") && sent[0].contains("File: /etc/hostname")
+            assert sent.len() == 1 && sent[0].contains("Cronjob Response: hello") && sent[0].contains("All good") && sent[0].contains("File: ${test_tmp()}/bhermes-test-media.txt")
             let saved = cron_outputs(c, a.str("id"))
             assert saved.len() == 1 && std.sys.Fs.read_text(saved[0])?.contains("## Response\n\nAll good")
             let b = cron_create(c, cron_want(r#"{"name":"w","script":"w.sh","no_agent":true,"schedule":"1h","deliver":"slack:down","wrap_response":false}"#), .None, now)?

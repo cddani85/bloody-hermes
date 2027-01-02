@@ -1,0 +1,381 @@
+/// Settings that reach into many places: environment variables in the place of entries of
+/// `config.yaml`, when a conversation is shortened, parts of the system prompt, budgets, and the
+/// housekeeping of old sessions and logs. Names, defaults and rules are Hermes Agent's (MIT, Nous
+/// Research).
+namespace bhermes
+
+/// A setting, the variable that stands for it, and whether the variable wins over the file.
+/// Otherwise it only fills a gap.
+priv fn env_table() -> Vec<(str, str, bool)> {
+    let out: Vec<(str, str, bool)> = [
+        ("agent.max_turns", "HERMES_MAX_ITERATIONS", false)
+        ("model.provider", "HERMES_INFERENCE_PROVIDER", false)
+        ("cron.max_parallel_jobs", "HERMES_CRON_MAX_PARALLEL", true)
+        ("cron.script_timeout_seconds", "HERMES_CRON_SCRIPT_TIMEOUT", true)
+        ("display.language", "HERMES_LANGUAGE", true)
+        ("hooks_auto_accept", "HERMES_ACCEPT_HOOKS", true)
+        ("openrouter.response_cache", "HERMES_OPENROUTER_CACHE", true)
+        ("openrouter.response_cache_ttl", "HERMES_OPENROUTER_CACHE_TTL", true)
+        ("security.redact_secrets", "HERMES_REDACT_SECRETS", false)
+        ("vertex.project_id", "VERTEX_PROJECT_ID", true)
+        ("vertex.region", "VERTEX_REGION", true)
+        ("agent.environment_hint", "HERMES_ENVIRONMENT_HINT", true)
+        ("agent.restart_drain_timeout", "HERMES_RESTART_DRAIN_TIMEOUT", false)
+        ("agent.gateway_notify_interval", "HERMES_AGENT_NOTIFY_INTERVAL", false)
+        ("display.busy_ack_enabled", "HERMES_GATEWAY_BUSY_ACK_ENABLED", false)
+        ("display.busy_text_mode", "HERMES_GATEWAY_BUSY_TEXT_MODE", false)
+        ("display.background_process_notifications", "HERMES_BACKGROUND_NOTIFICATIONS", true)
+        ("kanban.dispatch_in_gateway", "HERMES_KANBAN_DISPATCH_IN_GATEWAY", true)
+        ("dashboard.public_url", "HERMES_DASHBOARD_PUBLIC_URL", true)
+        ("terminal.backend", "TERMINAL_ENV", false)
+    ]
+    for k in "cwd timeout lifetime_seconds docker_image modal_image daytona_image vercel_image vercel_runtime ssh_host ssh_user ssh_port ssh_key container_cpu container_memory container_disk container_persistent docker_network docker_mount_cwd_to_workspace docker_run_as_host_user home_mode".split(" ") {
+        out.push(("terminal.$k", "TERMINAL_${std.text.ascii_upper_str(k)}", false))
+    }
+    out
+}
+
+/// `text` of `config.yaml` with the variables of `env` in it. Nearly always `text` itself.
+pub fn with_env_settings(given: str, env: str) -> str {
+    let text = given.clone()
+    if is_on(dotenv_get(env, "HERMES_IGNORE_USER_CONFIG") ?? "") { text = "" }
+    if !env.contains("HERMES_") && !env.contains("TERMINAL_") && !env.contains("VERTEX_") { return text }
+    for row in env_table() {
+        if !env.contains("${row.1}=") { continue }
+        let v = dotenv_get(env, row.1) ?? ""
+        if v.is_empty() || v.contains("\n") { continue }
+        // The desktop app of the original names its terminal this way, and "." means the folder itself.
+        if row.0 == "terminal.cwd" && has_word(". auto cwd", v) { continue }
+        // This one can only turn it on.
+        if row.0 == "hooks_auto_accept" && !is_on(v) { continue }
+        let doc: Option<yaml.Doc> = try yaml.Doc.parse(text)
+        if !row.2 && doc is .Some(d) && !(yaml_at(d, row.0.split(".")) ?? "").is_empty() { continue }
+        // `model: NAME` has no room for more.
+        if row.0.starts_with("model.") && doc is .Some(d) && !(yaml_at(d, ["model"]) ?? "").is_empty() { continue }
+        if edit_yaml(text, row.0, .Some(as_yaml(v))) is .Ok(t) { text = t }
+    }
+    text
+}
+
+priv fn is_off(s: str) -> bool { is_one(std.text.ascii_lower_str(s.trim()), ["false", "off", "no", "0", "none"]) }
+
+priv fn count_at(c: Config, path: str, usual: i64) -> i64 { parsed_i64(c.at(path, "")) ?? usual }
+
+priv fn share_at(text: str) -> f64 {
+    let v: Option<f64> = try std.num.parse_f64(text.trim())
+    let x = v ?? 0.0
+    if x > 0.0 && x <= 1.0 { x } else { 0.0 }
+}
+
+/// How often a failed request is sent again (`agent.api_max_retries`).
+pub fn api_tries(c: Config) -> u64 { std.num.clamp(count_at(c, "agent.api_max_retries", 3), 0, 20).to_u64() }
+
+/// The messages of `prefill_messages_file` (or HERMES_PREFILL_MESSAGES_FILE), which stand before every
+/// conversation and are not stored.
+pub fn prefill_rows(c: Config) -> Vec<str> needs { std.sys.Fs, Front } {
+    let file = c.secret("HERMES_PREFILL_MESSAGES_FILE")
+    for path in ["prefill_messages_file", "agent.prefill_messages_file"] { if file.is_empty() { file = c.at(path, "") } }
+    let out: Vec<str> = []
+    if file.is_empty() || file == "null" { return out }
+    let text: Option<str> = try std.sys.Fs.read_text(full_path(c, c.home, file))
+    match json_value(text ?? "") {
+        .List(all) => for i in 0..all.len() { if is_one(arg_str(all[i], "role", ""), ["user", "assistant", "system"]) { out.push(all[i].encode()) } }
+        _ => Front.note("[prefill_messages_file: $file holds no JSON list of messages]")
+    }
+    out
+}
+
+/// Why `HERMES_WRITE_SAFE_ROOT` keeps the file tools from `path`, or "".
+pub fn outside_safe_root(c: Config, path: str, real: str) -> str {
+    let roots = c.secret("HERMES_WRITE_SAFE_ROOT")
+    if roots.is_empty() { return "" }
+    for r in roots.split(if on_windows() { ";" } else { ":" }) {
+        let root = without_tail(full_path(c, c.user_home, r.trim()), "/")
+        if !r.trim().is_empty() && under(path_key(path), path_key(root)) && under(path_key(real), path_key(root)) { return "" }
+    }
+    "Write denied: '$path' is outside HERMES_WRITE_SAFE_ROOT."
+}
+
+// ---- When a conversation is shortened ------------------------------------------------------------
+
+/// The size in tokens above which a conversation is shortened by itself, or 0 for never.
+pub fn shorten_at(c: Config) -> u64 {
+    let window = c.context_length
+    // The usual case reads the settings once.
+    let set = c.may_hold("compression")
+    if set && is_off(c.at("compression.enabled", "true")) { return 0 }
+    let given = if set { share_at(c.at("compression.threshold", "")) } else { 0.0 }
+    let share = if given > 0.0 { given } else { 0.5 }
+    let model = std.text.ascii_lower_str(bare_model(c.model))
+    let provider = c.at("model.provider", "")
+    if provider == "openai-codex" && !model.ends_with("-900k") {
+        // The servers of ChatGPT plans hold these to a smaller window than their own API does.
+        let held = ["gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-6"].any({ p => model.starts_with(p) }) || model.contains("astra")
+        if held && !model.contains("900k") && !(set && is_off(c.at("compression.codex_gpt55_autoraise", "true"))) && share < 0.85 { share = 0.85 }
+        if model == "gpt-5.3-codex-spark" && share < 0.7 { share = 0.7 }
+    }
+    if model == "trinity-large-thinking" { share = 0.75 }
+    if set {
+        let rules = c.section(["compression", "model_thresholds"])
+        let longest: u64 = 0
+        for k in json_keys_providers(rules) {
+            let who = if k.contains(":") { before(k, ":") } else { "" }
+            let name = if who.is_empty() { k.clone() } else { k[who.len() + 1..].clone() }
+            // A model's own name can hold a colon, as at Ollama.
+            if !who.is_empty() && who != provider { name = k.clone() }
+            let x = share_at(plain(rules.get(k) ?? std.json.Value.Null))
+            if x > 0.0 && name.len() > longest && std.text.ascii_lower_str(c.model).contains(std.text.ascii_lower_str(name)) {
+                longest = name.len()
+                share = x
+            }
+        }
+    }
+    if window < 512_000 && share < 0.75 { share = 0.75 }
+    let at = (window.to_f64() * share).to_u64()
+    let most = if set { count_at(c, "compression.threshold_tokens", 0) } else { 0 }
+    if most > 0 { at = std.num.min(at, most.to_u64()) }
+    std.num.max(at, 1)
+}
+
+/// How many recent messages stay as they are at most (`compression.protect_last_n`).
+pub fn kept_messages(c: Config) -> u64 { std.num.clamp(count_at(c, "compression.protect_last_n", 20), 1, 500).to_u64() }
+
+/// The size above which old tool results are cut without a summary, and what that has to free, both
+/// in tokens. 0 is off.
+pub fn early_prune(c: Config) -> (u64, u64) {
+    if !c.may_hold("compression.proactive_prune_tokens") { return (0, 0) }
+    (std.num.max(count_at(c, "compression.proactive_prune_tokens", 0), 0).to_u64(), std.num.max(count_at(c, "compression.proactive_prune_min_reclaim_tokens", 4096), 0).to_u64())
+}
+
+// ---- The system prompt ---------------------------------------------------------------------------
+
+/// How many characters of a project file go into the prompt.
+pub fn context_file_cap(c: Config) -> u64 {
+    let set = count_at(c, "context_file_max_chars", 0)
+    if set > 0 { return set.to_u64() }
+    std.num.clamp(c.context_length * 4 * 6 / 100, 20_000, 500_000)
+}
+
+/// `text` without the section under the heading `title`.
+priv fn without_section(text: str, title: str) -> str {
+    let .Some(at) = (try text.find("# $title\n")).ok() else { return text.clone() }
+    let end = (try text.find_from("\n\n", at)).ok() ?? text.len()
+    "${text[..at]}${text[std.num.min(end + 2, text.len())..]}"
+}
+
+/// The guidance that the settings leave on.
+pub fn chosen_guidance(c: Config, text: str) -> str {
+    let out = text.clone()
+    if is_off(c.at("agent.task_completion_guidance", "true")) { out = without_section(out, "Finishing the job") }
+    if is_off(c.at("agent.parallel_tool_call_guidance", "true")) { out = without_section(out, "Parallel tool calls") }
+    out
+}
+
+/// What the host's owner says about this machine, and standing rules for work on code.
+pub fn owner_hints(c: Config) -> str {
+    let out: Vec<str> = []
+    let env = c.at("agent.environment_hint", "").trim()
+    if !env.is_empty() && env != "null" { out.push(env) }
+    if !is_off(c.at("agent.coding_context", "auto")) {
+        let rules = match c.section(["agent", "coding_instructions"]) {
+            .List(all) => {
+                let rows: Vec<str> = []
+                for i in 0..all.len() { let t = plain(all[i]).trim(); if !t.is_empty() { rows.push("- $t") } }
+                std.text.join(rows, "\n")
+            }
+            v => plain(v).trim()
+        }
+        if !rules.is_empty() { out.push("# Standing instructions for work on code\n$rules") }
+    }
+    std.text.join(out, "\n\n")
+}
+
+/// The words about a platform, with `platform_hints.NAME` of the settings.
+pub fn hint_for(c: Config, platform: str, usual: str) -> str {
+    if !c.may_hold("platform_hints.$platform") { return usual.clone() }
+    let v = c.section(["platform_hints", platform.clone()])
+    let (instead, more) = match v { .Str(s) => ("", s.trim()), _ => (arg_str(v, "replace", "").trim(), arg_str(v, "append", "").trim()) }
+    let base = if instead.is_empty() { usual.clone() } else { instead }
+    if more.is_empty() { base } else { "$base\n\n$more".trim() }
+}
+
+// ---- Budgets -------------------------------------------------------------------------------------
+
+/// A notice for the model that its run nears its end, or "". `told` keeps each notice to one.
+pub fn budget_notice(c: Config, begun: u64, now: u64, step: u64, mut told: str) -> str {
+    let secs = count_at(c, "agent.run_budget_seconds", 0)
+    if secs > 0 && !told.contains("time") && now - std.num.min(begun, now) >= secs.to_u64() * 800_000_000 {
+        told.push("time ")
+        return "[SYSTEM NOTICE — run time budget nearly exhausted] Run time budget nearly exhausted. Stop new discovery/verification work now. Produce the required final deliverable (answer/JSON/summary) from the state you already have, completing only mandatory writes."
+    }
+    let share = share_at(c.at("agent.budget_warning_ratio", ""))
+    if share > 0.0 && share < 1.0 && !told.contains("steps") && c.max_turns > 1 && step >= std.num.max((c.max_turns.to_f64() * share).to_u64(), 1) {
+        told.push("steps ")
+        return "[SYSTEM NOTICE — iteration budget] $step of ${c.max_turns} model calls of this run are used. Finish the work that matters, save what has to last, and leave room for your final answer."
+    }
+    ""
+}
+
+// ---- Old sessions and logs -----------------------------------------------------------------------
+
+/// Archives and deletes what `sessions.auto_archive` and `sessions.auto_prune` say, once per
+/// `sessions.min_interval_hours`. Pinned sessions and the ones in use stay. Answers what it did.
+pub fn tend_sessions(c: Config) -> str needs { Sys, sql.Db } fails { sql.Error } {
+    let (archive, prune) = (is_on(c.at("sessions.auto_archive", "false")), is_on(c.at("sessions.auto_prune", "false")))
+    if !archive && !prune { return "" }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let gap = std.num.max(count_at(c, "sessions.min_interval_hours", 24), 0) * 3600
+    let _ = sql"CREATE TABLE IF NOT EXISTS state_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)".exec()?
+    let out: Vec<str> = []
+    if archive && now - last_tended("last_auto_archive")? >= gap {
+        let quiet = now - std.num.max(count_at(c, "sessions.auto_archive_days", 3), 1) * 86_400
+        let n: u64 = 0
+        for s in all_sessions(1_000_000, "")? {
+            if s.pinned != 0 || s.archived != 0 || s.last >= quiet { continue }
+            mark_session(s.id, "archived", true)?
+            n += 1
+        }
+        tended("last_auto_archive", now)?
+        if n > 0 { out.push("archived $n quiet sessions") }
+    }
+    if prune && now - last_tended("last_auto_prune")? >= gap {
+        let old = now - std.num.max(count_at(c, "sessions.retention_days", 90), 1) * 86_400
+        let n: u64 = 0
+        for s in all_sessions(1_000_000, "")? {
+            if s.pinned != 0 || s.last >= old { continue }
+            drop_session(c, s.id)?
+            n += 1
+        }
+        tended("last_auto_prune", now)?
+        if n > 0 { out.push("deleted $n sessions older than ${count_at(c, "sessions.retention_days", 90)} days") }
+        let rest = count_at(c, "sessions.min_vacuum_interval_days", 30) * 86_400
+        if n > 0 && is_on(c.at("sessions.vacuum_after_prune", "true")) && now - last_tended("last_vacuum")? >= rest {
+            let free = sql"SELECT freelist_count FROM pragma_freelist_count".scalar<i64>()?
+            let all = sql"SELECT page_count FROM pragma_page_count".scalar<i64>()?
+            if free * 4 > all {
+                // Another process may be in the middle of something. The next round tries again.
+                let _: Option<i64> = try sql"VACUUM".exec()
+                tended("last_vacuum", now)?
+            }
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn last_tended(key: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(CAST(value AS INTEGER)), 0) FROM state_meta WHERE key = ${key}".scalar<i64>()?
+}
+
+priv fn tended(key: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let v = "$now"
+    let _ = sql"INSERT INTO state_meta(key, value) VALUES(${key}, ${v}) ON CONFLICT(key) DO UPDATE SET value = excluded.value".exec()?
+}
+
+/// `/autoprune [on|off|status]`
+pub fn autoprune_command(mut c: Config, word: str) -> str needs { Sys } {
+    let days = count_at(c, "sessions.retention_days", 90)
+    match std.text.ascii_lower_str(word.trim()) {
+        "on" | "off" => {
+            let on = std.text.ascii_lower_str(word.trim()) == "on"
+            let bad = put_setting(mut c, "sessions.auto_prune", .Some(if on { "true" } else { "false" }))
+            if !bad.is_empty() { return bad }
+            if on { "Sessions that were quiet for $days days are deleted once a day from now on. Pinned ones stay. `/autoprune off` ends it; `sessions.retention_days` changes the time." } else { "All sessions are kept. `bhermes sessions prune` still deletes old ones when you ask for it." }
+        }
+        "" | "status" => "Deleting old sessions by itself is ${if is_on(c.at("sessions.auto_prune", "false")) { "on: after $days quiet days" } else { "off" }}.\n/autoprune on|off changes it."
+        _ => "Usage: /autoprune [on | off | status]"
+    }
+}
+
+/// Moves the text of a log that grew past `logging.max_size_mb` to NAME.1 and keeps
+/// `logging.backup_count` of them. The file itself stays, since a running process holds it open.
+pub fn rotate_logs(c: Config) needs { std.sys.Fs } {
+    let most = count_at(c, "logging.max_size_mb", 5) * 1_000_000
+    let keep = std.num.clamp(count_at(c, "logging.backup_count", 3), 0, 50)
+    if most <= 0 { return }
+    for f in std.sys.Fs.list("${c.home}/logs") ?? [] {
+        if !f.name.ends_with(".log") || !(f.kind is .File) { continue }
+        let path = "${c.home}/logs/${f.name}"
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        if st is .Some(s) && s.len.to_i64() > most {
+            for back in 1..std.num.max(keep, 1) {
+                let n = keep - back
+                let _: Option<()> = try std.sys.Fs.rename("$path.$n", "$path.${n + 1}")
+            }
+            if keep > 0 {
+                let held: Option<()> = try { std.sys.Fs.copy_file(path, "$path.1")?; () }
+                // What could not be copied is not thrown away.
+                if held is .None { continue }
+            }
+            let _: Option<()> = try std.sys.Fs.write(path, [])
+        }
+    }
+}
+
+/// The time of a message, as `display.timestamp_format` wants it.
+pub fn clock_stamp(c: Config) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let t: Option<std.time.DateTime> = try std.time.local(now)
+    let want = c.at("display.timestamp_format", "%H:%M")
+    std.time.format_civil(t ?? std.time.utc(now), if want.is_empty() || want.len() > 60 { "%H:%M" } else { want })
+}
+
+test "variables stand for settings" {
+    assert with_env_settings("a: 1\n", "PATH=/bin\n") == "a: 1\n"
+    let c = test_config("envset")
+    c.yaml_text = with_env_settings("agent:\n  max_turns: 7\nterminal:\n  backend: local\n", "HERMES_MAX_ITERATIONS=9\nHERMES_LANGUAGE=de\nTERMINAL_TIMEOUT=33\nTERMINAL_ENV=docker\nHERMES_ACCEPT_HOOKS=0\n")
+    assert c.at("agent.max_turns", "") == "7" && c.at("display.language", "") == "de" && c.at("terminal.timeout", "") == "33"
+    assert c.at("terminal.backend", "") == "local" && c.at("hooks_auto_accept", "none") == "none"
+    assert with_env_settings("a: 1\n", "HERMES_IGNORE_USER_CONFIG=1\n").is_empty()
+    assert with_env_settings("model: m\n", "HERMES_INFERENCE_PROVIDER=xai\n") == "model: m\n"
+}
+
+test "a conversation is shortened where the settings say" {
+    let c = test_config("shorten")
+    c.yaml_text = ""
+    c.model = "glm-5.2"
+    c.context_length = 200_000
+    assert shorten_at(c) == 150_000
+    c.context_length = 1_000_000
+    assert shorten_at(c) == 500_000
+    c.yaml_text = "compression:\n  threshold_tokens: 90000\n  model_thresholds: {'glm': 0.4, 'openai-codex:glm-5': 0.9}\n"
+    assert shorten_at(c) == 90_000
+    c.yaml_text = "compression:\n  model_thresholds: {'glm': 0.4, 'openai-codex:glm-5': 0.9}\n"
+    assert shorten_at(c) == 400_000
+    c.yaml_text = "model: {provider: openai-codex}\n"
+    c.model = "gpt-6-sol"
+    c.context_length = 272_000
+    assert shorten_at(c) == 231_200
+    c.yaml_text = "compression: {enabled: false}\n"
+    assert shorten_at(c) == 0
+}
+
+test "parts of the prompt can be left out" {
+    let c = test_config("parts")
+    c.yaml_text = "agent: {parallel_tool_call_guidance: false, environment_hint: Behind a proxy., coding_instructions: [no tsc, ask first]}\nplatform_hints:\n  slack: {append: Be short.}\n  cli: {replace: Hi}\n"
+    assert chosen_guidance(c, "# Finishing the job\na\nb\n\n# Parallel tool calls\nc\n\nrest") == "# Finishing the job\na\nb\n\nrest"
+    assert owner_hints(c) == "Behind a proxy.\n\n# Standing instructions for work on code\n- no tsc\n- ask first"
+    assert hint_for(c, "slack", "S") == "S\n\nBe short." && hint_for(c, "cli", "S") == "Hi" && hint_for(c, "line", "S") == "S"
+    let told = ""
+    c.yaml_text = "agent: {run_budget_seconds: 10, budget_warning_ratio: 0.5}\n"
+    c.max_turns = 4
+    assert budget_notice(c, 0, 7_000_000_000, 1, mut told).is_empty() && budget_notice(c, 0, 8_000_000_000, 1, mut told).contains("time budget")
+    assert budget_notice(c, 0, 9_000_000_000, 2, mut told).contains("2 of 4") && budget_notice(c, 0, 9_000_000_000, 3, mut told).is_empty()
+}
+
+test "settings of a provider go into its requests" {
+    provide { std.sys.Host } {
+        let c = test_config("provset")
+        c.yaml_text = "openrouter: {response_cache: true, response_cache_ttl: 60, min_coding_score: 0.5}\nbedrock: {guardrail: {guardrail_identifier: g1, guardrail_version: '2', trace: enabled}}\nmodel_overrides: {openrouter: {Openrouter/Pareto-code: {context_window: 9000}}}\n"
+        c.env_text = "OPENROUTER_API_KEY=k\n"
+        let conf = conf_value(c)
+        let r = resolve_route(c, conf, "openrouter:openrouter/pareto-code")
+        let a = build_ask(c, conf, r)
+        assert a.extra.encode().contains(r#""plugins":[{"id":"pareto-router","min_coding_score":0.5}]"#) && route_headers(a, "k").contains(("X-OpenRouter-Cache-TTL", "60"))
+        assert configured_window(conf, r) == 9000
+        let b = build_ask(c, conf, Route { api: "bedrock", ..r.clone() })
+        assert arg_str(at_path(b.extra, "guardrailConfig"), "guardrailIdentifier", "") == "g1" && arg_str(at_path(b.extra, "guardrailConfig"), "trace", "") == "enabled"
+        c.yaml_text = ""
+        let none = build_ask(c, conf_value(c), r)
+        assert none.headers.is_empty()
+    }
+}

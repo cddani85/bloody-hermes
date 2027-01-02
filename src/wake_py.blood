@@ -1,0 +1,136 @@
+/// The helper program that hears the wake word, as `wake.blood` starts it. The engines, their settings, the
+/// thresholds and the words are those of Hermes Agent's `speech/wake_word` (MIT, Nous Research); the engines
+/// themselves are packages that pip fetches once the wake word is turned on.
+namespace bhermes
+
+const HARK_PY: str = r#"import json, os, sys
+opts = json.loads(sys.argv[1])
+def tell(**o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def say_key(p):
+    import unicodedata as u
+    t = u.normalize("NFKC", u.normalize("NFKC", p).casefold()); return " ".join("".join(" " if u.category(c) == "Cf" else c for c in t).split())
+def fail(kind, why, **more):
+    tell(event="error", kind=kind, why=str(why)[:500], **more); sys.exit(0)
+stdin = sys.stdin.buffer
+def read(n):
+    b = b""
+    while len(b) < n:
+        x = stdin.read(n - len(b))
+        if not x: sys.exit(0)
+        b += x
+    return b
+
+class OpenWakeWord:
+    frame = 1280; unheard = []
+    def __init__(self):
+        import pyopen_wakeword as p
+        ref = opts["model"]
+        known = next((m for m in p.Model if m.value == ref.lower()), None)
+        self.f = p.OpenWakeWordFeatures.from_builtin()
+        if known is not None: self.m = p.OpenWakeWord.from_builtin(known)
+        else:
+            path = os.path.abspath(os.path.expanduser(ref)); lib = self.f.lib
+            # The package ignores what TFLite says about a damaged file and would crash on it.
+            m = lib.TfLiteModelCreateFromFile(path.encode()) if os.path.isfile(path) else None
+            i = lib.TfLiteInterpreterCreate(m, None) if m else None
+            fine = bool(i) and lib.TfLiteInterpreterAllocateTensors(i) == 0
+            if i: lib.TfLiteInterpreterDelete(i)
+            if m: lib.TfLiteModelDelete(m)
+            if not fine: fail("misconfigured", "Wake word model %r %s. Set wake_word.openwakeword.model to the full path of a .tflite file, or to hey_hermes." % (path, "is not a working wake word model" if os.path.exists(path) else "was not found"))
+            self.m = p.OpenWakeWord.from_model(path)
+        self.n = 0
+    def hear(self, b):
+        over = any(s >= opts["sensitivity"] for e in self.f.process_streaming(b) for s in self.m.process_streaming(e))
+        self.n = self.n + 1 if over else 0
+        if self.n < opts["confirm"]: return None
+        self.n = 0
+        return (opts["phrase"], "")
+    def reset(self): self.n = 0; self.f.reset(); self.m.reset()
+
+class Sherpa:
+    frame = 1280
+    def __init__(self):
+        import glob, struct, tempfile, sherpa_onnx, sentencepiece
+        self.struct = struct; d = opts["model_dir"] or self.fetch(); self.names = {}; self.unheard = []; seen = {}; lines = []
+        if not os.path.exists(d + "/tokens.txt"): fail("misconfigured", "No keyword model in %s (wake_word.sherpa.model_dir)" % d)
+        sp = sentencepiece.SentencePieceProcessor(model_file=d + "/bpe.model")
+        known = {l.split()[0] for l in open(d + "/tokens.txt", encoding="utf-8") if l.strip()}
+        for phrase, profile in opts["phrases"]:
+            phrase = say_key(phrase); key = phrase.upper().replace(" ", "_")
+            if not phrase: continue
+            if key in self.names: self.unheard.append({"phrase": phrase, "profile": profile, "reason": "taken_by", "taken_by": self.names[key][1]}); continue
+            t = sp.encode(phrase.upper(), out_type=str); seq = " ".join(t) if t and known.issuperset(t) else ""
+            if not seq or seq in seen:
+                self.unheard.append({"phrase": phrase, "profile": profile, "reason": "taken_by" if seq else "cannot_spell", **({"taken_by": seen[seq]} if seq else {})}); continue
+            seen[seq] = profile; self.names[key] = (phrase, profile); lines.append("%s @%s\n" % (seq, key))
+        if not seen: fail("unheard", "no wake phrase the keyword model can spell", unheard=self.unheard)
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as f: f.writelines(lines)
+        def part(n):
+            hits = sorted(glob.glob(glob.escape(d) + "/" + n + "-*[!8].onnx"))
+            if not hits: fail("misconfigured", "The keyword model lacks %s in %s" % (n, d))
+            return hits[0]
+        try: self.k = sherpa_onnx.KeywordSpotter(tokens=d + "/tokens.txt", encoder=part("encoder"), decoder=part("decoder"), joiner=part("joiner"), keywords_file=path, keywords_threshold=0.05 + 0.4 * opts["sensitivity"], num_threads=1)
+        finally: os.unlink(path)
+        self.reset()
+    def fetch(self):
+        # Hermes's choice of model, fetched once. Only plain files are taken out of the archive.
+        import shutil, tarfile, tempfile, urllib.request
+        name = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"; root = opts["cache"]; d = os.path.join(root, name)
+        if os.path.exists(d + "/tokens.txt"): return d
+        os.makedirs(root, exist_ok=True); tmp = tempfile.mkdtemp(dir=root)
+        try:
+            with urllib.request.urlopen("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/" + name + ".tar.bz2", timeout=60) as r, open(tmp + "/m", "wb") as f:
+                while True:
+                    b = r.read(1 << 16)
+                    if not b: break
+                    f.write(b)
+                    if f.tell() > 100_000_000: raise RuntimeError("the keyword model is too large")
+            os.mkdir(tmp + "/x")
+            with tarfile.open(tmp + "/m", "r:bz2") as t:
+                for m in t:
+                    n = os.path.basename(m.name)
+                    if m.isfile() and m.size < 50_000_000 and os.path.dirname(m.name).strip("./") == name:
+                        with open(os.path.join(tmp, "x", n), "wb") as f: shutil.copyfileobj(t.extractfile(m), f)
+            if not os.path.exists(tmp + "/x/tokens.txt"): raise RuntimeError("the keyword model could not be unpacked")
+            shutil.rmtree(d, ignore_errors=True); os.rename(tmp + "/x", d)
+        finally: shutil.rmtree(tmp, ignore_errors=True)
+        return d
+    def hear(self, b):
+        self.s.accept_waveform(16000, [x / 32768.0 for x in self.struct.unpack("<%dh" % (len(b) // 2), b)]); hit = None
+        while self.k.is_ready(self.s):
+            self.k.decode_stream(self.s); r = self.k.get_result(self.s)
+            if r: hit = self.names.get(str(r), (str(r), "")); self.k.reset_stream(self.s)
+        return hit
+    def reset(self): self.s = self.k.create_stream()
+
+class Porcupine:
+    unheard = []
+    def __init__(self):
+        import pvporcupine, struct
+        self.struct = struct; key = os.environ.pop("PORCUPINE_ACCESS_KEY", ""); k = opts["keyword"]
+        path = os.sep in k or k.endswith(".ppn") or os.path.exists(k)
+        self.p = pvporcupine.create(access_key=key, sensitivities=[1.0 - opts["sensitivity"]], **{"keyword_paths" if path else "keywords": [k]})
+        self.frame = self.p.frame_length
+    def hear(self, b): return (opts["keyword"], "") if self.p.process(self.struct.unpack("<%dh" % self.frame, b)) >= 0 else None
+    def reset(self): pass
+
+try: engine = {"openwakeword": OpenWakeWord, "sherpa": Sherpa, "porcupine": Porcupine}[opts["engine"]]()
+except SystemExit: raise
+except ValueError as e: fail("misconfigured", e)
+except Exception as e: fail("broken", "%s: %s" % (type(e).__name__, e))
+tell(event="ready", frame_length=engine.frame, unheard=engine.unheard)
+size = engine.frame * 2; rest = b""; was = ""
+# Each block comes after its length in four bytes; an empty one forgets what was heard before.
+while True:
+    n = int.from_bytes(read(4), "little")
+    if n == 0: rest = b""; engine.reset(); continue
+    rest += read(n)
+    while len(rest) >= size:
+        block = rest[:size]; rest = rest[size:]
+        try: hit = engine.hear(block); bad = ""
+        except Exception as e: hit = None; bad = "%s: %s" % (type(e).__name__, e)
+        if bad != was: was = bad; tell(event="trouble", why=bad[:300])
+        if hit: tell(event="wake", phrase=hit[0], profile=hit[1])
+"#

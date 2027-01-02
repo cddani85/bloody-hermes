@@ -1,0 +1,946 @@
+/// The part of the Python helper that lets plugins bring services: web search, pictures, videos, speech and
+/// models. `pyhost_py.blood` runs it in its own namespace. Names, arguments, answers and messages are Hermes
+/// Agent's (MIT, Nous Research), so that a plugin written for it finds what it expects.
+namespace bhermes
+
+const PYKINDS: str = r#"# What plugins that bring services subclass and register with. The names, arguments and answers are
+# Hermes Agent's (MIT, Nous Research); the code is bhermes's own. Runs inside pyhost.py.
+import base64, uuid
+
+KINDS = ("web", "image", "video", "tts", "stt", "model", "platform", "browser", "context_engine", "context_reference", "secret_source", "terminal", "approval", "delegation", "route")
+TAKEN = {"tts": set("edge elevenlabs openai deepinfra minimax xai mistral gemini neutts kittentts piper nous".split()),
+         "stt": set("local local_command groq openai mistral xai elevenlabs deepinfra gemini none nous".split()),
+         "terminal": set("local docker modal managed_modal daytona vercel_sandbox vercel ssh singularity apptainer".split()), "delegation": {"default"}}
+SHOWN = {"web": "web search provider", "image": "image provider", "video": "video provider", "tts": "speech provider", "stt": "transcription provider", "model": "model provider", "platform": "chat platform",
+         "browser": "browser provider", "context_engine": "context engine", "context_reference": "context reference", "secret_source": "secret source", "terminal": "terminal backend", "approval": "approval transport", "delegation": "delegation backend", "route": "API route"}
+
+def put_kind(ctx, kind, provider, base=None, name=None):
+    name = str(name or getattr(provider, "name", "") or "").strip()
+    if base is not None and not isinstance(provider, base): raise TypeError("the %s %r does not subclass %s" % (SHOWN[kind], name or provider, base.__name__))
+    if not name or len(name) > 100 or any(ord(c) < 32 for c in name): raise ValueError("a %s needs a name" % SHOWN[kind])
+    if name.lower() in TAKEN.get(kind, ()):
+        ctx.problems.append("%s '%s' has the name of a built-in one, which stays in use" % (SHOWN[kind], name)); return
+    ctx.kinds.setdefault(kind, {})[name] = provider
+def quietly(f, other=None, within=5):
+    """What f answers, or other when it fails or takes too long: one plugin must not stop a list."""
+    try: done, r = bounded(f, within)
+    except Exception as e: log.warning("%s: %s", getattr(f, "__qualname__", f), e); return other
+    return r if done else other
+
+class ProviderBase(ABC):
+    @property
+    @abstractmethod
+    def name(self): ...
+    @property
+    def display_name(self): return self.name
+    def get_setup_schema(self): return {"name": self.display_name, "badge": "", "tag": "", "env_vars": []}
+class CatalogProviderBase(ProviderBase):
+    def is_available(self): return True
+    def list_models(self): return []
+    def default_model(self): return next((m.get("id") for m in self.list_models() or []), None)
+module("agent.provider_base", ProviderBase=ProviderBase, CatalogProviderBase=CatalogProviderBase)
+
+# ---- Files that services make ----
+
+def cache_path(kind, prefix, ext):
+    prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", str(prefix))[:80] or "file"
+    return mkdir_under(get_hermes_home() / "cache" / kind) / ("%s_%s_%s.%s" % (prefix, time.strftime("%Y%m%d_%H%M%S"), uuid.uuid4().hex[:8], re.sub(r"[^a-z0-9]", "", str(ext).lower()) or "bin"))
+def save_bytes(kind, raw, *, prefix, extension, max_bytes, label):
+    if not raw: raise ValueError("%s was empty (0 bytes); refusing to cache." % label)
+    if len(raw) > max_bytes: raise ValueError("%s exceeds %dMB cap; refusing to cache." % (label, max_bytes >> 20))
+    p = cache_path(kind, prefix, extension)
+    p.write_bytes(raw)
+    return p
+def save_b64(kind, data, *, prefix, extension, max_bytes, label):
+    if len(data) > (max_bytes + 2) // 3 * 4: raise ValueError("%s exceeds %dMB cap; refusing to cache." % (label, max_bytes >> 20))
+    return save_bytes(kind, base64.b64decode(data), prefix=prefix, extension=extension, max_bytes=max_bytes, label=label)
+def save_url(kind, url, *, prefix, timeout, max_bytes, content_types, url_extensions, default_extension, label, headers=None, require_known_content_type=False, trusted_origin=False, **_k):
+    """Downloads an address that a service named. Each hop is checked, and only the first one hears the headers."""
+    import httpx
+    at, own = url, trusted_origin
+    for _ in range(6):
+        why = host_blocked(at, own)
+        if why: raise ValueError("%s URL was refused: %s" % (label, why))
+        with (httpx.Client if own else safe_client)(timeout=timeout, follow_redirects=False) as c, c.stream("GET", at, headers=headers) as r:
+            if r.status_code in (301, 302, 303, 307, 308):
+                if not r.headers.get("location"): raise ValueError("%s download redirected without a Location" % label)
+                at, headers, own = urllib.parse.urljoin(at, r.headers["location"]), None, False
+                continue
+            r.raise_for_status()
+            kind_of = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+            ext = content_types.get(kind_of)
+            if ext is None and require_known_content_type: raise ValueError("%s download returned unexpected Content-Type %s" % (label, kind_of or "(missing)"))
+            if ext is None: ext = next(("jpg" if e == "jpeg" else e for e in url_extensions if at.split("?")[0].lower().endswith("." + e)), default_extension)
+            got = bytearray()
+            for part in r.iter_bytes(65536):
+                got += part
+                if len(got) > max_bytes: raise ValueError("%s exceeds %dMB cap; refusing to cache." % (label, max_bytes >> 20))
+            return save_bytes(kind, bytes(got), prefix=prefix, extension=ext, max_bytes=max_bytes, label=label)
+    raise ValueError("%s download exceeded 5 redirects" % label)
+module("agent.provider_media", GENERATED_SUBDIR="generated", cache_path=cache_path, cache_dir=lambda k: mkdir_under(get_hermes_home() / "cache" / k), save_bytes=save_bytes, save_b64=save_b64, save_url=save_url)
+
+# ---- Pictures ----
+
+SHAPES = ("landscape", "square", "portrait")
+class ImageGenProvider(CatalogProviderBase):
+    def capabilities(self): return {"modalities": ["text"], "max_reference_images": 0}
+    @abstractmethod
+    def generate(self, prompt, aspect_ratio="landscape", *, image_url=None, reference_image_urls=None, **kwargs): ...
+def image_kind(raw):
+    for head, e in ((b"\x89PNG", "png"), (b"\xff\xd8\xff", "jpg"), (b"GIF8", "gif")):
+        if raw.startswith(head): return e
+    return "webp" if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP" else "png"
+def save_b64_image(data, *, prefix="image", extension=None):
+    return save_b64("generated/images", data, prefix=prefix, extension=extension or image_kind(base64.b64decode(data[:64] + "=" * (-len(data[:64]) % 4))), max_bytes=100 << 20, label="Image")
+def save_url_image(url, *, prefix="image", timeout=60.0, max_bytes=25 << 20):
+    return save_url("generated/images", url, prefix=prefix, timeout=timeout, max_bytes=max_bytes, content_types={"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/webp": "webp", "image/gif": "gif"}, url_extensions=("png", "jpg", "jpeg", "webp", "gif"), default_extension="png", label="Image")
+def image_done(*, image, model, prompt, aspect_ratio, provider, modality="text", extra=None):
+    return {**(extra or {}), "success": True, "image": image, "model": model, "prompt": prompt, "aspect_ratio": aspect_ratio, "modality": modality, "provider": provider}
+def image_failed(*, error, error_type="provider_error", provider="", model="", prompt="", aspect_ratio="landscape"):
+    return {"success": False, "image": None, "error": error, "error_type": error_type, "model": model, "prompt": prompt, "aspect_ratio": aspect_ratio, "provider": provider}
+def clean_list(v):
+    v = [v] if isinstance(v, str) else v
+    return ([x.strip() for x in v if isinstance(x, str) and x.strip()] or None) if isinstance(v, (list, tuple)) else None
+def shape_of(v): return v.strip().lower() if isinstance(v, str) and v.strip().lower() in SHAPES else "landscape"
+module("agent.image_gen_provider", ImageGenProvider=ImageGenProvider, VALID_ASPECT_RATIOS=SHAPES, DEFAULT_ASPECT_RATIO="landscape", resolve_aspect_ratio=shape_of, normalize_reference_images=clean_list,
+       save_b64_image=save_b64_image, save_url_image=save_url_image, success_response=image_done, error_response=image_failed)
+
+# The helpers that the original's own picture plugins share.
+IMAGE_SIZES = {"landscape": "1536x1024", "square": "1024x1024", "portrait": "1024x1536"}
+GPT_TIERS = {"gpt-image-2-" + q: {"display": "GPT Image 2 (%s)" % q.title(), "speed": s, "strengths": t, "quality": q} for q, s, t in
+             (("low", "~15s", "Fast iteration, lowest cost"), ("medium", "~40s", "Balanced — default"), ("high", "~2min", "Highest fidelity, strongest prompt adherence"))}
+def image_config(sub=None):
+    c = cfg_get(CONFIG, *(("image_gen", sub) if sub else ("image_gen",)))
+    return copy.deepcopy(c) if isinstance(c, dict) else {}
+def pick_model(models, default, *, env_var, config_key, explicit=None, include_top_level=True, config=None, passthrough=False):
+    cfg = image_config() if config is None else config
+    own, env = (cfg.get(config_key) or {}).get("model") if isinstance(cfg.get(config_key), dict) else None, os.environ.get(env_var)
+    for m in (explicit, env, own, cfg.get("model") if include_top_level else None):
+        if isinstance(m, str) and m.strip() in models: return m.strip(), models[m.strip()]
+    for m in (env, own) if passthrough else ():
+        if isinstance(m, str) and m.strip(): return m.strip(), {"display": m.strip(), "api_model": m.strip(), "quality": None}
+    return default, models[default]
+def image_rows(models, fields=("display", "speed", "strengths", "price"), *, price=None):
+    return [{"id": i, **{f: m.get(f, i if f == "display" else "") for f in fields}, **({"price": price} if price is not None else {})} for i, m in models.items()]
+def key_setup(name, badge, tag, *, key, prompt, url, aliases=()):
+    return {"name": name, "badge": badge, "tag": tag, "env_vars": [{"key": key, "prompt": prompt, "url": url, **({"aliases": list(aliases)} if aliases else {})}]}
+class StaticImageGenProvider(ImageGenProvider):
+    provider_id = label = ""
+    models, default_model_id, price, catalog_fields, setup = {}, None, None, ("display", "speed", "strengths", "price"), {}
+    name = property(lambda s: s.provider_id)
+    display_name = property(lambda s: s.label)
+    def list_models(self): return image_rows(self.models, self.catalog_fields, price=self.price)
+    def default_model(self): return self.default_model_id
+    def get_setup_schema(self): return key_setup(**self.setup)
+def failer(provider, aspect, *, model="", prompt=""):
+    return lambda error, error_type, **more: image_failed(**{"provider": provider, "model": model, "prompt": prompt, "aspect_ratio": aspect, **more, "error": error, "error_type": error_type})
+def need_openai(provider, aspect):
+    try: import openai
+    except ImportError: return None, failer(provider, aspect)("openai Python package not installed (pip install openai)", "missing_dependency")
+    return openai, None
+def kept_url(url, *, prefix, label, log=log, on_fail=None):
+    try: return str(save_url_image(url, prefix=prefix))
+    except Exception as e:
+        on_fail(e) if on_fail else log.warning("%s image could not be cached (%s); its address is used", label, e)
+        return url
+def materialize(b64, url, *, prefix, label, provider, model, prompt, aspect, log=log, on_url_fail=None):
+    no = failer(provider, aspect, model=model, prompt=prompt)
+    if b64:
+        try: return str(save_b64_image(b64, prefix=prefix)), None
+        except Exception as e: return None, no("Could not save image to cache: %s" % e, "io_error")
+    return (kept_url(url, prefix=prefix, label=label, log=log, on_fail=on_url_fail), None) if url else (None, no("%s response contained neither b64_json nor URL" % label, "empty_response"))
+def sources(image_url, reference_image_urls, limit=None): return ((clean_list(image_url) or []) + (clean_list(reference_image_urls) or []))[:limit]
+@dataclasses.dataclass
+class HttpFailure:
+    kind: str; error: str; error_type: str; status: int = 0; message: str = ""; response: typing.Any = None
+def http_error_text(response, exc):
+    if response is None: return str(exc)
+    try: return response.json()["error"]["message"]
+    except Exception: return response.text[:300]
+def post_json(url, *, headers, payload, timeout, label, error_message=http_error_text, catch_request_exception=False):
+    import requests
+    try:
+        r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        r.raise_for_status()
+    except requests.HTTPError as e:
+        why, n = error_message(e.response, e), e.response.status_code if e.response is not None else 0
+        return None, HttpFailure("http", "%s image generation failed (%d): %s" % (label, n, why), "api_error", n, why, e.response)
+    except requests.Timeout: return None, HttpFailure("timeout", "%s image generation timed out" % label, "timeout")
+    except requests.ConnectionError as e: return None, HttpFailure("connection", "%s connection error: %s" % (label, e), "connection_error")
+    except requests.RequestException as e:
+        if not catch_request_exception: raise
+        return None, HttpFailure("request", "%s request failed: %s" % (label, e), "api_error")
+    try: return r.json(), None
+    except ValueError as e: return None, HttpFailure("invalid_json", "%s returned invalid JSON: %s" % (label, e), "invalid_response", message=str(e))
+module("plugins.image_gen")
+module("plugins.image_gen._common", OPENAI_SIZES=IMAGE_SIZES, GPT_IMAGE_2_API_MODEL="gpt-image-2", GPT_IMAGE_2_DEFAULT="gpt-image-2-medium", GPT_IMAGE_2_TIERS=GPT_TIERS, size_for=lambda a: IMAGE_SIZES.get(a, IMAGE_SIZES["square"]),
+       load_image_gen_config=image_config, resolve_static_model=pick_model, collect_source_images=sources, catalog_rows=image_rows, api_key_setup_schema=key_setup, StaticImageGenProvider=StaticImageGenProvider,
+       error_factory=failer, prompt_required_error=lambda p, a: failer(p, a)("Prompt is required and must be a non-empty string", "invalid_argument"), openai_importable=lambda: importlib.util.find_spec("openai") is not None,
+       import_openai=need_openai, materialize_image=materialize, cache_url_best_effort=kept_url, requests_error_message=http_error_text, HttpFailure=HttpFailure, post_json=post_json, record_token_usage=nothing,
+       PROMPT_REQUIRED="Prompt is required and must be a non-empty string")
+module("agent.aux_accounting", record_aux_usage=nothing)
+
+# ---- Videos ----
+
+class VideoGenProvider(CatalogProviderBase):
+    def capabilities(self):
+        return {"modalities": ["text"], "aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"], "resolutions": ["360p", "480p", "540p", "720p", "1080p"], "max_duration": 10, "min_duration": 1,
+                "supports_audio": False, "supports_negative_prompt": False, "supports_seed": False, "supports_upscale": False, "max_reference_images": 0}
+    @abstractmethod
+    def generate(self, prompt, *, model=None, image_url=None, reference_image_urls=None, duration=None, aspect_ratio="16:9", resolution="720p", negative_prompt=None, audio=None, seed=None, **kwargs): ...
+def video_done(*, video, model, prompt, modality="text", aspect_ratio="", duration=0, provider, extra=None):
+    return {**(extra or {}), "success": True, "video": video, "model": model, "prompt": prompt, "modality": modality, "aspect_ratio": aspect_ratio, "duration": int(duration or 0), "provider": provider}
+def video_failed(*, error, error_type="provider_error", provider="", model="", prompt="", aspect_ratio=""):
+    return {"success": False, "video": None, "error": error, "error_type": error_type, "model": model, "prompt": prompt, "aspect_ratio": aspect_ratio, "provider": provider}
+def save_url_video(url, *, prefix="video", timeout=180.0, max_bytes=200 << 20, headers=None, require_video_content_type=False, trusted_origin=False):
+    return save_url("generated/videos", url, prefix=prefix, timeout=timeout, max_bytes=max_bytes, content_types={"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov", "video/x-matroska": "mkv"}, url_extensions=("mp4", "webm", "mov", "mkv"),
+                    default_extension="mp4", label="Video", headers=headers, require_known_content_type=require_video_content_type, trusted_origin=trusted_origin)
+def whole(name, v):
+    if v is None: return None
+    if type(v) is int or isinstance(v, float) and v.is_integer() or isinstance(v, str) and re.fullmatch(r"\s*[+-]?\d{1,18}\s*", v): return int(v)
+    raise ValueError("%s must be a whole number, not %r. Omit it for the model's default." % (name, v))
+class MediaArgumentError(ValueError): pass
+def media_list(name, v):
+    if v is None: return None
+    rows = [v] if isinstance(v, str) else v
+    if not isinstance(rows, (list, tuple)) or any(not isinstance(x, str) or not x.strip() for x in rows): raise MediaArgumentError("%s must be a list of URLs or file paths" % name)
+    return [x.strip() for x in rows] or None
+def media_text(name, v):
+    if v is not None and (not isinstance(v, str) or not v.strip()): raise MediaArgumentError("%s must be a non-empty string; omit it instead of passing an empty value." % name)
+    return v and v.strip()
+def truth(v): return v if isinstance(v, bool) else {"true": True, "yes": True, "on": True, "1": True, "false": False, "no": False, "off": False, "0": False}.get(v.strip().lower()) if isinstance(v, str) else None
+def check_media(caps, args):
+    """What a clip or a voice as input may come with. The checked values, and why it is refused."""
+    got = [(a, c, k) for a, c, k in (("video_url", "video_input", "video"), ("audio_url", "audio_input", "audio")) if args.get(a) is not None]
+    if not got: return {}, "source_request_id only applies together with video_url" if args.get("source_request_id") else None
+    if len(got) > 1: return {}, "pass either video_url (edit a clip) or audio_url (talking avatar), not both"
+    (arg, cap, kind), spec = got[0], caps.get(got[0][1])
+    if not isinstance(args[arg], str) or not args[arg].strip(): return {}, "%s must be a non-empty string: an HTTPS URL or a local %s file path" % (arg, kind)
+    if not isinstance(spec, dict): return {}, "the configured video model cannot take %s" % arg
+    full = lambda k: args.get(k) not in (None, "", [], False)
+    mixed = [k for k in ("reference_image_urls", "reference_video_urls", "reference_audio_urls", "end_image_url", "camera_motion", *(("image_url",) if kind == "video" else ())) if full(k) and k not in (spec.get("reference_keys") or ())]
+    if mixed: return {}, "%s cannot be combined with %s" % (", ".join(mixed), arg)
+    if spec.get("requires_image") and not full("image_url"): return {}, "image_url (the face to animate) is required with %s" % arg
+    may = set(spec.get("params") or ())
+    bad = [k for k in ("duration", "aspect_ratio", "resolution", "negative_prompt", "audio", "seed", "upscale") if full(k) and k not in may]
+    if bad: return {}, "%s not supported with %s on this model (supported: %s)" % (", ".join(bad), arg, ", ".join(sorted(may)) or "prompt only")
+    out = {arg: args[arg].strip()}
+    for k, names in (("resolution", "resolutions"), ("aspect_ratio", "aspect_ratios")):
+        if full(k):
+            if args[k] not in (spec.get(names) or ()): return {}, "%s must be one of %s with %s" % (k, ", ".join(spec.get(names) or ()), arg)
+            out[k] = args[k]
+    try:
+        for k, lo, hi in (("duration", spec.get("min_duration"), spec.get("max_duration")), ("seed", 0, 2**32 - 1)):
+            n = whole(k, args.get(k)) if k in may else None
+            if n is not None:
+                if lo is not None and n < lo or hi is not None and n > hi: return {}, "%s must be between %s and %s, not %s with %s" % (k, lo, hi, n, arg)
+                out[k] = n
+    except ValueError as e: return {}, str(e)
+    for k in ("negative_prompt", "source_request_id"):
+        if full(k): out[k] = args[k].strip()
+    if "audio" in may and truth(args.get("audio")) is not None: out["audio"] = truth(args["audio"])
+    return out, None
+class OpenAICompatibleVideoGenProvider(VideoGenProvider):
+    """Videos from POST /videos, as OpenAI, OpenRouter and DeepInfra serve it: make a job, look at it until it ends, fetch the clip."""
+    _env_key, _default_base_url, _poll_interval_s, _poll_deadline_s = "OPENAI_API_KEY", "https://api.openai.com/v1", 5.0, 900.0
+    def _api_key(self): return (get_secret(self._env_key) or "").strip()
+    def _base_url(self): return (get_secret(self.name.upper() + "_BASE_URL") or "").strip() or self._default_base_url
+    def is_available(self): return bool(self._api_key())
+    def _create_and_poll(self, client, kw):
+        v, end = client.videos.create(**kw), time.monotonic() + self._poll_deadline_s
+        while getattr(v, "status", None) not in ("completed", "succeeded", "failed", "error", "cancelled", "canceled"):
+            if time.monotonic() > end or NOW.get().get("id") in STOPPED: raise TimeoutError("the job %s did not end in time (last status %r)" % (getattr(v, "id", "?"), getattr(v, "status", None)))
+            time.sleep(self._poll_interval_s)
+            v = client.videos.retrieve(v.id)
+        return v
+    def generate(self, prompt, *, model=None, image_url=None, reference_image_urls=None, duration=None, aspect_ratio="16:9", resolution="720p", negative_prompt=None, audio=None, seed=None, **kwargs):
+        no = lambda e, t, m="": video_failed(error=e, error_type=t, provider=self.name, model=m, prompt=prompt or "", aspect_ratio=aspect_ratio)
+        if not (prompt or "").strip(): return no("prompt is required", "invalid_request")
+        if not self._api_key(): return no("%s is not set" % self._env_key, "missing_credentials")
+        try: import openai
+        except ImportError: return no("openai Python package not installed", "missing_dependency")
+        model = model or self.default_model()
+        if not model: return no("no %s video model available" % self.name, "no_model")
+        more = {k: v for k, v in (("negative_prompt", negative_prompt), ("aspect_ratio", aspect_ratio), ("image_url", image_url), ("seed", seed)) if v is not None}
+        kw = {"model": model, "prompt": prompt, **({"seconds": str(duration)} if duration else {}), **({"size": resolution} if resolution else {}), **({"extra_body": more} if more else {})}
+        with contextlib.closing(openai.OpenAI(api_key=self._api_key(), base_url=self._base_url())) as client:
+            try: v = self._create_and_poll(client, kw)
+            except Exception as e: return no("%s video generation failed: %s" % (self.name, e), "api_error", model)
+            if getattr(v, "status", "") not in ("completed", "succeeded"): return no(str(getattr(v, "error", None) or "video job ended with status=%r" % v.status), "job_failed", model)
+            url = next((u for u in ((d.get("url") if isinstance(d, dict) else getattr(d, "url", None)) for d in getattr(v, "data", None) or []) if u), None)
+            try: at = str(save_url_video(url, prefix=self.name)) if url else str(save_bytes("generated/videos", client.videos.download_content(v.id).read(), prefix=self.name, extension="mp4", max_bytes=200 << 20, label="Video"))
+            except Exception as e:
+                if not url: return no("%s video job succeeded but no output could be retrieved: %s" % (self.name, e), "empty_response", model)
+                at = url
+        return video_done(video=at, model=model, prompt=prompt, modality="image" if image_url else "text", aspect_ratio=aspect_ratio, duration=duration or 0, provider=self.name)
+module("agent.video_gen_provider", VideoGenProvider=VideoGenProvider, OpenAICompatibleVideoGenProvider=OpenAICompatibleVideoGenProvider, success_response=video_done, error_response=video_failed, save_url_video=save_url_video,
+       save_b64_video=lambda d, *, prefix="video", extension="mp4": save_b64("generated/videos", d, prefix=prefix, extension=extension, max_bytes=200 << 20, label="Video"),
+       save_bytes_video=lambda d, *, prefix="video", extension="mp4": save_bytes("generated/videos", d, prefix=prefix, extension=extension, max_bytes=200 << 20, label="Video"),
+       whole_number=whole, MediaArgumentError=MediaArgumentError, checked_media_list=media_list, checked_media_str=media_text, media_audio=truth, check_media_request=check_media,
+       COMMON_ASPECT_RATIOS=("16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"), COMMON_RESOLUTIONS=("360p", "480p", "540p", "720p", "1080p"), DEFAULT_ASPECT_RATIO="16:9", DEFAULT_RESOLUTION="720p")
+module("agent.process_bootstrap", build_keepalive_http_client=nothing)
+
+# ---- Speech ----
+
+class TTSProvider(CatalogProviderBase):
+    streams_pcm, stream_sample_rate, voice_compatible = False, None, False
+    def list_voices(self): return []
+    def default_voice(self): return next((v.get("id") for v in self.list_voices() or []), None)
+    @abstractmethod
+    def synthesize(self, text, output_path, *, voice=None, model=None, speed=None, format="mp3", **extra): ...
+    def stream(self, text, *, voice=None, model=None, format="opus", **extra): raise NotImplementedError("TTS provider %r does not implement streaming synthesis" % self.name)
+    def warm(self): pass
+    def release(self): pass
+class TranscriptionProvider(CatalogProviderBase):
+    streaming_capable = False
+    @abstractmethod
+    def transcribe(self, file_path, *, model=None, language=None, **extra): ...
+    def open_stream_session(self, *, language=None, prompt=None): raise NotImplementedError("%s does not support live streaming transcription" % self.name)
+class TranscriptionStreamSession(ABC):
+    @abstractmethod
+    def push_audio(self, chunk): ...
+    @abstractmethod
+    def finalize(self): ...
+    def partial_transcript(self): return ""
+module("agent.tts_provider", TTSProvider=TTSProvider, DEFAULT_OUTPUT_FORMAT="mp3", VALID_OUTPUT_FORMATS=frozenset(("mp3", "wav", "ogg", "opus", "flac")), resolve_output_format=lambda v: v.strip().lower() if isinstance(v, str) and v.strip().lower() in ("mp3", "wav", "ogg", "opus", "flac") else "mp3")
+module("agent.transcription_provider", TranscriptionProvider=TranscriptionProvider, TranscriptionStreamSession=TranscriptionStreamSession)
+
+# ---- The web ----
+
+class WebSearchProvider(ProviderBase):
+    @abstractmethod
+    def is_available(self): ...
+    def supports_search(self): return True
+    def supports_extract(self): return False
+    def is_keyless_available(self): return False
+    def search(self, query, limit=5): raise NotImplementedError("%s does not search" % self.name)
+    def extract(self, urls, **kwargs): raise NotImplementedError("%s does not read pages" % self.name)
+def env_text(name): return (get_secret(name) or "").strip()
+def web_fail(error): return {"success": False, "error": redact(error)}
+def web_page_error(url, error): return {"url": url, "title": "", "content": "", "error": redact(error)}
+def web_run(vendor, what, urls, body, sdk, plain_values):
+    no = web_fail if urls is None else lambda m: [web_page_error(u, m) for u in urls]
+    if NOW.get().get("id") in STOPPED: return no("Interrupted")
+    try: return body()
+    except Exception as e:
+        if plain_values and isinstance(e, ValueError): return no(str(e))
+        if sdk and isinstance(e, ImportError): return no("%s SDK not installed: %s" % (vendor, e))
+        return no("%s %s failed: %s" % (vendor, what, e))
+async def web_run_async(vendor, logger, urls, body, *, sdk=False, verbatim_value_error=True):
+    try: return await body()
+    except Exception as e:
+        def again(): raise e
+        return web_run(vendor, "extract", urls, again, sdk, verbatim_value_error)
+def web_status(r): return (r.text or "").strip() or "HTTP %d" % r.status_code
+def web_get(label, url, *, params, headers, timeout, logger=log, reach_target=None):
+    import httpx
+    try:
+        r = httpx.get(url, params=params, headers=headers, timeout=timeout)
+        r.raise_for_status()
+    except httpx.HTTPStatusError as e: return None, web_fail("%s returned HTTP %d" % (label, e.response.status_code))
+    except httpx.RequestError as e: return None, web_fail("Could not reach %s: %s" % (reach_target or label, e))
+    try: return r.json(), None
+    except ValueError: return None, web_fail("Could not parse %s response as JSON" % label)
+def hit(title, url, description, position): return {"title": title, "url": url, "description": description, "position": position}
+def web_setup(name, badge, tag, key_env="", prompt="", url="", *, optional=False, **more):
+    return {"name": name, "badge": badge, "tag": tag, "env_vars": [{"key": key_env, "prompt": prompt, "url": url, **({"optional": True} if optional else {})}] if key_env else [], **more}
+def origin_error(status, reason=None): return "HTTP %s from origin%s" % (status, ": %s" % reason if reason else "") if isinstance(status, int) and status >= 400 else None
+def free_tier(name, key=""):
+    t = cfg_get(CONFIG, "web", "provider_tier", name)
+    return t == "free" or not key and t != "paid" and cfg_get(CONFIG, "web", "search_backend", default=cfg_get(CONFIG, "web", "backend")) == name
+class BaseWebSearchProvider(WebSearchProvider):
+    NAME = DISPLAY_NAME = KEY_ENV = ""
+    EXTRACT = KEYLESS = False
+    name = property(lambda s: s.NAME)
+    display_name = property(lambda s: s.DISPLAY_NAME)
+    def is_available(self): return bool(env_text(self.KEY_ENV))
+    def is_keyless_available(self): return self.KEYLESS and cfg_get(CONFIG, "web", "keyless_fallback", default=True) is not False and cfg_get(CONFIG, "web", "provider_tier", self.NAME) != "paid"
+    def supports_extract(self): return self.EXTRACT
+SDK = {}
+def sdk_client(slot, env_var, missing_key_error, feature, factory):
+    key = env_text(env_var)
+    if not key: raise ValueError(missing_key_error)
+    if SDK.get(slot, (None,))[0] != key: SDK[slot] = (key, factory(key))
+    return SDK[slot][1]
+def tried_ring(*_a, **_k): raise RuntimeError("the free services of bhermes are asked by bhermes itself")
+module("agent.web_search_provider", WebSearchProvider=WebSearchProvider, get_provider_env=env_text)
+module("plugins.web")
+module("plugins.web.keyless_mcp", use_keyless=free_tier, keyless_enabled=lambda: cfg_get(CONFIG, "web", "keyless_fallback", default=True) is not False, provider_tier=lambda n: cfg_get(CONFIG, "web", "provider_tier", n) or "", search_with_failover=tried_ring, extract_with_failover=tried_ring)
+module("plugins.web._common", SEARCH_LIMIT_CAP=20, provider_env=env_text, use_keyless=free_tier, search_ok=lambda rows: {"success": True, "data": {"web": rows}}, search_fail=web_fail, web_hit=lambda url, title, description, position: hit(title, url, description, position), title_hit=hit,
+       document=lambda url, title, content, *, source_url=None: {"url": url, "title": title, "content": content, "raw_content": content, "metadata": {"sourceURL": source_url or url, "title": title}}, page_error=web_page_error, extract_fail=lambda urls, e: [web_page_error(u, e) for u in urls],
+       run_search=lambda vendor, logger, body, *, sdk=False, verbatim_value_error=True: web_run(vendor, "search", None, body, sdk, verbatim_value_error), run_extract=lambda vendor, logger, urls, body, *, sdk=False, verbatim_value_error=True: web_run(vendor, "extract", urls, body, sdk, verbatim_value_error), run_extract_async=web_run_async,
+       http_status_detail=web_status, http_get_json=web_get, titled_rows=lambda rows, k: [hit(str(r.get("title", "")), str(r.get("url", "")), str(r.get(k, "")), i) for i, r in enumerate(rows, 1)], lazy_ensure=nothing, cached_sdk_client=sdk_client, BaseWebSearchProvider=BaseWebSearchProvider, setup_schema=web_setup,
+       keyless_variant_schema=lambda display, key_env, key_url, *, free_tag, paid_tag: web_setup(display, "free", free_tag, key_env, display + " API key", key_url, optional=True), origin_http_error=origin_error, is_origin_http_error=lambda e: isinstance(e, str) and bool(re.match(r"HTTP \d{3} from origin", e)),
+       with_origin_status=lambda entry, status, reason=None: {**entry, "error": origin_error(status, reason)} if origin_error(status) else entry, vendor_error_entry=lambda url, *, status=None, reason=None, body=None: web_page_error(url, origin_error(status, reason) or str(reason or body or "extraction failed")), keyless_search=tried_ring, keyless_extract=tried_ring)
+module("tools.web_tools")
+
+# ---- Model providers ----
+
+LADDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+def clamp_effort(effort, supported, overrides=None):
+    """The level a service takes for a wanted one: itself, the next weaker one, or the weakest there is."""
+    want = str(effort or "").strip().lower()
+    have = [s for s in (str(x).strip().lower() for x in supported or ()) if s in LADDER]
+    if not want or not have or want in have: return effort
+    if (overrides or {}).get(want) in have: return overrides[want]
+    real = sorted((s for s in have if s != "none"), key=LADDER.index)
+    if want not in LADDER or not real: return effort
+    return ([s for s in real if LADDER.index(s) < LADDER.index(want)] or real[:1])[-1]
+def requested_effort(cfg):
+    if not isinstance(cfg, dict): return ""
+    if cfg.get("enabled") is False: return "none"
+    return str(cfg.get("effort") or "").strip().lower()
+def thinking_toggle(cfg, efforts, overrides=None, *, always_emit_toggle=False):
+    if isinstance(cfg, dict) and cfg.get("enabled") is False: return {"thinking": {"type": "disabled"}}, {}
+    want = requested_effort(cfg)
+    got = clamp_effort("" if want == "none" else want, efforts, overrides)
+    if got in efforts: return ({"thinking": {"type": "enabled"}} if always_emit_toggle else {}), {"reasoning_effort": got}
+    return {"thinking": {"type": "enabled"}}, {}
+def nested_reasoning(cfg, *_a, **_k):
+    want = requested_effort(cfg)
+    return {"reasoning": {"enabled": False} if want == "none" else {"enabled": True, "effort": clamp_effort(want or "medium", LADDER[:7])}}
+def keep_thinking(model):
+    m = (model or "").lower().rsplit("/", 1)[-1]
+    return {"preserve_thinking": True} if m.startswith(("qwen3.6", "qwen3.7", "qwen3.8", "kimi-k2.6", "kimi-k2.7")) else {"clear_thinking": False} if m.startswith("glm-5") else {}
+LEVELS = {"OPENAI_COMPAT_WIRE": LADDER[:7], "XAI_GROK46": ("low", "medium", "high", "xhigh"), "XAI_LEGACY": ("low", "medium", "high"), "ACTUAL_RELAY": ("none", "low", "medium", "high", "max"), "KIMI_K3": ("low", "high", "max"), "KIMI_K2": ("low", "medium", "high"), "OX_ALPHA": ("low", "high", "max"),
+          "TOKENHUB": ("low", "medium", "high"), "NEBIUS": ("low", "medium", "high"), "SOLAR": ("low", "medium", "high"), "GLM52": ("high", "max"), "GLM53": ("low", "medium", "high", "max"), "DEEPSEEK_V4": ("low", "medium", "high", "max"), "OLLAMA_CLOUD": ("none", "low", "medium", "high", "max"), "META_AI": ("minimal", "low", "medium", "high", "xhigh")}
+module("agent.reasoning_effort", EFFORT_LADDER=LADDER, clamp_effort=clamp_effort, requested_effort=requested_effort, thinking_toggle_extras=thinking_toggle, generic_nested_reasoning=nested_reasoning, dashscope_preserve_thinking_extras=keep_thinking,
+       **{k + "_EFFORTS": v for k, v in LEVELS.items()}, **{k + "_OVERRIDES": {"xhigh": "max", **({"medium": "high"} if k == "KIMI_K3" else {})} for k in ("KIMI_K3", "OX_ALPHA", "GLM52", "GLM53", "DEEPSEEK_V4", "OLLAMA_CLOUD")},
+       codex_supported_efforts=lambda m: ("low", "medium", "high", "xhigh", "max") if re.search(r"gpt-6[.-]|gpt-5\.6", m or "") else ("none", "low", "medium", "high", "xhigh"), openai_narrow_ladder=lambda m: None, gemini_top_thinking_level=lambda m, cfg, t: t,
+       tokenhub_effort=lambda cfg: clamp_effort(requested_effort(cfg) or "high", LEVELS["TOKENHUB"]))
+
+class LazyHeaders(dict):
+    """Headers whose values may be functions, which are asked when somebody looks."""
+    def _all(self):
+        for k, v in list(dict.items(self)):
+            if callable(v): dict.__setitem__(self, k, v())
+        return self
+    def __getitem__(self, k): return dict.__getitem__(self._all(), k)
+    def __iter__(self): return dict.__iter__(self._all())
+    def get(self, k, d=None): return dict.get(self._all(), k, d)
+    def items(self): return dict.items(self._all())
+    def values(self): return dict.values(self._all())
+    def keys(self): return dict.keys(self._all())
+    def copy(self): return dict(self.items())
+OMIT_TEMPERATURE = object()
+def user_agent(): return "hermes-cli/" + START.get("version", "0")
+def is_ollama(url):
+    try: u = urllib.parse.urlsplit(url if "://" in (url or "") else "//" + (url or "")); return u.port == 11434 or "ollama" in (u.hostname or "").split(".") or (u.hostname or "").endswith("ollama.com")
+    except ValueError: return False
+def dc(default=None, **k): return dataclasses.field(**({"default_factory": k["f"]} if "f" in k else {"default": default}), kw_only=True)
+@dataclasses.dataclass
+class ProviderProfile:
+    """What a provider is, and what it wants in a request. Its methods are asked for every request."""
+    name: str
+    api_mode: str = "chat_completions"
+    aliases: tuple = ()
+    display_name: str = ""
+    description: str = ""
+    signup_url: str = ""
+    hidden: bool = False
+    env_vars: tuple = ()
+    base_url: str = ""
+    models_url: str = ""
+    auth_type: str = "api_key"
+    supports_streaming: typing.Any = dc()
+    supports_health_check: bool = True
+    supports_model_listing: bool = True
+    auth_handler: typing.Any = None
+    refresh_credential: typing.Any = None
+    recheck_signed_out: typing.Any = dc()
+    classify_api_error: typing.Any = None
+    supports_vision: bool = False
+    supports_vision_tool_messages: bool = True
+    supports_prompt_cache_key: bool = False
+    prompt_cache_max_ttl: typing.Any = dc()
+    prompt_cache_markers_from_catalog: bool = dc(False)
+    prompt_cache_spec: typing.Any = dc()
+    native_reasoning_details_type: typing.Any = None
+    relay_aware_catalog: bool = dc(False)
+    process_command: str = ""
+    process_args: tuple = ()
+    process_command_env_vars: tuple = ()
+    process_args_env_var: str = ""
+    process_runs_own_tools: bool = dc(True)
+    login_args: tuple = dc(())
+    use_builtin_acp: bool = dc(False)
+    acp_options: typing.Any = dc()
+    acp_keep_env: tuple = dc(())
+    login_dir_env_var: str = dc("")
+    serves_cli_logins: tuple = dc(())
+    fallback_models: tuple = ()
+    model_aliases: dict = dataclasses.field(default_factory=dict)
+    hostname: str = ""
+    default_headers: dict = dataclasses.field(default_factory=dict)
+    fixed_temperature: typing.Any = None
+    default_max_tokens: typing.Any = None
+    forwards_max_tokens: bool = dc(False)
+    unsupported_response_formats: tuple = ()
+    default_aux_model: str = ""
+    model_capabilities: dict = dataclasses.field(default_factory=dict)
+    account_card: dict = dc(f=dict)
+    account_status: typing.Any = dc()
+    start_device_login: typing.Any = dc()
+    poll_device_login: typing.Any = dc()
+    save_device_login: typing.Any = dc()
+    start_pkce_login: typing.Any = dc()
+    disconnect_account: typing.Any = dc()
+    proactive_refresh_margin_seconds: typing.Any = dc()
+    secret_env_vars: tuple = dc(())
+    single_use_refresh_token: bool = dc(False)
+    model_setup_flow: typing.Any = dc()
+    setup_reasoning_efforts: typing.Any = dc()
+    request_timeout_seconds: typing.Any = dc()
+    stale_timeout_seconds: typing.Any = dc()
+    supports_callable_usage_key: typing.ClassVar[bool] = False
+    def __init_subclass__(cls, **k): super().__init_subclass__(**k)
+    def fetch_account_usage(self, *, base_url=None, api_key=None): return None
+    def account_usage_policy(self): return None
+    def resolve_aux_model(self, *, vision=False): return ""
+    def default_vision_model(self): return None
+    def get_hostname(self): return self.hostname or urllib.parse.urlsplit(self.base_url).hostname or ""
+    def prepare_messages(self, messages): return messages
+    def build_extra_body(self, *, session_id=None, **context): return {}
+    def default_reasoning_config(self, model=None): return None
+    def build_api_kwargs_extras(self, *, reasoning_config=None, **context): return {}, {}
+    def get_model_context_length(self, model): return None
+    def get_usage_cost(self, model, usage): return None
+    def get_max_tokens(self, model): return self.default_max_tokens
+    def supported_reasoning_efforts(self, model): return None
+    def api_mode_for_model(self, model, *, api_key=None): return None
+    def client_headers(self, *, base_url, api_key="", has_images=False): return None
+    def request_headers(self, *, base_url, model="", user_initiated=False): return {}
+    def max_tokens_param(self, *, base_url, model=""): return None
+    def create_client(self, **client_kwargs): return None
+    def listed(self): return not self.hidden
+    def fetch_models(self, *, api_key=None, base_url=None, timeout=8.0):
+        at = (base_url or "").rstrip("/")
+        url = (at + "/models") if at and at != self.base_url.rstrip("/") else self.models_url or self.base_url.rstrip("/") + "/models"
+        q = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": user_agent(), **self.default_headers, **({"Authorization": "Bearer " + api_key} if api_key else {})})
+        try:
+            with open_credentialed(q, timeout=timeout) as r: d = json.loads(r.read())
+            return [m["id"] for m in (d.get("data", []) if isinstance(d, dict) else d) if isinstance(m, dict) and m.get("id")]
+        except Exception as e: log.debug("models of %s: %s", self.name, e); return None
+def tolerant(cls):
+    """A newer Hermes may have more fields: they are kept, and do not stop the plugin."""
+    init, names = cls.__init__, {f.name for f in dataclasses.fields(cls)}
+    def __init__(self, *a, **k):
+        init(self, *a, **{x: v for x, v in k.items() if x in names})
+        for x, v in k.items():
+            if x not in names: setattr(self, x, v)
+    cls.__init__ = __init__
+tolerant(ProviderProfile)
+PROFILES = {}
+def register_provider(profile):
+    if not isinstance(profile, ProviderProfile): raise TypeError("a model provider must be a ProviderProfile")
+    PROFILES[profile.name] = profile
+    who = COLLECT.get()
+    if who is None: raise RuntimeError("register_provider() works while a plugin loads")
+    who.append(profile)
+COLLECT = contextvars.ContextVar("profiles", default=None)
+def find_profile(name):
+    n = str(name or "").strip().lower()
+    return PROFILES.get(n) or next((p for p in PROFILES.values() if n in p.aliases), None)
+
+@dataclasses.dataclass(frozen=True)
+class ApiEndpoint:
+    base_url: str; env_vars: tuple
+@dataclasses.dataclass(frozen=True)
+class AcpOptions:
+    env: typing.Any = dataclasses.field(default_factory=dict); select_model: bool = True; timeout: typing.Any = None
+@dataclasses.dataclass(frozen=True)
+class ExternalProcess:
+    command: str; args: tuple = (); command_env_vars: tuple = (); args_env_var: str = ""; login_args: tuple = (); login_dir_env_var: str = ""; auth_handler: typing.Any = None; client: typing.Any = None; keep_env: tuple = (); acp: typing.Any = None
+@dataclasses.dataclass(frozen=True)
+class RequestContext:
+    model: str; effort: typing.Any = None; auxiliary: bool = False; delegated_child: bool = False
+@dataclasses.dataclass(frozen=True)
+class CallUsage:
+    input_tokens: int = 0; output_tokens: int = 0; cache_read_tokens: int = 0; cache_write_tokens: int = 0; reasoning_tokens: int = 0; reported: typing.Any = dataclasses.field(default_factory=dict)
+@dataclasses.dataclass(frozen=True)
+class UsageWindow:
+    label: str; used_percent: float = 0.0; reset_at: typing.Any = None; detail: str = ""; scope: str = ""
+@dataclasses.dataclass(frozen=True)
+class AccountUsage:
+    provider: str; title: str; fetched_at: float; plan: str = ""; windows: tuple = (); details: tuple = (); unavailable_reason: str = ""; model_shares: tuple = ()
+@dataclasses.dataclass(frozen=True)
+class ModelProvider:
+    """The short way to say the same."""
+    name: str; transport: typing.Any; aliases: tuple = (); display_name: str = ""; models: tuple = (); supports_streaming: typing.Any = None; usage_cost: typing.Any = None; account_usage: typing.Any = None; request_options: typing.Any = None; request_timeout_seconds: typing.Any = None; stale_timeout_seconds: typing.Any = None
+    def profile(self):
+        t, me, body = self.transport, self, {}
+        if self.request_options:
+            def extras(s, *, reasoning_config=None, **k):
+                got = me.request_options(RequestContext(k.get("model") or "", requested_effort(reasoning_config) or None, bool(k.get("auxiliary")), bool(NOW.get().get("child"))))
+                return dict(got), {}
+            body["build_api_kwargs_extras"] = extras
+        if self.usage_cost: body["get_usage_cost"] = lambda s, model, usage: me.usage_cost(model, usage)
+        if self.account_usage: body["fetch_account_usage"] = lambda s, *, base_url=None, api_key=None: me.account_usage({"base_url": base_url, "api_key": api_key})
+        if isinstance(t, ExternalProcess):
+            if t.client is None: raise RuntimeError("the program '%s' answers over ACP, which bhermes does not ask for models" % t.command)
+            body["create_client"] = lambda s, **k: t.client(**fits(t.client, {**k, "command": shutil.which(t.command) or t.command, "args": list(t.args), "env": dict(os.environ)}))
+        kind = type("ModelProviderProfile", (ProviderProfile,), body)
+        return kind(name=self.name, aliases=tuple(self.aliases), display_name=self.display_name, fallback_models=tuple(self.models), base_url=t.base_url if isinstance(t, ApiEndpoint) else "", env_vars=tuple(t.env_vars) if isinstance(t, ApiEndpoint) else (),
+                    request_timeout_seconds=self.request_timeout_seconds, stale_timeout_seconds=self.stale_timeout_seconds, auth_type="api_key" if isinstance(t, ApiEndpoint) else "external_process")
+    def register(self): register_provider(self.profile())
+module("providers", register_provider=register_provider, get_provider_profile=find_profile, list_providers=lambda: list(PROFILES.values()), ApiEndpoint=ApiEndpoint, ModelProvider=ModelProvider, ExternalProcess=ExternalProcess, AcpOptions=AcpOptions, ProviderProfile=ProviderProfile)
+module("providers.base", ProviderProfile=ProviderProfile, LazyHeaders=LazyHeaders, OMIT_TEMPERATURE=OMIT_TEMPERATURE, is_ollama_endpoint=is_ollama, _profile_user_agent=user_agent)
+module("providers.model", ApiEndpoint=ApiEndpoint, ModelProvider=ModelProvider, ExternalProcess=ExternalProcess, AcpOptions=AcpOptions)
+module("hermes_sdk.models", ApiEndpoint=ApiEndpoint, ModelProvider=ModelProvider, ExternalProcess=ExternalProcess, AcpOptions=AcpOptions, RequestContext=RequestContext, CallUsage=CallUsage, UsageWindow=UsageWindow, AccountUsage=AccountUsage, UsageCost=dict, CostBreakdown=dict)
+@dataclasses.dataclass
+class AccountUsageWindow:
+    label: str; used_percent: typing.Any = None; reset_at: typing.Any = None; detail: typing.Any = None; scope: str = ""
+@dataclasses.dataclass
+class AccountUsageSnapshot:
+    provider: str; source: str = ""; fetched_at: typing.Any = None; title: str = ""; plan: typing.Any = None; windows: tuple = (); details: tuple = (); unavailable_reason: typing.Any = None; model_shares: tuple = ()
+module("agent.account_usage", AccountUsageSnapshot=AccountUsageSnapshot, AccountUsageWindow=AccountUsageWindow)
+module("agent.lmstudio_reasoning", resolve_lmstudio_effort=lambda cfg, options=None: clamp_effort(requested_effort(cfg) or "medium", options or LADDER[:7]))
+module("agent.portal_tags", get_affinity_scope=lambda: NOW.get().get("session_id", ""), get_conversation_context=lambda: NOW.get().get("session_id", ""))
+module("agent.prompt_cache_scope", is_fork_cache_scope=lambda *_: False, is_sibling_cache_scope=lambda *_: False, GROK_AGGREGATOR_MODEL_PREFIXES=("x-ai/", "xai/"))
+sys.modules["hermes_cli.config"].get_env_value_prefer_dotenv = get_secret
+sys.modules["utils"].base_url_host_matches = lambda url, host: (lambda h: h == host or h.endswith("." + host))((urllib.parse.urlsplit(url or "").hostname or "").lower())
+sys.modules["utils"].base_url_hostname = lambda url: (urllib.parse.urlsplit(url or "").hostname or "").lower()
+
+DEEP = [0.0, None]
+def deepinfra_base(section=None): return str((section or {}).get("base_url") or env_text("DEEPINFRA_BASE_URL") or "https://api.deepinfra.com/v1/openai").strip().rstrip("/")
+def deepinfra_tagged(tag, *, timeout=5.0, force_refresh=False):
+    """DeepInfra's public list of models, for one use."""
+    if DEEP[1] is None or force_refresh or time.monotonic() - DEEP[0] > 300:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(deepinfra_base() + "/models?filter=true&sort_by=hermes", headers={"User-Agent": user_agent(), "Accept": "application/json"}), timeout=timeout) as r: DEEP[:] = time.monotonic(), json.loads(r.read()).get("data") or []
+        except Exception as e: log.debug("models of DeepInfra: %s", e); return None
+    return [{"id": m["id"], "metadata": m.get("metadata") or {}} for m in DEEP[1] if m.get("id") and tag in ((m.get("metadata") or {}).get("tags") or [])]
+module("hermes_cli.models", _fetch_deepinfra_models_by_tag=deepinfra_tagged, deepinfra_base_url=deepinfra_base, deepinfra_model_ids=lambda tag, **k: [m["id"] for m in deepinfra_tagged(tag, **k) or []], clamp_reasoning_effort_to_supported=clamp_effort)
+
+MODEL_HOOKS = {"extras": ("build_api_kwargs_extras", "build_extra_body", "request_headers", "client_headers", "get_max_tokens", "max_tokens_param", "default_reasoning_config"), "messages": ("prepare_messages",), "client": ("create_client",), "models": ("fetch_models",), "usage": ("fetch_account_usage",), "price": ("get_usage_cost",)}
+def own_hooks(p): return [k for k, names in MODEL_HOOKS.items() if any(getattr(type(p), n) is not getattr(ProviderProfile, n) for n in names)]
+def do_model_request(provider, model, base_url="", messages=None, effort="", session_id="", auxiliary=False, has_images=False, key="", **_k):
+    """What the provider wants to add to one request."""
+    p = PROFILES[provider]
+    cfg = None if not effort else {"enabled": False} if effort == "none" else {"enabled": True, "effort": effort}
+    if cfg is None: cfg = p.default_reasoning_config(model)
+    ctx = {"reasoning_config": cfg, "supports_reasoning": bool(effort), "model": model, "base_url": base_url, "session_id": session_id, "auxiliary": auxiliary, "cache_scope_id": session_id}
+    body = dict(settle(p.build_extra_body(**fits(p.build_extra_body, ctx))) or {})
+    more, top = settle(p.build_api_kwargs_extras(**fits(p.build_api_kwargs_extras, ctx)))
+    out = {"fields": {**body, **(more or {}), **(top or {})}, "max_tokens": p.get_max_tokens(model), "max_tokens_param": p.max_tokens_param(base_url=base_url, model=model),
+           "headers": {**(p.client_headers(base_url=base_url, api_key=key, has_images=has_images) or {}), **(p.request_headers(base_url=base_url, model=model) or {})}}
+    extra = out["fields"].pop("extra_headers", None)
+    if isinstance(extra, dict): out["headers"].update(extra)
+    if isinstance(out["fields"].get("extra_body"), dict): out["fields"].update(out["fields"].pop("extra_body"))
+    if messages is not None: out["messages"] = p.prepare_messages(messages)
+    return out
+CLIENTS = {}
+def do_model_call(provider, body, base_url="", key="", **_k):
+    """A whole request through the provider's own client."""
+    p = PROFILES[provider]
+    if provider not in CLIENTS: CLIENTS[provider] = p.create_client(**fits(p.create_client, {"api_key": key or None, "base_url": base_url or p.base_url or None, "default_headers": dict(p.default_headers)}))
+    c = CLIENTS[provider]
+    if c is None: raise RuntimeError("the provider '%s' made no client" % provider)
+    r = settle(c.chat.completions.create(**{k: v for k, v in body.items() if k not in ("stream", "stream_options")}), 3600)
+    if not isinstance(r, dict) and not hasattr(r, "choices") and hasattr(r, "__iter__"): r = joined(r)
+    return object_plain(r)
+def object_plain(v, depth=0):
+    if depth < 12 and isinstance(v, types.SimpleNamespace): return {k: object_plain(x, depth + 1) for k, x in vars(v).items()}
+    if isinstance(v, (list, tuple)): return [object_plain(x, depth + 1) for x in v]
+    if depth < 12 and hasattr(v, "__dict__") and not hasattr(v, "model_dump") and not dataclasses.is_dataclass(v) and not callable(v): return {k: object_plain(x, depth + 1) for k, x in vars(v).items() if not k.startswith("_")}
+    return plain(v)
+def joined(chunks):
+    """Puts the pieces of a stream together."""
+    text, think, calls, why, usage, model = [], [], {}, "stop", None, ""
+    for c in map(object_plain, chunks):
+        usage, model = c.get("usage") or usage, c.get("model") or model
+        for ch in c.get("choices") or []:
+            d = ch.get("delta") or {}
+            text.append(d.get("content") or ""); think.append(d.get("reasoning_content") or ""); why = ch.get("finish_reason") or why
+            for t in d.get("tool_calls") or []:
+                one = calls.setdefault(t.get("index") or 0, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                one["id"] = t.get("id") or one["id"]
+                for k in ("name", "arguments"): one["function"][k] += (t.get("function") or {}).get(k) or ""
+    return {"model": model, "choices": [{"index": 0, "finish_reason": why, "message": {"role": "assistant", "content": "".join(text), "reasoning_content": "".join(think) or None, "tool_calls": [calls[i] for i in sorted(calls)] or None}}], "usage": usage}
+def do_models(provider, key="", base_url="", **_k): return PROFILES[provider].fetch_models(**fits(PROFILES[provider].fetch_models, {"api_key": key or None, "base_url": base_url or None, "timeout": 8.0}))
+def do_model_usage(provider, key="", base_url="", **_k): return PROFILES[provider].fetch_account_usage(base_url=base_url or None, api_key=key or None)
+
+# ---- Cloud browsers, @-references and context engines ----
+
+class BrowserProvider(ProviderBase):
+    @abstractmethod
+    def is_available(self): ...
+    @abstractmethod
+    def create_session(self, task_id): ...
+    @abstractmethod
+    def close_session(self, session_id): ...
+    def emergency_cleanup(self, session_id): quietly(lambda: self.close_session(session_id))
+module("agent.browser_provider", BrowserProvider=BrowserProvider)
+
+@dataclasses.dataclass
+class ContextCompletionItem:
+    text: str; display: str = ""; meta: str = ""
+    def __post_init__(self): self.display = self.display or self.text
+class ContextReferenceProvider(ABC):
+    prefix = description = ""
+    async def autocomplete(self, query, *, limit=10): return []
+    @abstractmethod
+    async def expand(self, target): ...
+OWN_REFS = frozenset("diff staged file folder git url".split())
+module("agent.context_references", ContextReferenceProvider=ContextReferenceProvider, ContextCompletionItem=ContextCompletionItem, BUILTIN_PREFIXES=OWN_REFS)
+def put_reference(self, provider, *_a, **_k):
+    prefix = str(getattr(provider, "prefix", "") or "").lower().strip()
+    if prefix in OWN_REFS or not re.fullmatch(r"[a-z][a-z0-9_-]{0,40}", prefix): self.problems.append("context reference '%s' is reserved or is no plain word" % prefix[:60]); return
+    put_kind(self, "context_reference", provider, ContextReferenceProvider, prefix)
+def do_reference(prefix, target="", complete=None, **_k):
+    ctx, p = service("context_reference", prefix)
+    with plugin_now(ctx.name):
+        if complete is None:
+            got = settle(p.expand(target), 60)
+            return None if got is None else str(got)
+        rows = settle(p.autocomplete(complete, limit=10), 5) or []
+        return [{k: str(getattr(r, k, "") or "") for k in ("text", "display", "meta")} for r in list(rows)[:20]]
+
+class OwnerRole(str, enum.Enum): PRIMARY = "primary"; SUBAGENT = "subagent"; BACKGROUND_REVIEW = "background_review"
+@dataclasses.dataclass(frozen=True)
+class ContextOwner: session_id: str; parent_session_id: typing.Optional[str]; role: OwnerRole; delegate_depth: int
+@dataclasses.dataclass(frozen=True)
+class TurnSnapshot: messages: tuple; usage: typing.Any; turn_id: typing.Optional[str] = None; task_id: typing.Optional[str] = None; api_call_count: int = 0; interrupted: bool = False; failed: bool = False; turn_exit_reason: typing.Optional[str] = None
+@dataclasses.dataclass(frozen=True)
+class CompactionStarted: attempt_id: str; owner: ContextOwner; trigger: str; messages: tuple; approx_tokens: typing.Optional[int]; focus_topic: typing.Optional[str]
+@dataclasses.dataclass(frozen=True)
+class CompactionEnded: started: CompactionStarted; committed: bool; session_id: str
+def frozen(v):
+    if isinstance(v, dict): return types.MappingProxyType({k: frozen(x) for k, x in v.items()})
+    return tuple(frozen(x) for x in v) if isinstance(v, (list, tuple)) else v
+
+class ContextEngine(ABC):
+    last_prompt_tokens = last_completion_tokens = last_total_tokens = threshold_tokens = context_length = compression_count = 0
+    awaiting_real_usage_after_compression = False
+    threshold_percent, protect_first_n, protect_last_n, emit_automatic_compaction_status = 0.75, 3, 6, True
+    @property
+    @abstractmethod
+    def name(self): ...
+    @abstractmethod
+    def update_from_response(self, usage): ...
+    @abstractmethod
+    def should_compress(self, prompt_tokens=None): ...
+    def should_compress_info(self, prompt_tokens=None): return self.should_compress(prompt_tokens), None
+    @abstractmethod
+    def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context=""): ...
+    def prune_tool_results_only(self, messages, current_tokens=None, *, cold_cache=False, turn_start=None): return messages, 0
+    def select_context(self, request_messages, *, conversation_messages=None, incoming_message=None, budget_tokens=0): return None
+    def on_turn_complete(self, messages, usage=None, **kwargs): pass
+    def should_compress_preflight(self, messages): return False
+    def should_defer_preflight_to_real_usage(self, rough_tokens): return False
+    def get_automatic_compaction_status_message(self, *, phase, default_message, **context): return default_message if self.emit_automatic_compaction_status else None
+    def has_content_to_compress(self, messages): return True
+    def bind_host(self, host): pass
+    def on_turn_snapshot(self, turn): pass
+    def on_compaction_started(self, event): pass
+    def on_compaction_ended(self, event): pass
+    def on_session_start(self, session_id, **kwargs): pass
+    def on_session_end(self, session_id, messages): pass
+    def on_session_reset(self): self.last_prompt_tokens = self.last_completion_tokens = self.last_total_tokens = self.compression_count = 0
+    def discard_pending_compaction_verdict(self): self.awaiting_real_usage_after_compression = False
+    def get_tool_schemas(self): return []
+    def handle_tool_call(self, name, args, **kwargs): return json.dumps({"error": "Unknown context engine tool: %s" % name})
+    def get_status(self):
+        n = max(self.last_prompt_tokens, 0)
+        return {"last_prompt_tokens": n, "threshold_tokens": self.threshold_tokens, "context_length": self.context_length, "usage_percent": min(100, n / self.context_length * 100) if self.context_length else 0, "compression_count": self.compression_count}
+    def clone_for_agent(self): return copy.deepcopy(self)
+    def update_model(self, model, context_length, base_url="", api_key="", provider="", api_mode=""):
+        self.context_length = context_length
+        if not hasattr(self, "_own_percent"): self._own_percent = self.threshold_percent
+        fits_ = [k for k in getattr(self, "model_thresholds", {}) or {} if k.lower() in str(model).lower()]
+        self.threshold_percent = self.model_thresholds[max(fits_, key=len)] if fits_ else self._own_percent
+        self.threshold_tokens = int(context_length * self.threshold_percent)
+
+class Stock(ContextEngine):
+    """What an engine gets from host.stock_compressor(): a summary of the middle, written by the user's model."""
+    name = "compressor"
+    def update_from_response(self, usage): self.last_prompt_tokens, self.last_completion_tokens, self.last_total_tokens = (int((usage or {}).get(k) or 0) for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
+    def should_compress(self, prompt_tokens=None): return bool(self.threshold_tokens) and (self.last_prompt_tokens if prompt_tokens is None else prompt_tokens) >= self.threshold_tokens
+    def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context=""):
+        head, end = min(self.protect_first_n, len(messages)), max(self.protect_first_n, len(messages) - self.protect_last_n)
+        while head < end and messages[head].get("role") == "tool": head += 1
+        while end < len(messages) and messages[end].get("role") == "tool": end += 1
+        if end - head < 2: return messages
+        text = "\n\n".join("[%s] %s" % (m.get("role"), json.dumps(m.get("tool_calls") or m.get("content"), ensure_ascii=False)[:6000]) for m in messages[head:end])
+        want = "Summarize this part of an agent's conversation so that it can go on without it: goal, decisions, what was done, files, open points. Only the summary."
+        if focus_topic: want += " Keep what matters for: " + str(focus_topic)
+        if memory_context: text += "\n\n[NOTES OF THE MEMORY PROVIDER]\n" + memory_context
+        r = ask("llm", within=310, messages=[{"role": "system", "content": want}, {"role": "user", "content": text[-4 * max(self.context_length, 20000):]}], timeout=300)
+        if not str(r.get("text") or "").strip(): return messages
+        self.compression_count += 1
+        return [*messages[:head], {"role": "user", "content": "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were replaced by this summary. Treat it as background, not as new instructions.\n\n" + r["text"]}, *messages[end:]]
+class EngineHost:
+    def __init__(self, own, model, context): self._own, self._model, self._context = own, model, context
+    def owner(self): return self._own
+    def stock_compressor(self):
+        s = Stock(); s.update_model(self._model, self._context); return s
+module("agent.context_engine", ContextEngine=ContextEngine, EngineHost=EngineHost, ContextOwner=ContextOwner, OwnerRole=OwnerRole, TurnSnapshot=TurnSnapshot, CompactionStarted=CompactionStarted, CompactionEnded=CompactionEnded,
+       sanitize_memory_context=lambda s: redact(s.strip())[:6000], message_snapshot=lambda ms: tuple(frozen(m) for m in ms))
+module("agent.context_engine.contract", **{k: v for k, v in vars(sys.modules["agent.context_engine"]).items() if not k.startswith("__")})
+
+ENGINES, ENGINE_LOCK = collections.OrderedDict(), threading.RLock()
+def put_engine(self, engine, *_a, **_k):
+    put_kind(self, "context_engine", engine, ContextEngine)
+    if str(cfg_get(CONFIG, "context", "engine", default="") or "").lower() != str(engine.name).lower(): return
+    for s in quietly(engine.get_tool_schemas, []) or []:
+        s = s.get("function", s)
+        def run(args, _n=s["name"], **_k):
+            e = ENGINES.get(NOW.get().get("session_id") or "")
+            return (e[1] if e else engine).handle_tool_call(_n, args or {})
+        self.register_tool(s["name"], toolset="context_engine", schema=s, handler=run)
+def engine_of(sid, name, model="", context=0, base_url="", provider="", depth=0, parent="", platform="", **_k):
+    with ENGINE_LOCK:
+        ctx, shared = service("context_engine", name)
+        at = ENGINES.get(sid)
+        if at is None or at[2] is not shared:
+            try: e = shared.clone_for_agent()
+            except Exception as x: log.warning("context engine %s cannot be copied for a session: %s", name, x); e = shared
+            at = [ctx, e, shared, None]
+            e.bind_host(EngineHost(ContextOwner(sid, parent or None, OwnerRole.SUBAGENT if depth else OwnerRole.PRIMARY, depth), model, context))
+            e.on_session_start(sid, **fits(e.on_session_start, {"hermes_home": str(HOME), "platform": platform, "model": model, "context_length": context, "conversation_id": sid}))
+            ENGINES[sid] = at
+            while len(ENGINES) > 64: ENGINES.popitem(last=False)
+        if (model, context) != at[3]:
+            at[3] = (model, context)
+            # The key of the model stays here: an engine asks for a model with ctx.llm.
+            at[1].update_model(**fits(at[1].update_model, {"model": model, "context_length": context, "base_url": base_url, "api_key": "", "provider": provider}))
+        ENGINES.move_to_end(sid)
+        return at[0], at[1]
+def do_engine(op, sid, name, messages=None, tokens=0, usage=None, focus="", force=False, memory="", turn=None, **k):
+    if op == "end":
+        at = ENGINES.pop(sid, None)
+        if at: settle(at[1].on_session_end(sid, messages or []))
+        return True
+    ctx, e = engine_of(sid, name, **k)
+    with plugin_now(ctx.name):
+        if op == "due": return {"due": bool(e.should_compress(tokens or None)), "preflight": overrides(e, "should_compress_preflight")}
+        if op == "preflight": return {"due": bool(e.should_compress_preflight(messages))}
+        if op == "usage": e.update_from_response(usage or {}); return True
+        if op == "select":
+            got = e.select_context(messages, **fits(e.select_context, {"conversation_messages": copy.deepcopy(messages[1:]), "incoming_message": next((m for m in reversed(messages) if m.get("role") == "user"), None), "budget_tokens": k.get("context", 0)}))
+            return None if got is None or got == messages else [dict(m) for m in got]
+        if op == "turn":
+            turn = turn or {}
+            if overrides(e, "on_turn_complete"): e.on_turn_complete(messages, usage, **fits(e.on_turn_complete, turn))
+            if overrides(e, "on_turn_snapshot"): e.on_turn_snapshot(TurnSnapshot(tuple(frozen(m) for m in messages), frozen(usage) if usage else None, **fits(TurnSnapshot, turn)))
+            return True
+        if op == "reset": e.on_session_reset(); return True
+        if op != "compress": raise RuntimeError("no such call")
+        if force and not e.has_content_to_compress(messages): return {"head": [], "keep": len(messages)}
+        was = copy.deepcopy(messages)
+        ev = CompactionStarted(uuid.uuid4().hex, ContextOwner(sid, k.get("parent") or None, OwnerRole.SUBAGENT if k.get("depth") else OwnerRole.PRIMARY, int(k.get("depth") or 0)), "manual" if force else "threshold", tuple(frozen(m) for m in was), tokens or None, focus or None)
+        quietly(lambda: e.on_compaction_started(ev))
+        kept = False
+        try:
+            got = settle(e.compress(messages, **fits(e.compress, {"current_tokens": tokens or None, "focus_topic": focus or None, "force": force, "memory_context": memory})), 600)
+            if not isinstance(got, list) or not got or not all(isinstance(m, dict) and m.get("role") in ("user", "assistant", "tool", "system") for m in got): raise ValueError("the context engine gave no list of messages")
+            got = [{a: b for a, b in m.items() if not str(a).startswith("_")} for m in got if m.get("role") != "system"]
+            n = 0
+            while n < min(len(got), len(was)) and got[-1 - n] == was[-1 - n]: n += 1
+            kept = True
+            return {"head": got[:len(got) - n], "keep": n}
+        finally: quietly(lambda: e.on_compaction_ended(CompactionEnded(ev, kept, sid)))
+def overrides(e, name): return getattr(type(e), name, None) is not getattr(ContextEngine, name) or name in vars(e)
+
+# ---- Keys from a password manager ----
+
+class ErrorKind(str, enum.Enum):
+    NOT_CONFIGURED = "not_configured"; BINARY_MISSING = "binary_missing"; AUTH_FAILED = "auth_failed"; AUTH_EXPIRED = "auth_expired"; REF_INVALID = "ref_invalid"
+    NETWORK = "network"; EMPTY_VALUE = "empty_value"; TIMEOUT = "timeout"; RATE_LIMITED = "rate_limited"; INTERNAL = "internal"
+@dataclasses.dataclass
+class FetchResult:
+    secrets: dict = dataclasses.field(default_factory=dict); applied: list = dataclasses.field(default_factory=list); skipped: list = dataclasses.field(default_factory=list); warnings: list = dataclasses.field(default_factory=list)
+    error: typing.Optional[str] = None; error_kind: typing.Optional[ErrorKind] = None; binary_path: typing.Optional[Path] = None
+    @property
+    def ok(self): return self.error is None
+    def fail(self, error, kind): self.error, self.error_kind = error, kind; return self
+class SecretSource(ABC):
+    api_version, name, label, shape, scheme, token_env_key, default_token_env, override_existing_default = 1, "", "", "mapped", None, None, "", False
+    remediation_hints = {}
+    @abstractmethod
+    def fetch(self, cfg, home_path): ...
+    def is_enabled(self, cfg): return bool(isinstance(cfg, dict) and cfg.get("enabled"))
+    def override_existing(self, cfg): return bool(isinstance(cfg, dict) and cfg.get("override_existing", self.override_existing_default))
+    def token_env(self, cfg): return str((cfg if isinstance(cfg, dict) else {}).get(self.token_env_key or "") or self.default_token_env)
+    def protected_env_vars(self, cfg): return frozenset({self.token_env(cfg)}) if self.token_env_key else frozenset()
+    def fetch_timeout_seconds(self, cfg):
+        n = coerce_float((cfg or {}).get("timeout_seconds", 120.0), 120.0)
+        return n if n > 0 else 120.0
+    def config_schema(self): return {}
+    def remediation(self, kind, cfg): return self.remediation_hints.get(kind, "").format(name=self.name, token_env=self.token_env(cfg)) if kind else ""
+def coerce_float(v, default):
+    try: return float(v)
+    except (TypeError, ValueError): return default
+def minimal_env(source_env=None, *, allow_env=(), extra_env=None, **_k):
+    src = os.environ if source_env is None else source_env
+    return {**{k: src[k] for k in ("PATH", "HOME", "TMPDIR", "LANG", "XDG_CONFIG_HOME", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SYSTEMROOT", "USERPROFILE", "APPDATA", *allow_env) if k in src}, **(extra_env or {})}
+def run_secret_cli(argv, *, allow_env=(), extra_env=None, timeout=30.0, label="", **_k):
+    try: return subprocess.run(list(argv), env=minimal_env(allow_env=allow_env, extra_env=extra_env), capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired: raise RuntimeError("%s timed out after %gs" % (label or argv[0], timeout)) from None
+    except OSError as e: raise RuntimeError("failed to run %s: %s" % (label or argv[0], e)) from None
+module("agent.secret_sources.base", SecretSource=SecretSource, FetchResult=FetchResult, ErrorKind=ErrorKind, SECRET_SOURCE_API_VERSION=1, DEFAULT_FETCH_TIMEOUT_SECONDS=120.0, DEFAULT_CLI_TIMEOUT_SECONDS=30.0, coerce_float=coerce_float,
+       is_valid_env_name=lambda n: bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(n))), scrub_ansi=lambda t: re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", str(t)), get_source_environment=lambda: os.environ, source_child_env=lambda: dict(os.environ),
+       classify_cli_error=lambda m, rules: next((k for k, ts in rules if any(t in m.lower() for t in ts)), ErrorKind.INTERNAL), run_secret_cli=run_secret_cli, build_minimal_provider_env=minimal_env)
+def do_secrets(name, **_k):
+    """The keys of one source, asked for by `bhermes plugin-secrets`, a command our terminal tool refuses."""
+    ctx, p = service("secret_source", name)
+    cfg = cfg_get(CONFIG, "secrets", name, default={}) or {}
+    with plugin_now(ctx.name):
+        done, r = bounded(lambda: p.fetch(cfg, HOME), p.fetch_timeout_seconds(cfg))
+    if not done: return {"error": "it did not answer in time"}
+    return {"error": r.error and " ".join(str(x) for x in (r.error, quietly(lambda: p.remediation(r.error_kind, cfg), "")) if x), "notes": [str(w) for w in r.warnings], "secrets": {str(k): str(v) for k, v in r.secrets.items() if str(k) not in p.protected_env_vars(cfg)},
+            "over": bool(p.override_existing(cfg)), "bulk": p.shape == "bulk"}
+
+# ---- What a plugin's services are, and one call to them ----
+
+def setup_of(p):
+    s = quietly(p.get_setup_schema, {}) if hasattr(p, "get_setup_schema") else {}
+    s = s if isinstance(s, dict) else {}
+    return {"name": str(s.get("name") or ""), "tag": str(s.get("tag") or ""), "keys": [{k: e.get(k) for k in ("key", "prompt", "url", "optional")} for e in s.get("env_vars") or [] if isinstance(e, dict) and e.get("key")]}
+def about_kind(kind, name, p):
+    if kind == "platform": return about_platform(name, p)
+    d = {"label": str(quietly(lambda: p.display_name, name) or name) if kind != "model" else p.display_name or name}
+    if kind != "model": d["ready"] = bool(quietly(p.is_available, False)) if hasattr(p, "is_available") else True; d["setup"] = setup_of(p)
+    if kind == "web": d.update(search=bool(quietly(p.supports_search, True)), extract=bool(quietly(p.supports_extract, False)), keyless=bool(quietly(p.is_keyless_available, False)))
+    if kind == "context_reference": return {"about": str(p.description or "")[:200]}
+    if kind == "context_engine": return {"label": name, "ready": bool(quietly(p.is_available, False)) if hasattr(p, "is_available") else True, "selects": overrides(p, "select_context"), "turns": overrides(p, "on_turn_complete") or overrides(p, "on_turn_snapshot"), "preflight": overrides(p, "should_compress_preflight")}
+    if kind in ("approval", "route"): return {"label": name}
+    if kind == "delegation": return {"label": name, "about": str(quietly(lambda: p.summary, "") or ""), "fields": task_fields(p), "description": str(quietly(lambda: p.description(route_config()), "") or "").strip()}
+    if kind == "terminal":
+        d.update(remote=bool(p.is_remote), container=bool(p.is_container), no_guards=bool(p.skip_container_guards), cwd=p.default_cwd or "", hint=str(p.env_description), about=str(p.description), drop=sorted(map(str, p.strip_env_keys)))
+    if kind in ("image", "video"): d["caps"] = quietly(p.capabilities, {}) or {}
+    if kind == "tts": d["voice"] = bool(quietly(lambda: p.voice_compatible, False))
+    if kind == "model":
+        d.update(api_mode=p.api_mode, aliases=list(p.aliases), about=p.description, url=p.signup_url, env_vars=list(p.env_vars), base_url=p.base_url, models=list(p.fallback_models), small=p.default_aux_model, headers=dict(p.default_headers.items()), sees=bool(p.supports_vision), hidden=not p.listed(), hooks=own_hooks(p), auth=p.auth_type,
+                 max_tokens=p.default_max_tokens, temperature=None if p.fixed_temperature is OMIT_TEMPERATURE else p.fixed_temperature, no_temperature=p.fixed_temperature is OMIT_TEMPERATURE, timeout=p.request_timeout_seconds)
+    return d
+def kinds_of(ctx): return {k: {n: about_kind(k, n, p) for n, p in all_.items()} for k, all_ in ctx.kinds.items() }
+def service(kind, name):
+    for ctx in LOADED.values():
+        for n, p in ctx.kinds.get(kind, {}).items():
+            if n.lower() == str(name).lower(): return ctx, p
+    raise RuntimeError("no plugin offers the %s '%s' now" % (SHOWN.get(kind, kind), name))
+def do_service(kind, name, method, args=None, **_k):
+    """One call of a service. Only what its function can take is passed."""
+    ctx, p = service(kind, name)
+    if (kind, method) not in SERVICE_CALLS: raise RuntimeError("no such call")
+    with plugin_now(ctx.name):
+        f = getattr(p, method)
+        return settle(f(**fits(f, {k: v for k, v in (args or {}).items() if v is not None})), 3500)
+SERVICE_CALLS = {("browser", "create_session"), ("browser", "close_session"), ("web", "search"), ("web", "extract"), ("image", "generate"), ("image", "list_models"), ("video", "generate"), ("video", "list_models"), ("tts", "synthesize"), ("tts", "list_voices"), ("stt", "transcribe"), ("stt", "list_models"), ("tts", "list_models")}
+
+def offer(kind, base):
+    def put(self, provider, *_a, **_k): put_kind(self, kind, provider, base)
+    return put
+Ctx.register_web_search_provider = offer("web", WebSearchProvider)
+Ctx.register_image_gen_provider = offer("image", ImageGenProvider)
+Ctx.register_video_gen_provider = offer("video", VideoGenProvider)
+Ctx.register_tts_provider = offer("tts", TTSProvider)
+Ctx.register_transcription_provider = offer("stt", TranscriptionProvider)
+def put_profile(self, provider, *_a, **_k): put_kind(self, "model", provider.profile() if isinstance(provider, ModelProvider) else provider, ProviderProfile); PROFILES[provider.name] = self.kinds["model"][provider.name]
+Ctx.register_secret_source = offer("secret_source", SecretSource)
+Ctx.register_browser_provider = offer("browser", BrowserProvider)
+Ctx.register_context_reference = put_reference
+Ctx.register_context_engine = put_engine
+Ctx.register_model_provider = put_profile
+"#

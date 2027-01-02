@@ -127,7 +127,7 @@ pub fn dc_file(c: Config, to: Source, path: str, caption: str, voice: bool) -> s
 /// What is known about a channel: messages carry only its id.
 priv struct DcRoom { pub kind: i64, pub name: str, pub parent: str, pub topic: str }
 
-priv struct DcSelf { pub id: str = "", pub name: str = "", pub app: str = "", pub rooms: Map<str, DcRoom> = Map.new() }
+priv struct DcSelf { pub id: str = "", pub name: str = "", pub app: str = "", pub rooms: Map<str, DcRoom> = Map.new(), pub names: Map<str, str> = Map.new(), pub authors: Map<str, str> = Map.new() }
 
 priv fn dc_room_of(v: std.json.Value) -> DcRoom { DcRoom { kind: arg_i64(v, "type", 0), name: json_text(v, "name"), parent: json_text(v, "parent_id"), topic: json_text(v, "topic") } }
 
@@ -163,6 +163,26 @@ pub fn dc_role_ok(c: Config, member: std.json.Value) -> bool {
     false
 }
 
+/// True when a role of `user` on the one server that `discord.dm_role_auth_guild` names lets them write to
+/// the bot in private. Without that setting a role counts on its own server only. Known for a minute.
+priv fn dc_dm_role(c: Config, user: str) -> bool needs { Api, GwHub, std.sys.Clock } {
+    let guild = parsed_u64(chat_opt(c, "discord", "dm_role_auth_guild", "", "")) ?? 0
+    if guild == 0 || parsed_u64(user) is .None || chat_list(c, "discord", "allowed_roles", "DISCORD_ALLOWED_ROLES").is_empty() { return false }
+    let name = "dc:role:$user"
+    let had = GwHub.get(name).split(" ")
+    if had.len() == 2 && now_ms() - (parsed_i64(had[1]) ?? 0) < 60_000 { return had[0] == "1" }
+    let m: Option<std.json.Value> = try dc_call(c, "GET", "/guilds/$guild/members/$user", "")
+    let ok = m is .Some(x) && json_text(x, "user.id") == user && dc_role_ok(c, x)
+    GwHub.set(name, "${if ok { "1" } else { "0" }} ${now_ms()}")
+    ok
+}
+
+/// The largest file that is fetched, 32 MiB without `discord.max_attachment_bytes`; 0 leaves it to the gateway's own limit.
+priv fn dc_most(c: Config) -> u64 {
+    let n = parsed_i64(chat_opt(c, "discord", "max_attachment_bytes", "DISCORD_MAX_ATTACHMENT_BYTES", "33554432")) ?? 33_554_432
+    if n <= 0 { media_most(c) } else { std.num.min(n.to_u64(), media_most(c)) }
+}
+
 priv fn dc_message(c: Config, mut me: DcSelf, m: std.json.Value) needs { Chat, Api, GwHub } {
     let kind = arg_i64(m, "type", 0)
     let user = json_member(m, "author")
@@ -173,6 +193,7 @@ priv fn dc_message(c: Config, mut me: DcSelf, m: std.json.Value) needs { Chat, A
     let room = if guild.is_empty() { DcRoom { kind: 1, name: "", parent: "", topic: "" } } else { dc_room(c, mut me, channel) }
     let e = Event { src: dc_source(room, channel, guild, user, member), id: json_text(m, "id"), trusted: !guild.is_empty() && dc_role_ok(c, member) }
     if !json_text(m, "webhook_id").is_empty() { e.src.is_bot = true }
+    if guild.is_empty() && !e.src.is_bot && !may_talk(c, e) { e.trusted = dc_dm_role(c, e.src.user_id) }
     let text = dc_words(m)
     let own = json_text(m, "content")
     for u in json_items(json_member(m, "mentions")) {
@@ -207,6 +228,10 @@ priv fn dc_message(c: Config, mut me: DcSelf, m: std.json.Value) needs { Chat, A
         for a in files {
             let url = json_text(a, "url")
             let got: Option<str> = .None
+            if arg_i64(a, "size", 0) > dc_most(c).to_i64() {
+                e.text = "[The user sent a file (${clip(json_text(a, "filename").replace("\n", " "), 80)}) that is too large to be fetched here (at most ${dc_most(c) / 1_048_576} MiB).]\n${e.text}".trim()
+                continue
+            }
             if url_on(url, dc_base(c), ["discordapp.com", "discordapp.net"]) { got = fetch_incoming(c, url, [], [], json_text(a, "filename"), json_text(a, "content_type")) }
             if got is .Some(p) { e.files.push(p.clone()) } else { e.text = "${lost_file(json_text(a, "filename"))}\n${e.text}".trim() }
         }
@@ -307,6 +332,12 @@ priv fn dc_missed_opt(c: Config, k: str, usual: i64) -> i64 { parsed_i64(chat_op
 
 priv fn dc_catches_up(c: Config) -> bool { is_yes(chat_opt(c, "discord", "missed_message_backfill.enabled", "DISCORD_MISSED_MESSAGE_BACKFILL", "false")) }
 
+/// Renames a thread we opened, unless somebody else did already.
+pub fn dc_rename(c: Config, id: str, was: str, title: str) needs { Chat, Api, GwHub } {
+    let now: Option<std.json.Value> = try dc_call(c, "GET", "/channels/${chat_url_part(id)}", "")
+    if now is .Some(v) && json_text(v, "name") == was { let _: Option<std.json.Value> = try dc_call(c, "PATCH", "/channels/${chat_url_part(id)}", "{\"name\":${std.json.encode<str>(clip(title, 80))}}") }
+}
+
 /// Answers a mention in a server channel in a thread of its own, unless the settings say otherwise.
 priv fn dc_thread_for(c: Config, mut e: Event, kind: i64) needs { Chat, Api, GwHub } {
     if e.src.chat_type != "group" || kind != 0 && kind != 5 || slash_parts(e.text) is .Some(_) || e.src.is_bot { return }
@@ -323,6 +354,7 @@ priv fn dc_thread_for(c: Config, mut e: Event, kind: i64) needs { Chat, Api, GwH
             if id.is_empty() { return }
             e.src.parent_id = e.src.chat_id.clone()
             e.src.chat_id = id.clone()
+            GwHub.set("dc:auto:$id", if name.is_empty() { "Hermes" } else { name.clone() })
             e.src.thread_id = id
             e.src.chat_type = "thread"
             e.src.chat_name = name
@@ -337,7 +369,7 @@ priv fn dc_press(c: Config, mut me: DcSelf, v: std.json.Value) needs { Chat, Api
     let kind = arg_i64(v, "type", 0)
     let id = json_text(v, "id")
     let token = json_text(v, "token")
-    if kind != 2 && kind != 3 { return }
+    if kind != 2 && kind != 3 && kind != 4 { return }
     let guild = json_text(v, "guild_id")
     let member = json_member(v, "member")
     let user = json_member(member, "user")
@@ -346,8 +378,18 @@ priv fn dc_press(c: Config, mut me: DcSelf, v: std.json.Value) needs { Chat, Api
     let room = json_member(v, "channel")
     let r = if room.is_null() { dc_room(c, mut me, channel) } else { dc_room_of(room) }
     let e = Event { src: dc_source(r, channel, guild, user, member), id: "press:$id", to_me: true, trusted: !guild.is_empty() && dc_role_ok(c, member) }
+    if guild.is_empty() && !may_talk(c, e) { e.trusted = dc_dm_role(c, e.src.user_id) }
     // Discord waits three seconds for this answer. 6 leaves the message as it is, 5 says "thinking".
     let path = "/interactions/${chat_url_part(id)}/${chat_url_part(token)}/callback"
+    let data = json_member(v, "data")
+    if kind == 4 {
+        // Strangers get an empty list, so nobody can ask which skills there are.
+        let names: Vec<(str, str)> = []
+        if may_talk(c, e) && is_addressed(c, e, false) && chat_refusal(c, e.src, "skill").is_empty() { for k in all_skills(c) { names.push((k.name.clone(), k.about.trim())) } }
+        names.sort()
+        let _: Option<std.json.Value> = try dc_call(c, "POST", path, "{\"type\":8,\"data\":{\"choices\":${dm_fitting(names, dm_given(data, "name"))}}}")
+        return
+    }
     if kind == 3 {
         let _: Option<std.json.Value> = try dc_call(c, "POST", path, "{\"type\":6}")
         e.press = json_text(v, "data.custom_id")
@@ -356,27 +398,89 @@ priv fn dc_press(c: Config, mut me: DcSelf, v: std.json.Value) needs { Chat, Api
         return
     }
     let _: Option<std.json.Value> = try dc_call(c, "POST", path, "{\"type\":5,\"data\":{\"flags\":64}}")
-    let text = "/${json_text(v, "data.name")}"
-    for o in json_items(json_member(json_member(v, "data"), "options")) { text.push(" ${json_text(o, "value")}") }
-    e.text = text
-    GwHub.push(e)
-    let _: Option<std.json.Value> = try dc_call(c, "DELETE", "/webhooks/${me.app}/${chat_url_part(token)}/messages/@original", "")
+    let note = "/webhooks/${me.app}/${chat_url_part(token)}/messages/@original"
+    let name = json_text(data, "name")
+    let said = ""
+    if name == "thread" && may_talk(c, e) && is_addressed(c, e, false) {
+        said = chat_refusal(c, e.src, name)
+        if said.is_empty() { said = dc_thread(c, e, r, data) }
+    } else if name == "skill" && may_talk(c, e) && is_addressed(c, e, false) && !all_skills(c).any({ k => k.name == dm_given(data, "name") }) {
+        said = "Unknown skill: `${clip(dm_given(data, "name").replace("`", ""), 80)}`. Start typing for autocomplete suggestions."
+    } else if name != "thread" {
+        e.text = dm_text(data)
+        GwHub.push(e)
+    }
+    let _: Option<std.json.Value> = if said.is_empty() { try dc_call(c, "DELETE", note, "") } else { try dc_call(c, "PATCH", note, "{\"content\":${std.json.encode<str>(clip(said, 1900))},\"allowed_mentions\":{\"parse\":[]}}") }
+}
+
+/// `/thread`: opens a thread beside the channel, or beside the thread, that it was asked in, and starts
+/// with the message, if there is one. Says what came of it.
+priv fn dc_thread(c: Config, e: Event, r: DcRoom, data: std.json.Value) -> str needs { Chat, Api, GwHub } {
+    let name = clip(dm_given(data, "name"), 100)
+    let given = dm_given(data, "auto_archive_duration")
+    let keep = parsed_i64(given) ?? 1440
+    let first = dm_given(data, "message")
+    if name.is_empty() { return "Failed to create thread: Thread name is required." }
+    if keep != 60 && keep != 1440 && keep != 4320 && keep != 10080 { return "Failed to create thread: auto_archive_duration must be one of: 60, 1440, 4320, 10080." }
+    if e.src.chat_type == "dm" { return "Failed to create thread: Discord threads can only be created inside server text channels, not DMs." }
+    let parent = if r.kind >= 10 && r.kind <= 12 { r.parent.clone() } else { e.src.chat_id.clone() }
+    if parent.is_empty() { return "Failed to create thread: Could not determine a parent text channel for the new thread." }
+    let o = Obj.new()
+    o.text("name", name)
+    o.num("auto_archive_duration", keep)
+    let seed = o.done()
+    o.num("type", 11)
+    let made: std.Result<std.json.Value, ChatError> = try dc_call(c, "POST", "/channels/${chat_url_part(parent)}/threads", o.done())
+    let direct = made is .Ok(_)
+    let no = match made { .Ok(_) => "", .Err(x) => clip(x.why, 300) }
+    if !direct {
+        let m = Obj.new()
+        m.text("content", if first.is_empty() { "🧵 Thread created by Hermes: **$name**" } else { clip(first, 2000) })
+        m.raw("allowed_mentions", "{\"parse\":[]}")
+        made = try {
+            let post = dc_call(c, "POST", "/channels/${chat_url_part(parent)}/messages", m.done())?
+            dc_call(c, "POST", "/channels/${chat_url_part(parent)}/messages/${chat_url_part(json_text(post, "id"))}/threads", seed)?
+        }
+        if made is .Err(no2) { return "Failed to create thread: Discord rejected direct thread creation and the fallback also failed. Direct error: $no. Fallback error: ${clip(no2.why, 300)}" }
+    }
+    let id = json_text(made.ok() ?? std.json.Value.Null, "id")
+    if id.is_empty() { return "Failed to create thread: unknown error" }
+    dc_ours(c, id)
+    if !first.is_empty() {
+        if direct {
+            let m = Obj.new()
+            m.text("content", clip(first, 2000))
+            m.raw("allowed_mentions", "{\"parse\":[]}")
+            let _: Option<std.json.Value> = try dc_call(c, "POST", "/channels/${chat_url_part(id)}/messages", m.done())
+        }
+        let to = e.clone()
+        to.src.parent_id = parent.clone()
+        to.src.chat_id = id.clone()
+        to.src.thread_id = id.clone()
+        to.src.chat_name = name.clone()
+        to.src.chat_type = "thread"
+        to.text = first
+        to.id = "press:$id"
+        GwHub.push(to)
+    }
+    "Created thread <#$id>"
+}
+
+priv fn dc_ours_file(c: Config) -> str { "${c.home}/platforms/discord-threads" }
+
+/// Remembers a thread that the bot opened when asked, so that people need not call it there.
+priv fn dc_ours(c: Config, id: str) needs { Chat, GwHub } {
+    let all = std.text.split_whitespace(std.sys.Fs.read_text(dc_ours_file(c)) ?? "")
+    all.push(id.clone())
+    while all.len() > 500 { let _: Option<str> = try all.remove(0) }
+    let _: Option<()> = try gw_write_private(dc_ours_file(c), std.bytes.of_str(std.text.join(all, "\n")))
+    GwHub.set("ours:discord:$id", "1")
 }
 
 /// Registers the chat commands as slash commands, once for each version of the list.
 priv fn dc_menu(c: Config, app: str) needs { Chat, Api } {
     if app.is_empty() || !chat_flag(c, "discord", "slash_commands", "", true) { return }
-    let all: Vec<str> = []
-    let menu = chat_menu()
-    // Skills follow the commands, as far as Discord's hundred go and where their names fit its rules.
-    for k in all_skills(c) {
-        if re_has(k.name, "^[a-z0-9_-]{1,32}$$") && !menu.any({ m => m.0 == k.name }) { menu.push((k.name.clone(), if k.about.trim().is_empty() { "Use this skill" } else { k.about.trim() })) }
-    }
-    let hidden = if chat_flag(c, "discord", "hide_slash_commands", "DISCORD_HIDE_SLASH_COMMANDS", false) { ",\"default_member_permissions\":\"0\"" } else { "" }
-    for k in menu {
-        if all.len() < 100 { all.push("{\"name\":${std.json.encode<str>(k.0)},\"description\":${std.json.encode<str>(clip(k.1, 100))},\"type\":1,\"options\":[{\"type\":3,\"name\":\"args\",\"description\":\"Arguments\",\"required\":false}]$hidden}") }
-    }
-    let body = json_array(all)
+    let body = dm_commands(all_skills(c).len() > 0, chat_flag(c, "discord", "hide_slash_commands", "DISCORD_HIDE_SLASH_COMMANDS", false))
     let file = "${c.home}/platforms/discord-commands-${safe_leaf(app)}"
     let mark = std.text.to_hex(std.crypto.sha256(std.bytes.of_str(body)).to_vec())
     if (std.sys.Fs.read_text(file) ?? "") == mark { return }
@@ -384,6 +488,46 @@ priv fn dc_menu(c: Config, app: str) needs { Chat, Api } {
         .Ok(_) => { let _: Option<()> = try gw_write_private(file, std.bytes.of_str(mark)) }
         .Err(e) => gw_log("discord: the slash commands were not registered: ${e.why}")
     }
+}
+
+/// Hands edits, deletions and threads to the plugins. Discord does not say who deleted a message, so
+/// the author counts, who is known for the last messages only.
+priv fn dc_told(mut me: DcSelf, kind: str, d: std.json.Value) needs { GwHub } {
+    let id = json_text(d, "id")
+    let thread = kind.starts_with("thread_")
+    let chat = if thread { id.clone() } else { json_text(d, "channel_id") }
+    let who = json_text(d, if thread { "owner_id" } else { "author.id" })
+    if kind == "message_deleted" { who = me.authors.lookup(id) ?? "" }
+    if thread {
+        let old = me.names.lookup(id) ?? ""
+        me.names.insert(id.clone(), json_text(d, "name"))
+        if me.names.len() > 2000 { me.names = Map.new() }
+        if kind == "thread_renamed" && (old.is_empty() || old == json_text(d, "name")) { return }
+        let o = Obj.new()
+        o.text("thread_id", id)
+        o.raw("parent_chat_id", if json_text(d, "parent_id").is_empty() { "null" } else { js(json_text(d, "parent_id")) })
+        if kind == "thread_renamed" {
+            o.text("old_name", clip(old, 256))
+            o.text("new_name", clip(json_text(d, "name"), 256))
+        } else {
+            o.text("name", clip(json_text(d, "name"), 256))
+            o.text("owner_id", who)
+        }
+        plat_event(Source { platform: "discord", chat_id: chat.clone(), chat_type: "thread", user_id: who, thread_id: chat, scope_id: json_text(d, "guild_id") }, kind, o.done())
+        return
+    }
+    // Our own edits, and those that only add a preview of a link, are no news.
+    if who.is_empty() || who == me.id || arg_bool(d, "author.bot", false) || kind == "message_edited" && json_text(d, "edited_timestamp").is_empty() { return }
+    let room = me.rooms.lookup(chat)
+    let o = Obj.new()
+    o.text("chat_id", chat)
+    o.text("message_id", id)
+    o.raw("thread_id", if room is .Some(r) && !r.parent.is_empty() && r.kind >= 10 && r.kind <= 12 { js(chat) } else { "null" })
+    if kind == "message_edited" {
+        o.raw("text", if json_member(d, "content") is .Str { value } { js(clip(value, 8192)) } else { "null" })
+        o.raw("edited_at", js(json_text(d, "edited_timestamp")))
+    } else { o.text("author_id", who) }
+    plat_event(Source { platform: "discord", chat_id: chat, chat_type: if json_text(d, "guild_id").is_empty() { "dm" } else { "group" }, user_id: who, user_name: json_text(d, "author.username"), scope_id: json_text(d, "guild_id") }, kind, o.done())
 }
 
 /// Handles what the socket left, one event after the other, so that heartbeats never wait for it.
@@ -398,6 +542,7 @@ priv fn dc_work(c0: Config) needs { Chat, Api, GwHub } {
         dv_told(v)
         match json_text(v, "t") {
             "READY" => {
+                for id in std.text.split_whitespace(std.sys.Fs.read_text(dc_ours_file(c)) ?? "") { GwHub.set("ours:discord:$id", "1") }
                 me.id = json_text(d, "user.id")
                 me.name = json_text(d, "user.username")
                 me.app = json_text(d, "application.id")
@@ -406,11 +551,19 @@ priv fn dc_work(c0: Config) needs { Chat, Api, GwHub } {
                 dc_missed(c, mut me)
             }
             "MESSAGE_CREATE" => {
+                if me.authors.len() > 2000 { me.authors = Map.new() }
+                me.authors.insert(json_text(d, "id"), json_text(d, "author.id"))
                 dc_message(c, mut me, d)
                 if dc_catches_up(c) { let _: Option<()> = try gw_write_private("${c.home}/platforms/discord-last-${safe_leaf(me.id)}", std.bytes.of_str(json_text(d, "id"))) }
             }
             "INTERACTION_CREATE" => dc_press(c, mut me, d)
-            "CHANNEL_UPDATE" | "THREAD_UPDATE" | "CHANNEL_DELETE" | "THREAD_DELETE" => { let _ = me.rooms.remove(json_text(d, "id")) }
+            "MESSAGE_UPDATE" => dc_told(mut me, "message_edited", d)
+            "MESSAGE_DELETE" => dc_told(mut me, "message_deleted", d)
+            "THREAD_CREATE" => dc_told(mut me, "thread_created", d)
+            "CHANNEL_UPDATE" | "THREAD_UPDATE" | "CHANNEL_DELETE" | "THREAD_DELETE" => {
+                if json_text(v, "t") == "THREAD_UPDATE" { dc_told(mut me, "thread_renamed", d) }
+                let _ = me.rooms.remove(json_text(d, "id"))
+            }
             _ => {}
         }
     }
@@ -469,6 +622,7 @@ priv fn dc_session(c: Config, mut conn: http.WsConn, mut r: DcResume, mut up: bo
                     r.session = json_text(v, "d.session_id")
                     r.url = json_text(v, "d.resume_gateway_url")
                     GwHub.set("dcv:me", json_text(v, "d.user.id"))
+                    GwHub.set("dcv:name", json_text(v, "d.user.username"))
                     chat_up("discord", json_text(v, "d.user.username"))
                     up = true
                 }
@@ -477,7 +631,7 @@ priv fn dc_session(c: Config, mut conn: http.WsConn, mut r: DcResume, mut up: bo
                     up = true
                 }
                 dv_event(v)
-                if t == "READY" || t == "MESSAGE_CREATE" || t == "INTERACTION_CREATE" || t.starts_with("CHANNEL_") || t.starts_with("THREAD_") {
+                if t == "READY" || t.starts_with("MESSAGE_") && !t.contains("REACTION") || t == "INTERACTION_CREATE" || t.starts_with("CHANNEL_") || t.starts_with("THREAD_") {
                     if !GwHub.hook_put("discord", got.text) { gw_log("discord: too many messages wait, one was dropped") }
                 }
             }

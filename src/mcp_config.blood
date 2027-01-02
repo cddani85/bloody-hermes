@@ -313,8 +313,41 @@ pub fn mcp_entries(c: Config) -> std.json.Value {
     let own = c.section(["mcp_servers"])
     if c.plugin_mcp.is_empty() { return own }
     let out = json_value(c.plugin_mcp)
+    for k in json_keys(c.section(["plugins", "mcp_tools"])) {
+        if !json_member(out, k).is_object() { continue }
+        let v = json_member(c.section(["plugins", "mcp_tools"]), k)
+        let t = mcp_filter(v)
+        if t != "{}" { out = json_value(json_with(out, [k.clone(), "tools"], .Some(t))) }
+        if json_member(v, "enabled").as_bool() is .Some(on) { out = json_value(json_with(out, [k.clone(), "enabled"], .Some("$on"))) }
+        // Noted at a sign-in.
+        if arg_str(v, "auth", "") == "oauth" && !has_arg(json_member(out, k), "auth") { out = json_value(json_with(out, [k.clone(), "auth"], .Some("\"oauth\""))) }
+    }
     for k in json_keys(own) { out = json_value(json_with(out, [k.clone()], .Some(json_member(own, k).encode()))) }
     out
+}
+
+/// `include` or `exclude` of a filter, whichever counts. "{}" for none or a broken one.
+priv fn mcp_filter(v: std.json.Value) -> str {
+    for k in ["include", "exclude"] {
+        let l = json_member(v, k)
+        if !l.is_array() { continue }
+        let names = json_strings(l).filter({ n => !n.trim().is_empty() })
+        if names.len() != json_items(l).len() { return "{}" }
+        if k == "include" || !names.is_empty() { return "{\"$k\":${std.json.encode<Vec<str>>(names)}}" }
+    }
+    "{}"
+}
+
+/// True for a server that a plugin brings. What the user changes about it stands in
+/// `plugins.mcp_tools.NAME`, because an entry in `mcp_servers` would take its place.
+pub fn mcp_from_plugin(c: Config, name: str) -> bool { !c.plugin_mcp.is_empty() && json_member(json_value(c.plugin_mcp), name).is_object() && !json_member(c.section(["mcp_servers"]), name).is_object() }
+
+/// Saves which tools of a server are offered. `.None` takes the filter away.
+pub fn save_mcp_filter(mut c: Config, name: str, next: Option<str>) needs { std.sys.Fs } fails { EditError } {
+    if !mcp_from_plugin(c, name) { set_config(mut c, ["mcp_servers", name.clone(), "tools"], next)?; return }
+    let o = json_value(mcp_filter(json_value(next ?? "{}")))
+    for k in ["enabled", "auth"] { let was = json_member(json_member(c.section(["plugins", "mcp_tools"]), name), k); if !was.is_null() { o = json_value(json_with(o, [k.clone()], .Some(was.encode()))) } }
+    set_config(mut c, ["plugins", "mcp_tools", name.clone()], if json_keys(o).is_empty() { .None } else { .Some(o.encode()) })?
 }
 
 /// Every server in the configuration, also the disabled and broken ones.
@@ -326,6 +359,8 @@ pub fn mcp_servers(c: Config) -> Vec<McpServer> {
 }
 
 const SAFE_ENV: [str; 9] = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "TMPDIR", "NODE_EXTRA_CA_CERTS"]
+/// What a program on Windows does not even start without.
+const SAFE_ENV_WINDOWS: [str; 24] = ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "OS", "TEMP", "TMP", "USERPROFILE", "USERNAME", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE", "PUBLIC", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "COMPUTERNAME"]
 
 /// The environment of a local server: harmless basics and what its entry sets, so that the keys of
 /// the agent never reach it.
@@ -334,7 +369,7 @@ pub fn mcp_child_env(c: Config, extra: Vec<(str, str)>) -> Vec<(str, str)> {
     for line in c.env_text.lines() {
         let .Some(eq) = find_at(line, "=") else { continue }
         let k = line[0..eq].clone()
-        if (one_of(SAFE_ENV, k) || k.starts_with("XDG_")) && !out.any({ e => e.0 == k }) { out.push((k, line[eq + 1..].clone())) }
+        if (one_of(SAFE_ENV, k) || k.starts_with("XDG_") || on_windows() && one_of(SAFE_ENV_WINDOWS, k)) && !out.any({ e => e.0 == k }) { out.push((k, line[eq + 1..].clone())) }
     }
     for e in [("HERMES_HOME", c.home.clone()), ("BHERMES_HOME", c.home.clone())] { out.push(e.clone()) }
     for e in extra {
@@ -346,23 +381,19 @@ pub fn mcp_child_env(c: Config, extra: Vec<(str, str)>) -> Vec<(str, str)> {
 
 /// What is at `path` once links are followed: `Fs.stat` describes a link itself.
 pub fn real_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
-    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+    try { std.sys.Fs.stat(resolved(path)?)? }
 }
 
 /// The full path of `command`, looked up on the PATH in `env`.
 pub fn find_program(c: Config, command: str, env: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
-    if command.contains("/") || command.starts_with("~") {
+    if command.contains("/") || command.starts_with("~") || is_whole_path(command) {
         let p = full_path(c, c.user_home, command)
+        if on_windows() { return if !(std.sys.Fs.exists(p) ?? false) || suffix_of(p).is_empty() { program_in(path_parent(p) ?? "", p[((try p.rfind("/")).ok() ?? 0) + 1..].clone()) } else { .Some(p) } }
         return if std.sys.Fs.exists(p) ?? false { .Some(p) } else { .None }
     }
     for e in env {
         if e.0 != "PATH" { continue }
-        for dir in e.1.split(":") {
-            if dir.is_empty() { continue }
-            let p = "$dir/$command"
-            let st: Option<std.sys.Stat> = real_stat(p)
-            if st is .Some(x) && x.kind == .File && (x.mode & 0o111) != 0 { return .Some(p) }
-        }
+        for dir in path_dirs(e.1) { if program_in(dir, command) is .Some(p) { return .Some(p) } }
     }
     .None
 }

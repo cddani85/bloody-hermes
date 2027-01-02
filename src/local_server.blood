@@ -1,0 +1,491 @@
+/// The engine while it runs. A keeper process of its own owns it: it writes how every model is
+/// started, starts the engine again when it ends by itself, gives back the memory of models that
+/// nobody uses, and goes when no program that uses the engine is left. Times, flags and the idle
+/// rule are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+priv const LM_PORT: i64 = 18_434
+priv const LM_IDLE_MS: i64 = 900_000
+
+pub const LM_NO_ENGINE: str = "The engine for local models is not installed. Install it under Settings, Local models, or run: bhermes local install"
+pub const LM_OFF: str = "Local models are turned off. Turn them on under Settings, Local models, or run: bhermes local start"
+
+/// Where the running engine answers: its address, its key, and the process that keeps it.
+pub struct LmPoint { pub base: str = "", pub key: str = "", pub keeper: u64 = 0, pub pid: u64 = 0, pub state: str = "", pub why: str = "", pub models_max: i64 = 0 }
+
+pub fn lm_point(c: Config) -> Option<LmPoint> needs { std.sys.Fs, std.sys.Process } {
+    let v = lm_state(c, "server")
+    let p = LmPoint { base: arg_str(v, "base_url", ""), key: arg_str(v, "api_key", ""), keeper: std.num.max(arg_i64(v, "keeper", 0), 0).to_u64(), pid: std.num.max(arg_i64(v, "pid", 0), 0).to_u64(), state: arg_str(v, "state", ""), why: arg_str(v, "why", ""), models_max: arg_i64(v, "models_max", 1) }
+    if p.keeper == 0 || !is_alive(p.keeper) { .None } else { .Some(p) }
+}
+
+/// The engine's key: one for good, so that a chat can go on after a restart.
+priv fn lm_key(c: Config) -> str needs { std.sys.Fs, std.sys.Random } {
+    let file = "${lm_dir(c)}/.api_key"
+    let old = (std.sys.Fs.read_text(file) ?? "").trim()
+    if old.len() >= 16 { return old }
+    let key = "${new_id()}${new_id()}".replace("-", "")
+    let _ = write_private_server(file, key)
+    key
+}
+
+/// Asks the running engine. `.None` when it does not answer.
+pub fn lm_ask(p: LmPoint, path: str, body: str, ms: u64) -> Option<ApiReply> needs { Api } {
+    let root = if p.base.ends_with("/v1") { p.base[..p.base.len() - 3].clone() } else { p.base.clone() }
+    let call = json_call(if body.is_empty() { "GET" } else { "POST" }, "$root$path", p.key, body)
+    call.timeout_ms = ms
+    let r: Option<ApiReply> = try Api.call(call)
+    r
+}
+
+/// Every model the engine knows with its state: unloaded, loading, loaded, sleeping or failed.
+pub fn lm_loaded(p: LmPoint) -> Option<Vec<(str, str)>> needs { Api } {
+    let .Some(r) = lm_ask(p, "/models", "", 5000) else { return .None }
+    if r.status != 200 { return .None }
+    let out: Vec<(str, str)> = []
+    for m in json_items(json_member(r.json(), "data")) { out.push((arg_str(m, "id", ""), arg_str(json_member(m, "status"), "value", "unknown"))) }
+    .Some(out)
+}
+
+priv fn lm_in_memory(s: str) -> bool { is_one(s, ["loaded", "ready", "loading", "sleeping"]) }
+
+// ── From the outside ────────────────────────────────────────────────────────────────────────────
+
+/// The settings of the whole machine: one engine serves all profiles.
+priv fn lm_main(c: Config) -> Config { let m = c.clone(); m.home = main_home(c.home); m }
+
+/// Turns the engine on or off for good. "" when it worked.
+pub fn lm_switch(c: Config, on: bool) -> str needs { Sys } {
+    let x = c.clone()
+    let set: std.Result<(), EditError> = try set_config(mut x, ["local_runtime", "enabled"], .Some(if on { "true" } else { "false" }))
+    if set is .Err(e) { return e.why }
+    if !on { return lm_end(c) }
+    let _: Option<()> = try std.sys.Fs.remove("${lm_dir(c)}/off")
+    ""
+}
+
+/// Ends the keeper and the engine, and waits for it.
+pub fn lm_end(c: Config) -> str needs { Sys } {
+    let _ = write_private_server("${lm_dir(c)}/off", "")
+    for _n in 0..150 {
+        if lm_point(c) is .None { return "" }
+        mcp_pause(100)
+    }
+    let .Some(p) = lm_point(c) else { return "" }
+    lm_kill(c, p.pid)
+    stop_action(lm_main(c), "local-engine")
+    if lm_point(c) is .None { "" } else { "The local engine did not stop" }
+}
+
+/// Ends an engine with the models it runs, which are processes of their own.
+priv fn lm_kill(c: Config, pid: u64) needs { Sys } {
+    if !lm_is_engine(pid) { return }
+    if on_windows() {
+        end_tree(pid.to_i64())
+        return
+    }
+    for how in ["-TERM", "-KILL"] {
+        let _: Option<Ran> = try run_bounded(std.sys.argv_command(["kill", how.clone(), "--", "-$pid"]), 5_000_000_000)
+        for _n in 0..100 {
+            if !is_alive(pid) { return }
+            mcp_pause(50)
+        }
+    }
+}
+
+/// A number can belong to another program by now.
+priv fn lm_is_engine(pid: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Fs } {
+    if pid < 2 || !is_alive(pid) { return false }
+    if on_windows() { runs_as(pid.to_i64(), "llama-server.exe") } else { lm_out(std.sys.argv_command(["ps", "-o", "args=", "-p", "$pid"]), 5).contains("llama-server") }
+}
+
+/// Files came or went: the engine reads its list only when it starts.
+pub fn lm_rescan(c: Config) needs { std.sys.Fs, std.sys.Process } { if lm_point(c) is .Some(_) { let _ = write_private_server("${lm_dir(c)}/again", "") } }
+
+/// This process uses the engine from now on.
+priv fn lm_use(c: Config) needs { std.sys.Fs, std.sys.Process } {
+    let dir = "${lm_dir(c)}/users"
+    let me = "$dir/${std.sys.Process.pid()}"
+    if std.sys.Fs.exists(me) ?? false { return }
+    let _: Option<()> = try make_private_dir(dir)
+    let _: Option<()> = try std.sys.Fs.write_atomic(me, "")
+}
+
+/// Starts the engine when it is not there, and waits until it answers. "" or why it does not.
+pub fn lm_ready(c: Config, secs: i64) -> str needs { Sys } {
+    // The settings of a chat may be older than the switch.
+    if !c.reload().flag_at("local_runtime.enabled", false) { return LM_OFF }
+    if lm_engine(c).exe.is_empty() { return LM_NO_ENGINE }
+    lm_use(c)
+    let began = now_s()
+    let started = false
+    loop {
+        match lm_point(c) {
+            .Some(p) if p.state == "ready" => if !(std.sys.Fs.exists("${lm_dir(c)}/again") ?? false) { return "" }
+            .Some(p) if p.state == "failed" => return "The local engine could not start: ${p.why}"
+            .Some(_) => {}
+            .None => {
+                let said = lm_state(c, "server")
+                if started && arg_str(said, "state", "") == "failed" { return "The local engine could not start: ${arg_str(said, "why", "")}" }
+                if !started {
+                    let _: Option<()> = try std.sys.Fs.remove("${lm_dir(c)}/off")
+                    let _: Option<()> = try std.sys.Fs.remove("${lm_dir(c)}/server.json")
+                    if start_action(lm_main(c), "local-engine", ["local", "keep"]).status != 200 { return "The local engine could not be started" }
+                    started = true
+                }
+            }
+        }
+        if std.tasks.scope_cancelled() { return "Cancelled" }
+        if now_s() - began > secs { return "The local engine is not ready yet. Its log: ${lm_dir(c)}/llama-server.log" }
+        mcp_pause(100)
+    }
+    ""
+}
+
+/// The way to the engine for a request, started if needed.
+pub fn lm_route(c: Config, r: Route) -> Route needs { Sys } fails { LlmError } {
+    let why = lm_ready(c, 120)
+    if !why.is_empty() { fail LlmError { why, retry: false, status: 503 } }
+    let out = r.clone()
+    if lm_point(c) is .Some(p) {
+        out.base = p.base
+        out.key = p.key
+    }
+    if lm_find(c, r.model) is .None { fail LlmError { why: "The model ${r.model} is not on this machine. Download it under Settings, Local models, or run: bhermes local pull ${r.model}", retry: false, status: 404 } }
+    let said = json_of(lm_plan_note(c, r.model))
+    if !arg_str(said, "refusal", "").is_empty() { fail LlmError { why: arg_str(said, "refusal", ""), retry: false, status: 507 } }
+    out
+}
+
+/// What the keeper noted for a model: `{"window","spilled","refusal","native","sees"}`, or "{}".
+pub fn lm_plan_note(c: Config, id: str) -> str needs { std.sys.Fs } {
+    let v = json_field(lm_state(c, "plans"), id)
+    if v is .Object { .. } { v.encode() } else { "{}" }
+}
+
+/// The models of this machine, for the lists of models.
+pub fn lm_rows(c: Config) -> Vec<ModelRow> needs { std.sys.Fs } {
+    let out: Vec<ModelRow> = []
+    for m in lm_staged(c) {
+        let n = json_of(lm_plan_note(c, m.id))
+        let sees = if has_arg(n, "sees") { arg_bool(n, "sees", false) } else { lm_entry(m.id) is .Some(e) && e.sight is .Some(_) }
+        out.push(ModelRow { id: m.id.clone(), window: arg_i64(n, "window", 0), sees: if sees { "yes" } else { "no" } })
+    }
+    out
+}
+
+/// The window that a model gets here, or 0 when it is not on this machine.
+pub fn lm_window(c: Config, id: str) -> i64 needs { Sys } {
+    let said = arg_i64(json_of(lm_plan_note(c, id)), "window", 0)
+    if said > 0 { return said }
+    let .Some(m) = lm_find(c, id) else { return 0 }
+    let e = lm_engine(c)
+    match lm_start(c, m, lm_budget(lm_machine(c, false), e.backend, false), .None, e.tag) { .Some(s) => s.window, .None => 0 }
+}
+
+/// A chat that is about to be shortened gets the next larger window instead, where the machine can
+/// hold it. True when it did.
+pub fn lm_grow(mut c: Config) -> bool needs { Sys, Api } {
+    if provider_name(c) != "llamacpp" { return false }
+    let id = route_now(c).model
+    let said = json_of(lm_plan_note(c, id))
+    let window = arg_i64(said, "window", 0)
+    let native = arg_i64(said, "native", 0)
+    if window <= 0 || window >= native || window != c.context_length.to_i64() { return false }
+    let (.Some(p), .Some(m)) = (lm_point(c), lm_find(c, id)) else { return false }
+    let next = native
+    for w in lm_ladder(native) { if w > window && w < next { next = w } }
+    let .Some(h) = lm_read(m.path) else { return false }
+    let b = lm_budget(lm_machine(c, true), lm_engine(c).backend, false)
+    if h.prof.weights + lm_window_bytes(h.prof, next, true) + LM_OVERHEAD > b.usable + (if b.shared { 0 } else { b.ram }) { return false }
+    // Someone else waits for an answer, or this one is slow as it is: below six words a second a
+    // longer conversation does not help anybody.
+    if lm_busy(p, id) ?? true { return false }
+    if lm_speed_now(p, id) is .Some(x) && x < 6.0 { return false }
+    if lm_state_put(c, "window_overrides", id, .Some("$next")) != "" { return false }
+    lm_rescan(c)
+    if lm_ready(c, 120) != "" { return false }
+    let now = lm_window(c, id)
+    if now <= window { return false }
+    c.context_length = now.to_u64()
+    true
+}
+
+priv fn lm_query(id: str) -> str { "model=${url_part(id)}&autoload=false" }
+
+/// Whether a loaded model works on something. `.None` when it does not say.
+priv fn lm_busy(p: LmPoint, id: str) -> Option<bool> needs { Api } {
+    let .Some(r) = lm_ask(p, "/slots?${lm_query(id)}", "", 5000) else { return .None }
+    if r.status == 400 { return .Some(false) }
+    if r.status != 200 { return .None }
+    for s in json_items(r.json()) { if arg_bool(s, "is_processing", false) { return .Some(true) } }
+    .Some(false)
+}
+
+priv fn lm_metric(text: str, name: str) -> Option<f64> {
+    for l in text.lines() { if l.starts_with("llamacpp:$name ") {
+        let n: Option<f64> = try std.num.parse_f64(l[name.len() + 10..].trim())
+        return n
+    } }
+    .None
+}
+
+priv fn lm_speed_now(p: LmPoint, id: str) -> Option<f64> needs { Api } {
+    let .Some(r) = lm_ask(p, "/metrics?${lm_query(id)}", "", 5000) else { return .None }
+    match lm_metric(std.text.from_utf8_lossy(r.body), "predicted_tokens_seconds") { .Some(x) if x > 0.0 => .Some(x), _ => .None }
+}
+
+// ── The keeper ──────────────────────────────────────────────────────────────────────────────────
+
+/// Plans every model and writes the engine's settings. The number of models it may hold at once.
+priv fn lm_write_plans(c: Config, e: LmEngine) -> i64 needs { Sys } {
+    let m = lm_machine(c, true)
+    let b = lm_budget(m, e.backend, false)
+    let now = lm_start_budget(m, e.backend, 0)
+    let all: Vec<LmStart> = []
+    for x in lm_staged(c) { if lm_start(c, x, b, now, e.tag) is .Some(s) { all.push(s) } }
+    let o = Obj.new()
+    let sizes: Vec<i64> = []
+    for s in all {
+        o.raw(s.id, "{\"window\":${s.window},\"spilled\":${s.spilled},\"refusal\":${js(s.refusal)},\"native\":${s.native},\"sees\":${s.sees}}")
+        if s.refusal.is_empty() { sizes.push(s.bytes) }
+    }
+    let _ = write_private_server("${lm_dir(c)}/presets.ini", lm_ini(all))
+    let _ = write_private_server("${lm_dir(c)}/plans.json", o.done())
+    // As many as fit whichever they are: two that do not would push each other out of the card.
+    sizes.sort()
+    let most = std.num.clamp(parsed_i64(c.at("local_runtime.models_max", "4")) ?? 4, 1, 16)
+    let held: i64 = 0
+    let n: i64 = 0
+    while n < most && n < sizes.len().to_i64() {
+        held += sizes[sizes.len() - 1 - n.to_u64()]
+        if held > b.usable { break }
+        n += 1
+    }
+    std.num.max(n, 1)
+}
+
+priv fn lm_say(c: Config, p: LmPoint) needs { std.sys.Fs } {
+    let o = Obj.new()
+    o.text("base_url", p.base)
+    o.text("api_key", p.key)
+    o.num("keeper", p.keeper.to_i64())
+    o.num("pid", p.pid.to_i64())
+    o.text("state", p.state)
+    o.text("why", p.why)
+    o.num("models_max", p.models_max)
+    let _ = write_private_server("${lm_dir(c)}/server.json", o.done())
+}
+
+/// Whether some process that uses the engine is still there. Those that are gone are forgotten.
+priv fn lm_used(c: Config) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let all: Vec<std.sys.DirEntry> = std.sys.Fs.list("${lm_dir(c)}/users") ?? []
+    let out = false
+    for e in all { if is_alive(parsed_u64(e.name) ?? 0) { out = true } else { let _: Option<()> = try std.sys.Fs.remove("${lm_dir(c)}/users/${e.name}") } }
+    out
+}
+
+/// What the engine needs of the surroundings. No keys and passwords: it is a program from outside.
+priv fn lm_engine_env(c: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in c.env_text[..c.env_own].clone().split("\n") {
+        let k = std.text.ascii_upper_str(l.split("=")[0])
+        let keep = is_one(k, ["PATH", "HOME", "USER", "LANG", "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES", "COMSPEC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "LD_LIBRARY_PATH", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "DISPLAY"])
+        if keep || [true for p in ["LC_", "CUDA_", "GGML_", "VK_", "HIP_", "ROCR_", "HSA_", "NVIDIA_", "OMP_", "__NV", "MESA_", "LLAMA_LOG_"] if k.starts_with(p)].len() > 0 { out.push(l.clone()) }
+    }
+    out
+}
+
+priv fn lm_tail(c: Config) -> str needs { std.sys.Fs } {
+    let text = clip_tail(std.text.from_utf8_lossy(std.sys.Fs.read("${lm_dir(c)}/llama-server.log") ?? []), 3000)
+    let out = ""
+    for l in text.lines() { if !l.trim().is_empty() && (out.is_empty() || std.text.ascii_lower_str(l).contains("error") || std.text.ascii_lower_str(l).contains("fail")) { out = l.trim() } }
+    clip(std.text.escape_term_hazards(out), 300)
+}
+
+/// `bhermes local keep`
+pub fn lm_keep_running(given: Config, sig: i32) -> u8 needs { Sys, Api } {
+    let c = given.clone()
+    let me = std.sys.Process.pid().to_u64()
+    let _: Option<()> = try make_private_dir(lm_dir(c))
+    if lm_point(c) is .Some(_) { return 0 }
+    // One keeper only. Whoever holds the file goes on; the system lets go of it when a process ends.
+    let lock = match try std.sys.Fs.lock_path("${lm_dir(c)}/keeper.lock") { .Ok(l) => l, .Err(_) => return 1 }
+    defer std.sys.Fs.Lock.release(move lock)
+    // While this one waited for it, everybody may have gone.
+    if (std.sys.Fs.exists("${lm_dir(c)}/off") ?? false) || !lm_used(c) { return 0 }
+    let old = std.num.max(arg_i64(lm_state(c, "server"), "pid", 0), 0).to_u64()
+    lm_kill(c, old)
+    let p = LmPoint { keeper: me, state: "starting", key: lm_key(c) }
+    lm_say(c, p)
+    let fails: i64 = 0
+    let lonely: i64 = 0
+    let code: u8 = 0
+    while true {
+        c = c.reload()
+        let e = lm_engine(c)
+        if e.exe.is_empty() {
+            p.state = "failed"
+            p.why = LM_NO_ENGINE.clone()
+            code = 1
+            break
+        }
+        let _: Option<()> = try std.sys.Fs.remove("${lm_dir(c)}/again")
+        p.models_max = lm_write_plans(c, e)
+        // Another program may have the usual port.
+        let port = std.num.clamp(parsed_i64(c.at("local_runtime.port", "$LM_PORT")) ?? LM_PORT, 1024, 65_000) + fails * 7
+        p.base = "http://127.0.0.1:$port/v1"
+        p.state = "starting"
+        let log = "${lm_dir(c)}/llama-server.log"
+        if lm_size(log) > 5_000_000 { let _: Option<()> = try std.sys.Fs.rename(log, "$log.old") }
+        let help = lm_out(std.sys.argv_command([e.exe.clone(), "--help"]), 30)
+        let cmd = std.sys.argv_command([e.exe.clone(), "--host", "127.0.0.1", "--port", "$port", "--api-key-file", "${lm_dir(c)}/.api_key", "--models-max", "${p.models_max}", "--models-autoload", "--metrics", "--slots", "--no-ui", "--jinja"])
+        if help.contains("--load-mode") { for a in ["--load-mode", "dio"] { cmd.args.push(a.clone()) } } else if help.contains("--direct-io") { cmd.args.push("-dio") }
+        for a in ["--models-preset", "${lm_dir(c)}/presets.ini"] { cmd.args.push(a.clone()) }
+        cmd.cwd = path_parent(e.exe) ?? ""
+        cmd.env = .Some(lm_engine_env(c))
+        let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log.clone(), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }) {
+            .Ok(x) => x
+            .Err(x) => {
+                p.state = "failed"
+                p.why = "$x"
+                code = 1
+                break
+            }
+        }
+        p.pid = child.pid().to_u64()
+        lm_say(c, p)
+        let born = now_s()
+        let end = ""
+        let idle: Map<str, (i64, str)> = Map.new()
+        let round: i64 = 0
+        let wants: i64 = 0
+        let ear = LmEar {}
+        while end.is_empty() {
+            round += 1
+            if lm_called(sig) { end = "stop" }
+            let over: Option<Option<std.sys.Exit>> = try child.try_wait()
+            if over is .Some(.Some(_)) || over is .None {
+                end = "gone"
+                break
+            }
+            if std.sys.Fs.exists("${lm_dir(c)}/off") ?? false { end = "stop" }
+            if p.state == "starting" {
+                if lm_ask(p, "/health", "", 3000) is .Some(r) && r.status == 200 && lm_loaded(p) is .Some(_) {
+                    p.state = "ready"
+                    p.why = ""
+                    lm_say(c, p)
+                    ear = lm_listen(c, p)
+                } else if now_s() - born > 180 { end = "gone" }
+                continue
+            }
+            if std.sys.Fs.exists("${lm_dir(c)}/again") ?? false {
+                // An answer that is being written may finish first, but not for ever.
+                if wants == 0 { wants = now_s() }
+                let busy = false
+                for m in lm_loaded(p) ?? [] { if lm_in_memory(m.1) && (lm_busy(p, m.0) ?? false) { busy = true } }
+                if !busy || now_s() - wants > 600 { end = "again" }
+            }
+            lm_hear(c, mut ear)
+            if round % 25 == 0 {
+                if lm_used(c) { lonely = 0 } else if lonely == 0 { lonely = now_s() } else if now_s() - lonely > 60 { end = "stop" }
+            }
+            if round % 50 == 0 { lm_sweep(p, mut idle) }
+            if round % 300 == 0 { lm_replan(c, e, p) }
+        }
+        if end == "gone" {
+            lm_kill(c, p.pid)
+            child.abort()
+            // One that ran for a while and then broke starts from the beginning.
+            fails = if now_s() - born > 300 { 1 } else { fails + 1 }
+            p.why = lm_tail(c)
+            if fails > 4 {
+                p.state = "failed"
+                code = 1
+                break
+            }
+            p.state = "starting"
+            lm_say(c, p)
+            let waits: Vec<i64> = [1, 5, 15, 60]
+            let wait: i64 = if !c.secret("BHERMES_TEST_FAST").is_empty() { 1 } else { waits[std.num.min(fails - 1, 3).to_u64()] * 5 }
+            let off = false
+            for _n in 0..wait {
+                if std.sys.Fs.exists("${lm_dir(c)}/off") ?? false { off = true }
+                if off || lm_called(sig) {
+                    off = true
+                    break
+                }
+            }
+            if off { break }
+            continue
+        }
+        p.state = "starting"
+        lm_say(c, p)
+        lm_kill(c, p.pid)
+        child.abort()
+        if end == "stop" { break }
+    }
+    // The last word stays for whoever waits for it, but nobody keeps the engine any more.
+    if code == 0 { let _: Option<()> = try std.sys.Fs.remove("${lm_dir(c)}/server.json") } else {
+        p.pid = 0
+        lm_say(c, p)
+    }
+    code
+}
+
+/// Waits a fifth of a second. True when this process is asked to end.
+priv fn lm_called(sig: i32) -> bool needs { std.sys.Poll, std.tasks.Tasks } {
+    if sig < 0 {
+        mcp_pause(200)
+        return false
+    }
+    let p = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return false }
+    defer { let _: Option<()> = try std.sys.Poll.close(mut p) }
+    let _: Option<()> = try std.sys.Poll.register(mut p, sig, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    let got: Vec<std.sys.PollEvent> = []
+    let _: Option<u64> = try std.sys.Poll.wait(mut p, mut got, .Some(200_000_000))
+    !got.is_empty()
+}
+
+/// Gives back the memory of a model that nobody asked anything for a quarter of an hour.
+priv fn lm_sweep(p: LmPoint, mut idle: Map<str, (i64, str)>) needs { Api, std.sys.Clock } {
+    for m in lm_loaded(p) ?? [] {
+        if !is_one(m.1, ["loaded", "ready"]) {
+            idle.remove(m.0)
+            continue
+        }
+        let now = (std.sys.Clock.now() / 1_000_000).to_i64()
+        let .Some(busy) = lm_busy(p, m.0) else { continue }
+        let text = match lm_ask(p, "/metrics?${lm_query(m.0)}", "", 5000) { .Some(r) => std.text.from_utf8_lossy(r.body), .None => continue }
+        // A short answer fits between two looks. The counters tell of it.
+        let sum = "${lm_metric(text, "prompt_tokens_total") ?? 0.0}/${lm_metric(text, "tokens_predicted_total") ?? 0.0}"
+        let old = idle.lookup(m.0) ?? (now, "")
+        if busy || old.1 != sum {
+            idle.insert(m.0.clone(), (now, sum))
+            continue
+        }
+        if now - old.0 >= LM_IDLE_MS {
+            let _ = lm_ask(p, "/models/unload", "{\"model\":${js(m.0)}}", 60_000)
+            idle.remove(m.0)
+        }
+    }
+}
+
+/// Other programs took or gave back memory: the next start of a model is planned anew. Only while
+/// none is loaded, because the engine ends a model whose settings change.
+priv fn lm_replan(c: Config, e: LmEngine, p: LmPoint) needs { Sys, Api } {
+    for m in lm_loaded(p) ?? [("", "loaded")] { if lm_in_memory(m.1) { return } }
+    let file = "${lm_dir(c)}/presets.ini"
+    let was = std.sys.Fs.read_text(file) ?? ""
+    let _ = lm_write_plans(c, e)
+    if (std.sys.Fs.read_text(file) ?? "") != was { let _ = lm_ask(p, "/models?reload=1", "", 10_000) }
+}
+
+test "the engine gets no keys and its numbers are read" {
+    let c = test_config("local-env")
+    c.env_text = "PATH=/bin\nOPENAI_API_KEY=sk-1\nCUDA_VISIBLE_DEVICES=0\nHOME=/h\nAWS_SECRET=x\n"
+    c.env_own = c.env_text.len()
+    assert std.text.join(lm_engine_env(c), " ") == "PATH=/bin CUDA_VISIBLE_DEVICES=0 HOME=/h"
+    assert lm_metric("# TYPE x\nllamacpp:tokens_predicted_total 12\n", "tokens_predicted_total") is .Some(x) && x == 12.0
+    assert lm_metric("llamacpp:tokens_predicted_total_x 12\n", "tokens_predicted_total") is .None
+}

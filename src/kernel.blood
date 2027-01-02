@@ -20,9 +20,19 @@ if sys.argv[4] != "-":
         return k.startswith(SAFE) and not re.match(r"[A-Za-z][\w+.-]*://[^/\s]*:[^/\s]*@", v)
     env = {k: v for k, v in os.environ.items() if keep(k, v)}
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
-    try: os.setsid()
-    except OSError: pass
-    os.execve(sys.executable, [sys.executable, sys.argv[0], KDIR, sys.argv[2], sys.argv[3], "-"], env)
+    if os.name == "nt":
+        # A program cannot become another one there, so the secrets are dropped from this one.
+        WIN = set("SYSTEMROOT SYSTEMDRIVE WINDIR COMSPEC PATHEXT OS USERPROFILE USERNAME HOMEDRIVE HOMEPATH APPDATA LOCALAPPDATA PROGRAMDATA ALLUSERSPROFILE PUBLIC PROGRAMFILES PROGRAMFILES(X86) PROGRAMW6432 COMMONPROGRAMFILES PROCESSOR_ARCHITECTURE NUMBER_OF_PROCESSORS COMPUTERNAME".split())
+        for k in list(os.environ):
+            if k not in env and k.upper() not in WIN: del os.environ[k]
+        os.environ.update({k: v for k, v in env.items() if k not in os.environ})
+        # Bash counts processes in its own way, so the agent reads the number from here.
+        with open(os.path.join(KDIR, "pid"), "w") as f: f.write(str(os.getpid()))
+        for s in (sys.stdin, sys.stdout, sys.stderr): s.reconfigure(encoding="utf-8", newline="\n")
+    else:
+      try: os.setsid()
+      except OSError: pass
+      os.execve(sys.executable, [sys.executable, sys.argv[0], KDIR, sys.argv[2], sys.argv[3], "-"], env)
 import io, json, linecache, shutil, threading, time, traceback
 CAP = 5_000_000
 STATE = {"n": 0, "cell": False}
@@ -36,6 +46,15 @@ def put(name, value):
     os.replace(path + ".t", path)
 
 def orphaned():
+    if os.name == "nt":
+        if HOST < 2: return False
+        import ctypes
+        k = ctypes.WinDLL("kernel32"); k.OpenProcess.restype = ctypes.c_void_p
+        h = k.OpenProcess(0x00100000, False, HOST)
+        if not h: return ctypes.get_last_error() != 5 and k.GetLastError() != 5
+        gone = k.WaitForSingleObject(ctypes.c_void_p(h), 0) == 0
+        k.CloseHandle(ctypes.c_void_p(h))
+        return gone
     try: os.kill(HOST, 0)
     except ProcessLookupError: return HOST > 1
     except OSError: pass
@@ -124,7 +143,7 @@ def main():
             os.dup2(f, fd)
             os.close(f)
             raws.append(Capped(fd))
-        sys.stdout, sys.stderr = (io.TextIOWrapper(r, encoding="utf-8", errors="replace", line_buffering=True) for r in raws)
+        sys.stdout, sys.stderr = (io.TextIOWrapper(r, encoding="utf-8", errors="replace", line_buffering=True, newline="\n") for r in raws)
         streams = sys.stdout, sys.stderr
         code, name = cell["code"], "<cell-%d>" % count
         linecache.cache[name] = (len(code), None, io.StringIO(code, newline=None).readlines(), name)
@@ -192,13 +211,12 @@ priv fn script_table() -> Vec<(str, str, str)> { [
 
 /// Starts a kernel in the folder `$1` and prints its process id. The saved shell state gives the
 /// virtual environment the terminal uses. On this machine the kernel ends when the agent is gone.
-const KERNEL_START: str = r#"k=$1; umask 077; mkdir "$k" || exit 1
-printf %s "$7" > "$k/runner.py"; printf %s "$8" > "$k/hermes_tools.py"
+const KERNEL_START: str = r#"k=$1; umask 077; [ -z "$7" ] || { mkdir "$k" || exit 1; printf %s "$7" > "$k/runner.py"; printf %s "$8" > "$k/hermes_tools.py"; }
 [ -f "$3/env" ] && . "$3/env" >/dev/null 2>&1; set +eu
 py=; if [ "$4" = project ]; then for v in "$VIRTUAL_ENV" "$CONDA_PREFIX"; do [ -n "$v" ] && [ -x "$v/bin/python" ] && py=$v/bin/python && break; done; d=$2; else d=$k/work; mkdir "$d"; fi
 [ -n "$py" ] || py=$(type -P python3 || type -P python) || { echo "no Python found"; exit 9; }
 cd -- "$d" 2>/dev/null || cd || exit 1
-umask 022; h=0; [ -z "$9" ] || h=$PPID
+umask 022; h=0; [ -z "$9" ] || h=$PPID; [ "$9" = here ] || [ -z "$9" ] || h=$9
 "$py" "$k/runner.py" "$k" "$h" "$5" "$6" </dev/null >"$k/err" 2>&1 &
 echo "pid=$!""#
 
@@ -212,7 +230,9 @@ i=0; while [ $i -lt "$4" ]; do
 done; echo wait"#
 
 /// Ends the kernel in `$1` with all it started. Its process id may belong to somebody else by now.
+/// Windows takes a moment to let go of its files, which are removed next.
 const KERNEL_STOP: str = r#"[ -n "$2" ] || exit 0
+[ ! -e "/proc/$2/winpid" ] || { [ ! -s "$1/pid" ] || /c/Windows/System32/taskkill.exe /F /T /PID "$(cat "$1/pid")"; kill -KILL "$2"; sleep 0.3; exit; } >/dev/null 2>&1
 if [ -r "/proc/$2/cmdline" ]; then tr '\0' ' ' < "/proc/$2/cmdline" | grep -qF -- "$1" || exit 0
 elif [ -d /proc/self ]; then :; else ps -o args= -p "$2" 2>/dev/null | grep -qF -- "$1" || exit 0; fi
 kill -KILL -- "-$2" 2>/dev/null"#
@@ -246,16 +266,20 @@ priv fn save_kernel(c: Config, sid: str, k: Kernel) needs { std.sys.Fs } {
     let _: Option<()> = try std.sys.Fs.write_atomic("${shell_dir(c, sid)}/kernel.json", o.done())
 }
 
+/// The process number of a kernel on this machine. On Windows Python writes its own into a file,
+/// because bash names another, and there is none until it has.
+priv fn kernel_number(k: Kernel) -> Option<u64> needs { std.sys.Fs } { parsed_u64(if on_windows() { std.sys.Fs.read_text("${k.dir}/pid") ?? "" } else { k.pid.clone() }) }
+
 /// Ends a kernel. Works for a turn that was cancelled too.
-priv fn stop_kernel(p: Place, k: Kernel) needs { std.sys.Process } {
+priv fn stop_kernel(c: Config, p: Place, k: Kernel) needs { std.sys.Process } {
     if parsed_i64(k.pid) is .None { return }
     let cmd = p.command(KERNEL_STOP, [k.dir.clone(), k.pid.clone()], false)
     cmd.timeout_ns = 10_000_000_000
-    let _: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    let _: Option<std.sys.Output> = try std.sys.Process.run_status(hosted(c, cmd))
 }
 
 priv fn drop_kernel(c: Config, p: Place, k: Kernel) needs { std.sys.Fs, std.sys.Process } {
-    stop_kernel(p, k)
+    stop_kernel(c, p, k)
     let _: Option<()> = try std.sys.Fs.remove("${shell_dir(c, p.sid)}/kernel.json")
     if !k.dir.starts_with("${p.state}/k-") { return }
     if p.is_local() {
@@ -263,7 +287,7 @@ priv fn drop_kernel(c: Config, p: Place, k: Kernel) needs { std.sys.Fs, std.sys.
     } else {
         let cmd = p.command("rm -rf -- \"$$1\"", [k.dir.clone()], false)
         cmd.timeout_ns = 10_000_000_000
-        let _: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+        let _: Option<std.sys.Output> = try std.sys.Process.run_status(hosted(c, cmd))
     }
 }
 
@@ -291,7 +315,19 @@ priv fn start_kernel(c: Config, mut p: Place, cwd: str, mode: str, allowed: Vec<
     let k = Kernel { dir: "${p.state}/k-${new_id()}", pid: "", place: p.id.clone(), mode: mode.clone() }
     let pass = std.text.join(passed_names(c), ",")
     let idle = parsed_i64(c.at("code_execution.kernel_idle_timeout", "1800")) ?? 1800
-    let args: Vec<str> = [k.dir.clone(), cwd.clone(), p.state.clone(), mode.clone(), "${if idle > 0 { idle } else { 1800 }}", if pass.is_empty() { "," } else { pass }, KERNEL_RUNNER.clone(), stub_module(allowed), if p.is_local() { "here" } else { "" }]
+    // The programs are too long for a command line of Windows.
+    let (runner, tools) = (KERNEL_RUNNER.clone(), stub_module(allowed))
+    if on_windows() && p.is_local() {
+        let wrote: std.Result<(), std.sys.IoError> = try {
+            make_private_dir(k.dir)?
+            std.sys.Fs.write_atomic("${k.dir}/runner.py", runner)?
+            std.sys.Fs.write_atomic("${k.dir}/hermes_tools.py", tools)?
+        }
+        if wrote is .Err(e) { fail PlaceError { why: "The Python kernel could not start: $e" } }
+        runner = ""
+        tools = ""
+    }
+    let args: Vec<str> = [k.dir.clone(), cwd.clone(), p.state.clone(), mode.clone(), "${if idle > 0 { idle } else { 1800 }}", if pass.is_empty() { "," } else { pass }, runner, tools, if p.is_local() { if on_windows() { "${std.sys.Process.pid()}" } else { "here" } } else { "" }]
     let r = in_place(c, mut p, KERNEL_START, args, .None, 60_000_000_000)?
     k.place = p.id.clone()
     let at = (try r.out.rfind("pid=")).ok()
@@ -302,7 +338,7 @@ priv fn start_kernel(c: Config, mut p: Place, cwd: str, mode: str, allowed: Vec<
 }
 
 /// A process that ended but that nobody has collected yet does not count.
-priv fn is_alive(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+pub fn is_alive(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
     pid > 1 && (try std.sys.Process.kill(pid, 0)).ok() is .Some(_) && !(std.sys.Fs.read_text("/proc/$pid/stat") ?? "").contains(") Z ")
 }
 
@@ -321,9 +357,9 @@ priv fn talk(c: Config, mut p: Place, mut k: Kernel, text: str, until: u64) -> H
             std.sys.Fs.rename("${k.dir}/i.$n.t", "${k.dir}/i.$n")?
         }
         if sent is .None { return .Dead }
-        let pid = parsed_u64(k.pid) ?? 0
         let pause: u64 = 500_000
         let checked = std.sys.Clock.now()
+        let asked = checked
         loop {
             let got: Option<Vec<u8>> = try std.sys.Fs.read(answer)
             if got is .Some(b) { return .Answer(std.text.from_utf8_lossy(b.view_of())) }
@@ -334,7 +370,8 @@ priv fn talk(c: Config, mut p: Place, mut k: Kernel, text: str, until: u64) -> H
                 checked = now
                 // Python's own output has a limit. This is for programs that the script started.
                 for f in ["out", "err"] { if (try std.sys.Fs.stat("${k.dir}/$f")).ok() is .Some(s) && s.len > 500_000_000 { return .Dead } }
-                if !is_alive(pid) && !(std.sys.Fs.exists(answer) ?? false) { return .Dead }
+                let lives = match kernel_number(k) { .Some(n) => is_alive(n), .None => now - asked < 20_000_000_000 }
+                if !lives && !(std.sys.Fs.exists(answer) ?? false) { return .Dead }
             }
             let slept: Option<()> = try std.tasks.sleep(std.time.nanos(pause))
             if slept is .None { return .Stopped }
@@ -439,7 +476,7 @@ pub fn run_code(mut ag: Agent, a: std.json.Value) -> str needs { Sys, sql.Db, Ll
             drop_kernel(c, p, old)
             reset = true
         } else {
-            let live = if p.is_local() { is_alive(parsed_u64(old.pid) ?? 0) } else { old.place == p.id }
+            let live = if p.is_local() { is_alive(kernel_number(old) ?? 0) } else { old.place == p.id }
             let idle = disk_stat(c, mut p, "${old.dir}/idle").kind == "file"
             if live && !idle && disk_stat(c, mut p, old.dir).kind == "dir" {
                 k = old
@@ -496,7 +533,7 @@ pub fn run_code(mut ag: Agent, a: std.json.Value) -> str needs { Sys, sql.Db, Ll
     if end == "died" && std.tasks.scope_cancelled() { end = "interrupted" }
     let killed = end == "timeout" || end == "interrupted" || end == "died"
     // First: nothing may run past the limit while its output is read.
-    if killed { stop_kernel(p, k) }
+    if killed { stop_kernel(c, p, k) }
     k.count += 1
     let out = redact_output(c, said(c, mut p, k, "out"), "")
     let err = clip_middle(redact_output(c, said(c, mut p, k, "err"), ""), 10_000, "")
@@ -604,16 +641,20 @@ test "scripts keep their state and call tools, here and in a sandbox" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Web.Fake, Api.Off, Front.Nobody, Llm.Script([]) } {
         open_store()?
         for backend in ["local", "docker"] {
+            if backend == "docker" && !(std.sys.Fs.exists("/root") ?? false) { std.sys.Stdio.eprintln("not checked here, no /root for the stand-in: scripts in a container"); continue }
             let c = test_config("kernel-$backend")
             c.env_text = "MY_KEY=sesame\nHERMES_DOCKER_BINARY=${c.home}/bin/fake\n"
+            if on_windows() { c.env_text.push("TMP=${test_tmp()}\n") }
             c.yaml_text = "terminal:\n  backend: $backend\n  env_passthrough: [MY_KEY]\napprovals:\n  unattended_mode: approve\n  deny: [\"git clean*\"]\n"
             fake_place(c)?
-            let _: Option<()> = try std.sys.Fs.remove("/tmp/bh-kernel.txt")
-            let ag = Agent.new(c, "kern", "/tmp", .Deny, "")
+            let _: Option<()> = try std.sys.Fs.remove("${test_tmp()}/bh-kernel.txt")
+            let ag = Agent.new(c, "kern", test_tmp(), .Deny, "")
             close_shell(c, "kern")
             let r = run_code(mut ag, cell("import os, subprocess\nx = 41\nprint('hé', os.environ.get('MY_KEY'), os.environ.get('SSH_AUTH_SOCK'), len([k for k in os.environ if 'TOKEN' in k]))\nsubprocess.run(['echo', 'from a child'])"))
+            let _ = test_note(r.contains("\"status\":\"success\""), r)
             assert r.contains(r#""status":"success","output":"hé sesame None 0\nfrom a child\n","exit_code":0,"tool_calls_made":0"#) && r.contains("\"reused\":false")
             let r = run_code(mut ag, cell("from hermes_tools import *\nfrom hermes_tools import shell_quote\nx += 1\nwrite_file('/tmp/bh-kernel.txt', 'a\\nb|c\\n')\nr = read_file('/tmp/bh-kernel.txt')\nt = terminal('echo ' + shell_quote('it\\'s $$HOME'))\nprint(x, repr(r['text']), r['total_lines'], t['output'], t['exit_code'])\nprint(len(search_files('b.c', path='/tmp/bh-kernel.txt')['matches']))\nprint(terminal('false', timeout=5)['exit_code'], 'error' in read_file('/nope'))"))
+            let _ = test_note(r.contains(r#""output":"42 "#), r)
             assert r.contains(r#""output":"42 'a\\nb|c' 2 it's $HOME 0\n1\n1 True\n""#) && r.contains("\"tool_calls_made\":6") && r.contains("\"reused\":true") && r.contains("\"execution_count\":2") && r.contains(r#""tool_errors":[{"tool":"read_file""#)
             // A forbidden command from a script is stopped like any other.
             let r = run_code(mut ag, cell("from hermes_tools import terminal\nprint(terminal('git clean -n'))"))
@@ -627,22 +668,28 @@ test "scripts keep their state and call tools, here and in a sandbox" {
             let r = run_code(mut ag, cell("import time\nprint('partial')\ntime.sleep(60)"))
 
             assert r.contains("\"status\":\"timeout\"") && r.contains("partial\\n\\n\\n⏰ Cell timed out after 2s") && r.contains("\"exit_code\":-1")
+            // Two seconds are short for a new Python on a busy computer.
+            ag.cfg.yaml_text = ag.cfg.yaml_text.replace("timeout: 2\n", "timeout: 30\n")
             let r = run_code(mut ag, cell("print('x' in globals())\nraise SystemExit(0)"))
             assert r.contains("False") && r.contains("\"ended\":true") && r.contains("\"reused\":false")
             let r = run_code(mut ag, cell("import os\nprint('bye')\nos._exit(3)"))
             assert r.contains("The session kernel died") && r.contains("bye")
             let r = run_code(mut ag, cell("for i in range(20000): print('line', i)"))
+            let _ = test_note(r.contains("line 19999"), clip(r, 1500))
             assert r.contains("\"stdout_truncated\":true") && r.contains("FULL output saved to ") && r.contains("line 19999")
             let _ = run_code(mut ag, cell("open('/tmp/bh_mod.py','w').write('v = 1'); import sys; sys.path.append('/tmp'); import bh_mod"))
             let r = run_code(mut ag, cell("import os; os.utime('/tmp/bh_mod.py', (5, 5))"))
             let r = run_code(mut ag, cell("print(bh_mod.v)"))
+            let _ = test_note(r.contains("Edited on disk"), r)
             assert r.contains("Edited on disk after this kernel imported it: bh_mod.")
             let .Some(k) = load_kernel(c, "kern") else { assert false; return }
+            let number = kernel_number(k) ?? 0
+            assert backend != "local" || is_alive(number)
             close_shell(c, "kern")
-            std.sys.Clock.sleep(std.time.millis(100))
-            assert !is_alive(parsed_u64(k.pid) ?? 0) && !(std.sys.Fs.exists(k.dir)?)
+            std.sys.Clock.sleep(std.time.millis(if on_windows() { 1000 } else { 100 }))
+            assert !is_alive(number) && !(std.sys.Fs.exists(k.dir)?)
         }
-        let ag = Agent.new(test_config("kernel-no"), "kern", "/tmp", .Deny, "")
+        let ag = Agent.new(test_config("kernel-no"), "kern", test_tmp(), .Deny, "")
         assert run_code(mut ag, cell("print(1)")).contains("BLOCKED: execute_code runs arbitrary local Python") && run_code(mut ag, cell(" ")).contains("No code provided")
     }
 }

@@ -90,7 +90,7 @@ priv fn snapshot_git(c: Config, dir: str, script: str, more: Vec<str>, input: Op
     let cmd = std.sys.command("bash")
     cmd.args = ["--norc", "--noprofile", "-c", "$CHECKPOINT_ENV$script", "bhermes", checkpoint_store(c), dir.clone(), project_id(dir)]
     for m in more { cmd.args.push(m.clone()) }
-    match try run_with_input(cmd, input, 120_000_000_000) { .Ok(r) => r, .Err(e) => Ran { code: -1, out: "$e", timed_out: false } }
+    match try run_with_input(hosted(c, cmd), input, 120_000_000_000) { .Ok(r) => r, .Err(e) => Ran { code: -1, out: "$e", timed_out: false } }
 }
 
 priv struct Project { id: str, dir: str, created: i64, touched: i64 }
@@ -127,7 +127,7 @@ priv fn checkpoint_ready(c: Config) -> bool needs { std.sys.Fs, std.sys.Process 
         let cmd = std.sys.command("bash")
         cmd.args = ["--norc", "--noprofile", "-c", "umask 077; unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null; git init -q --bare \"$$1\" && mkdir -p \"$$1/indexes\" \"$$1/projects\" \"$$1/info\"", "bhermes", s.clone()]
         cmd.timeout_ns = 30_000_000_000
-        let r: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+        let r: Option<std.sys.Output> = try std.sys.Process.run_status(hosted(c, cmd))
         if !(r is .Some(o) && o.status is .Code(0)) { return false }
     }
     // Every byte is kept as it is, whatever the project's .gitattributes say about line ends.
@@ -144,15 +144,15 @@ pub fn checkpoint_dir(c: Config, dir: str) -> str needs { std.sys.Fs } {
     if !best.is_empty() { return best }
     let home = real_path(c.user_home)
     let up = at.clone()
-    while up != "/" && !is_inside(home, up) {
+    while !is_root_path(up) && !is_inside(home, up) {
         for m in [".git", "pyproject.toml", "package.json", "Cargo.toml", "go.mod", "Makefile", "pom.xml", ".hg", "Gemfile"] { if std.sys.Fs.exists("$up/$m") ?? false { return up } }
-        up = match try std.path.parent(up) { .Ok(u) => u, .Err(_) => break }
+        up = match try path_parent(up) { .Ok(u) => u, .Err(_) => break }
     }
     at
 }
 
 /// Whether `path` is `dir` or below it.
-priv fn is_inside(path: str, dir: str) -> bool { path == dir || dir == "/" || path.starts_with("$dir/") }
+priv fn is_inside(path: str, dir: str) -> bool { under(path, dir) }
 
 /// Runs `take` alone: agents of other processes use the same store.
 priv fn store_lock(c: Config) -> Option<std.os.Fd> needs { std.sys.Fs } {
@@ -324,8 +324,8 @@ pub fn restore_checkpoint(c: Config, k: Checkpoint, cwd: str, file: str, all: bo
     if !file.is_empty() {
         if file.starts_with("/") { out.error = "File path must be relative, got absolute path: '$file'"; return out }
         // A name as the diff prints it, or one seen from the current folder.
-        let rel = std.path.normalize(file)
-        if held.lookup(rel) is .None { rel = std.path.normalize("${real_path(cwd)}/$file"); rel = if is_inside(rel, k.dir) && rel != k.dir { rel[k.dir.len() + 1..].clone() } else { "" } }
+        let rel = tidy_path(file)
+        if held.lookup(rel) is .None { rel = tidy_path("${real_path(cwd)}/$file"); rel = if is_inside(rel, k.dir) && rel != k.dir { rel[k.dir.len() + 1..].clone() } else { "" } }
         if rel.is_empty() || rel.starts_with("../") || !is_inside(real_path("${k.dir}/$rel"), k.dir) { out.error = "File path escapes the working directory via traversal: '$file'"; return out }
         for h in held.keys() { if h == rel || h.starts_with("$rel/") { wanted.push(h.clone()) } }
         if wanted.is_empty() { out.error = "Restore selection matched no files in checkpoint: $file"; return out }
@@ -333,7 +333,7 @@ pub fn restore_checkpoint(c: Config, k: Checkpoint, cwd: str, file: str, all: bo
         let d = snapshot_git(c, k.dir, CHECKPOINT_DIFF, [k.hash.clone(), "names", "${checkpoint_num(c, "max_file_size_mb", 10) * 1_048_576}"], .None)
         if d.code != 0 { out.error = "Could not compute changed files: ${clip(d.out.trim(), 500)}"; return out }
         for n in d.out.split("\u{0}") { if !n.is_empty() { wanted.push(n.clone()) } }
-        let hidden = hidden_by_user(k.dir, wanted)
+        let hidden = hidden_by_user(c, k.dir, wanted)
         let rest: Vec<str> = []
         for n in wanted { if !has_item(hidden, n) { rest.push(n.clone()) } }
         wanted = rest
@@ -374,7 +374,7 @@ pub fn restore_checkpoint(c: Config, k: Checkpoint, cwd: str, file: str, all: bo
     let _ = take_checkpoint(c, k.dir, "pre-rollback snapshot (restoring to ${k.hash[..8]})")
     for n in gone {
         let path = "${k.dir}/$n"
-        let up = match try std.path.parent(path) { .Ok(u) => u, .Err(_) => continue }
+        let up = match try path_parent(path) { .Ok(u) => u, .Err(_) => continue }
         if is_inside(real_path(up), k.dir) && (try std.sys.Fs.remove(path)) is .Ok(_) { out.files.push(n.clone()) } else { out.failed.push(n.clone()) }
     }
     let r = snapshot_git(c, k.dir, CHECKPOINT_BACK, [k.hash.clone()], .Some(nul_list(wanted)))
@@ -384,14 +384,14 @@ pub fn restore_checkpoint(c: Config, k: Checkpoint, cwd: str, file: str, all: bo
     out
 }
 
-priv fn hidden_by_user(dir: str, names: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn hidden_by_user(c: Config, dir: str, names: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let out: Vec<str> = []
     if names.is_empty() { return out }
     let asked = names.clone()
     asked.push(".")
     let cmd = std.sys.command("bash")
     cmd.args = ["--norc", "--noprofile", "-c", CHECKPOINT_HIDDEN.clone(), "bhermes", dir.clone()]
-    let r: Option<Ran> = try run_with_input(cmd, .Some(nul_list(asked)), 30_000_000_000)
+    let r: Option<Ran> = try run_with_input(hosted(c, cmd), .Some(nul_list(asked)), 30_000_000_000)
     let .Some(r) = r else { return out }
     let f = r.out.split("\u{0}")
     let i: u64 = 0
@@ -473,10 +473,10 @@ pub fn prune_checkpoints(c: Config, days: i64, orphans: bool) -> (i64, i64) need
     (gone, old)
 }
 
-priv fn folder_size(path: str) -> i64 needs { std.sys.Process } {
+priv fn folder_size(c: Config, path: str) -> i64 needs { std.sys.Process } {
     let cmd = std.sys.command("du")
     cmd.args = ["-sk", path.clone()]
-    let r: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    let r: Option<std.sys.Output> = try std.sys.Process.run_status(hosted(c, cmd))
     match r { .Some(r) => (parsed_i64(before(r.stdout, "\t")) ?? 0) * 1024, .None => 0 }
 }
 
@@ -539,7 +539,7 @@ pub fn checkpoints_command(cfg: Config, args: Vec<str>) -> u8 needs { std.sys.Fs
     all.sort_by { x, y => y.touched.cmp(x.touched) }
     match what {
         "" | "status" | "list" => {
-            let used = folder_size("$base/store")
+            let used = folder_size(c, "$base/store")
             say("Checkpoint base: $base\nTotal size:      ${size_text(std.num.max(used, 0).to_u64())}\nProjects:        ${all.len()}${if checkpoints_on(c) { "" } else { "\n\nCheckpoints are off. Turn them on in config.yaml: checkpoints: { enabled: true }" }}\n")
             if all.is_empty() { return 0 }
             say("\n  ${pad_after("WORKDIR", 60)}  COMMITS    LAST TOUCH  STATE\n")
@@ -560,17 +560,17 @@ pub fn checkpoints_command(cfg: Config, args: Vec<str>) -> u8 needs { std.sys.Fs
                 say("This will permanently delete the checkpoints of folders that cannot be reached now:\n\n$lost\nA folder can be out of reach because it was deleted, or because a drive or network share is not connected.\nPass --keep-orphans to prune stale entries only.\n")
                 if !confirm("Delete these orphan projects?") { return 1 }
             }
-            let was = folder_size("$base/store")
+            let was = folder_size(c, "$base/store")
             c.yaml_text = with_setting(c.yaml_text, "checkpoints", "max_total_size_mb", "$size")
             let .Some(fd) = store_lock(c) else { std.sys.Stdio.eprintln("bhermes: the checkpoint store cannot be used"); return 1 }
             defer { let _: Option<()> = try std.sys.Fs.close(move fd) }
             let (gone, old) = prune_checkpoints(c, days, !keep)
-            say("Scanned:         ${all.len()}\nDeleted orphan:  $gone\nDeleted stale:   $old\nBytes reclaimed: ${size_text(std.num.max(was - folder_size("$base/store"), 0).to_u64())}\n")
+            say("Scanned:         ${all.len()}\nDeleted orphan:  $gone\nDeleted stale:   $old\nBytes reclaimed: ${size_text(std.num.max(was - folder_size(c, "$base/store"), 0).to_u64())}\n")
             0
         }
         "clear" => {
             if !(std.sys.Fs.exists(base) ?? false) { say("Nothing to clear — checkpoint base does not exist.\n"); return 0 }
-            let used = folder_size(base)
+            let used = folder_size(c, base)
             say("This will delete the ENTIRE checkpoint base at $base\n  size:        ${size_text(std.num.max(used, 0).to_u64())}\n  projects:    ${all.len()}\n\nAll /rollback history for every working directory will be lost.\n")
             if !force && !confirm("Proceed?") { return 1 }
             if (try std.sys.Fs.remove_tree(base)) is .Err(_) { std.sys.Stdio.eprintln("bhermes: the checkpoint base could not be deleted"); return 2 }
@@ -584,7 +584,7 @@ pub fn checkpoints_command(cfg: Config, args: Vec<str>) -> u8 needs { std.sys.Fs
 test "a project goes back to a snapshot and the person's own edits stay" {
     provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let c = test_config("checkpoint")
-        c.user_home = "/tmp/bhermes-test-checkpoint/user"
+        c.user_home = "${test_tmp()}/bhermes-test-checkpoint/user"
         let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
         c.yaml_text = "checkpoints:\n  enabled: true\n  max_snapshots: 3\n  max_file_size_mb: 1\n"
         let w = "${c.home}/user/my proj"
@@ -626,7 +626,7 @@ test "a project goes back to a snapshot and the person's own edits stay" {
         let all = list_checkpoints(c, w)
         assert all.len() == 3 && all[0].reason == "step 3" && all[1].stat == "  (1 file, +1/-1)"
         let r = snapshot_git(c, w, "git fsck --full 2>&1 && git rev-list --count \"$$ref\"", [], .None)
-        assert r.code == 0 && r.out.trim().ends_with("3")
+        assert test_note(r.code == 0 && r.out.trim().ends_with("3"), "${r.code} ${r.out}")
         // The home folder is never taken.
         let home: Vec<str> = []
         checkpoint_before(c, mut home, c.user_home, "no")

@@ -1,0 +1,340 @@
+/// Signing in to a chat app from the messaging page: Telegram's ready-made bot, WhatsApp's linked device
+/// and Photon's code. Routes, steps and answers for Telegram and WhatsApp are those of Hermes Agent's
+/// `web_routers/messaging` (MIT, Nous Research); the ones for Photon are our own, since Hermes only has
+/// them on the command line. Each platform has one sign-in at a time, kept in a private file, because
+/// what it holds (a bot's token, a pairing code) is as good as the account.
+namespace bhermes
+
+const SIGNIN_SECS: i64 = 600
+
+priv fn signin_file(c: Config, p: str) -> str { "${c.home}/cache/signin-$p.json" }
+
+priv fn signin_read(c: Config, p: str) -> Rec needs { std.sys.Fs } { Rec.parse(std.sys.Fs.read_text(signin_file(c, p)) ?? "") ?? Rec.new() }
+
+priv fn signin_write(c: Config, p: str, r: Rec) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _: Option<()> = try std.sys.Fs.make_dir_all("${c.home}/cache")
+    store_private(signin_file(c, p), r.done())
+}
+
+/// True while the sign-in `id` is the one that goes on.
+pub fn signin_open(c: Config, p: str, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let r = signin_read(c, p)
+    !id.is_empty() && r.str("id") == id && r.int("until", 0) > now_ms() / 1000
+}
+
+/// Notes a step of a sign-in that still goes on.
+pub fn signin_note(c: Config, p: str, id: str, key: str, value: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let r = signin_read(c, p)
+    if r.str("id") != id { return }
+    r.put(key, value)
+    let _ = signin_write(c, p, r)
+}
+
+priv fn signin_end(c: Config, p: str) needs { std.sys.Fs } { let _: Option<()> = try std.sys.Fs.remove(signin_file(c, p)) }
+
+/// "qr", "code" or "" for a platform, and what the sign-in lacks.
+pub fn signin_way(c: Config, p: str) -> (str, str) {
+    match p {
+        "whatsapp" => ("qr", "")
+        "telegram" => if c.secret("TELEGRAM_ONBOARDING_URL").is_empty() { ("", "") } else { ("qr", "") }
+        "photon" => ("code", if c.secret("PHOTON_CLIENT_ID").is_empty() { "Signing in needs PHOTON_CLIENT_ID, a client id that Photon gave you. Without it, copy the project id and secret from app.photon.codes." } else { "" })
+        _ => ("", "")
+    }
+}
+
+priv fn signin_gone(c: Config, p: str) -> Res { Res.fail(404, "${chat_caps(c, p).label} setup session was not found. Start a new setup.") }
+
+/// Serves `/api/messaging/PLATFORM/onboarding/...`.
+pub fn signin_rest(c: Config, r: Req) -> Option<Res> needs { Sys, Api } {
+    let .Some(rest) = path_after(r.path, "/api/messaging/") else { return .None }
+    let parts = rest.split("/")
+    if parts.len() < 3 || parts[1] != "onboarding" || !is_one(parts[0], ["telegram", "whatsapp", "photon"]) { return .None }
+    let p = parts[0].clone()
+    let v = r.json()
+    if parts.len() == 3 && parts[2] == "start" && r.method == "POST" {
+        return .Some(match p { "telegram" => tg_signin(c, v), "whatsapp" => wp_signin(c, v), _ => ph_signin(c) })
+    }
+    let id = parts[2].clone()
+    let now = signin_read(c, p)
+    if r.method == "DELETE" && parts.len() == 3 {
+        if now.str("id") == id { signin_end(c, p) }
+        return .Some(Res.ok("{\"ok\":true}"))
+    }
+    if id.is_empty() || now.str("id") != id { return .Some(signin_gone(c, p)) }
+    if now.int("until", 0) <= now_ms() / 1000 {
+        signin_end(c, p)
+        return .Some(Res.fail(410, "${chat_caps(c, p).label} setup expired. Start a new setup."))
+    }
+    if parts.len() == 3 && r.method == "GET" { return .Some(match p { "telegram" => tg_signin_look(c, id, now), "whatsapp" => Res.ok(wp_signin_shape(now)), _ => ph_signin_look(c, id, now) }) }
+    if parts.len() == 4 && parts[3] == "apply" && r.method == "POST" { return .Some(match p { "telegram" => tg_signin_apply(c, now, v), "whatsapp" => wp_signin_apply(c, now, v), _ => ph_signin_apply(c, id, now, v) }) }
+    .None
+}
+
+priv fn signin_new(c: Config, p: str, mut r: Rec, secs: i64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if r.str("id").is_empty() { r.put("id", "${new_id()}${new_id()}") }
+    r.put_int("until", now_ms() / 1000 + secs)
+    signin_write(c, p, r)
+}
+
+priv fn stamp(secs: i64) -> str { "${std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })[..19]}Z" }
+
+/// Starts the gateway, or connects it anew, after the settings of `p` were written.
+priv fn signin_done(c: Config, p: str, more: str) -> Res needs { Sys } {
+    signin_end(c, p)
+    let verb = if gateway_pid(c).is_empty() { "start" } else { "restart" }
+    let started = start_action(c, "gateway-$verb", ["gateway", verb.clone()]).status == 200
+    Res.ok("{\"ok\":true,\"platform\":${js(p)},\"needs_restart\":${!started},\"restart_started\":$started,\"restart_action\":\"gateway-$verb\"$more}")
+}
+
+priv fn write_all_or(c0: Config, p: str, rows: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let c = c0.clone()
+    for x in rows { if (try gw_save_secret(mut c, x.0, x.1)) is .Err(e) { return e.why.clone() } }
+    if (try set_config(mut c, ["platforms", p.clone(), "enabled"], .Some("true"))) is .Err(e) { return e.why.clone() }
+    ""
+}
+
+// ---- Telegram ---------------------------------------------------------------------------------
+
+/// Telegram lets a bot make bots for people. Hermes runs such a bot behind a server of Nous Research,
+/// which hands out the token once. That server is not for us, so this works only with a server of one's
+/// own that answers the same way.
+priv fn tg_signin_call(c: Config, method: str, path: str, key: str, body: str) -> std.json.Value needs { Api } fails { ChatError } {
+    let base = c.secret("TELEGRAM_ONBOARDING_URL")
+    if base.is_empty() { fail ChatError { why: "Making a bot by scanning a code needs a server that owns a Telegram manager bot. Hermes uses one of Nous Research for it, which this program does not. Set TELEGRAM_ONBOARDING_URL to a server of your own, or make the bot with @BotFather and paste its token." } }
+    if !base.starts_with("https://") && !is_loopback_url(base) { fail ChatError { why: "TELEGRAM_ONBOARDING_URL must begin with https://" } }
+    let root = if base.ends_with("/") { base[..base.len() - 1].clone() } else { base }
+    let call = json_call(method, "$root$path", key, body)
+    call.timeout_ms = 20_000
+    chat_call(call, [key.clone()])?.json()
+}
+
+priv fn tg_signin(c: Config, v: std.json.Value) -> Res needs { Sys, Api } {
+    let name = clip(arg_str(v, "bot_name", "").trim(), 64)
+    let got = match try tg_signin_call(c, "POST", "/v1/telegram/pairings", "", "{\"bot_name\":${js(if name.is_empty() { "Hermes Agent" } else { name })}}") { .Ok(x) => x, .Err(e) => return Res.fail(if c.secret("TELEGRAM_ONBOARDING_URL").is_empty() { 400 } else { 502 }, e.why) }
+    let link = json_text(got, "deep_link")
+    let r = Rec.new()
+    for k in ["pairing_id", "poll_token", "expires_at"] { if json_text(got, k).is_empty() { return Res.fail(502, "Telegram setup service returned an incomplete response.") } }
+    // The link is opened on this computer, so it may only lead to Telegram.
+    if !link.starts_with("https://t.me/") && !link.starts_with("tg://") { return Res.fail(502, "Telegram setup service returned an incomplete response.") }
+    r.put("pairing", json_text(got, "pairing_id"))
+    r.put("poll_token", json_text(got, "poll_token"))
+    r.put("expires_at", json_text(got, "expires_at"))
+    if !signin_new(c, "telegram", mut r, 900) { return Res.fail(500, "The sign-in could not be stored") }
+    let payload = json_text(got, "qr_payload")
+    if payload.is_empty() { payload = link.clone() }
+    Res.ok("{\"pairing_id\":${js(r.str("id"))},\"suggested_username\":${js(json_text(got, "suggested_username"))},\"deep_link\":${js(link)},\"qr_payload\":${js(payload)},\"qr_rows\":${strings_json(qr_rows(payload))},\"expires_at\":${js(json_text(got, "expires_at"))}}")
+}
+
+priv fn strings_json(v: Vec<str>) -> str { std.json.encode<Vec<str>>(v) }
+
+priv fn tg_signin_ready(r: Rec) -> Res { Res.ok("{\"status\":\"ready\",\"bot_username\":${js_or_null(r.str("bot"))},\"owner_user_id\":${js_or_null(r.str("owner"))},\"expires_at\":${js(r.str("expires_at"))}}") }
+
+priv fn js_or_null(s: str) -> str { if s.is_empty() { "null" } else { js(s) } }
+
+priv fn is_number(s: str) -> bool { !s.is_empty() && s.len() < 20 && std.bytes.of_str(s).all({ b => b >= '0' && b <= '9' }) }
+
+priv fn tg_signin_look(c: Config, id: str, r: Rec) -> Res needs { Sys, Api } {
+    if !r.str("token").is_empty() { return tg_signin_ready(r) }
+    let got = match try tg_signin_call(c, "GET", "/v1/telegram/pairings/${chat_url_part(r.str("pairing"))}", r.str("poll_token"), "") { .Ok(x) => x, .Err(e) => return Res.fail(502, e.why) }
+    match json_text(got, "status") {
+        "waiting" => Res.ok("{\"status\":\"waiting\",\"expires_at\":${js(r.str("expires_at"))}}")
+        "ready" => {
+            let token = json_text(got, "token").trim()
+            if token.is_empty() || !is_token_line(token) { return Res.fail(502, "Telegram setup service returned an incomplete response.") }
+            let next = r.clone()
+            next.put("token", token)
+            next.put("bot", json_text(got, "bot_username").trim())
+            let owner = json_text(got, "owner_user_id").trim()
+            if is_number(owner) { next.put("owner", owner) }
+            if !signin_open(c, "telegram", id) { return signin_gone(c, "telegram") }
+            // The server gives the token once.
+            if !signin_write(c, "telegram", next) { return Res.fail(500, "The sign-in could not be stored") }
+            tg_signin_ready(next)
+        }
+        "expired" | "claimed" => {
+            signin_end(c, "telegram")
+            Res.fail(410, "Telegram setup is no longer available. Start a new setup.")
+        }
+        _ => Res.fail(502, "Telegram setup service returned an unknown status.")
+    }
+}
+
+priv fn is_token_line(s: str) -> bool { s.len() < 200 && std.bytes.of_str(s).all({ b => b > 32 && b < 127 }) }
+
+priv fn tg_signin_apply(c: Config, r: Rec, v: std.json.Value) -> Res needs { Sys } {
+    let ids: Vec<str> = []
+    for x in json_items(json_member(v, "allowed_user_ids")) {
+        let n = json_plain(x).trim()
+        if !is_number(n) { return Res.fail(400, "Allowed Telegram user IDs must be numeric.") }
+        if !ids.contains(n) { ids.push(n) }
+    }
+    if ids.is_empty() { return Res.fail(400, "Add at least one allowed Telegram user ID.") }
+    if r.str("token").is_empty() { return Res.fail(409, "Telegram setup is not ready yet.") }
+    let bad = write_all_or(c, "telegram", [("TELEGRAM_BOT_TOKEN", r.str("token")), ("TELEGRAM_ALLOWED_USERS", std.text.join(ids, ","))])
+    if !bad.is_empty() { return Res.fail(400, bad) }
+    signin_done(c, "telegram", ",\"bot_username\":${js_or_null(r.str("bot"))}")
+}
+
+// ---- WhatsApp ---------------------------------------------------------------------------------
+
+priv fn wp_signin(c: Config, v: std.json.Value) -> Res needs { Sys } {
+    let mode = std.text.ascii_lower_str(arg_str(v, "mode", "bot").trim())
+    if mode.is_empty() { mode = "bot" }
+    if mode != "bot" && mode != "self-chat" { return Res.fail(400, "WhatsApp mode must be 'bot' or 'self-chat'.") }
+    let r = Rec.new()
+    r.put("mode", mode)
+    r.put("allowed", phones_line(arg_str(v, "allowed_users", "")))
+    let again = arg_bool(v, "reset_session", false)
+    let old = signin_read(c, "whatsapp")
+    if old.int("until", 0) > now_ms() / 1000 && is_one(old.str("status"), ["starting", "waiting"]) && !again {
+        // The page was opened a second time: the code it shows is the one that goes on.
+        return Res.ok(wp_signin_shape(old))
+    }
+    if wp_paired(c) && !again {
+        r.put("status", "connected")
+        let me = json_member(json_value(std.sys.Fs.read_text("${wp_session(c)}/creds.json") ?? ""), "me")
+        r.put("account_id", json_text(me, "id"))
+        r.put("account_name", json_text(me, "name"))
+        if !signin_new(c, "whatsapp", mut r, SIGNIN_SECS) { return Res.fail(500, "The sign-in could not be stored") }
+        return Res.ok(wp_signin_shape(r))
+    }
+    // Two programs with one pairing make WhatsApp end it.
+    if !gateway_pid(c).is_empty() && wp_problem(c).is_empty() && chat_enabled(c, "whatsapp") { return Res.fail(409, "WhatsApp is in use. Disable WhatsApp and restart the gateway, then try re-pairing again.") }
+    signin_end(c, "whatsapp")
+    if wp_paired(c) && (try std.sys.Fs.rename(wp_session(c), "${wp_session(c)}.bak-${now_ms() / 1000}")) is .Err(_) { return Res.fail(500, "The old pairing could not be put aside") }
+    r.put("status", "starting")
+    if !signin_new(c, "whatsapp", mut r, SIGNIN_SECS) { return Res.fail(500, "The sign-in could not be stored") }
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? "bhermes")
+    cmd.args = ["whatsapp", "--pair-for", r.str("id"), mode]
+    let vars: Vec<str> = []
+    for e in mcp_child_env(c, []) { vars.push("${e.0}=${e.1}") }
+    cmd.env = .Some(vars)
+    cmd.cwd = c.home.clone()
+    if !gw_start_apart(cmd) {
+        signin_end(c, "whatsapp")
+        return Res.fail(500, "The pairing could not be started")
+    }
+    Res.ok(wp_signin_shape(r))
+}
+
+priv fn phones_line(s: str) -> str {
+    let out: Vec<str> = []
+    for x in s.replace("\n", ",").split(",") { let t = x.replace(" ", "").trim(); if !t.is_empty() { out.push(t) } }
+    std.text.join(out, ",")
+}
+
+priv fn phone_of(id: str) -> str {
+    let out = ""
+    for ch in id.split("@")[0].split(":")[0].chars() { if ch >= '0' && ch <= '9' { out.push_char(ch) } }
+    out
+}
+
+priv fn wp_signin_shape(r: Rec) -> str {
+    let st = if !r.str("error").is_empty() { "error" } else { r.str("status") }
+    let qr = if st == "waiting" { r.str("qr_payload") } else { "" }
+    "{\"pairing_id\":${js(r.str("id"))},\"status\":${js(st)},\"mode\":${js(r.str("mode"))},\"qr_payload\":${js_or_null(qr)},\"qr_rows\":${strings_json(if qr.is_empty() { [] } else { qr_rows(qr) })},\"account_id\":${js_or_null(r.str("account_id"))},\"account_name\":${js_or_null(r.str("account_name"))},\"account_phone\":${js_or_null(phone_of(r.str("account_id")))},\"error\":${js_or_null(r.str("error"))},\"expires_at\":${js(stamp(r.int("until", 0)))}}"
+}
+
+priv fn wp_signin_apply(c: Config, r: Rec, v: std.json.Value) -> Res needs { Sys } {
+    if r.str("status") != "connected" { return Res.fail(409, "WhatsApp setup is not connected yet.") }
+    let mode = arg_str(v, "mode", r.str("mode"))
+    if mode != "bot" && mode != "self-chat" { return Res.fail(400, "WhatsApp mode must be 'bot' or 'self-chat'.") }
+    let who = if has_arg(v, "allowed_users") { phones_line(arg_str(v, "allowed_users", "")) } else { r.str("allowed") }
+    if mode == "self-chat" && who.is_empty() { who = phone_of(r.str("account_id")) }
+    let rows: Vec<(str, str)> = [("WHATSAPP_MODE", mode), ("WHATSAPP_DM_POLICY", "pairing"), ("WHATSAPP_ENABLED", "true")]
+    // Nothing given keeps who was allowed before.
+    if !who.is_empty() { rows.push(("WHATSAPP_ALLOWED_USERS", who)) }
+    let bad = write_all_or(c, "whatsapp", rows)
+    if !bad.is_empty() { return Res.fail(400, bad) }
+    signin_done(c, "whatsapp", "")
+}
+
+// ---- Photon -----------------------------------------------------------------------------------
+
+priv fn ph_signin(c: Config) -> Res needs { Sys, Api } {
+    let k = match try ps_code(c) { .Ok(k) => k, .Err(e) => return Res.fail(if c.secret("PHOTON_CLIENT_ID").is_empty() { 400 } else { 502 }, e.why) }
+    let r = Rec.new()
+    r.put("device", k.device)
+    r.put("code", k.code)
+    r.put("page", k.page)
+    r.put("status", "waiting")
+    r.put_int("every", k.every)
+    r.put_int("next", now_ms() / 1000 + k.every)
+    if !signin_new(c, "photon", mut r, k.secs) { return Res.fail(500, "The sign-in could not be stored") }
+    Res.ok(ph_signin_shape(r))
+}
+
+priv fn ph_signin_shape(r: Rec) -> str {
+    let st = r.str("status")
+    "{\"pairing_id\":${js(r.str("id"))},\"status\":${js(st)},\"user_code\":${js(r.str("code"))},\"verification_uri\":${js(r.str("page"))},\"qr_rows\":${strings_json(if st == "waiting" { qr_rows(r.str("page")) } else { [] })},\"phone\":${js_or_null(r.str("phone"))},\"agent_number\":${js_or_null(r.str("line"))},\"expires_at\":${js(stamp(r.int("until", 0)))}}"
+}
+
+/// "waiting" for the person's agreement, "ready" for the phone number, "opt_in" until the phone has
+/// written once, "connected".
+priv fn ph_signin_look(c: Config, id: str, r: Rec) -> Res needs { Sys, Api } {
+    let now = now_ms() / 1000
+    let st = r.str("status")
+    if st != "waiting" && st != "opt_in" || r.int("next", 0) > now { return Res.ok(ph_signin_shape(r)) }
+    let every = std.num.max(r.int("every", 5), 1)
+    let next = r.clone()
+    if st == "waiting" {
+        match try ps_poll(c, r.str("device"), mut every) {
+            .Ok(t) => if !t.is_empty() { next.put("status", "ready") }
+            .Err(e) => {
+                signin_end(c, "photon")
+                return Res.fail(410, e.why)
+            }
+        }
+    } else if (try ps_user(c, c.secret("PHOTON_PROJECT_ID"), c.secret("PHOTON_PROJECT_SECRET"), r.str("phone"))) is .Ok(u) && u.open { next.put("status", "connected") }
+    next.put_int("every", every)
+    next.put_int("next", now_ms() / 1000 + every)
+    if !signin_open(c, "photon", id) { return signin_gone(c, "photon") }
+    let _ = signin_write(c, "photon", next)
+    Res.ok(ph_signin_shape(next))
+}
+
+priv fn ph_signin_apply(c0: Config, id: str, r: Rec, v: std.json.Value) -> Res needs { Sys, Api } {
+    let c = c0.clone()
+    if r.str("status") == "waiting" { return Res.fail(409, "Photon setup is not ready yet.") }
+    let phone = ps_phone(arg_str(v, "phone", ""))
+    if phone.is_empty() { return Res.fail(400, "A phone number looks like +15551234567.") }
+    let token = ps_known(c).str("token")
+    let name = clip(arg_str(v, "project_name", "").trim(), 100)
+    let end: std.Result<PhUser, ChatError> = try {
+        let project = ps_project(c, token, if name.is_empty() { PH_PROJECT.clone() } else { name })?
+        let secret = ps_secret(c, token, project)?
+        if (try ps_store(mut c, project, secret, "")) is .Err(e) { fail ChatError { why: e.why } }
+        let u = ps_register(c, token, project, secret, phone, [])?
+        if (try ps_store(mut c, project, secret, phone)) is .Err(e) { fail ChatError { why: e.why } }
+        u
+    }
+    let u = match end { .Ok(u) => u, .Err(e) => return Res.fail(502, e.why) }
+    let next = r.clone()
+    next.put("phone", phone)
+    next.put("line", u.line)
+    next.put("status", if u.open { "connected" } else { "opt_in" })
+    let verb = if gateway_pid(c).is_empty() { "start" } else { "restart" }
+    let started = start_action(c, "gateway-$verb", ["gateway", verb.clone()]).status == 200
+    if signin_open(c, "photon", id) { let _ = signin_write(c, "photon", next) }
+    Res.ok("{\"ok\":true,\"platform\":\"photon\",\"needs_restart\":${!started},\"restart_started\":$started,\"restart_action\":\"gateway-$verb\",\"status\":${js(next.str("status"))},\"agent_number\":${js_or_null(u.line)}}")
+}
+
+test "sign-ins of the messaging page" {
+    provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, Api.Refuse } {
+        let c = test_config("signin")
+        let ask: fn(str, str, str) -> Req = |m, p, b| Req { method: m.clone(), path: p.clone(), query: "", headers: [], body: std.bytes.of_str(b), upgrade: false, keep: false }
+        assert signin_rest(c, ask("POST", "/api/messaging/slack/onboarding/start", "{}")) is .None
+        assert signin_rest(c, ask("POST", "/api/messaging/telegram/onboarding/start", "{}")) is .Some(a) && a.status == 400
+        assert signin_rest(c, ask("POST", "/api/messaging/photon/onboarding/start", "{}")) is .Some(b) && b.status == 400
+        let r = Rec.new()
+        r.put("id", "abc")
+        r.put("status", "waiting")
+        r.put("qr_payload", "2@x")
+        assert signin_new(c, "whatsapp", mut r, 60) && signin_open(c, "whatsapp", "abc") && !signin_open(c, "whatsapp", "abd") && !signin_open(c, "whatsapp", "")
+        assert signin_rest(c, ask("GET", "/api/messaging/whatsapp/onboarding/abc", "")) is .Some(d) && d.status == 200 && std.text.from_utf8_lossy(d.body).contains("\"1111111")
+        assert signin_rest(c, ask("GET", "/api/messaging/whatsapp/onboarding/abd", "")) is .Some(e) && e.status == 404
+        assert signin_rest(c, ask("POST", "/api/messaging/whatsapp/onboarding/abc/apply", "{}")) is .Some(f) && f.status == 409
+        assert signin_rest(c, ask("DELETE", "/api/messaging/whatsapp/onboarding/abc", "")) is .Some(g) && g.status == 200 && !signin_open(c, "whatsapp", "abc")
+    }
+    assert is_number("77") && !is_number("7a") && !is_number("") && phones_line(" +1 2, ,3\n4") == "+12,3,4" && phone_of("4915:3@s.whatsapp.net") == "4915"
+}

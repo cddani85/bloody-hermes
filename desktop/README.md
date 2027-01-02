@@ -20,9 +20,9 @@ Which server it uses, in this order:
 
 1. `--address URL --token TOKEN`, or the address on the page Connection: a running `bhermes serve`, over WebSocket.
 2. `--server PATH`, the path on the page Connection, or `BHERMES_BIN`: started as a child with `serve --stdio`.
-3. `bhermes` beside the app, then on the `PATH`. On Windows `wsl.exe` starts the `bhermes` of the Linux inside.
+3. `bhermes` beside the app, then on the `PATH`. On Windows `wsl` or `wsl:/path/to/bhermes` as the path takes the one of the Linux inside.
 
-Settings of the window (size, sidebar, theme, pins of the view) are in `~/.config/bloody-hermes/desktop.json`; `BHERMES_DESKTOP_CONFIG` names another file.
+Settings of the window (size, sidebar, theme, pins of the view) are in `~/.config/bloody-hermes/desktop.json` (Windows: `%APPDATA%`, macOS: `~/Library/Application Support`); `BHERMES_DESKTOP_CONFIG` names another file.
 
 ## How it works
 
@@ -36,9 +36,11 @@ link thread  --lines-->  server_got  --events, answers-->  screens  -->  App  --
 
 | File | What it is |
 |---|---|
-| `main` `loop` | Options; the window loop and its two threads |
+| `main` `loop` | Options; the window loop and its three threads |
 | `link/` | The connection: child process, WebSocket, reconnecting. All reading and writing happens on its thread |
 | `work` | Files, folders, pictures: the second thread |
+| `sound_run` `sound/` | Microphone and loudspeaker through a program of the system: the third thread. `sound/` is a copy of `src/sound` of the server; a test compares them |
+| `voice` | Dictation, conversation, reading aloud, the wake word and their page |
 | `server` | Takes lines of the server: finds who asked, passes events on, opens the questions |
 | `app` | The store, and `ask`, `rest`, `toast`, `keep`, `focus` |
 | `msg` `update` | Every message, and where it goes |
@@ -98,6 +100,7 @@ fn webhooks_draw(a: App, mut v: ui.View<Msg>) {
 - **Long lists**: keep a `Rows`, name it in `lists`, draw with `rows` or `table`.
 - **Parts of a page**: `settings/model` is the route `settings`; `route_rest(a.route)` is `model`. Panels on the right have `place: .Panel`.
 - **Kept between runs**: `a.keep("webhooks.sort", "name")` and `a.prefs.kept("webhooks.sort")`.
+- Ink (`act`) is what can be pressed: main buttons, switches, ticks. Red (`link`, `brand`) is what is alive: where one is, the caret, what runs, the send button. Rust (`pick`, `chosen`) is the ground of what is chosen and of the user's messages. Cards have no border, fields do.
 - Colours only from `a.t`, icons only from `widgets/icon.blood`, one primary button in a view. Look at it in dark, light and 520 points wide.
 
 A new screen that is not in the table yet needs one line in each of `screens.blood` (two places), `msg.blood` and `app.blood`.
@@ -128,7 +131,7 @@ node desktop/shot.mjs chat out.png --do 'type Hello {{"final":"Good **day**."}}'
 node desktop/shot.mjs --window                         # the real window, on $DISPLAY
 ```
 
-`tests/server/settings.mjs` and `signin.mjs` drive the app in the same way through the settings, the first start and the sign-in, and look at the files that come out.
+`tests/server/settings.mjs` and `signin.mjs` drive the app in the same way through the settings, the first start and the sign-in, and look at the files that come out. `tests/server/planlist.mjs` is an invented ChatGPT plan with sign-in, model list and answers, and `speed.mjs` checks Fast, Ultrafast and the levels of thinking with it.
 
 `SHOT_HOME=DIR` keeps the home folder for the next run, `PORT` is the model's port. What stands in `{{…}}` in a prompt decides what the model does:
 `{"think":"…","steps":[[["terminal",{"command":"ls"}]]],"final":"…","wait":50}`, `wait` in ms before each word.

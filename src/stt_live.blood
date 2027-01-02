@@ -1,0 +1,251 @@
+/// Live transcription: the words appear while somebody speaks. OpenAI, xAI and ElevenLabs have a wire for
+/// it; for other engines the growing take can be transcribed again and again, for the screen only. The
+/// protocols and the settings (`stt.streaming`, `voice.streaming_stt`) are those of Hermes Agent (MIT, Nous
+/// Research), `speech/transcription/streaming.py` and `preview.py`.
+namespace bhermes
+
+pub struct Scribe {
+    ws: http.WsConn
+    kind: str
+    ready: bool = false
+    /// Sound that waits until the service is ready.
+    early: Vec<u8> = []
+    sent: u64 = 0
+    sure: Vec<str> = []
+    chunks: Vec<str> = []
+    guess: str = ""
+    ending: i64 = 0
+    committed: bool = false
+    done: bool = false
+}
+
+/// Whether the words should stream: for a conversation whenever there is a wire, for dictation only when
+/// it was turned on.
+pub fn stt_streams(c: Config, conversation: bool) -> bool {
+    match std.text.ascii_lower_str(c.at("voice.streaming_stt", "auto").trim()) { "on" | "true" => true, "off" | "false" => false, _ => conversation || c.flag_at("stt.streaming", false) }
+}
+
+/// Whether the chosen engine has a wire for it and its key is here.
+pub fn stt_wire(c: Config) -> bool { let p = stt_provider(c); (p == "openai" || p == "xai" || p == "elevenlabs") && !stt_key(c, p).is_empty() && command_at(c, "stt", p, STT_BUILTIN).is_empty() }
+
+/// Whether the growing take may be transcribed for the screen. Another engine than one on this computer
+/// would bill for the same words again and again, so that has to be asked for.
+pub fn stt_previews(c: Config, conversation: bool) -> bool needs { std.sys.Fs } {
+    let p = stt_provider(c)
+    let mode = std.text.ascii_lower_str(c.at("voice.streaming_stt", "auto").trim())
+    if mode == "off" || mode == "false" || stt_wire(c) && stt_streams(c, conversation) || !stt_missing(c).is_empty() { return false }
+    p == "local" || p == "local_command" || mode == "on" || mode == "true" || !conversation && c.flag_at("stt.streaming", false)
+}
+
+pub fn scribe_open(c: Config) -> Scribe needs { Chat } fails { ChatError } {
+    let p = stt_provider(c)
+    if !stt_wire(c) { fail ChatError { why: "no live transcription with $p" } }
+    let (key, base, lang) = (stt_key(c, p), stt_base(c, p), one_language(stt_language(c, p)))
+    let at = socket_address(base)
+    let (url, head): (str, Vec<(str, str)>) = match p {
+        "openai" => ("$at/realtime?intent=transcription", [("Authorization", "Bearer $key")])
+        "xai" => ("$at/stt?sample_rate=16000&encoding=pcm&interim_results=true&model=${chat_url_part(stt_model(c, p, ""))}${if lang.is_empty() { "" } else { "&language=${chat_url_part(lang)}" }}", [("Authorization", "Bearer $key")])
+        _ => ("$at/speech-to-text/realtime?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad${if lang.is_empty() { "" } else { "&language_code=${chat_url_part(lang)}" }}", [("xi-api-key", key.clone())])
+    }
+    let ws = match try socket_open_as(url, head, "", at.starts_with("ws://")) { .Ok(w) => w, .Err(e) => fail ChatError { why: scrub(e.why, [key.clone()]), retry: true } }
+    let s = Scribe { ws: move ws, ready: p != "xai", kind: p.clone() }
+    if s.kind == "openai" {
+        let t = Obj.new()
+        t.text("model", first_text([stt_at(c, "openai", "streaming_model"), "gpt-live-transcribe"]))
+        if !lang.is_empty() { t.text("language", lang) }
+        let hint = c.at("stt.prompt", "").trim()
+        if !hint.is_empty() { t.text("prompt", hint) }
+        let sent = try socket_send(mut s.ws, "{\"type\":\"session.update\",\"session\":{\"type\":\"transcription\",\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000},\"transcription\":${t.done()},\"turn_detection\":null}}}}")
+        if sent is .Err(e) { s.close(); fail e }
+    }
+    move s
+}
+
+pub fn Scribe.close(move s: Scribe) needs { Chat } {
+    let Scribe { ws, kind: _, ready: _, early: _, sent: _, sure: _, chunks: _, guess: _, ending: _, committed: _, done: _ } = move s
+    http.WsConn.close(move ws, .Status { code: 1000, reason: "" }, 300)
+}
+
+pub fn Scribe.text(s: Scribe) -> str {
+    let out = ""
+    for p in s.sure { if !p.is_empty() { out.push(if out.is_empty() { p.clone() } else { " $p" }) } }
+    for p in s.chunks { if !p.is_empty() { out.push(if out.is_empty() { p.clone() } else { " $p" }) } }
+    if !s.guess.trim().is_empty() { out.push(if out.is_empty() { s.guess.trim() } else { " ${s.guess.trim()}" }) }
+    out
+}
+
+/// More sound: 16 kHz mono, 16 bit.
+pub fn Scribe.put(mut s: Scribe, pcm: Vec<u8>) needs { Chat } fails { ChatError } {
+    s.early.append_cloned(pcm)
+    if !s.ready || s.early.is_empty() { return }
+    let all = std.mem.replace(mut s.early, [])
+    s.sent += all.len()
+    match s.kind {
+        "openai" => socket_send(mut s.ws, "{\"type\":\"input_audio_buffer.append\",\"audio\":\"${std.enc.base64_str(sound.at_rate(all, 16000, 24000).view_of(), .Standard)}\"}")?
+        "xai" => if (try http.WsConn.send_binary(mut s.ws, all.view_of(), socket_end(15_000))) is .Err(e) { fail ChatError { why: socket_why(e), retry: true } }
+        _ => socket_send(mut s.ws, eleven_chunk(all, false))?
+    }
+}
+
+fn eleven_chunk(pcm: Vec<u8>, commit: bool) -> str { "{\"message_type\":\"input_audio_chunk\",\"audio_base_64\":\"${std.enc.base64_str(pcm.view_of(), .Standard)}\",\"commit\":$commit,\"sample_rate\":16000}" }
+
+/// The speaker has finished.
+pub fn Scribe.end(mut s: Scribe) needs { Chat } fails { ChatError } {
+    if s.ending == 0 { s.ending = now_ms() }
+    if !s.ready || s.committed { return }
+    s.put([])?
+    s.committed = true
+    if s.sent == 0 { s.done = true; return }
+    socket_send(mut s.ws, match s.kind { "openai" => "{\"type\":\"input_audio_buffer.commit\"}", "xai" => "{\"type\":\"audio.done\"}", _ => eleven_chunk([], true) })?
+}
+
+/// Waits up to `wait_ms` for news. True when the words have changed. `done` says that they are complete.
+pub fn Scribe.look(mut s: Scribe, wait_ms: u64) -> bool needs { Chat } fails { ChatError } {
+    if s.done { return false }
+    if s.ending > 0 && now_ms() - s.ending > 20_000 { fail ChatError { why: "the service never finished the transcript" } }
+    let t = socket_take(mut s.ws, wait_ms)?
+    if t.is_empty() { return false }
+    let before = s.text()
+    s.hear(json_value(t))?
+    if s.ready && !s.early.is_empty() { s.put([])? }
+    if s.ending > 0 && !s.committed { s.end()? }
+    s.text() != before
+}
+
+fn Scribe.hear(mut s: Scribe, v: std.json.Value) fails { ChatError } {
+    match s.kind {
+        "openai" => {
+            let kind = arg_str(v, "type", "")
+            if kind.ends_with("input_audio_transcription.delta") { s.guess.push(arg_str(v, "delta", "")) } else if kind.ends_with("input_audio_transcription.completed") {
+                let all = arg_str(v, "transcript", "")
+                if !all.is_empty() { s.guess = all }
+                s.done = true
+            } else if kind == "error" {
+                let why = json_text(v, "error.message")
+                // Less than a tenth of a second of sound: nobody has said anything.
+                if std.text.ascii_lower_str(why).contains("buffer too small") { s.guess = ""; s.done = true } else { fail ChatError { why: first_text([clip(why, 300), "provider error"]) } }
+            }
+        }
+        "xai" => match arg_str(v, "type", "") {
+            "transcript.created" => s.ready = true
+            "transcript.partial" => {
+                let text = arg_str(v, "text", "").trim()
+                if arg_bool(v, "speech_final", false) { s.sure.push(text); s.chunks = []; s.guess = "" } else if arg_bool(v, "is_final", false) { s.chunks.push(text); s.guess = "" } else { s.guess = text }
+            }
+            "transcript.done" => s.done = true
+            "error" => fail ChatError { why: first_text([clip(arg_str(v, "message", ""), 300), "provider error"]) }
+            _ => {}
+        }
+        _ => match arg_str(v, "message_type", "") {
+            "partial_transcript" => s.guess = arg_str(v, "text", "").trim()
+            "committed_transcript" => {
+                let text = arg_str(v, "text", "").trim()
+                if !text.is_empty() { s.sure.push(text) }
+                s.guess = ""
+                if s.committed { s.done = true }
+            }
+            "insufficient_audio_activity" | "commit_throttled" => if s.committed { s.done = true }
+            "" | "session_started" | "committed_transcript_with_timestamps" | "warning" => {}
+            kind => if has_arg(v, "error") { fail ChatError { why: "$kind: ${clip(arg_str(v, "error", ""), 300)}" } }
+        }
+    }
+}
+
+/// Waits for the rest of the words. `.None` when the service failed.
+pub fn scribe_finish(move s0: Scribe) -> Option<str> needs { Chat } {
+    let s = move s0
+    let ok = true
+    if (try s.end()) is .Err(_) { ok = false }
+    while ok && !s.done { if std.tasks.scope_cancelled() || (try s.look(50)) is .Err(_) { ok = false } }
+    let text = s.text()
+    s.close()
+    if ok { .Some(text.trim()) } else { .None }
+}
+
+/// Somebody is heard: a tenth of a second louder than a quiet room.
+pub fn holds_speech(pcm: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 3200 <= pcm.len() {
+        if loudness(pcm[at..at + 3200]) >= 500.0 { return true }
+        at += 3200
+    }
+    false
+}
+
+/// The words of 16 kHz samples by the usual way, through a file that is gone afterwards.
+pub fn transcribe_pcm(c: Config, pcm: Vec<u8>) -> HeardMedia needs { Sys, Api } {
+    let t = save_take(c, pcm.view_of())
+    if t.path.is_empty() { return HeardMedia { error: t.why } }
+    let h = transcribe(c, t.path, "")
+    drop_file(t.path)
+    if h.error.is_empty() && is_made_up(h.text) { h.text = ""; h.silent = true }
+    h
+}
+
+fn le_at(b: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { v = v | (b[at + i].to_u64() << (8 * i)) }; v }
+
+/// A 16-bit WAV file as 16 kHz mono, or nothing when it is something else.
+pub fn wav_samples(b: [u8], to: u64) -> Option<Vec<u8>> {
+    if b.len() < 44 || std.text.from_utf8_lossy(b[0..4]) != "RIFF" || std.text.from_utf8_lossy(b[8..12]) != "WAVE" { return .None }
+    let (at, rate, ways, bits, kind): (u64, u64, u64, u64, u64) = (12, 0, 0, 0, 0)
+    while at + 8 <= b.len() {
+        let name = std.text.from_utf8_lossy(b[at..at + 4])
+        let size = le_at(b, at + 4, 4)
+        let from = at + 8
+        if name == "fmt " && from + 16 <= b.len() { kind = le_at(b, from, 2); ways = le_at(b, from + 2, 2); rate = le_at(b, from + 4, 4); bits = le_at(b, from + 14, 2) }
+        if name == "data" {
+            let end = std.num.min(b.len(), from + size)
+            if bits != 16 || kind != 1 && kind != 0xfffe || ways == 0 || ways > 8 || rate < 4000 || rate > 192_000 { return .None }
+            let mono: Vec<u8> = []
+            let step = ways * 2
+            let i = from
+            while i + step <= end { mono.push(b[i]); mono.push(b[i + 1]); i += step }
+            return .Some(if rate == to { mono } else { sound.at_rate(mono, rate, to) })
+        }
+        at = from + size + size % 2
+    }
+    .None
+}
+
+/// Any sound file as mono samples at `to` Hz: WAV by itself, others with ffmpeg or what macOS has.
+pub fn file_samples(c: Config, path: str, to: u64) -> Option<Vec<u8>> needs { Sys } {
+    let b = match try read_audio(path) { .Ok(b) => b, .Err(_) => return .None }
+    if wav_samples(b.view_of(), to) is .Some(x) { return .Some(x) }
+    let wav = "${c.home}/cache/audio/.${media_id()}.wav"
+    let ok = convert_audio(c, path, wav)
+    if !ok && std.os.target() is .MacOs { ok = (try run_program(["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@$to", "-c", "1", path.clone(), wav.clone()], 60)) is .Ok(_) }
+    let got: Option<Vec<u8>> = if ok { try read_audio(wav) } else { .None }
+    drop_file(wav)
+    if got is .Some(x) { wav_samples(x.view_of(), to) } else { .None }
+}
+
+/// Whether somebody speaks in a recording: `.Some(false)` only when it is plainly quiet, `.None` when that
+/// cannot be told. There is no voice detector here, so noise counts as unknown.
+pub fn speech_in(c: Config, path: str) -> Option<bool> needs { Sys } {
+    let .Some(pcm) = file_samples(c, path, MIC_RATE) else { return .None }
+    let limit = seconds_at(c, "voice.silence_threshold", 200.0)
+    let (run, at): (u64, u64) = (0, 0)
+    while at + MIC_BLOCK <= pcm.len() {
+        run = if loudness(pcm.view_of()[at..at + MIC_BLOCK]) > limit { run + 1 } else { 0 }
+        if run >= 4 { return .None }
+        at += MIC_BLOCK
+    }
+    .Some(false)
+}
+
+test "live transcription: settings" {
+    let c = Config { home: "/none", user_home: "/none", base_url: "", model: "", api_key: "", env_text: "XAI_API_KEY=k\n", env_own: 0 }
+    c.put("stt.provider", "xai")
+    assert stt_wire(c) && stt_streams(c, true) && !stt_streams(c, false)
+    c.put("voice.streaming_stt", "off")
+    assert !stt_streams(c, true)
+}
+
+test "sound files become samples" {
+    let pcm: Vec<u8> = []
+    for i in 0u64..4800 { pcm.push((i % 200).to_u8()); pcm.push(4) }
+    let w = wav_of(pcm.view_of(), 16000)
+    assert wav_samples(w.view_of(), 16000) is .Some(x) && x == pcm && wav_samples(w.view_of(), 8000) is .Some(y) && y.len() == 4800
+    assert wav_samples(b"ID3xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 16000) is .None
+    assert holds_speech(pcm.view_of()) && !holds_speech(quiet_of(6400).view_of())
+}

@@ -12,8 +12,8 @@ exports.createAudioPlayer = () => Object.assign(new EventEmitter(), {
 })
 exports.joinVoiceChannel = o => {
   const c = Object.assign(new EventEmitter(), { state: { status: S.Signalling }, receiver: { speaking: new EventEmitter(), subscribe: () => Readable.from(Array(60).fill(Buffer.from([1]))) }, subscribe () {} })
-  let a, b; const open = async () => { if (!a?.session_id || !b?.token) return; c.state.status = S.Ready; for (;;) { const u = await (await fetch(AT + '/ctl/qpull/voice')).json(); if (c.state.status !== S.Ready) return; for (const x of u) c.receiver.speaking.emit('start', x) } }
+  const gone = new AbortController(); let a, b; const open = async () => { if (!a?.session_id || !b?.token) return; c.state.status = S.Ready; for (;;) { const u = await fetch(AT + '/ctl/qpull/voice', { signal: gone.signal }).then(r => r.json()).catch(() => []); if (c.state.status !== S.Ready) return; for (const x of u) c.receiver.speaking.emit('start', x) } }
   const g = o.adapterCreator({ onVoiceStateUpdate: d => { a = d; open() }, onVoiceServerUpdate: d => { b = d; open() } })
   const ask = id => g.sendPayload({ op: 4, d: { guild_id: o.guildId, channel_id: id, self_mute: false, self_deaf: false } })
-  c.destroy = () => { c.state.status = S.Destroyed; ask(null) }; ask(o.channelId); return c
+  c.destroy = () => { gone.abort(); c.state.status = S.Destroyed; ask(null) }; ask(o.channelId); return c
 }

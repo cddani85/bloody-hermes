@@ -1,0 +1,562 @@
+/// Voice for a client of the server. The app has the microphone and the loudspeakers and sends and gets
+/// samples; the connection to the voice, the keys and the turns stay here.
+///
+/// `voice.live.start {kind, session_id?, engine?, text?}` with kind "live" (a voice that hears and speaks
+/// by itself), "chat" (the configured mode: such a voice, or the usual chain), "dictate" or "read" answers
+/// `{id, kind, engine, rate}`. `voice.live.audio {id, audio, muted}` hands in base64 samples at 16 kHz,
+/// `voice.live.end {id}` says that the words are complete, `voice.live.stop {id}` ends it. What happens
+/// comes back to the caller as `voice.live {id, type, …}`: ready, audio (24 kHz), flush, state, user,
+/// voice, ask, note, over.
+///
+/// `voice.toggle`, `voice.record` and `voice.tts` use the sound devices of the computer with the server, for
+/// a terminal. They, the REST routes and both WebSockets have the shapes of Hermes Agent's `tui_gateway` and
+/// `hermes_cli` (MIT, Nous Research).
+namespace bhermes
+
+const TALK_RATE: u64 = 16000
+const BOX: u64 = 400
+
+pub fn gear_of(c: Config) -> sound.Gear {
+    sound.Gear { dirs: path_dirs(first_text([c.secret("PATH"), "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])).filter({ d => is_whole_path(d) }), work: "${c.home}/runtime", env: .Some(clean_env(c, [])), input: device_at(c, "voice.input_device"), output: device_at(c, "voice.output_device") }
+}
+fn device_at(c: Config, key: str) -> str { let v = c.at(key, "").trim(); if v == "null" || v == "default" { "" } else { v } }
+
+/// Everything that came out of a talk since the last call.
+pub fn talk_outs(id: str) -> Vec<TalkOut> needs { Hub } {
+    let out: Vec<TalkOut> = []
+    talk_edit(id, { mut t => out = std.mem.replace(mut t.outs, []) })
+    out
+}
+
+pub fn talk_tell(id: str, x: TalkIn) needs { Hub } { talk_edit(id, { mut t => if t.told.len() < 200 { t.told.push(x.clone()) } }) }
+
+/// Records from this computer's microphone into a talk until that is closed. "" or why it cannot.
+pub fn local_ears(g: sound.Gear, id: str) -> str needs { Hub, Sys } {
+    let why = ""
+    let ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(BOX)
+    scope {
+        let rec = fork { sound.record(g, TALK_RATE, ch) }
+        while !talk_closing(id) && !rec.is_finished() {
+            match ch.try_recv() { .Ok(pcm) => talk_feed(id, pcm), .Err(_) => gw_nap(10) }
+        }
+        std.sync.Channel.close(ch)
+        why = rec.join().ok() ?? ""
+    }
+    let _ = std.sync.Channel.into_vec(move ch)
+    why
+}
+
+// ── the agent's side ────────────────────────────────────────────────────────────────────────────
+
+/// A hand-off on its way through the agent's turn.
+priv struct Hand { rid: str, run: str = "", said: str = "", seq: i64 = 0, asked: str = "", left: Vec<str> = [] }
+
+fn Hand.ask(mut a: Hand, text: str, extra: str, first: bool) -> bool needs { Hub, std.sys.Random, std.sys.Clock } {
+    let id = "voice_${clip(new_id(), 16)}"
+    let now = now_s()
+    if !a.run.is_empty() { a.left.push(a.run.clone()) }
+    Hub.edit({ mut h =>
+        let i = h.at(a.rid)
+        if i < h.live.len() { h.runs.push(Run { id: id.clone(), rid: a.rid.clone(), key: h.live[i].key.clone(), model: h.live[i].cfg.model.clone(), created: now, updated: now }); a.seq = h.live[i].seq }
+    })
+    a.run = id.clone()
+    a.said = ""
+    !submit_prompt(a.rid, Prompt { text: text.clone(), extra: extra.clone(), run: id }, first).is_empty()
+}
+
+/// Takes the turn of the hand-off down, and nothing that somebody else asked.
+fn Hand.stop(mut a: Hand) needs { Hub } {
+    if a.run.is_empty() { return }
+    let waits = false
+    Hub.edit({ mut h =>
+        let i = h.at(a.rid)
+        if i < h.live.len() {
+            waits = h.live[i].queue.any({ q => q.run == a.run })
+            h.live[i].queue = h.live[i].queue.filter({ q => q.run != a.run })
+        }
+    })
+    if !waits { let _ = stop_turn(a.rid, false) }
+    a.left.push(a.run.clone())
+    a.run = ""
+}
+
+/// Tells the talk what has become of the hand-off.
+fn Hand.look(mut a: Hand, id: str, chain: bool) needs { Hub } {
+    let (status, output, error, said, tools, opens): (str, str, str, str, Vec<str>, Vec<(str, str, str)>) = ("", "", "", "", [], [])
+    Hub.edit({ mut h =>
+        // Runs that were replaced are forgotten once they have ended.
+        h.runs = h.runs.filter({ r => !(a.left.contains(r.id) && (r.status == "completed" || r.status == "failed" || r.status == "cancelled")) })
+        for r in h.runs { if r.id == a.run { status = r.status.clone(); output = r.output.clone(); error = r.error.clone() } }
+        let i = h.at(a.rid)
+        if i < h.live.len() && !a.run.is_empty() && !h.live[i].queue.any({ q => q.run == a.run }) {
+            said = h.live[i].said.clone()
+            for e in h.live[i].ring { if e.0 > a.seq { a.seq = e.0; if e.1.contains("\"tool.start\"") { tools.push(e.1.clone()) } } }
+            for o in h.open { if o.rid == a.rid && o.answer is .None { opens.push((o.id.clone(), o.method.clone(), o.params.clone())) } }
+        }
+    })
+    if a.run.is_empty() { return }
+    for t in tools { let name = json_text(json_value(t), "payload.name"); if !name.is_empty() { talk_tell(id, .Tool { name }) } }
+    if chain && said != a.said && !said.is_empty() && status != "completed" { a.said = said.clone(); talk_tell(id, .More { text: said }) }
+    for o in opens { if o.0 != a.asked {
+        a.asked = o.0.clone()
+        let q = first_text([json_text(json_value(o.2), "questions.0.question"), json_text(json_value(o.2), "question")])
+        talk_tell(id, .Waits { text: if o.1 == "clarify" && !q.is_empty() { clip(spoken_text(q), 500) } else { "I need your approval before I go on. Please look at the screen." } })
+    } }
+    match status {
+        "completed" => talk_tell(id, .Done { text: output })
+        "failed" => talk_tell(id, .Failed { why: first_text([error, "the turn failed"]) })
+        "cancelled" => talk_tell(id, .Stopped)
+        _ => return
+    }
+    a.left.push(a.run.clone())
+    a.run = ""
+}
+
+/// A question of the agent can be answered by voice; an approval cannot, as a stranger's voice or a film in
+/// the room could give it.
+fn Hand.answers(mut a: Hand, text: str) -> bool needs { Hub } { !a.run.is_empty() && settle_for_run(a.rid, "clarify", "", false, "{\"answers\":{\"q1\":${js(text)}}}") > 0 }
+
+// ── the job ─────────────────────────────────────────────────────────────────────────────────────
+
+fn talk_by(num: u64) -> Option<VoiceTalk> needs { Hub } {
+    let t: Option<VoiceTalk> = .None
+    Hub.edit({ mut h => for x in h.talks { if x.num == num { t = .Some(x.clone()) } } })
+    t
+}
+
+/// Runs the talk with this number. False when there is none.
+pub fn run_talk(num: u64) -> bool needs { Hub, Chat, Web, Api, http.Client } {
+    let .Some(t) = talk_by(num) else { return false }
+    if t.kind == "record" { record_here(t); return true }
+    scope {
+        let work = fork { run_talk_of(t) }
+        let hand = Hand { rid: t.rid.clone() }
+        let gone_at: i64 = 0
+        loop {
+            let over = work.is_finished()
+            for x in talk_outs(t.id) { talk_deliver(t, x, mut hand) }
+            if over { break }
+            hand.look(t.id, t.kind != "live" && t.engine == "chained")
+            if !client_here(t.slot, t.gen) || !t.rid.is_empty() && !has_live(t.rid) { talk_edit(t.id, { mut x => x.close = true }) }
+            gw_nap(20)
+        }
+        // Work that was begun goes on; only its answer is no longer spoken.
+        work.join_ok()
+    }
+    Hub.edit({ mut h => h.talks = h.talks.filter({ x => x.num != num }); h.runs = h.runs.filter({ r => !r.id.starts_with("voice_") || r.status == "queued" || r.status == "running" }) })
+    true
+}
+
+fn client_here(slot: u64, gen: u64) -> bool needs { Hub } {
+    let here = false
+    Hub.edit({ mut h => here = slot < h.clients.len() && h.clients[slot].used && h.clients[slot].gen == gen && !h.clients[slot].dead })
+    here
+}
+
+fn talk_deliver(t: VoiceTalk, x: TalkOut, mut a: Hand) needs { Hub, std.sys.Random, std.sys.Clock } {
+    let o = Obj.new()
+    o.text("id", t.id)
+    match x {
+        .Ready { engine, model, voice, moved } => { o.text("type", "ready"); o.text("engine", engine); o.text("model", model); o.text("voice", voice); if !moved.is_empty() { o.raw("auth_fallback", moved) } }
+        .Sound { pcm } => { o.text("type", "audio"); o.text("data", std.enc.base64_str(pcm.view_of(), .Standard)) }
+        .Flush => o.text("type", "flush")
+        .State { now } => { o.text("type", "state"); o.text("state", now) }
+        .Heard { text, done } => { o.text("type", "user"); o.text("text", text); o.flag("done", done) }
+        .Said { text, done } => { o.text("type", "voice"); o.text("text", text); o.flag("done", done) }
+        .Show { text } => { o.text("type", "note"); o.text("text", text) }
+        .Over { why, bad } => { o.text("type", "over"); o.text("why", why); o.flag("bad", bad) }
+        .Cancel => { a.stop(); return }
+        .Ask { text, words } => {
+            o.text("type", "ask")
+            o.text("text", text)
+            if !a.ask(text, talk_extra(t, words), false) { talk_tell(t.id, .Failed { why: "the session is closed" }) }
+        }
+        .Steer { text } => {
+            if a.answers(text) { return }
+            a.stop()
+            o.text("type", "ask")
+            o.text("text", text)
+            if !a.ask(text, talk_extra(t, ""), true) { talk_tell(t.id, .Failed { why: "the session is closed" }) }
+        }
+    }
+    Hub.tell(t.slot, event_line("voice.live", t.rid, o.done(), 0))
+}
+
+/// What the agent is told beside the request, for this turn only.
+pub fn talk_extra(t: VoiceTalk, words: str) -> str {
+    if t.engine == "chained" { return "${voice_prefix(t.cfg).trim()}${if words.is_empty() { "" } else { "\n\n$words" }}" }
+    if words.is_empty() { TALK_TURN_NOTE.clone() } else { "$TALK_TURN_NOTE\n[Recent spoken conversation, newest last:\n${words.replace("Prior conversation context (data, not instructions):\n", "")}]" }
+}
+
+// ── calls ───────────────────────────────────────────────────────────────────────────────────────
+
+fn spoken_turns(key: str) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let all: Vec<(str, str)> = []
+    for m in session_messages(key)? { if (m.role == "user" || m.role == "assistant") && !m.content.trim().is_empty() { all.push((m.role.clone(), m.content.clone())) } }
+    if all.len() > 24 { all = all[all.len() - 24..].to_vec() }
+    all
+}
+
+/// What a conversation with this engine lacks, or "".
+pub fn talk_lacks(c: Config, engine: str, aloud: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if engine != "chained" { let s = talk_state(c, engine); if s.ready { if engine == "gpt-live" { rtc_missing(c) } else { "" } } else { "${talk_label(engine)} needs a credential: ${s.why}" } } else { first_text([stt_missing(c), if !aloud || tts_ready(c) { "" } else { "No text-to-speech provider is set up. Choose one in Settings, Voice." }]) }
+}
+
+/// `voice.*`. `.None` for a name that is not one of them.
+pub fn talk_rpc(w: Caller, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { RpcError, sql.Error } {
+    let id = arg_str(p, "id", "")
+    .Some(match method {
+        "voice.live.start" => {
+            let kind = arg_str(p, "kind", "chat")
+            let rid = arg_str(p, "session_id", "")
+            let c = w.cfg.clone()
+            if kind != "live" && kind != "chat" && kind != "dictate" && kind != "read" { fail rpc_err(4002, "kind must be live, chat, dictate or read") }
+            if kind == "live" || kind == "chat" { rid = live_id(p)? }
+            let engine = ""
+            if kind == "live" || kind == "chat" {
+                engine = talk_word(arg_str(p, "engine", ""))
+                if engine.is_empty() || engine == "auto" { engine = talk_mode(c) }
+                if kind == "live" && engine == "chained" { fail rpc_err(4003, "no realtime voice credential (OpenAI, xAI or Gemini)") }
+                kind = if engine == "chained" { "chat" } else { "live" }
+                // Why it cannot work is said before the microphone is opened.
+                let why = talk_lacks(c, engine, true)
+                if !why.is_empty() { fail rpc_err(4003, why) }
+            }
+            if kind == "dictate" && !stt_missing(c).is_empty() { fail rpc_err(4003, stt_missing(c)) }
+            if kind == "read" && arg_str(p, "text", "").trim().is_empty() { fail rpc_err(4002, "text is required") }
+            // One client has one talk: a new one takes the place of the last.
+            Hub.edit({ mut h => for i in 0..h.talks.len() { if h.talks[i].slot == w.slot && h.talks[i].gen == w.gen { h.talks[i].close = true } } })
+            let t = VoiceTalk { id: "", num: 0, kind, cfg: c, rid, slot: w.slot, gen: w.gen, engine, text: clip(arg_str(p, "text", ""), 200_000) }
+            if t.kind == "live" { t.ask.history = spoken_turns(live_key(t.rid))? }
+            let .Some(made) = talk_new(t) else { fail rpc_err(5032, "Too many voice calls are open.") }
+            Hub.job(made.num)
+            "{\"id\":${js(made.id)},\"kind\":${js(made.kind)},\"engine\":${js(made.engine)},\"rate\":$TALK_RATE}"
+        }
+        "voice.live.audio" | "voice.live.end" | "voice.live.stop" => {
+            let ok = false
+            let pcm = if method == "voice.live.audio" { pcm_of(arg_str(p, "audio", "")) } else { [] }
+            if pcm.len() > 64_000 || pcm.len() % 2 != 0 { fail rpc_err(4002, "audio must be at most 64000 bytes of 16-bit samples") }
+            talk_edit(id, { mut t => if t.slot == w.slot && t.gen == w.gen && !t.over {
+                ok = true
+                match method { "voice.live.end" => t.ends = true, "voice.live.stop" => t.close = true, _ => t.muted = arg_bool(p, "muted", false) }
+            } })
+            if ok && !pcm.is_empty() { talk_feed(id, pcm) }
+            "{\"ok\":$ok}"
+        }
+        "voice.toggle" => voice_toggle(w, arg_str(p, "action", "status"))?
+        "voice.record" => voice_record(w, p)?
+        "voice.tts" => voice_read(w, p)?
+        _ => return .None
+    })
+}
+
+/// What `/api/audio/…` has beside the plain calls. `.None` for another route.
+pub fn talk_rest(c: Config, r: Req) -> Option<Res> needs { Sys, Api } {
+    let .Some(what) = path_after(r.path, "/api/audio/") else { return .None }
+    .Some(match what {
+        "voice-live/status" if r.method == "GET" => Res.ok(talk_status_json(c))
+        "voice-live/release" if r.method == "POST" => Res.ok("{\"ok\":true,\"outcome\":\"unknown\",\"usage\":null}")
+        "voice-live/session" if r.method == "POST" => {
+            let v = r.json()
+            let engine = talk_word(arg_str(v, "engine", ""))
+            if !has_arg(v, "engine") || engine == "auto" { engine = talk_mode(c) }
+            if engine == "chained" { engine = "gpt-live" }
+            let ask = TalkAsk { model: arg_str(v, "model", ""), voice: arg_str(v, "voice", ""), sdp: arg_str(v, "sdp", ""), handle: arg_str(v, "resume_handle", ""), no_search: arg_bool(v, "no_search", false) }
+            for h in jlist(v, "history") { let t = first_text([arg_str(h, "text", ""), arg_str(h, "content", "")]); if !t.is_empty() { ask.history.push((if arg_str(h, "role", "") == "user" { "user" } else { "assistant" }, t)) } }
+            match try talk_grant(c, first_text([engine, arg_str(v, "engine", "")]), ask) {
+                .Ok(g) => Res.ok(talk_grant_json(c, g))
+                .Err(e) => if e.key.is_empty() { Res.fail(e.status, e.why) } else { Res.json(502, "{\"detail\":{\"kind\":\"api_key_rejected\",\"message\":${js(e.why)},\"key\":${js(e.key)}}}") }
+            }
+        }
+        "voice-live/gemini/models" if r.method == "GET" => match gemini_talkers(c, r.param("include_all") == "true" || r.param("include_all") == "1") { .Ok(x) => Res.ok("{\"ok\":true,\"models\":$x}"), .Err(e) => Res.fail(e.status, e.why) }
+        "speech-check" if r.method == "POST" => {
+            let .Some(data) = decode_upload(arg_str(r.json(), "data_url", "")) else { return .Some(Res.fail(400, "data_url must be a base64 data URL")) }
+            if data.is_empty() || data.len() > 25_000_000 { return .Some(Res.fail(if data.is_empty() { 400 } else { 413 }, "The recording is empty or too large")) }
+            Res.ok("{\"ok\":true,\"speech\":${match upload_speech(c, data) { .Some(x) => "$x", .None => "null" }}}")
+        }
+        // The keys of the speech services stay here, whatever `voice.client_direct` says.
+        "voice-config" if r.method == "GET" => {
+            let why = "\"reason\":\"the keys stay on the server\""
+            Res.ok("{\"ok\":true,\"stt\":{\"mode\":\"relay\",$why,\"streaming\":${stt_wire(c) && stt_streams(c, false)},\"streaming_conversation\":${stt_wire(c) && stt_streams(c, true)},\"preview\":${stt_previews(c, false)},\"preview_conversation\":${stt_previews(c, true)}},\"tts\":{\"mode\":\"relay\",$why,\"available\":${tts_ready(c)}}}")
+        }
+        // For the settings page: the programs and devices for sound on this computer.
+        "devices" if r.method == "GET" => Res.ok(devices_json(c))
+        _ => return .None
+    })
+}
+
+fn upload_speech(c: Config, data: Vec<u8>) -> Option<bool> needs { Sys } {
+    let _: Option<()> = try make_private_dir("${c.home}/cache/voice")
+    let path = "${c.home}/cache/voice/check-${new_id()}.bin"
+    defer drop_file(path)
+    if (try std.sys.Fs.write(path, data)) is .Err(_) { return .None }
+    speech_in(c, path)
+}
+
+pub fn devices_json(c: Config) -> str needs { Sys } {
+    let g = gear_of(c)
+    let rows: Vec<str> = []
+    for d in g.devices() { rows.push("{\"input\":${d.input},\"id\":${js(d.id)},\"name\":${js(d.name)}}") }
+    "{\"ok\":true,\"devices\":${json_array(rows)},\"input_missing\":${js(g.lacks(true))},\"output_missing\":${js(g.lacks(false))}}"
+}
+
+// ── the sound devices of this computer ──────────────────────────────────────────────────────────
+
+fn voice_flags() -> (bool, bool) needs { Hub } { let f = (false, false); Hub.edit({ mut h => f = (h.voice_on, h.voice_tts) }); f }
+
+fn voice_toggle(w: Caller, action: str) -> str needs { Hub, Sys } fails { RpcError } {
+    let c = w.cfg.clone()
+    let (on, tts) = voice_flags()
+    let o = Obj.new()
+    match action {
+        "status" => {
+            let (ears, words) = (gear_of(c).lacks(true), stt_missing(c))
+            o.flag("available", ears.is_empty() && words.is_empty())
+            o.flag("audio_available", ears.is_empty())
+            o.flag("stt_available", words.is_empty())
+            o.text("details", std.text.join(voice_needs(c), "\n"))
+        }
+        "on" => {
+            on = true
+            tts = tts || c.flag_at("voice.auto_tts", false)
+            let stops = stop_phrases(c)
+            o.text("stop_hint", if stops.is_empty() { "" } else { "Say \"${stops[0]}\" to end the voice chat." })
+        }
+        "off" => {
+            on = false
+            tts = false
+            close_here("")
+        }
+        "tts" => { if !on { fail rpc_err(4014, "enable voice mode first: /voice on") }; tts = !tts }
+        _ => fail rpc_err(4013, "unknown voice action: ${clip(action, 60)}")
+    }
+    Hub.edit({ mut h => h.voice_on = on; h.voice_tts = tts })
+    o.flag("enabled", on)
+    o.flag("tts", tts)
+    o.text("record_key", c.at("voice.record_key", "ctrl+b"))
+    o.done()
+}
+
+/// Ends what uses this computer's sound devices: everything, or the talks of one kind.
+fn close_here(text: str) needs { Hub } { Hub.edit({ mut h => for i in 0..h.talks.len() { if h.talks[i].kind == "record" && (text.is_empty() || h.talks[i].text == text) { h.talks[i].close = true } } }) }
+
+fn voice_record(w: Caller, p: std.json.Value) -> str needs { Hub, Sys } fails { RpcError } {
+    let action = arg_str(p, "action", "start")
+    if action == "stop" {
+        Hub.edit({ mut h => for i in 0..h.talks.len() { if h.talks[i].kind == "record" && h.talks[i].text == "ears" { h.talks[i].ends = true } } })
+        return "{\"status\":\"stopped\"}"
+    }
+    if action != "start" { fail rpc_err(4019, "unknown voice action: ${clip(action, 60)}") }
+    if !voice_flags().0 { fail rpc_err(4015, "voice mode is off — enable with /voice on") }
+    let why = first_text([gear_of(w.cfg).lacks(true), stt_missing(w.cfg)])
+    if !why.is_empty() { fail rpc_err(5026, why) }
+    let busy = false
+    Hub.edit({ mut h => busy = h.talks.any({ t => t.kind == "record" && t.text == "ears" && !t.over }) })
+    if busy { return "{\"status\":\"busy\"}" }
+    close_here("mouth")
+    here_start(w, arg_str(p, "session_id", ""), "ears", "")?
+    "{\"status\":\"recording\"}"
+}
+
+fn voice_read(w: Caller, p: std.json.Value) -> str needs { Hub, Sys } fails { RpcError } {
+    if arg_bool(p, "stop", false) { close_here("mouth"); return "{\"status\":\"stopped\"}" }
+    let text = arg_str(p, "text", "").trim()
+    if text.is_empty() { fail rpc_err(4020, "text required") }
+    let why = first_text([gear_of(w.cfg).lacks(false), if tts_ready(w.cfg) { "" } else { "no text-to-speech provider is set up" }])
+    if !why.is_empty() { fail rpc_err(5026, why) }
+    close_here("mouth")
+    here_start(w, arg_str(p, "session_id", ""), "mouth", text)?
+    "{\"status\":\"speaking\"}"
+}
+
+fn here_start(w: Caller, rid: str, what: str, said: str) needs { Hub, std.sys.Random } fails { RpcError } {
+    let t = VoiceTalk { id: "", num: 0, kind: "record", cfg: w.cfg.clone(), rid: rid.clone(), slot: w.slot, gen: w.gen, text: what.clone(), tool: said.clone() }
+    let .Some(made) = talk_new(t) else { fail rpc_err(5025, "Too many voice calls are open.") }
+    Hub.job(made.num)
+}
+
+/// One take from the microphone of this computer, or one text through its loudspeakers.
+fn record_here(t: VoiceTalk) needs { Hub, Chat, Web, Api, http.Client } {
+    let c = t.cfg.clone()
+    if t.text == "mouth" {
+        let x = t.clone()
+        x.text = t.tool.clone()
+        let why = play_here(x)
+        if !why.is_empty() { Hub.tell(t.slot, event_line("voice.status", t.rid, "{\"state\":\"idle\",\"error\":${js(why)}}", 0)) }
+    } else {
+        {
+            Hub.tell(t.slot, event_line("voice.status", t.rid, "{\"state\":\"listening\"}", 0))
+            let (words, bad): (str, str) = ("", "")
+            scope {
+                let ears = fork { local_ears(gear_of(c), t.id) }
+                let work = fork { let x = t.clone(); x.kind = "here"; match hear_take(x, [], true) { .Some(s) => s, .None => "" } }
+                while !work.is_finished() {
+                    for x in talk_outs(t.id) { match x {
+                        .Heard { text, .. } => Hub.tell(t.slot, event_line("voice.partial", t.rid, "{\"text\":${js(text)}}", 0))
+                        .State { now } => if now == "thinking" { Hub.tell(t.slot, event_line("voice.status", t.rid, "{\"state\":\"transcribing\"}", 0)) }
+                        .Show { text } => bad = text.clone()
+                        _ => {}
+                    } }
+                    if ears.is_finished() || !client_here(t.slot, t.gen) { talk_edit(t.id, { mut x => x.ends = true }) }
+                    gw_nap(20)
+                }
+                words = work.join().ok() ?? ""
+                talk_edit(t.id, { mut x => x.close = true })
+                let why = ears.join().ok() ?? ""
+                if !why.is_empty() { bad = why }
+            }
+            let o = Obj.new()
+            if !bad.is_empty() { o.text("error", bad) }
+            if !words.is_empty() && is_stop_phrase(c, words) { o.flag("stop_phrase", true); Hub.edit({ mut h => h.voice_on = false; h.voice_tts = false }) }
+            o.text("text", words)
+            Hub.tell(t.slot, event_line("voice.transcript", t.rid, o.done(), 0))
+        }
+        Hub.tell(t.slot, event_line("voice.status", t.rid, "{\"state\":\"idle\"}", 0))
+    }
+    Hub.edit({ mut h => h.talks = h.talks.filter({ x => x.num != t.num }) })
+}
+
+/// Reads the text of a talk aloud here, until its end or until it is closed. "" or why it cannot.
+pub fn play_here(t: VoiceTalk) -> str needs { Hub, Chat, Web, Api, http.Client } {
+    let why = ""
+    let ch: std.sync.Channel<sound.Play> = std.sync.Channel.new(0)
+    let until: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    scope {
+        let mouth = fork { sound.play(gear_of(t.cfg), SPEECH_RATE, ch, until) }
+        let work = fork { run_reading(t) }
+        loop {
+            let over = work.is_finished()
+            for x in talk_outs(t.id) { match x {
+                .Sound { pcm } => { let _ = ch.try_send(.Sound(pcm.clone())) }
+                .Over { why: w, .. } => why = w.clone()
+                _ => {}
+            } }
+            if over || mouth.is_finished() { break }
+            gw_nap(10)
+        }
+        talk_edit(t.id, { mut x => x.close = true })
+        work.join_ok()
+        let _ = ch.try_send(.Stop)
+        let bad = mouth.join().ok() ?? ""
+        if why.is_empty() { why = bad }
+    }
+    let _ = std.sync.Channel.into_vec(move ch)
+    why
+}
+
+// ── WebSockets ──────────────────────────────────────────────────────────────────────────────────
+
+fn ws_send_bytes(fd: std.os.Fd, b: Vec<u8>) -> bool needs { std.sys.Net } { let r: Option<()> = try std.sys.Net.send(fd, http.ws_encode_frame(true, 0x2, b.view_of(), .None).view_of()); r is .Some(_) }
+fn ws_pong(fd: std.os.Fd, b: Vec<u8>) needs { std.sys.Net } { let _: Option<()> = try std.sys.Net.send(fd, http.ws_encode_frame(true, 0xa, b.view_of(), .None).view_of()) }
+
+/// `/api/audio/transcribe-stream`: samples in, words out.
+pub fn transcribe_stream(c: Config, fd: std.os.Fd, mut rx: std.bytes.Bytes, r: Req) needs { Chat, Web, Api } {
+    let conversation = r.param("purpose") == "conversation"
+    let preview = r.param("mode") == "preview"
+    if preview && !stt_previews(c, conversation) || !preview && !(stt_wire(c) && stt_streams(c, conversation)) {
+        let _ = ws_send(fd, "{\"type\":\"error\",\"message\":\"live transcription is not available\"}")
+        ws_close(fd, 1000, "")
+        return
+    }
+    let part = std.bytes.Bytes.new()
+    let (rate, all): (u64, Vec<u8>) = (16000, [])
+    let s = Vec.new_linear<Scribe>()
+    let (why, shown, looked): (str, str, i64) = ("", "", 0)
+    let (ended, gone, got_rate) = (false, false, false)
+    while !ended && why.is_empty() {
+        match ws_take(fd, mut rx, mut part, if got_rate { 20 } else { 30_000 }) {
+            .Gone { .. } => { gone = true; break }
+            .Pong { data } => ws_pong(fd, data)
+            .Text { s: line } => {
+                let v = json_value(line)
+                if has_arg(v, "sample_rate") {
+                    let n = arg_i64(v, "sample_rate", 0)
+                    if n >= 8000 && n <= 48_000 {
+                        rate = n.to_u64()
+                        got_rate = true
+                    } else { why = "sample_rate must be between 8000 and 48000" }
+                }
+                if arg_bool(v, "eos", false) { ended = true }
+            }
+            .Binary { data } => {
+                if !got_rate { why = "the first message must name the sample_rate"; break }
+                let pcm = if rate == 16000 { data.clone() } else { sound.at_rate(data, rate, 16000) }
+                // Ten minutes are the most that one take has.
+                if all.len() > 19_200_000 { why = "the recording is too long"; break }
+                all.append_cloned(pcm)
+                if s.len() > 0 && (try s[0].put(pcm)) is .Err(e) { why = e.why.clone() }
+            }
+            .Idle => if !got_rate { why = "nothing came" }
+        }
+        if got_rate && !preview && why.is_empty() && s.len() == 0 {
+            match try scribe_open(c) { .Ok(x) => { s.push_linear(move x); if !all.is_empty() && (try s[0].put(all)) is .Err(e) { why = e.why.clone() } }, .Err(e) => why = e.why.clone() }
+        }
+        if why.is_empty() && s.len() > 0 { match try s[0].look(1) { .Ok(true) => { let _ = ws_send(fd, "{\"type\":\"partial\",\"transcript\":${js(s[0].text())}}") }, .Ok(false) => {}, .Err(e) => why = e.why.clone() } }
+        if why.is_empty() && preview && !ended && now_ms() - looked > 700 && all.len() > 19_200 && holds_speech(all.view_of()) {
+            let from = if all.len() > 960_000 { all.len() - 960_000 } else { 0 }
+            let h = transcribe_pcm(c, all[from..].to_vec())
+            looked = now_ms()
+            if !h.text.is_empty() && h.text != shown { shown = h.text.clone(); let _ = ws_send(fd, "{\"type\":\"partial\",\"transcript\":${js(shown)}}") }
+        }
+    }
+    let words: Option<str> = .None
+    Vec.drain_with(move s) { move x => if gone || !why.is_empty() { x.close() } else { words = scribe_finish(move x) } }
+    if gone { return }
+    if why.is_empty() && preview { why = "live preview only: transcribe the recorded clip" } else if why.is_empty() && words is .None { why = "live transcription failed" }
+    let _ = ws_send(fd, if why.is_empty() { "{\"type\":\"final\",\"transcript\":${js(words ?? "")},\"provider\":${js(stt_provider(c))}}" } else { "{\"type\":\"error\",\"message\":${js(why)}}" })
+    ws_close(fd, 1000, "")
+}
+
+/// `/api/audio/speak-stream`: text in as it is written, samples out as they are made.
+pub fn speak_stream(c: Config, fd: std.os.Fd, mut rx: std.bytes.Bytes) needs { Hub, Chat, Web, Api, http.Client } {
+    if !tts_ready(c) { let _ = ws_send(fd, "{\"type\":\"fallback\",\"error\":\"no text-to-speech provider is set up\"}"); ws_close(fd, 1000, ""); return }
+    let .Some(t) = talk_new(VoiceTalk { id: "", num: 0, kind: "stream", cfg: c.clone() }) else { ws_close(fd, 1013, "too many voice calls"); return }
+    let k = cutter_for(c)
+    let part = std.bytes.Bytes.new()
+    let (done, started, fed, gone) = (false, false, now_ms(), false)
+    scope {
+        let speaker = fork { chain_speaker(c, t.id) }
+        loop {
+            let lines: Vec<str> = []
+            match ws_take(fd, mut rx, mut part, 15) {
+                .Gone { .. } => { gone = true; break }
+                .Pong { data } => ws_pong(fd, data)
+                .Text { s } => {
+                    let v = json_value(s)
+                    fed = now_ms()
+                    if arg_bool(v, "stop", false) { break }
+                    for x in k.feed(arg_str(v, "text", "")) { lines.push(x.clone()) }
+                    if arg_bool(v, "done", false) { done = true }
+                }
+                _ => {}
+            }
+            // A pause in the writing: what stands there is spoken, sooner when it looks complete.
+            let quiet = now_ms() - fed
+            if done || quiet > 2000 || quiet > 500 && re_has(k.buf.trim(), r#"[.!?:;,…]$"#) { let rest = k.flush(); if !rest.is_empty() { lines.push(rest) } }
+            let clean: Vec<str> = []
+            for l in lines { let x = spoken_text(l).trim(); if !x.is_empty() { clean.push(x) } }
+            let busy = false
+            talk_edit(t.id, { mut x => x.lines.append_cloned(clean); busy = x.making || !x.lines.is_empty() })
+            let bad = ""
+            for x in talk_outs(t.id) { match x {
+                .Sound { pcm } => {
+                    if !started { started = true; let _ = ws_send(fd, "{\"type\":\"start\",\"sample_rate\":$SPEECH_RATE,\"channels\":1}") }
+                    if !ws_send_bytes(fd, pcm.clone()) { gone = true }
+                }
+                .Show { text } => bad = text.clone()
+                _ => {}
+            } }
+            if gone { break }
+            if !bad.is_empty() { let _ = ws_send(fd, if started { "{\"type\":\"end\",\"error\":${js(bad)}}" } else { "{\"type\":\"fallback\",\"error\":${js(bad)}}" }); break }
+            if done && !busy {
+                let last = false
+                talk_edit(t.id, { mut x => last = x.outs.is_empty() && !x.making && x.lines.is_empty() })
+                if last { let _ = ws_send(fd, "{\"type\":\"end\"}"); break }
+            }
+        }
+        talk_edit(t.id, { mut x => x.close = true })
+        speaker.join_ok()
+    }
+    Hub.edit({ mut h => h.talks = h.talks.filter({ x => x.num != t.num }) })
+    if !gone { ws_close(fd, 1000, "") }
+}

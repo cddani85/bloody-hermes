@@ -1,6 +1,6 @@
 // `bhermes acp` and `bhermes serve --stdio`, driven as an editor and a desktop shell would.
-import { model, home, start, until, ok, done, sleep, PORT, seen, Rpc } from './lib.mjs'
-import fs from 'node:fs'
+import { model, home, start, until, ok, done, sleep, PORT, seen, Rpc, WIN } from './lib.mjs'
+import { pathToFileURL } from 'node:url'; import fs from 'node:fs'
 const MP = PORT + 21, m = await model(MP), h = home('acp', MP)
 const plan = o => `{{${JSON.stringify(o).slice(1, -1)}}}`
 function pipe(p) { const c = new Rpc(s => p.stdin.write(s + '\n')); c.notes = []; let b = ''; p.stdout.on('data', d => { b += d; let i; while ((i = b.indexOf('\n')) >= 0) { const l = b.slice(0, i); b = b.slice(i + 1); const v = JSON.parse(l); if (v.method === 'session/update') c.notes.push(v.params); else c.take(l) } }); return c }
@@ -34,9 +34,11 @@ p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params:
 ok('cancel', (await long).result?.stopReason === 'cancelled' && Date.now() - t0 < 1500)
 // Attachments, slash, model
 fs.writeFileSync(h.work + '/note.txt', 'the secret word is plum')
-await prompt('see ' + plan({ final: 'k' }), { type: 'resource_link', name: 'note.txt', uri: 'file://' + h.work + '/note.txt' }); ok('linked file', JSON.stringify(seen.at(-1).body.messages.at(-1)).includes('plum'))
+// The agent may ask about its memory in between, so the last request need not be this one.
+let sent = seen.length; const asked = w => seen.slice(sent).some(x => JSON.stringify(x.body.messages?.at(-1) ?? '').includes(w))
+await prompt('see ' + plan({ final: 'k' }), { type: 'resource_link', name: 'note.txt', uri: pathToFileURL(h.work + '/note.txt').href }); ok('linked file', asked('plum'))
 from = c.notes.length; await prompt('/status'); ok('slash', said(from).length > 10, said(from))
-await c.call('session/set_model', { sessionId: sid, modelId: 'mock-b' }); await prompt(plan({ final: 'k' })); ok('model', seen.at(-1).body.model === 'mock-b')
+await c.call('session/set_model', { sessionId: sid, modelId: 'mock-b' }); sent = seen.length; await prompt(plan({ final: 'k' })); ok('model', seen.slice(sent).some(x => x.body.model === 'mock-b'))
 const two = await c.call('session/new', { cwd: h.work, mcpServers: [] })
 ok('list', (await c.call('session/list', {})).sessions.some(x => x.sessionId === sid))
 const f = await c.call('session/fork', { sessionId: sid, cwd: h.work }); ok('fork', f.sessionId && f.sessionId !== sid, f)

@@ -1,0 +1,168 @@
+/// Two more ways for a program to sign in to an MCP server: the device flow (RFC 8628), for a machine
+/// without a browser, and the client metadata document, an address that describes the program so that
+/// nobody has to register it. Rules, limits and texts are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const DEVICE_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+/// The ports a metadata document has to name as `http://127.0.0.1:PORT/callback`.
+const DOC_PORTS: [u16; 5] = [27890, 27891, 27892, 27893, 27894]
+
+/// True for an address that can stand for a client: encrypted, with a path, and nothing in it that a
+/// server may read another way.
+priv fn doc_url_ok(u: str) -> bool {
+    if !u.starts_with("https://") || u.contains("#") || u.contains("\\") || u.contains(" ") { return false }
+    let host = url_origin(u)
+    let path = u[host.len()..].clone()
+    if host.contains("@") || host.len() < 9 || path.len() < 2 || path.starts_with("?") { return false }
+    for p in before(path, "?").split("/") {
+        let low = std.text.ascii_lower_str(p).replace("%2e", ".")
+        if low == "." || low == ".." { return false }
+    }
+    true
+}
+
+/// The metadata document to sign in with, or "". There is none built in: `oauth.client_metadata_url`
+/// names it. Anything else that says who the client is goes before it.
+pub fn oauth_doc(c: Config, s: McpServer, meta: std.json.Value) -> str needs { std.sys.Fs } {
+    let set = json_member(s.raw, "oauth")
+    let url = arg_str(set, "client_metadata_url", "")
+    if !doc_url_ok(url) || !flag_of(json_member(set, "cimd"), true) || !arg_bool(meta, "client_id_metadata_document_supported", false) { return "" }
+    for k in ["client_id", "client_secret", "client_name", "redirect_uri", "redirect_port"] { if !json_plain(json_member(set, k)).is_empty() && !json_member(set, k).is_null() { return "" } }
+    let how = arg_str(set, "token_endpoint_auth_method", "none")
+    if how != "none" && !how.is_empty() || !(std.sys.Fs.read_text(oauth_file(c, s.name, ".cimd-off")) ?? "").is_empty() { return "" }
+    let had = arg_str(oauth_read(c, s.name, ".client.json"), "client_id", "")
+    if had.is_empty() || had == url { url } else { "" }
+}
+
+/// The first of the ports of a document that is free.
+priv fn doc_port() -> i64 needs { std.sys.Net } fails { ApiError } {
+    for p in DOC_PORTS {
+        let l: Option<std.os.Fd> = try std.sys.Net.listen(std.sys.SocketAddr.localhost(p), std.sys.ListenOptions {})
+        if move l is .Some(l) {
+            std.sys.Net.close_quiet(move l)
+            return p.to_i64()
+        }
+    }
+    fail ApiError { why: "The callback ports 27890 to 27894 are all in use. Close any other in-progress login, then retry." }
+}
+
+/// Remembers that a server does not take our document, so that the next sign-in registers instead.
+pub fn oauth_doc_refused(c: Config, s: McpServer) needs { std.sys.Fs } {
+    let _: Option<()> = try oauth_write(c, s.name, ".cimd-off", "{}")
+    let _: Option<()> = try std.sys.Fs.remove(oauth_file(c, s.name, ".client.json"))
+}
+
+priv fn device_scope(s: McpServer, plan: OauthPlan) -> str needs { std.sys.Stdio } {
+    let own = arg_str(json_member(s.raw, "oauth"), "scope", "")
+    let grants = json_strings(json_member(plan.meta, "grant_types_supported"))
+    if !json_strings(json_member(plan.meta, "scopes_supported")).contains("offline_access") || !grants.is_empty() && !grants.contains("refresh_token") { return plan.scope.clone() }
+    if !own.is_empty() {
+        if !own.split(" ").contains("offline_access") { std.sys.Stdio.eprintln("  This server renews sign-ins only with the offline_access scope. Add it to oauth.scope to stay signed in after the first access token expires.") }
+        return own
+    }
+    // Without a scope of its own the server would be asked for nothing but this one.
+    if plan.scope.is_empty() || plan.scope.split(" ").contains("offline_access") { plan.scope.clone() } else { "${plan.scope} offline_access" }
+}
+
+priv fn device_bad(what: str, r: ApiReply) -> ApiError { ApiError { why: "$what failed (HTTP ${r.status}): ${mcp_clean_error(auth_words(r))}" } }
+
+/// Sends a form as `client`.
+priv fn device_post(at: str, client: std.json.Value, pairs: Vec<(str, str)>, wait_ms: u64) -> ApiReply needs { Api } fails { ApiError } {
+    let form = pairs.clone()
+    let call = ApiCall { method: "POST", url: at.clone(), headers: [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")], timeout_ms: wait_ms, max_bytes: 1_000_000 }
+    oauth_sign(client, mut form, mut call.headers)
+    call.body = std.bytes.of_str(form_body(form))
+    Api.call(call)?
+}
+
+/// Signs in with a code that the person types on any device.
+pub fn oauth_device(c: Config, s: McpServer, plan: OauthPlan, sig: i32) needs { Sys, Api, Front } fails { ApiError } {
+    let set = json_member(s.raw, "oauth")
+    let at = arg_str(plan.meta, "device_authorization_endpoint", "")
+    let grants = json_strings(json_member(plan.meta, "grant_types_supported"))
+    if at.is_empty() { fail ApiError { why: "Server does not advertise device authorization; use --flow browser if supported" } }
+    if !grants.is_empty() && !grants.contains(DEVICE_GRANT) { fail ApiError { why: "Server does not advertise the device_code grant" } }
+    if !oauth_safe_url(s, at) { fail ApiError { why: "The sign-in server gives no safe address for its device_authorization_endpoint" } }
+    let p = OauthPlan { meta: plan.meta.clone(), scope: device_scope(s, plan), resource: plan.resource.clone() }
+    let added = p.scope != arg_str(set, "scope", "")
+    let client = match try oauth_client(c, s, p, "", true) {
+        .Ok(v) => v
+        .Err(e) => {
+            // A scope of ours must not break a sign-in that works without it.
+            if !added || p.scope.is_empty() || !e.why.contains("HTTP 400") { fail e }
+            p.scope = ""
+            oauth_client(c, s, p, "", true)?
+        }
+    }
+    let ask: Vec<(str, str)> = [("resource", p.resource.clone())]
+    if !p.scope.is_empty() { ask.push(("scope", p.scope.clone())) }
+    let r = device_post(at, client, ask, 20_000)?
+    if r.status == 400 && auth_code(r) == "invalid_scope" && added && !p.scope.is_empty() {
+        p.scope = ""
+        r = device_post(at, client, [("resource", p.resource.clone())], 20_000)?
+    }
+    if r.status >= 300 { fail device_bad("Device authorization", r) }
+    let v = r.json()
+    for k in ["device_code", "user_code", "verification_uri"] { if arg_str(v, k, "").is_empty() { fail ApiError { why: "Device authorization is missing $k" } } }
+    let page = arg_str(v, "verification_uri", "")
+    if !page.starts_with("https://") && !page.starts_with("http://") { fail ApiError { why: "Device authorization has an invalid verification_uri" } }
+    let gap = json_member(v, "interval").as_f64() ?? 5.0
+    let life = json_member(v, "expires_in").as_f64() ?? 0.0
+    if gap <= 0.0 || gap > 3600.0 { fail ApiError { why: "Device authorization has invalid interval" } }
+    if life <= 0.0 { fail ApiError { why: "Device authorization has invalid expires_in" } }
+    let wait = (gap * 1000.0).to_u64()
+    let until = std.sys.Clock.now() / 1_000_000 + std.num.min((std.num.min(life, 86_400.0) * 1000.0).to_u64(), seconds_ms(json_member(set, "timeout"), 300_000))
+    Front.note("\n  MCP OAuth: open ${std.text.escape_term_hazards(page)} on any device.\n  Code: ${safe_line(arg_str(v, "user_code", ""))}\n  Waiting for approval...\n")
+    let token = arg_str(plan.meta, "token_endpoint", "")
+    let over = ApiError { why: "Device authorization expired before approval; run login again" }
+    loop {
+        if std.sys.Clock.now() / 1_000_000 + wait >= until { fail over }
+        if !device_rest(wait, sig) { fail ApiError { why: "The sign-in was stopped" } }
+        let left = until - std.num.min(std.sys.Clock.now() / 1_000_000, until)
+        let got = match try device_post(token, client, [("grant_type", DEVICE_GRANT), ("device_code", arg_str(v, "device_code", "")), ("resource", p.resource.clone())], std.num.clamp(left, 1, 30_000)) {
+            .Ok(x) => x
+            .Err(_) => {
+                wait *= 2
+                continue
+            }
+        }
+        match try read_poll(got) {
+            .Ok(.Wait { slower }) => if slower { wait += 5000 }
+            .Ok(.Done { v: t }) => {
+                let old = Obj.new()
+                old.text("scope", p.scope)
+                oauth_write(c, s.name, ".meta.json", plan.meta.encode())?
+                oauth_write(c, s.name, ".client.json", client.encode())?
+                let _ = oauth_save(c, s, t, json_value(old.done()), p.resource)?
+                let _ = Mcp.bump("login:${s.name}", 1)
+                return
+            }
+            .Err(e) => fail ApiError { why: "Device authorization failed: ${e.why}" }
+        }
+    }
+}
+
+/// Waits, and answers false when the person pressed Ctrl-C.
+priv fn device_rest(ms: u64, sig: i32) -> bool needs { Sys } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        if std.tasks.scope_cancelled() { return false }
+        if fd_ready(sig, 0) { return false }
+        mcp_pause(100)
+    }
+    true
+}
+
+test "client metadata documents" {
+    provide { std.sys.Host } {
+        let c = test_config("cimd")
+        let _: Option<()> = try std.sys.Fs.remove(oauth_file(c, "s", ".cimd-off"))
+        for u in ["http://h/x", "https://h", "https://h/", "https://u:p@h/x", "https://h/a/../x", "https://h/%2E%2e/x", "https://h/x#y"] { assert !doc_url_ok(u) }
+        let yes = json_value(r#"{"client_id_metadata_document_supported":true}"#)
+        let s = McpServer { name: "s", raw: json_value(r#"{"oauth":{"client_metadata_url":"https://me.example/c.json"}}"#) }
+        assert oauth_doc(c, s, yes) == "https://me.example/c.json" && oauth_doc(c, s, json_value("{}")).is_empty()
+        for more in [r#""cimd":false"#, r#""client_id":"x""#, r#""redirect_port":99"#] { assert oauth_doc(c, McpServer { name: "s", raw: json_value("{\"oauth\":{\"client_metadata_url\":\"https://me.example/c.json\",$more}}") }, yes).is_empty() }
+        oauth_doc_refused(c, s)
+        assert oauth_doc(c, s, yes).is_empty()
+    }
+}

@@ -22,7 +22,7 @@ pub fn run(move o: Launch) -> u8
     a.headless = !o.shot.is_empty()
     a.now = std.sys.Clock.wall().ns / 1_000_000_000
     a.zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
-    a.route = o.route
+    a.route = home_of(o.route)
     a.chooser.home = std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? "/")
     a.out.push(.Dial)
     let (w0, h0) = (o.prefs.w, o.prefs.h)
@@ -30,10 +30,14 @@ pub fn run(move o: Launch) -> u8
     let up: std.sync.Channel<LinkUp> = std.sync.Channel.new(0)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
     let done: std.sync.Channel<Done> = std.sync.Channel.new(0)
+    let asks: std.sync.Channel<SoundAsk> = std.sync.Channel.new(0)
+    let heard: std.sync.Channel<SoundNews> = std.sync.Channel.new(0)
+    let gear = sound_gear(o.config)
     let host: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let code = 0u8
     scope {
         let link = fork { link_run(down, up, host) }
+        let sounds = fork { sound_run(asks, heard, down, host, gear) }
         let work = fork { work_run(jobs, done, host) }
         let (going, first, save, saved) = (true, true, false, 0u64)
         (screen_of(a.route).open)(mut a)
@@ -52,6 +56,9 @@ pub fn run(move o: Launch) -> u8
             }
             while up.try_recv() is .Ok(x) { link_got(mut a, move x); dirty = true }
             while done.try_recv() is .Ok(x) { if work_got(mut a, mut r, move x) { dirty = true } }
+            // The meter moves all the time: for a picture that is no news to wait for.
+            let meter = false
+            while heard.try_recv() is .Ok(x) { if x is .Level(_) { meter = true } else { dirty = true }; voice_news(mut a, move x) }
             let play: Play = .Wait
             if r.take_slot(0) is .Some(slot) {
                 if settle(mut a, slot.session.scene) { dirty = true }
@@ -86,33 +93,41 @@ pub fn run(move o: Launch) -> u8
                     .Read { who, tag, path } => { let _ = jobs.try_send(.Read { who: who.clone(), tag: tag.clone(), path: path.clone() }) }
                     .Folder { who, tag, path } => { let _ = jobs.try_send(.Folder { who: who.clone(), tag: tag.clone(), path: path.clone() }) }
                     .Picture { key, path, data } => { let _ = jobs.try_send(.Picture { key: key.clone(), path: path.clone(), data: data.clone() }) }
+                    .Sheet { key, data } => { let _ = jobs.try_send(.Sheet { key: key.clone(), data: data.clone() }) }
+                    .Keep { who, tag, path, data, more } => { let _ = jobs.try_send(.Keep { who: who.clone(), tag: tag.clone(), path: path.clone(), data: data.clone(), more }) }
+                    .Part { who, tag, path, at, len } => { let _ = jobs.try_send(.Part { who: who.clone(), tag: tag.clone(), path: path.clone(), at, len }) }
                     .Notify { title, text, sound } => if !shot { let _ = jobs.try_send(.Notify { title: title.clone(), text: text.clone(), sound }) }
                     .Zoom(z) => { let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_ui_scale(z * 10) } } }
+                    .Sound(x) => { let _ = asks.try_send(x.clone()) }
                     .SavePrefs => save = true
                     .Quit => r.request_quit()
                 }
             }
             // A drag changes the settings with every step; they are written at most twice a second.
             if save && now - saved > 500_000_000 && !shot { save = false; saved = now; let _ = jobs.try_send(.Save { path: o.config.clone(), json: a.prefs.json() }) }
-            if dirty { chats_fresh(mut a); r.invalidate_all() }
+            if dirty || meter { chats_fresh(mut a); r.invalidate_all() }
         }
         if save && !shot { let _ = jobs.try_send(.Save { path: o.config.clone(), json: a.prefs.json() }) }
         host.store(0, .SeqCst)
         let _ = jobs.try_send(.Stop)
         let _ = down.try_send(.Stop)
+        let _ = asks.try_send(.Quit)
+        let _ = sounds.join()
         let _ = work.join()
         link.cancel()
     }
     if !o.steps.bad.is_empty() { std.sys.Stdio.eprintln("bhermes-desktop: ${o.steps.bad}"); code = 1u8 }
-    let _ = (std.sync.Channel.into_vec(move down), std.sync.Channel.into_vec(move up), std.sync.Channel.into_vec(move jobs), std.sync.Channel.into_vec(move done))
+    let _ = (std.sync.Channel.into_vec(move down), std.sync.Channel.into_vec(move up), std.sync.Channel.into_vec(move jobs), std.sync.Channel.into_vec(move asks), std.sync.Channel.into_vec(move heard), std.sync.Channel.into_vec(move done))
     code
 }
 
 fn window(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>, w: f32, h: f32) {
     let theme = if a.t.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
     sh.window_with(ui.app.MAIN, "Bloody Hermes", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w, h }, min: .Some(ui.Size { w: 480.0, h: 400.0 }) }, theme, capacity: 4096 })
-    sh.on_change { i => .Shell(.Resized { w: i.w, h: i.h, on: i.focused }) }
+    sh.on_change { i => .Many([.Shell(.Resized { w: i.w, h: i.h, on: i.focused }), .Preview(.Page(.Sharp(i.scale)))]) }
     sh.every("tick", std.time.seconds(1), .Shell(.Tick))
+    let pace = pet_pace(a)
+    if pace > 0 { sh.every("pet$pace", std.time.millis(pace), .Pets(.Beat)) }
 }
 
 fn snap(mut r: ui.app.Runner<ui.app.Main, Msg>, path: str) needs { ui.WindowHost, std.sys.Stdio } {
@@ -125,7 +140,7 @@ fn work_got(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>, move x: Done) ->
         .Told { who, tag, json, bad } => tell(mut a, who, Reply { tag, v: parsed(json), bad })
         .Pixels { key, w, h, rgba } => {
             let id = ui.ImageId.none()
-            if w > 0u32 { let _ = r.with_window(ui.app.MAIN) { mut win => id = win.upload_image(rgba, w.to_u64(), h.to_u64()) } }
+            if live_key(key) { for p in a.pictures { if p.key == key { id = p.id } }; if w == 0u32 { return false }; let _ = r.with_window(ui.app.MAIN) { mut win => id = win.replace_image(id, rgba, w.to_u64(), h.to_u64()) } } else if w > 0u32 { let _ = r.with_window(ui.app.MAIN) { mut win => id = win.upload_image(rgba, w.to_u64(), h.to_u64()) } }
             a.pictures = [Picture { key: p.key.clone(), id: if p.key == key { id } else { p.id }, w: if p.key == key { std.num.max<u32>(w, 1u32) } else { p.w }, h: if p.key == key { h } else { p.h } } for p in a.pictures]
         }
     }

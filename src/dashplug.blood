@@ -1,0 +1,253 @@
+/// Pages that plugins add to the dashboard, and its themes. A plugin has `dashboard/manifest.json`, a
+/// script, perhaps a style sheet, and perhaps a backend in Python that the helper runs (`pyweb_py`).
+/// Only what an enabled plugin has is served. Routes, shapes and the rules for a theme are Hermes
+/// Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// `dashboard/manifest.json` of the plugin in `dir`, or null.
+pub fn dash_manifest(dir: str) -> std.json.Value needs { std.sys.Fs } {
+    let v = json_value(std.sys.Fs.read_text("$dir/dashboard/manifest.json") ?? "")
+    if v.is_object() { v } else { .Null }
+}
+
+/// True for a path that stays in its folder: no drive, no root, no way up.
+priv fn dash_inside(p: str) -> bool { !p.is_empty() && !p.starts_with("/") && !p.contains("\\") && !p.contains(":") && !p.contains("\0") && !p.split("/").any({ x => x == ".." || x.starts_with(".") && x != "." }) }
+
+/// The backend that a manifest names, when it may be loaded.
+pub fn dash_api(m: std.json.Value) -> str { let f = arg_str(m, "api", "").trim(); if dash_inside(f) { f } else { "" } }
+
+fn dash_name(p: Plugin) -> str { arg_str(p.dash, "name", p.name) }
+
+/// The enabled plugins with a page. One whose page takes the name of another plugin is left out.
+fn dash_plugins(c: Config) -> Vec<Plugin> needs { std.sys.Fs } {
+    let all = installed_plugins(c)
+    let out: Vec<Plugin> = []
+    for p in active_plugins(c) {
+        let n = dash_name(p)
+        if !p.dash.is_object() || !rx_hit("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$$", n) || out.any({ x => dash_name(x) == n }) || n != p.name && all.any({ x => x.name == n }) { continue }
+        out.push(p.clone())
+    }
+    out
+}
+
+priv fn dash_text(v: std.json.Value, k: str, fallback: str) -> str { let t = json_plain(json_member(v, k)); if t.is_empty() { fallback.clone() } else { t } }
+
+priv fn dash_row(p: Plugin) -> str {
+    let (m, n) = (p.dash.clone(), dash_name(p))
+    let tab = json_member(m, "tab")
+    let t = Obj.new()
+    t.text("path", dash_text(tab, "path", "/$n"))
+    t.text("position", dash_text(tab, "position", "end"))
+    let over = arg_str(tab, "override", "")
+    if over.starts_with("/") { t.text("override", over) }
+    if flag_of(json_member(tab, "hidden"), false) { t.flag("hidden", true) }
+    let o = Obj.new()
+    o.text("name", n)
+    o.text("label", dash_text(m, "label", n))
+    o.text("description", dash_text(m, "description", ""))
+    o.text("icon", dash_text(m, "icon", "Puzzle"))
+    o.text("version", dash_text(m, "version", "0.0.0"))
+    o.raw("tab", t.done())
+    o.raw("slots", std.json.encode<Vec<str>>(json_strings(json_member(m, "slots"))))
+    o.text("entry", dash_text(m, "entry", "dist/index.js"))
+    o.raw("css", null_or(dash_text(m, "css", "")))
+    if !arg_str(m, "integrity", "").is_empty() { o.text("integrity", arg_str(m, "integrity", "")) }
+    o.flag("has_api", !dash_api(m).is_empty() || n == "kanban")
+    o.text("source", "user")
+    o.done()
+}
+
+/// The kind of a file that a browser may have. Everything else, such as the plugin's own source, is not there.
+priv fn dash_kind(path: str) -> str {
+    let low = std.text.ascii_lower_str(path)
+    for k in [(".js", "text/javascript"), (".mjs", "text/javascript"), (".css", "text/css"), (".json", "application/json"), (".map", "application/json"), (".html", "text/html"), (".svg", "image/svg+xml"), (".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".ico", "image/x-icon"), (".woff2", "font/woff2"), (".woff", "font/woff"), (".ttf", "font/ttf"), (".otf", "font/otf")] { if low.ends_with(k.0) { return k.1.clone() } }
+    ""
+}
+
+/// `GET /dashboard-plugins/NAME/PATH`: a file of a page. A browser asks for it without the token, so
+/// only files of enabled plugins are given out, from `dashboard/` alone, and no source.
+pub fn dash_asset(c: Config, r: Req) -> Res needs { std.sys.Fs } {
+    let .Some(rest) = path_after(r.path, "/dashboard-plugins/") else { return Res.fail(404, "Plugin not found") }
+    let .Some(at) = (try std.text.find(rest, "/")).ok() else { return Res.fail(404, "Plugin not found") }
+    let name = rest[..at].clone()
+    let file = rest[at + 1..].clone()
+    for p in dash_plugins(c) {
+        if dash_name(p) != name { continue }
+        let kind = dash_kind(file)
+        if !dash_inside(file) || kind.is_empty() { return Res.fail(404, "File not found") }
+        // A link in the folder must not lead out of it.
+        let (root, real) = (std.sys.Fs.resolve("${p.dir}/dashboard") ?? "", std.sys.Fs.resolve("${p.dir}/dashboard/$file") ?? "")
+        if root.is_empty() || !(real.starts_with("$root/") || real.starts_with("$root\\")) || dash_kind(real) != kind { return Res.fail(404, "File not found") }
+        let .Some(b) = (try std.sys.Fs.read(real)).ok() else { return Res.fail(404, "File not found") }
+        return Res { status: 200, kind, extra: "Cache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; sandbox\r\n", body: b }
+    }
+    Res.fail(404, "Plugin not found")
+}
+
+/// `/api/plugins/NAME/…`: a call of a page's own backend. The plugin sees neither the token nor cookies.
+priv fn dash_call(c: Config, p: Plugin, path: str, r: Req) -> Res needs { Sys } {
+    let hs = Obj.new()
+    for h in r.headers { if one_of(["content-type", "accept", "range", "if-none-match", "last-event-id", "accept-language"], h.0) { hs.text(h.0, h.1) } }
+    let o = Obj.new()
+    o.text("plugin", p.name)
+    o.text("method", r.method)
+    o.text("path", path)
+    o.text("query", r.query)
+    o.raw("headers", hs.done())
+    o.text("body", std.enc.base64_str(r.body.view_of(), .Standard))
+    Mcp.set_count("py:web", 1)
+    let v = match py_call(c, "web", o.done(), "", c.home, 125_000) {
+        .Ok(v) => v
+        .Err(e) => {
+            log_line(c, "WARNING", "", "the page of plugin ${p.name} failed at $path: $e")
+            return Res.fail(if e.contains("in time") { 504 } else { 502 }, "The plugin '${p.name}' failed: ${clip(mcp_clean_error(e), 400)}")
+        }
+    }
+    let status = arg_i64(v, "status", 500)
+    let extra = "Cache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; sandbox\r\n"
+    for k in json_keys(json_member(v, "headers")) {
+        let t = arg_str(json_member(v, "headers"), k, "")
+        if one_of(["content-disposition", "etag", "location", "retry-after"], k) && !t.contains("\r") && !t.contains("\n") && !t.contains("\0") { extra.push("$k: $t\r\n") }
+    }
+    let kind = arg_str(v, "kind", "application/octet-stream")
+    if kind.contains("\r") || kind.contains("\n") { kind = "application/octet-stream" }
+    Res { status: (if status >= 200 && status < 600 { status } else { 500 }).to_u16(), kind, extra, body: std.enc.base64_decode_vec(std.bytes.of_str(arg_str(v, "body", "")).view_of(), .Standard) ?? [] }
+}
+
+// ---- Themes ----
+
+/// Name, label and description of the themes that the page brings.
+const DASH_THEMES: [(str, str, str); 8] = [
+    ("default", "Bloody Hermes", "Follows the system: warm paper by day, warm dark by night"), ("default-large", "Bloody Hermes (Large)", "The same with bigger letters and more room"), ("nous-blue", "Nous Blue", "Light mode — vivid Nous-blue accents on cream canvas"), ("midnight", "Midnight", "Deep blue-violet with cool accents")
+    ("ember", "Ember", "Warm crimson and bronze — forge vibes"), ("mono", "Mono", "Clean grayscale — minimal and focused"), ("cyberpunk", "Cyberpunk", "Neon green on black — matrix terminal"), ("rose", "Rosé", "Soft pink and warm ivory — easy on the eyes")
+]
+const DASH_FONTS: [str; 15] = ["theme", "system-sans", "system-serif", "system-mono", "inter", "ibm-plex-sans", "work-sans", "atkinson-hyperlegible", "dm-sans", "spectral", "fraunces", "source-serif", "jetbrains-mono", "ibm-plex-mono", "space-mono"]
+const DASH_COLORS: [str; 19] = ["card", "cardForeground", "popover", "popoverForeground", "primary", "primaryForeground", "secondary", "secondaryForeground", "muted", "mutedForeground", "accent", "accentForeground", "destructive", "destructiveForeground", "success", "warning", "border", "input", "ring"]
+
+priv fn dash_said(v: std.json.Value, k: str) -> str { let t = arg_str(v, k, ""); if t.trim().is_empty() { "" } else { t } }
+
+priv fn dash_layer(v: std.json.Value, k: str, hex: str, alpha: f64) -> str {
+    let x = json_member(json_member(v, "palette"), k)
+    if x.is_null() { x = json_member(json_member(v, "colors"), k) }
+    let (h, a) = (hex.clone(), alpha)
+    if x.is_object() {
+        if json_member(x, "hex").is_null() || !(json_member(x, "hex").as_str() is .None) { h = arg_str(x, "hex", hex) ; a = std.num.clamp(std.num.parse_f64(json_plain(json_member(x, "alpha"))) ?? alpha, 0.0, 1.0) }
+    } else { h = x.as_str() ?? h }
+    "{\"hex\":${js(h)},\"alpha\":$a}"
+}
+
+/// A theme of the user as the page wants it. `.None` for one without a name.
+priv fn dash_theme(v: std.json.Value) -> Option<str> {
+    let name = dash_said(v, "name")
+    if name.is_empty() { return .None }
+    let pal = json_member(v, "palette")
+    let p = Obj.new()
+    for k in [("background", "#041c1c"), ("midground", "#ffe6cb"), ("foreground", "#ffffff")] { p.raw(k.0, dash_layer(v, k.0, k.1, if k.0 == "foreground" { 0.0 } else { 1.0 })) }
+    p.text("warmGlow", arg_str(pal, "warmGlow", arg_str(v, "warmGlow", "rgba(255, 189, 56, 0.35)")))
+    p.raw("noiseOpacity", "${std.num.parse_f64(json_plain(if json_member(pal, "noiseOpacity").is_null() { json_member(v, "noiseOpacity") } else { json_member(pal, "noiseOpacity") })) ?? 1.0}")
+    let t = Obj.new()
+    for k in [("fontSans", "system-ui, sans-serif"), ("fontMono", "ui-monospace, monospace"), ("baseSize", "15px"), ("lineHeight", "1.55"), ("letterSpacing", "0"), ("fontDisplay", ""), ("fontUrl", "")] {
+        let x = dash_said(json_member(v, "typography"), k.0)
+        if !x.is_empty() || !k.1.is_empty() { t.text(k.0, if x.is_empty() { k.1.clone() } else { x }) }
+    }
+    let l = Obj.new()
+    let (r, d) = (dash_said(json_member(v, "layout"), "radius"), arg_str(json_member(v, "layout"), "density", ""))
+    l.text("radius", if r.is_empty() { "0.5rem" } else { r })
+    l.text("density", if one_of(["compact", "comfortable", "spacious"], d) { d } else { "comfortable" })
+    let o = Obj.new()
+    o.text("name", name)
+    o.text("label", dash_text(v, "label", name))
+    o.text("description", dash_text(v, "description", ""))
+    o.raw("palette", p.done())
+    o.raw("typography", t.done())
+    o.raw("layout", l.done())
+    let kind = arg_str(v, "layoutVariant", "")
+    o.text("layoutVariant", if one_of(["standard", "cockpit", "tiled"], kind) { kind } else { "standard" })
+    let (colors, some) = (Obj.new(), false)
+    for k in DASH_COLORS { let x = dash_said(json_member(v, "colorOverrides"), k); if !x.is_empty() { colors.text(k, x); some = true } }
+    if some { o.raw("colorOverrides", colors.done()) }
+    let (pics, any) = (Obj.new(), false)
+    for k in ["bg", "hero", "logo", "crest", "sidebar", "header"] { let x = dash_said(json_member(v, "assets"), k); if !x.is_empty() { pics.text(k, x); any = true } }
+    let own = Obj.new()
+    let mine = false
+    for k in json_keys(json_member(json_member(v, "assets"), "custom")) { let x = dash_said(json_member(json_member(v, "assets"), "custom"), k); if rx_hit("^[A-Za-z0-9_-]+$$", k) && !x.is_empty() { own.text(k, x); mine = true } }
+    if mine { pics.raw("custom", own.done()) }
+    if any || mine { o.raw("assets", pics.done()) }
+    let css = dash_said(v, "customCSS")
+    if !css.is_empty() { o.text("customCSS", clip(css, 32_768)) }
+    let (boxes, have) = (Obj.new(), false)
+    for b in ["card", "header", "footer", "sidebar", "tab", "progress", "badge", "backdrop", "page"] {
+        let of = json_member(json_member(v, "componentStyles"), b)
+        let (x, n) = (Obj.new(), false)
+        for k in json_keys(of) { let s = json_plain(json_member(of, k)); if rx_hit("^[A-Za-z0-9_-]+$$", k) && !s.trim().is_empty() && !json_member(of, k).is_object() { x.text(k, s); n = true } }
+        if n { boxes.raw(b, x.done()); have = true }
+    }
+    if have { o.raw("componentStyles", boxes.done()) }
+    .Some(o.done())
+}
+
+priv fn dash_themes(c: Config) -> str needs { std.sys.Fs } {
+    let (rows, seen) = (Vec<str>.new(), Vec<str>.new())
+    for t in DASH_THEMES { seen.push(t.0.clone()); rows.push("{\"name\":${js(t.0)},\"label\":${js(t.1)},\"description\":${js(t.2)}}") }
+    let files: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${c.home}/dashboard-themes")
+    let names = (files ?? []).filter({ f => f.name.ends_with(".yaml") }).map({ f => f.name.clone() })
+    names.sort()
+    for n in names {
+        let text = std.sys.Fs.read_text("${c.home}/dashboard-themes/$n") ?? ""
+        let .Some(d) = dash_theme(yaml_to_json(text) ?? std.json.Value.Null) else { continue }
+        let v = json_value(d)
+        if seen.contains(arg_str(v, "name", "")) { continue }
+        seen.push(arg_str(v, "name", ""))
+        rows.push("{\"name\":${js(arg_str(v, "name", ""))},\"label\":${js(arg_str(v, "label", ""))},\"description\":${js(arg_str(v, "description", ""))},\"definition\":$d}")
+    }
+    "{\"themes\":${json_array(rows)},\"active\":${js(c.at("dashboard.theme", "default"))}}"
+}
+
+priv fn dash_save(c: Config, key: str, value: str) -> Res needs { std.sys.Fs } {
+    let now = c.clone()
+    match try set_config(mut now, ["dashboard", key.clone()], .Some(js(value))) { .Ok(_) => Res.ok("{\"ok\":true,${js(key)}:${js(value)}}"), .Err(e) => Res.fail(500, e.why) }
+}
+
+pub fn dash_rest(c: Config, r: Req) -> Option<Res> needs { Sys } {
+    let get = r.method == "GET" || r.method == "HEAD"
+    match r.path {
+        "/api/dashboard/themes" if get => return .Some(Res.ok(dash_themes(c)))
+        "/api/dashboard/theme" if r.method == "PUT" => {
+            let n = arg_str(r.json(), "name", "")
+            return .Some(if n.is_empty() || n.len() > 200 { Res.fail(422, "name is missing") } else { dash_save(c, "theme", n) })
+        }
+        "/api/dashboard/font" if get || r.method == "PUT" => {
+            let f = if get { c.at("dashboard.font", "theme") } else { arg_str(r.json(), "font", "") }
+            if !one_of(DASH_FONTS[..], f) { f = "theme" }
+            return .Some(if get { Res.ok("{\"font\":${js(f)}}") } else { dash_save(c, "font", f) })
+        }
+        "/api/dashboard/plugins" if get => {
+            let gone = json_strings(c.section(["dashboard", "hidden_plugins"]))
+            let rows: Vec<str> = []
+            for p in dash_plugins(c) { if !gone.contains(dash_name(p)) && !gone.contains(p.name) { rows.push(dash_row(p)) } }
+            return .Some(Res.ok(json_array(rows)))
+        }
+        "/api/dashboard/plugins/rescan" if get => return .Some(Res.ok("{\"ok\":true,\"count\":${dash_plugins(c).len()}}"))
+        _ => {}
+    }
+    let .Some(rest) = path_after(r.path, "/api/plugins/") else { return .None }
+    let at = (try std.text.find(rest, "/")).ok() ?? rest.len()
+    for p in dash_plugins(c) {
+        if dash_name(p) != rest[..at] { continue }
+        if dash_api(p.dash).is_empty() { return .Some(Res.fail(404, "The plugin '${p.name}' has no backend")) }
+        return .Some(dash_call(c, p, if at == rest.len() { "/" } else { rest[at..].clone() }, r))
+    }
+    // The task board is our own.
+    if rest[..at] == "kanban" { .None } else { .Some(Res.fail(404, "There is no active plugin with this name")) }
+}
+
+test "a page stays in its folder, and a theme has every part" {
+    assert dash_api(json_value("{\"api\":\"plugin_api.py\"}")) == "plugin_api.py"
+    for bad in ["/etc/x.py", "../x.py", "a/../../x.py", "C:x.py", "a\\b.py", ".hidden/x.py", ""] { assert dash_api(json_value("{\"api\":${js(bad)}}")).is_empty() }
+    assert dash_kind("plugin_api.py").is_empty() && dash_kind(".env").is_empty() && dash_kind("a/B.JS") == "text/javascript"
+    assert dash_theme(json_value("{\"label\":\"x\"}")) is .None
+    let v = json_value(dash_theme(json_value(r##"{"name":"sand","colors":{"background":"#fff"},"palette":{"midground":{"hex":"#000","alpha":3}},"colorOverrides":{"card":"#eee","evil":"x"},"layout":{"density":"huge"},"assets":{"custom":{"a b":"x","ok":"y"}},"componentStyles":{"card":{"border":1},"other":{"a":"b"}}}"##)) ?? "")
+    assert arg_str(json_member(json_member(v, "palette"), "background"), "hex", "") == "#fff" && json_plain(json_member(json_member(json_member(v, "palette"), "midground"), "alpha")).starts_with("1")
+    assert json_keys(json_member(v, "colorOverrides")).len() == 1 && arg_str(json_member(v, "layout"), "density", "") == "comfortable"
+    assert json_keys(json_member(json_member(v, "assets"), "custom")).len() == 1 && json_keys(json_member(v, "componentStyles")).len() == 1
+}

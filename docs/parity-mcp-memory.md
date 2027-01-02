@@ -17,7 +17,7 @@ Read from Hermes Agent (`tools/mcp*`, `hermes_cli/mcp*`, `agent/memory*`, `tools
 | `ssl_verify`, `client_cert`, `client_key` | yes | through the `curl` program: Blood's HTTP client has neither |
 | `identity_header` | yes | |
 | `tool_costs`, `spend_limit`, `cost_unit` | yes | |
-| `keepalive_interval` | different | only when set |
+| `keepalive_interval` | yes | 180 s for a remote server unless set, a local one only when set |
 | `lazy`, `idle_timeout_seconds`, `max_lifetime_seconds`, `single_instance` | yes | |
 | `mcp.discovery_concurrency` | yes | |
 | DELETE of the session at the end | yes | |
@@ -27,11 +27,11 @@ Read from Hermes Agent (`tools/mcp*`, `hermes_cli/mcp*`, `agent/memory*`, `tools
 | Sampling with limits, models, tools and its own model (`auxiliary.mcp`) | yes | |
 | Roots, resource subscriptions | same | the original has neither: both refuse `roots/list` |
 | Progress | different | the original ignores it; here it only keeps a call alive inside its time limit |
-| Protocol `2026-07-28` without sessions (`protocol: auto`) | no | the format lives in the Python SDK, not in the original. Every server is greeted with `initialize` |
-| `events` of a server starting turns | no | an experimental draft that needs the protocol above and the webhook receiver of the gateway |
+| Protocol `2026-07-28` without sessions (`protocol: auto`; `legacy` keeps to the older one) | yes | `server/discover`, the request metadata, `subscriptions/listen`, input requests; an older server is greeted with `initialize` |
+| `events` of a server starting turns | yes | in the gateway, by asking the server or by webhook; each event once |
 | Output limit with the rest in a file | yes | |
 | OAuth: PKCE, registration, refresh, step-up | yes | |
-| OAuth device flow, client metadata document | no | belongs to the shared sign-in engine |
+| OAuth device flow, client metadata document (`oauth.client_metadata_url`) | yes | only the address the user gives: no document of Nous Research is named |
 | Known malware check of `npx` and `uvx` packages before a start (OSV) | yes | |
 | Containers of `docker run` servers end with their connection | yes | |
 | `/reload mcp` with consent | yes | |
@@ -71,11 +71,11 @@ Read from Hermes Agent (`tools/mcp*`, `hermes_cli/mcp*`, `agent/memory*`, `tools
 | Review after a sign: a failed tool that then worked, a file done again | yes | |
 | `enabled`, `provider`, `model`, digest for another model, `extra_tools`, `max_input_tokens` | yes | |
 | `memory_notifications: verbose` | yes | |
-| A new turn stops the review | no | it is a process of its own and ends by itself |
+| A new turn stops the review | yes | it is ended and made due again |
 | `defer` | no | waits for a model server that the original runs itself; there is none here |
 | Curator: stale, archive, pin, adopt, restore, prune, purge, backup, rollback, consolidate | yes | |
 | `min_idle_hours`, `prune_builtins`, ledger, `rollback ENTRY`, `lock`, `unlock`, `usage`, `run.json` | yes | |
-| The list of renamed skills in a run | no | small: the report names removed and added ones |
+| The list of merged, renamed and pruned skills in a run; cron jobs follow the new names | yes | |
 
 ## Skills
 
@@ -86,7 +86,8 @@ Read from Hermes Agent (`tools/mcp*`, `hermes_cli/mcp*`, `agent/memory*`, `tools
 | skills.sh, ClawHub | same | the original refuses both, with the same words |
 | `skills.create_dir`, groups from `skills.sh.json` | yes | |
 | Two skills of one name in a folder are never guessed; project skills are scanned | yes | |
-| An open chat hears about new and removed skills | no | a new chat does; not built |
+| An open chat hears about new and removed skills | yes | |
+| `skills.write_approval`: waiting changes with their differences, in `/skills`, over HTTP and in the desktop app | yes | |
 | Scan, trust, revoked list, audit, update, snapshot, publish, repair | yes | |
 | Skills of plugins (`plugin:skill`) | yes | |
 
@@ -96,21 +97,28 @@ Read from Hermes Agent (`tools/mcp*`, `hermes_cli/mcp*`, `agent/memory*`, `tools
 |---|---|---|
 | Python plugins (`register(ctx)` and `hermes_sdk`) | yes | in a python3 process beside this one, like `plugins.isolation: host` |
 | Their tools, hooks, commands, memory, middleware, prompt sections, skills, `inject_message`, `ctx.llm`, idle tasks | yes | |
-| Their chat platforms, model providers, web search, picture and video backends, themes, dashboard pages | no | they subclass Python classes of the original's gateway and agent, which are not here |
+| Their chat platforms | yes | tried with unchanged copies of ntfy and LINE in full; BlueBubbles, Buzz, e-mail, Google Chat, Mattermost, Signal and Teams load. WhatsApp Cloud does not (it is built in here) |
+| Their model providers, web search and page reading, pictures, videos, speech, transcription | yes | |
+| Their context engines, `@prefix:` references, cloud browsers, secret sources | yes | |
+| Their terminal backends | yes | `HostSandbox` and `ShellBackend`, as with `plugins.isolation: host`; not one that rewrites each command |
+| Their approval transports, delegation backends, API server routes | yes | a route to another profile is refused: a subagent runs in the profile of its parent |
+| Their themes, dashboard pages and the backends of these | yes | no WebSocket routes, no fonts from elsewhere |
+| Typed middleware, providers and services of `hermes_sdk` | different | no `cron`, `sessions`, `models`, `media`, `oauth`, `http` and `policy` services |
+| Their Telegram buttons, session RPCs, surfaces, translations, skill catalogues, sign-in backends, desktop control backends, page backends | no | `plugins show` names what was left out |
 | Programs as tools, commands and hooks | yes | an addition of this port |
 | Portable packages with MCP servers | yes | |
 | `install`, `update`, `enable`, `disable`, `remove`, `list`, `show`, `validate`, `doctor` | yes | |
 | Catalogue: `search`, `browse`, `info`, install by name at its pinned commit, `--ref`, pulled plugins | yes | |
 | Scan at install and update; capabilities and consent | yes | |
 | `check-updates`, `auto-update`, `update_url`, `trust-update-url`, `adopt`, `pack` | yes | |
-| `plugins config`, `plugins.mcp_tools` | no | `bhermes config set plugins.entries.NAME...` does the first |
+| `plugins config` with `config_schema`, also in the desktop app; `plugins.mcp_tools` | yes | |
 
 ## Hooks
 
 | Feature | Here | |
 |---|---|---|
 | Shell hooks: format, matcher, consent, timeouts, fail closed, answers, `async_rewake` | yes | |
-| Events | different | all but seven, below |
-| `on_steer_drained`, `llm_http_response`, `transform_api_error_classification`, `on_session_prompt`, `on_session_prompt_settled`, `on_room_member_activity`, `gateway_platform_event` | no | they describe inner parts that are built differently or are absent here |
+| Events | yes | all but the next one |
+| `on_room_member_activity` | no | belongs to the hosted group chat of Nous Research |
 | `hooks.outbound` with signatures | yes | |
-| Gateway hooks (`HOOK.yaml` with `handler.py`) | yes | without `reaction:*`, which the chat adapters would have to report |
+| Gateway hooks (`HOOK.yaml` with `handler.py`), with `reaction:added` and `reaction:removed` | yes | |

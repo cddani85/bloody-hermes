@@ -1,0 +1,150 @@
+/// Emoji reactions to messages, one of the user and one of the agent on each (`display.message_reactions`).
+/// The user's are told to the model once, with the next message; the agent sets its own with a tool.
+/// Behaviour and words are Hermes Agent's (MIT, Nous Research), `gateway/reaction_notes.py`,
+/// `tools/react_to_message_tool.py` and `message.react` of its `tui_gateway`.
+namespace bhermes
+
+const REACT_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS reactions(msg INTEGER NOT NULL, author TEXT NOT NULL, session TEXT NOT NULL, emoji TEXT NOT NULL, at INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(msg, author));
+CREATE INDEX IF NOT EXISTS reactions_by_session ON reactions(session);
+CREATE TRIGGER IF NOT EXISTS reactions_gone AFTER DELETE ON messages BEGIN DELETE FROM reactions WHERE msg = old.id; END;
+"""
+
+@derive(sql.Row) priv struct ReactRow { pub msg: i64, pub author: str, pub emoji: str, pub at: i64, pub seen: i64 }
+@derive(sql.Row) priv struct NewsRow { pub msg: i64, pub role: str, pub emoji: str, pub content: str }
+
+pub fn reactions_wanted(c: Config) -> bool { c.flag_at("display.message_reactions", false) }
+
+/// The tool is for conversations whose window shows reactions.
+pub fn reaction_tools(c: Config) -> Vec<str> { if reactions_wanted(c) && c.flag_at("bhermes.window", false) { [tool_schema("react_to_message", REACT_ABOUT, REACT_PARAMS)] } else { [] } }
+
+/// Whether these are signs of the kind one reacts with, and not words.
+fn is_emoji(s: str) -> bool { s.len() >= 2 && s.len() <= 64 && !re_has(s, "[\\p{L}\\s\\x00-\\x1f<>&\"'`]") }
+
+priv fn reactions_of(msg: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for r in sql"SELECT msg, author, emoji, at, seen FROM reactions WHERE msg = ${msg} ORDER BY at, author DESC".query_as<ReactRow>()? { out.push(reaction_json(r)) }
+    out
+}
+
+priv fn reaction_json(r: ReactRow) -> str { "{\"emoji\":${js(r.emoji)},\"author\":${js(r.author)},\"at\":${r.at}${if r.seen == 1 { ",\"seen\":true" } else { "" }}}" }
+
+/// Sets, changes or takes back (the same one again, or "") the reaction of `author`. `.None` when the
+/// message is not in this session.
+pub fn react(sid: str, msg: i64, emoji: str, author: str) -> Option<Vec<str>> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.exec_script(REACT_SCHEMA)?
+    if sql"SELECT count(*) FROM messages WHERE id = ${msg} AND session = ${sid} AND role IN ('user', 'assistant')".scalar<i64>()? == 0 { return .None }
+    let same = sql"SELECT count(*) FROM reactions WHERE msg = ${msg} AND author = ${author} AND emoji = ${emoji}".scalar<i64>()?
+    if emoji.is_empty() || same > 0 { let _ = sql"DELETE FROM reactions WHERE msg = ${msg} AND author = ${author}".exec()? } else {
+        let now = now_s()
+        let _ = sql"INSERT INTO reactions(msg, author, session, emoji, at) VALUES(${msg}, ${author}, ${sid}, ${emoji}, ${now}) ON CONFLICT(msg, author) DO UPDATE SET emoji = excluded.emoji, at = excluded.at, seen = 0".exec()?
+    }
+    .Some(reactions_of(msg)?)
+}
+
+priv fn newest_row(sid: str, role: str, back: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COALESCE((SELECT id FROM messages WHERE session = ${sid} AND role = ${role} AND content <> '' ORDER BY id DESC LIMIT 1 OFFSET ${back}), 0)".scalar<i64>()?
+}
+
+/// `message.react`
+pub fn react_rpc(key: str, p: std.json.Value) -> str needs { sql.Db, std.sys.Clock } fails { RpcError, sql.Error } {
+    let who = arg_str(p, "author", "user")
+    if who.is_empty() { who = "user" }
+    let (newest, emoji) = (arg_str(p, "newest_role", ""), arg_str(p, "emoji", "").trim())
+    let row = arg_i64(p, "row_id", 0)
+    if row <= 0 && !is_one(newest, ["user", "assistant"]) { fail rpc_err(4023, "row_id or newest_role required") }
+    if p.get_view("emoji") is .Some(e) && !e.is_null() && !is_emoji(emoji) { fail rpc_err(4024, "emoji must be an emoji or null") }
+    if !is_one(who, ["user", "agent"]) { fail rpc_err(4025, "author must be 'user' or 'agent'") }
+    if row <= 0 { row = newest_row(key, newest, 0)? }
+    if row == 0 { fail rpc_err(4040, "no message to react to yet") }
+    let .Some(all) = react(key, row, emoji, who)? else { fail rpc_err(4040, "message not found in this session") }
+    "{\"row_id\":$row,\"reactions\":${json_array(all)}}"
+}
+
+/// Rows of a transcript with the reactions they carry.
+pub fn with_reactions(rows: Vec<str>, key: str) -> Vec<str> needs { sql.Db } {
+    let all: Map<i64, Vec<str>> = Map.new()
+    let found: Option<Vec<ReactRow>> = try sql"SELECT msg, author, emoji, at, seen FROM reactions WHERE session = ${key} ORDER BY at, author DESC".query_as<ReactRow>()
+    for r in found ?? [] {
+        let had = all.lookup(r.msg) ?? []
+        had.push(reaction_json(r))
+        all.insert(r.msg, had)
+    }
+    if all.is_empty() { return rows.clone() }
+    let out: Vec<str> = []
+    for r in rows {
+        match all.lookup(arg_i64(json_value(r), "row_id", 0)) {
+            .Some(x) => out.push("${r[..r.len() - 1]},\"reactions\":${json_array(x)}}")
+            .None => out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// What the user reacted with since the model last answered, and the messages it is about.
+pub fn reaction_news(c: Config, sid: str) -> (str, Vec<i64>) needs { sql.Db } {
+    if !reactions_wanted(c) { return ("", []) }
+    let rows: Option<Vec<NewsRow>> = try sql"SELECT r.msg AS msg, m.role AS role, r.emoji AS emoji, m.content AS content FROM reactions r JOIN messages m ON m.id = r.msg WHERE r.session = ${sid} AND r.author = 'user' AND r.seen = 0 ORDER BY r.msg".query_as<NewsRow>()
+    let (out, ids): (Vec<str>, Vec<i64>) = ([], [])
+    for r in rows ?? [] {
+        let whose = if r.role == "user" { "their own" } else { "your" }
+        let text = r.content.trim().replace("\n", " ")
+        let short = clip(text, 120)
+        out.push(if text.is_empty() { "[The user reacted ${r.emoji} to $whose earlier message]" } else { "[The user reacted ${r.emoji} to $whose message: \"$short${if short.len() < text.len() { "…" } else { "" }}\"]" })
+        ids.push(r.msg)
+    }
+    (std.text.join(out, "\n"), ids)
+}
+
+/// The model has answered a message that told of these.
+pub fn reactions_told(ids: Vec<i64>) needs { sql.Db } { for id in ids { let _: Option<i64> = try sql"UPDATE reactions SET seen = 1 WHERE msg = ${id} AND author = 'user'".exec() } }
+
+pub fn run_react(x: ToolCtx, a: std.json.Value) -> str needs { sql.Db, std.sys.Clock } {
+    let emoji = arg_str(a, "emoji", "").trim()
+    if !emoji.is_empty() && !is_emoji(emoji) { return tool_error("emoji must be a single emoji.") }
+    let back = std.num.max(arg_i64(a, "messages_back", 0), 0)
+    let got: std.Result<str, sql.Error> = try {
+        let row = arg_i64(a, "message_row_id", 0)
+        if row <= 0 { row = newest_row(x.sid, "user", back)? }
+        if row == 0 { tool_error(if back > 0 { "No user message found $back back." } else { "No user message to react to yet." }) } else {
+            match react(x.sid, row, emoji, "agent")? {
+                .Some(all) => "{\"success\":true,\"row_id\":$row,\"reactions\":${json_array(all)}}"
+                .None => tool_error("Message $row is not part of this conversation.")
+            }
+        }
+    }
+    match got { .Ok(s) => s, .Err(e) => tool_error("Failed to set the reaction: $e") }
+}
+
+const REACT_ABOUT: str = "React to a message with a single emoji, the way you'd tapback in iMessage. Reach for it when a reaction is what a person would do: something funny gets a 😂, warmth gets a ❤️, a plan you're on board with gets a 👍 — then just carry on with whatever the message actually needs. If a reaction says it all, it can BE the reply (skip the redundant 'sounds good!' turn). Use it like a person would: occasionally, when felt — not on every message, and never as a status signal. NEVER narrate or explain a reaction ('I reacted with...', 'Reacting now') — the emoji appearing on the bubble is the whole point, and commentary kills it. Defaults to the user's most recent message. One reaction per message: a different emoji replaces yours, an empty string retracts it."
+
+const REACT_PARAMS: str = r#"{"type":"object","properties":{"emoji":{"type":"string","description":"The emoji to react with (e.g. '❤️', '😂', '👍'). Pass an empty string to remove your reaction."},"message_row_id":{"type":"integer","description":"Optional. The specific message to react to. Omit to react to the user's latest message, which is almost always what you want."},"messages_back":{"type":"integer","description":"Optional. React to an EARLIER user message: 1 = the one before the latest, 2 = two before, and so on. For when something lands late — the joke you only got after answering."}},"required":["emoji"]}"#
+
+test "reactions are set, told once and taken back" {
+    provide { std.sys.Host } {
+        let ok: std.Result<(), sql.Error> = try {
+            provide { sql.sqlite.Memory } {
+                open_store()?
+                add_session("s", "/", "m", "t", "")?
+                let id = add_message("s", "assistant", "All\ndone", "{}")?
+                let c = test_config("react")
+                assert react("other", id, "👍", "user")? is .None
+                assert react("s", id, "👍", "user")? is .Some(a) && a.len() == 1 && a[0].contains("👍")
+                assert reaction_news(c, "s").0 == ""
+                c.yaml_text = "display:\n  message_reactions: true\n"
+                let (said, ids) = reaction_news(c, "s")
+                assert said == "[The user reacted 👍 to your message: \"All done\"]"
+                assert with_reactions(["{\"row_id\":$id}"], "s")[0].contains("\"reactions\":[{\"emoji\":\"👍\",\"author\":\"user\"")
+                reactions_told(ids)
+                assert reaction_news(c, "s").0 == "" && react("s", id, "❤️", "user")? is .Some(_) && reaction_news(c, "s").0.contains("❤️")
+                assert react("s", id, "❤️", "user")? is .Some(b) && b.is_empty()
+                let _ = react("s", id, "‼️", "agent")?
+                let _ = sql"DELETE FROM messages WHERE id = ${id}".exec()?
+                assert sql"SELECT count(*) FROM reactions".scalar<i64>()? == 0
+            }
+        }
+        assert ok is .Ok(_)
+        for e in ["❤️", "👍🏽", "❓", "👨‍👩‍👧"] { assert is_emoji(e) }
+        for e in ["", "a", "ok", "<b>", "👍 x"] { assert !is_emoji(e) }
+    }
+}

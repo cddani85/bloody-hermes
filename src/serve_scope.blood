@@ -38,11 +38,6 @@ pub fn cli_run(c: Config, name: str, words: Vec<str>) -> (str, u8) needs { Sys, 
     provide { Front.Nobody, Llm.Router(c) } { cli_output(c, name, words) }
 }
 
-/// The same as an answer: `{"ok":true,"output":...}`, or 400 with what it said.
-pub fn cli_res(c: Config, name: str, words: Vec<str>) -> Res needs { Sys, sql.Db, Web, Api, http.Client } {
-    let (out, code) = cli_run(c, name, words)
-    if code == 0 { Res.ok("{\"ok\":true,\"output\":${js(out)}}") } else { Res.fail(400, if out.is_empty() { "It did not work" } else { clip(out, 4000) }) }
-}
 
 // ── Actions: commands that take long ────────────────────────────────────────────────────────────
 
@@ -51,8 +46,10 @@ priv fn action_log(c: Config, name: str) -> str { "${c.home}/logs/action-$name.l
 priv fn action_pid(c: Config, name: str) -> i64 needs { std.sys.Fs } { parsed_i64((std.sys.Fs.read_text("${action_log(c, name)}.pid") ?? "").trim()) ?? 0 }
 
 priv fn action_runs(c: Config, name: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    !(std.sys.Fs.exists("${action_log(c, name)}.exit") ?? false) && cron_alive(action_pid(c, name))
+    !(std.sys.Fs.exists("${action_log(c, name)}.exit") ?? false) && is_alive(std.num.max(action_pid(c, name), 0).to_u64())
 }
+
+pub fn action_busy(c: Config, name: str) -> bool needs { std.sys.Fs, std.sys.Process } { action_runs(c, name) }
 
 /// Starts `bhermes ARGS` beside the server. Its output and exit code are kept in `logs/`, where
 /// `/api/actions/NAME/status` finds them.
@@ -62,8 +59,14 @@ pub fn start_action(c: Config, name: str, args: Vec<str>) -> Res needs { std.sys
     let on: Option<()> = try make_private_dir("${c.home}/logs")
     if on is .None { return Res.fail(500, "The log folder cannot be used") }
     for end in [".exit", ".pid"] { let _: Option<()> = try std.sys.Fs.remove("$log$end") }
+    if on_windows() {
+        let _: Option<()> = try std.sys.Fs.remove(log)
+        let pid = start_copy(c, ["BHERMES_HOME=${c.home}"], joined([RUN_COPY.clone(), "$log.exit"], args), "", log)
+        let _: Option<()> = try std.sys.Fs.write_atomic("$log.pid", "$pid")
+        return if pid == 0 { Res.fail(500, "It could not be started") } else { Res.ok("{\"ok\":true,\"name\":${js(name)},\"pid\":$pid}") }
+    }
     let cmd = std.sys.command("bash")
-    cmd.args = ["--norc", "--noprofile", "-c", "umask 077; export BHERMES_HOME=\"$$1\"; l=$$2; shift 2; setsid bash --norc --noprofile -c 'l=$$1; shift; \"$$@\" > \"$$l\" 2>&1; echo $$? > \"$$l.exit\"' bhermes \"$$l\" \"$$@\" > /dev/null 2>&1 < /dev/null & echo $$! | tee \"$$l.pid\"", "bhermes", c.home.clone(), log, std.sys.Process.self_path() ?? "bhermes"]
+    cmd.args = ["--norc", "--noprofile", "-c", "${SETSID}umask 077; export BHERMES_HOME=\"$$1\"; l=$$2; shift 2; setsid bash --norc --noprofile -c 'l=$$1; shift; \"$$@\" > \"$$l\" 2>&1; echo $$? > \"$$l.exit\"' bhermes \"$$l\" \"$$@\" > /dev/null 2>&1 < /dev/null & echo $$! | tee \"$$l.pid\"", "bhermes", c.home.clone(), log, std.sys.Process.self_path() ?? "bhermes"]
     for a in args { cmd.args.push(a.clone()) }
     let pid = match try run_bounded(cmd, 10_000_000_000) { .Ok(r) => parsed_u64(r.out.trim()) ?? 0, .Err(_) => 0 }
     if pid == 0 { Res.fail(500, "It could not be started") } else { Res.ok("{\"ok\":true,\"name\":${js(name)},\"pid\":$pid}") }
@@ -78,8 +81,10 @@ pub fn action_state(c: Config, name: str, most: u64) -> Option<str> needs { std.
     let rows: Vec<str> = []
     for l in clip_tail(std.text.from_utf8_lossy(std.sys.Fs.read(log) ?? []), 400_000).lines() { rows.push(js(l)) }
     let from = if rows.len() > most { rows.len() - most } else { 0 }
+    // Asked before its exit code: one that ends in between has both, and never neither.
+    let runs = action_runs(c, name)
     let end = parsed_i64((std.sys.Fs.read_text("$log.exit") ?? "").trim())
-    .Some("{\"name\":${js(name)},\"running\":${action_runs(c, name)},\"exit_code\":${match end { .Some(n) => "$n", .None => "null" }},\"pid\":${action_pid(c, name)},\"lines\":${json_array(rows[from..].to_vec())}}")
+    .Some("{\"name\":${js(name)},\"running\":$runs,\"exit_code\":${match end { .Some(n) => "$n", .None => "null" }},\"pid\":${action_pid(c, name)},\"lines\":${json_array(rows[from..].to_vec())}}")
 }
 
 pub fn action_status(c: Config, name: str, most: u64) -> Res needs { std.sys.Fs, std.sys.Process } {
@@ -89,9 +94,15 @@ pub fn action_status(c: Config, name: str, most: u64) -> Res needs { std.sys.Fs,
 /// Ends an action with everything it started.
 pub fn stop_action(c: Config, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if !action_runs(c, name) { return }
+    if on_windows() {
+        end_tree(action_pid(c, name))
+        return
+    }
     let cmd = std.sys.command("kill")
     cmd.args = ["--", "-${action_pid(c, name)}"]
     let _: Option<Ran> = try run_bounded(cmd, 5_000_000_000)
+    // Whoever starts it again at once must not find the old one.
+    for _n in 0..40 { if action_runs(c, name) { mcp_pause(50) } }
 }
 
 test "a call names its profile" {

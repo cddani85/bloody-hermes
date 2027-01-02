@@ -24,14 +24,14 @@ priv fn rpc_error_line(id: str, e: RpcError) -> str {
 /// Methods that can take long. They run beside the connection, so that it can still stop a turn.
 priv fn is_slow(method: str) -> bool {
     match method {
-        "session.compress" | "llm.oneshot" | "model.options" | "slash.exec" | "command.dispatch" | "shell.exec" | "cli.exec" | "complete.path" | "prompt.btw" | "prompt.background" | "rest.call" | "reload.mcp" | "session.branch" | "provider.auth.refresh" => true
-        _ => method.starts_with("mcp.") || method.starts_with("plugins.") || method.starts_with("skills.") || method.starts_with("cron.") || method.starts_with("rollback.") || method.starts_with("session.foreign.") || method == "image.generate" || method == "session.control" || method == "session.context_breakdown"
+        "session.compress" | "llm.oneshot" | "model.options" | "slash.exec" | "command.dispatch" | "shell.exec" | "cli.exec" | "complete.path" | "prompt.btw" | "prompt.background" | "wake.start" | "wake.status" | "rest.call" | "reload.mcp" | "session.branch" | "provider.auth.refresh" => true
+        _ => method == "pdf.attach" || method.starts_with("page.") || method.starts_with("display.") || method.starts_with("vault.") || method.starts_with("groups.peer.") || method.starts_with("groups.attachment.") || method.starts_with("pet.") && method != "pet.cancel" || method.starts_with("mcp.") || method.starts_with("plugins.") || method.starts_with("skills.") || method.starts_with("cron.") || method.starts_with("rollback.") || method.starts_with("session.foreign.") || method == "image.generate" || method == "handoff.request" || method == "session.control" || method == "session.context_breakdown"
     }
 }
 
 /// Handles one line from a client. A slow call goes to `later` instead of running here.
 /// True when it did: then the caller starts one `rpc_run_later` for it.
-pub fn rpc_take(w: Caller, line: str, later: std.sync.Channel<str>) -> bool needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+pub fn rpc_take(w: Caller, line: str, later: std.sync.Channel<str>) -> bool needs { Hub, Sys, sql.Db, Web, Api, http.Client, crypto.Crypto } {
     let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
     let .Some(v) = parsed else {
         Hub.tell(w.slot, rpc_error_line("null", rpc_err(-32700, "parse error")))
@@ -70,7 +70,7 @@ priv fn call_config(w: Caller, p: std.json.Value) -> Option<Config> needs { Hub,
 }
 
 /// Runs one call and sends its answer.
-pub fn rpc_run(w: Caller, v: std.json.Value) needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+pub fn rpc_run(w: Caller, v: std.json.Value) needs { Hub, Sys, sql.Db, Web, Api, http.Client, crypto.Crypto } {
     let id = rpc_id(v)
     let p = v.get("params") ?? std.json.Value.Null
     let method = arg_str(v, "method", "")
@@ -80,7 +80,7 @@ pub fn rpc_run(w: Caller, v: std.json.Value) needs { Hub, Sys, sql.Db, Web, Api,
             .Some(c) if c.home == w.cfg.home => rpc_answer(w, method, id, p)
             .Some(c) => try {
                 let x = Caller { cfg: c.clone(), slot: w.slot, gen: w.gen, cwd: w.cwd.clone() }
-                provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } {
+                provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } {
                     open_serve_store()?
                     rpc_answer(x, method, id, p)
                 }
@@ -91,7 +91,7 @@ pub fn rpc_run(w: Caller, v: std.json.Value) needs { Hub, Sys, sql.Db, Web, Api,
 }
 
 /// The answer as a line, or "" when it has been sent.
-priv fn rpc_answer(w: Caller, method: str, id: str, p: std.json.Value) -> str needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+priv fn rpc_answer(w: Caller, method: str, id: str, p: std.json.Value) -> str needs { Hub, Sys, sql.Db, Web, Api, http.Client, crypto.Crypto } {
     try {
         let r = rpc_call(w, method, p)?
         let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$r}"
@@ -106,13 +106,13 @@ priv fn rpc_answer(w: Caller, method: str, id: str, p: std.json.Value) -> str ne
 }
 
 /// Runs a call that `rpc_take` put aside, with a database connection of its own.
-pub fn rpc_run_later(w: Caller, later: std.sync.Channel<str>) needs { Hub, Sys, Web, Api, http.Client } {
+pub fn rpc_run_later(w: Caller, later: std.sync.Channel<str>) needs { Hub, Sys, Web, Api, http.Client, crypto.Crypto } {
     let got: Option<str> = try later.recv()
     let .Some(line) = got else { return }
     let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
     let .Some(v) = parsed else { return }
     try {
-        provide { sql.sqlite.Open(db_path(w.cfg), .{ trusted: true }) } { rpc_run(w, v) }
+        provide { sql.sqlite.Open(held_path(db_path(w.cfg)), .{ trusted: true }), Brief(db_path(w.cfg)) } { rpc_run(w, v) }
     } catch { e => Hub.tell(w.slot, rpc_error_line(rpc_id(v), rpc_err(5000, "The session store could not be opened: $e"))) }
 }
 
@@ -135,7 +135,8 @@ pub fn settle_request(id: str, result: str, slot: u64) -> bool needs { Hub } {
         for i in 0..h.open.len() {
             if h.open[i].id == id && h.open[i].answer is .None {
                 let at = h.at(h.open[i].rid)
-                if at < h.live.len() && h.live[at].clients.contains(slot) {
+                let asked = h.open[i].only > 0 && slot < h.clients.len() && h.clients[slot].used && h.clients[slot].gen == h.open[i].only
+                if asked || at < h.live.len() && h.live[at].clients.contains(slot) {
                     h.open[i].answer = .Some(if h.open[i].method == "clarify" { with_locked(result, h.open[i].locked) } else { result.clone() })
                     ok = true
                 }
@@ -257,6 +258,8 @@ priv fn stored_json(r: StoredRow) -> str {
 priv fn session_config(w: Caller, model: str, provider: str) -> Config needs { Sys } {
     let c = w.cfg.reload()
     use_model(mut c, model, provider)
+    // Its window shows reactions, so the agent may set some.
+    c.put("bhermes.window", "true")
     c
 }
 
@@ -265,7 +268,7 @@ priv fn session_cwd(w: Caller, c: Config, asked: str) -> str needs { Sys } fails
     let p = if asked.trim().is_empty() { c.at("terminal.cwd", "") } else { asked.trim() }
     if p.is_empty() || p == "." || p == "auto" { return w.cwd.clone() }
     let full = full_path(c, w.cwd, p)
-    let real = std.sys.Fs.resolve(full) ?? ""
+    let real = resolved(full) ?? ""
     if real.is_empty() || !is_folder(real) {
         if asked.trim().is_empty() { return w.cwd.clone() }
         fail rpc_err(4017, "working directory does not exist: $full")
@@ -382,6 +385,8 @@ priv fn attach_result(rid: str, rows: Vec<str>, omit: bool) -> str needs { Hub }
                 x.flag("streaming", true)
                 o.raw("inflight", x.done())
             }
+            o.raw("queue", queue_json(h.live[i]))
+            o.flag("queue_held", h.live[i].held)
             if !h.live[i].queue.is_empty() && h.live[i].running { o.raw("queued", "{\"user\":${std.json.encode<str>(h.live[i].queue[0].text)}}") }
             if !h.live[i].todos.is_empty() { o.raw("todo_state", "{\"todos\":${h.live[i].todos},\"revision\":${h.live[i].revision}}") }
         }
@@ -394,6 +399,8 @@ priv fn rpc_create(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db
     let c = session_config(w, arg_str(p, "model", ""), arg_str(p, "provider", ""))
     let effort = arg_str(p, "reasoning_effort", "")
     if !effort.is_empty() { c.put("agent.reasoning_effort", effort) }
+    let speed = speed_word(arg_str(p, "service_tier", if arg_bool(p, "fast", false) { "fast" } else { "" }))
+    if !speed.is_empty() { c.put("agent.service_tier", speed) }
     let cwd = session_cwd(w, c, arg_str(p, "cwd", ""))?
     let title = clip(arg_str(p, "title", "").trim(), 200)
     if !title.is_empty() && !find_session(title)?.is_empty() { fail rpc_err(4022, "title already in use: $title") }
@@ -418,7 +425,7 @@ priv fn rpc_create(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db
     }
     let rid = go_live(w, Live { rid: "", key: key.clone(), cfg: c.clone(), cwd, mode, source, title, stored: !seeds.is_empty() || hidden, brief: arg_bool(p, "close_on_disconnect", false) })
     tell_open(c, key, true)
-    let rows = transcript(timed_messages(key)?)
+    let rows = with_reactions(transcript(timed_messages(key)?), key)
     let o = Obj.new()
     o.text("session_id", rid)
     o.text("stored_session_id", key)
@@ -443,13 +450,13 @@ priv fn rpc_resume(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db
     tell_open(c, key, false)
     let now = now_s()
     let _ = sql"UPDATE srv_meta SET read_at = ${now} WHERE id = ${key}".exec()?
-    attach_result(rid, transcript(timed_messages(key)?), arg_bool(p, "omit_messages", false))
+    attach_result(rid, with_reactions(transcript(timed_messages(key)?), key), arg_bool(p, "omit_messages", false))
 }
 
 priv fn rpc_activate(w: Caller, p: std.json.Value) -> str needs { Hub, sql.Db } fails { RpcError, sql.Error } {
     let rid = live_id(p)?
     Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() && !h.live[i].clients.contains(w.slot) { h.live[i].clients.push(w.slot) } })
-    attach_result(rid, transcript(timed_messages(live_key(rid))?), arg_bool(p, "omit_messages", false))
+    attach_result(rid, with_reactions(transcript(timed_messages(live_key(rid))?), live_key(rid)), arg_bool(p, "omit_messages", false))
 }
 
 priv fn rpc_active_list(p: std.json.Value) -> str needs { Hub, sql.Db } fails { sql.Error } {
@@ -660,7 +667,10 @@ priv fn rpc_submit(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db
         if have == 0 { fail rpc_err(4018, "the message to edit is no longer in the history") }
         let _ = cut_history(key, cut)?
     }
-    let next = Prompt { text, hidden: arg_str(p, "display_kind", "") == "hidden" }
+    let id = clip(arg_str(p, "submission_id", ""), 80)
+    if id.is_empty() { id = new_id() }
+    let ticket = "\"admission_id\":${js(id)}"
+    let next = Prompt { text, id, hidden: arg_str(p, "display_kind", "") == "hidden" }
     let model_sees = attached_images(w, mut next, images)
     if !model_sees.is_empty() { fail rpc_err(4016, model_sees) }
     Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].images = [] } })
@@ -669,17 +679,17 @@ priv fn rpc_submit(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db
         if mode == "steer" {
             let took = false
             Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() && h.live[i].running { h.live[i].nudges.push(next.text.clone()); took = true } })
-            if took { return "{\"status\":\"steered\"}" }
+            if took { return "{\"status\":\"steered\",$ticket}" }
         }
         if mode == "interrupt" {
             let how = submit_prompt(rid, next, true)
             if how == "queued" { let _ = stop_turn(rid, false) }
-            return "{\"status\":\"$how\"}"
+            return "{\"status\":\"$how\",$ticket}"
         }
     }
     let how = submit_prompt(rid, next, false)
     if how.is_empty() { fail rpc_err(4001, "session not found") }
-    "{\"status\":\"$how\"}"
+    "{\"status\":\"$how\",$ticket}"
 }
 
 priv fn rpc_approval_respond(w: Caller, p: std.json.Value) -> str needs { Hub } fails { RpcError } {
@@ -783,7 +793,7 @@ priv fn rpc_undo(p: std.json.Value) -> str needs { Hub, sql.Db } fails { RpcErro
 }
 
 /// Shortens the history of an idle live session.
-pub fn compress_live(w: Caller, rid: str) -> str needs { Hub, Sys, sql.Db, Api, http.Client } fails { RpcError, sql.Error } {
+pub fn compress_live(w: Caller, rid: str) -> str needs { Hub, Sys, sql.Db, Api, http.Client, bhermes.Web } fails { RpcError, sql.Error } {
     let busy = false
     let c = w.cfg.clone()
     let cwd = ""
@@ -828,7 +838,7 @@ pub fn compress_live(w: Caller, rid: str) -> str needs { Hub, Sys, sql.Db, Api, 
     o.raw("summary", s.done())
     o.raw("usage", live_usage(rid))
     o.raw("info", live_info(rid))
-    o.raw("messages", json_array(transcript(timed_messages(key)?)))
+    o.raw("messages", json_array(with_reactions(transcript(timed_messages(key)?), key)))
     o.done()
 }
 
@@ -840,7 +850,8 @@ priv fn rpc_sessions(p: std.json.Value) -> str needs { sql.Db } fails { sql.Erro
 }
 
 priv fn rpc_history(p: std.json.Value) -> str needs { Hub, sql.Db } fails { RpcError, sql.Error } {
-    let rows = transcript(timed_messages(any_key(p, "session_id")?)?)
+    let key = any_key(p, "session_id")?
+    let rows = with_reactions(transcript(timed_messages(key)?), key)
     "{\"count\":${rows.len()},\"messages\":${json_array(rows)}}"
 }
 
@@ -917,11 +928,14 @@ priv fn session_call(w: Caller, method: str, p: std.json.Value) -> Option<str>
         "session.status" => "{\"output\":${std.json.encode<str>(status_text(live_id(p)?))}}"
         "session.interrupt" => {
             let rid = live_id(p)?
-            if stop_turn(rid, true) { "{\"status\":\"interrupted\"}" } else { "{\"status\":\"not_interrupted\",\"interrupted\":false}" }
+            let hold = arg_bool(p, "hold_queue", false)
+            if hold { Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() && !h.live[i].queue.is_empty() { h.live[i].held = true } }) }
+            if stop_turn(rid, !hold) { "{\"status\":\"interrupted\"}" } else { "{\"status\":\"not_interrupted\",\"interrupted\":false}" }
         }
         "session.steer" => rpc_steer(p, false)?
         "session.redirect" => rpc_steer(p, true)?
         "session.undo" => rpc_undo(p)?
+        "handoff.request" | "handoff.state" | "handoff.fail" => handoff_rpc(w, method, p)?
         "session.save" => {
             let key = live_key(live_id(p)?)
             let rows = timed_messages(key)?
@@ -946,8 +960,19 @@ priv fn session_call(w: Caller, method: str, p: std.json.Value) -> Option<str>
         "prompt.submit" => rpc_submit(w, p)?
         "prompt.cancel" => {
             let rid = live_id(p)?
+            // All of them, or the one that is named.
+            let one = arg_str(p, "admission_id", "")
             let n: u64 = 0
-            Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { n = h.live[i].queue.len(); h.live[i].queue = [] } })
+            Hub.edit({ mut h =>
+                let i = h.at(rid)
+                if i < h.live.len() {
+                    let left: Vec<Prompt> = []
+                    for q in h.live[i].queue { if !one.is_empty() && q.id != one { left.push(q.clone()) } }
+                    n = h.live[i].queue.len() - left.len()
+                    h.live[i].queue = move left
+                    if h.live[i].queue.is_empty() { h.live[i].held = false }
+                }
+            })
             "{\"cancelled\":$n}"
         }
         "approval.respond" => rpc_approval_respond(w, p)?
@@ -981,15 +1006,19 @@ priv fn status_text(rid: str) -> str needs { Hub } {
 
 /// One call, by any method this server has.
 pub fn rpc_call(w: Caller, method: str, p: std.json.Value) -> str
-    needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { RpcError } {
+    needs { Hub, Sys, sql.Db, Web, Api, http.Client, crypto.Crypto } fails { RpcError } {
     try {
         if method == "rest.call" { return rest_rpc(w, p) }
         if method.starts_with("terminal.") && terminal_rpc(w, method, p)? is .Some(r) { return r }
+        if method.starts_with("voice.live.") && method != "voice.live.start" && talk_rpc(w, method, p)? is .Some(r) { return r }
+        if method == "wake.feed" && hark_rpc(w, method, p)? is .Some(r) { return r }
         if session_call(w, method, p)? is .Some(r) { return r }
         // Another program, or the call before this one, may have changed the settings.
         let x = Caller { cfg: w.cfg.reload(), slot: w.slot, gen: w.gen, cwd: w.cwd.clone() }
         if desk_call(x, method, p)? is .Some(r) { return r }
         if session_more(x, method, p)? is .Some(r) { return r }
+        if talk_rpc(x, method, p)? is .Some(r) { return r }
+        if method.starts_with("wake.") && hark_rpc(x, method, p)? is .Some(r) { return r }
         let why = missing_part(method)
         fail rpc_err(-32601, "unknown method: ${clip(method, 80)}${if why.is_empty() { "" } else { " ($why is not available in this build)" }}")
     } catch {

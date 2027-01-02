@@ -1,0 +1,190 @@
+/// Rules of the gateway around a turn: who may answer a question, commands that ask first, a turn in
+/// which nothing happens any more, ids that the model does not see, the time of a message, and news
+/// of background commands. Settings, limits and texts are Hermes Agent's (MIT, Nous Research),
+/// `gateway/` and `locales/en.yaml`.
+namespace bhermes
+
+// ---- who may answer ---------------------------------------------------------------------------
+
+/// True when `approvals.approvers` names people instead of leaving it to the usual rule.
+fn gp_listed(c: Config) -> bool { let l = c.names("approvals.approvers"); !l.is_empty() && !l.contains("*") }
+
+fn gp_only(c: Config) -> bool { is_yes(c.at("approvals.approvers_only", "false")) }
+
+/// "" when the sender may answer a question that `user` caused, or why not. `kind` tells a command
+/// that waits for a yes ("ea", "ed") from a question ("cl"), and `word` is the command that the answer
+/// stands for: "approve", "deny" or the command that asked first.
+pub fn answer_refusal(c: Config, s: Source, user: str, kind: str, word: str) -> str {
+    let list = c.names("approvals.approvers")
+    let admin = is_named_admin(c, s)
+    let named = !s.user_id.is_empty() && list.contains(s.user_id)
+    if s.platform == "discord" && word == "approve" && !admin && chat_flag(c, "discord", "require_admin_for_exec_approval", "", false) { return "Only an admin of this bot can approve commands here." }
+    if gp_only(c) && (kind == "ea" || kind == "ed") {
+        // Whoever asked for the command is no judge of it. Anyone here may say no.
+        return if word == "deny" || admin || named { "" } else { "Only an admin or a listed approver can answer this approval." }
+    }
+    if !word.is_empty() && !named && !admin && !gp_listed(c) {
+        let no = chat_refusal(c, s, word)
+        if !no.is_empty() && is_gated(c, s) { return no }
+    }
+    if s.chat_type == "dm" || user.is_empty() || user == s.user_id || admin || named || list.contains("*") { return "" }
+    if s.platform == "matrix" && std.text.ascii_lower_str(c.secret("MATRIX_APPROVAL_REQUIRE_SENDER")) == "false" { return "" }
+    "Only the person who asked can answer this."
+}
+
+/// A line that says who may answer, where the settings narrow it.
+fn gp_audience(c: Config, s: Source) -> str {
+    if s.chat_type == "dm" { return "" }
+    if gp_only(c) { return "Who can approve: a listed approver or an admin. Anyone here can deny.\n" }
+    if !gp_listed(c) { return "" }
+    "Who can answer: ${told(if s.user_name.is_empty() { s.user_id } else { s.user_name })}, a listed approver or an admin.\n"
+}
+
+/// False where a yes for ever is not offered: a chat of several with narrowed approvers, when
+/// `approvals.shared_chat_always` is off.
+fn gp_always(c: Config, s: Source) -> bool { s.chat_type == "dm" || !(gp_only(c) || gp_listed(c)) || is_yes(c.at("approvals.shared_chat_always", "true")) }
+
+// ---- commands that ask first ------------------------------------------------------------------
+
+/// What `/new` and `/undo` ask before they throw something away, "" when they need not.
+pub fn confirm_words(c: Config, s: Source, name: str, args: str) -> str {
+    if name != "new" && name != "undo" || s.platform == "a2a" || !is_yes(c.at("approvals.destructive_slash_confirm", "true")) { return "" }
+    let n = std.num.max(parsed_i64(std.text.split_whitespace("$args 1")[0]) ?? 1, 1)
+    let detail = if name == "new" { "This starts a fresh session and discards the current conversation history." } else if n == 1 { "This removes the last user/assistant exchange from history." } else { "This removes the last $n user turns from history." }
+    "⚠️ **Confirm /$name**\n\n$detail\n\nChoose:\n• **Approve Once** — proceed this time only\n• **Always Approve** — proceed and silence this prompt permanently\n• **Cancel** — keep current conversation\n\n_Text fallback: reply `/approve`, `/always`, or `/cancel`._"
+}
+
+/// Asks, and hands the command in again after a yes. Runs in the chat's own lane. A new message ends
+/// the question.
+fn confirm_command(c: Config, key: str, e: Event) -> str needs { Chat, Api, GwHub } {
+    let .Some((name, args)) = slash_parts(e.text) else { return "" }
+    name = command_name(name)
+    let secs = parsed_u64(c.at("approvals.timeout", "300")) ?? 300
+    GwHub.set("confirm:$key", "1")
+    let said = put_question(c, e.src, key, "sc", confirm_words(c, e.src, name, args), [Button { label: "Approve Once", value: "once" }, Button { label: "Always Approve", value: "always" }, Button { label: "Cancel", value: "cancel" }], secs)
+    let _ = GwHub.take("confirm:$key")
+    let .Some(said) = said else { return "" }
+    if said != "once" && said != "always" && said != "session" { return "🟡 /$name cancelled. Conversation unchanged." }
+    let again = Event { src: e.src.clone(), text: e.text.clone(), to_me: true, op: "sure" }
+    GwHub.push(again)
+    if said != "always" { return "" }
+    let d = fresh_config(c)
+    match try set_config(mut d, ["approvals", "destructive_slash_confirm"], .Some("false")) {
+        .Ok(_) => "ℹ️ Future /clear, /new, /reset, and /undo will run without confirmation. Re-enable via `approvals.destructive_slash_confirm: true` in config.yaml."
+        .Err(_) => "⚠️ Could not save that preference (config.yaml is not writable), so /clear, /new, /reset, and /undo will ask again next time. To silence it permanently, set `approvals.destructive_slash_confirm: false` in config.yaml."
+    }
+}
+
+// ---- a turn in which nothing happens ------------------------------------------------------------
+
+/// How long a turn may sit idle: the warning, the end, and the word to somebody who waits behind it.
+/// In milliseconds, 0 for never.
+pub struct IdleRule { pub warn: i64 = 0, pub end: i64 = 0, pub stall: i64 = 0 }
+
+priv fn gp_secs(c: Config, key: str, var_: str, usual: str) -> i64 {
+    let own = if var_.is_empty() { "" } else { c.secret(var_) }
+    let v = parsed_f64(if own.is_empty() { c.at(key, usual) } else { own }) ?? 0.0
+    if v > 0.0 && v < 10_000_000.0 { (v * 1000.0).to_i64() } else { 0 }
+}
+
+pub fn idle_rule(c: Config) -> IdleRule {
+    IdleRule { warn: gp_secs(c, "agent.gateway_timeout_warning", "HERMES_AGENT_TIMEOUT_WARNING", "900"), end: gp_secs(c, "agent.gateway_timeout", "HERMES_AGENT_TIMEOUT", "1800"), stall: gp_secs(c, "agent.session_stall_timeout", "HERMES_SESSION_STALL_TIMEOUT", "300") }
+}
+
+/// What is due after `idle` ms without a sign of life: "warn", "end", "stall" or "". `had` holds what
+/// was said before.
+fn idle_due(r: IdleRule, idle: i64, waits: bool, had: str) -> str {
+    if r.end > 0 && idle >= r.end { return "end" }
+    if r.warn > 0 && idle >= r.warn && (r.end == 0 || r.warn < r.end) && !had.contains("warn") { return "warn" }
+    if r.stall > 0 && waits && idle >= r.stall && !had.contains("stall") && !had.contains("warn") { return "stall" }
+    ""
+}
+
+priv fn gp_min(ms: i64) -> i64 { std.num.max(ms / 60_000, 1) }
+
+fn idle_words(r: IdleRule, what: str, idle: i64, tool: str) -> str {
+    match what {
+        "warn" => if r.end > 0 { "⚠️ I seem to be stuck (no activity for ${gp_min(r.warn)} min). If nothing happens in the next ${gp_min(r.end - r.warn)} min I'll give up on this task. You can keep waiting, send /stop to cancel it, or /new to start a fresh conversation." } else { "⚠️ I seem to be stuck (no activity for ${gp_min(r.warn)} min). You can keep waiting, send /stop to cancel it, or /new to start a fresh conversation." }
+        "stall" => "⚠️ I seem to be stuck (no activity for ${gp_min(idle)} min). Send /stop to cancel the current task, or /new to start a fresh conversation."
+        _ => "⏱️ Agent inactive for ${gp_min(r.end)} min — no tool calls or API responses.\n${if tool.is_empty() { "Last activity: ${idle / 1000}s ago. The agent may have been waiting on an API response." } else { "The agent appears stuck on tool `$tool` (${idle / 1000}s since last activity)." }}\nTo increase the limit, set agent.gateway_timeout in config.yaml (value in seconds, 0 = no limit).\nTry again, or use /reset to start fresh."
+    }
+}
+
+// ---- what the model is told ---------------------------------------------------------------------
+
+/// True where `privacy.redact_pii` hides ids: platforms on which nobody is addressed by a bare id.
+fn hides_ids(c: Config, platform: str) -> bool { is_yes(c.at("privacy.redact_pii", "false")) && is_one(platform, ["whatsapp", "whatsapp_cloud", "signal", "telegram", "bluebubbles", "photon", "line"]) }
+
+priv fn gp_hash(v: str) -> str { std.text.to_hex(std.crypto.sha256(std.bytes.of_str(v)).to_vec())[..12].clone() }
+
+/// An id as the model may see it. The real one is used for sending all the same.
+fn hidden_chat(v: str) -> str { if (try std.text.find(v, ":")).ok() is .Some(i) && i > 0 { "${v[..i]}:${gp_hash(v[i + 1..])}" } else { gp_hash(v) } }
+fn hidden_user(v: str) -> str { "user_${gp_hash(v)}" }
+
+/// `[Tue 2026-04-28 13:40:53 CEST] ` with `gateway.message_timestamps.enabled`.
+fn time_stamp(c: Config, ms: i64) -> str needs { std.sys.Fs } {
+    if !is_yes(c.at("gateway.message_timestamps.enabled", "false")) { return "" }
+    let z = zone_for(c, "")
+    let day = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    let local = ms / 1000 + z.offset_at(ms / 1000).offset_secs.to_i64()
+    "[${day[(local / 86_400 % 7).to_u64()]} ${civil(z, ms * 1_000_000, "%Y-%m-%d %H:%M:%S")} ${z.offset_at(ms / 1000).abbrev}] "
+}
+
+// ---- background commands ------------------------------------------------------------------------
+
+/// A short line about a background command that ended, and its output when the settings want it
+/// (`display.background_process_notifications`). "" for nothing.
+fn ended_words(mode: str, command: str, code: i64, out: str) -> str {
+    if mode == "off" || mode == "error" && code == 0 { return "" }
+    let head = "${if code == 0 { "✅ Background task finished" } else { "❌ Background task failed" }} — `${clip(command.replace("\n", " ").replace("`", "'"), 80)}`${if code == 0 { "" } else { " (exit $code)" }}"
+    let tail = clip_tail(out.trim(), 1000).replace("```", "'''")
+    if mode == "concise" { return if code == 0 { head } else { "$head${if tail.is_empty() { "" } else { ". Last output:\n```\n$tail\n```" }}\nAsk me to rerun it or show the full log." } }
+    if tail.is_empty() { head } else { "$head\n\nFinal output:\n```\n$tail\n```" }
+}
+
+/// A pause as a person makes it between two messages (`human_delay`), in milliseconds.
+fn human_pause(c: Config) -> u64 needs { std.sys.Random } {
+    let mode = std.text.ascii_lower_str(c.at("human_delay.mode", "off"))
+    if mode != "natural" && mode != "custom" { return 0 }
+    let low = if mode == "custom" { parsed_u64(c.at("human_delay.min_ms", "800")) ?? 800 } else { 800 }
+    let high = std.num.min(if mode == "custom" { parsed_u64(c.at("human_delay.max_ms", "2500")) ?? 2500 } else { 2500 }, 60_000)
+    if high <= low { return std.num.min(low, 60_000) }
+    let b = (try std.sys.Random.bytes(4)).ok() ?? [0, 0, 0, 0]
+    low + (b[0].to_u64() * 16_777_216 + b[1].to_u64() * 65_536 + b[2].to_u64() * 256 + b[3].to_u64()) % (high - low)
+}
+
+test "who may answer for somebody else" {
+    let c = test_config("approvers")
+    let s = Source { platform: "telegram", chat_id: "-1", chat_type: "group", user_id: "2", user_name: "Bo" }
+    assert !answer_refusal(c, s, "1", "ea", "approve").is_empty() && answer_refusal(c, s, "2", "ea", "approve").is_empty() && gp_audience(c, s).is_empty() && gp_always(c, s)
+    c.yaml_text = "approvals:\n  approvers: ['*']\n"
+    assert answer_refusal(c, s, "1", "ea", "approve").is_empty()
+    c.yaml_text = "approvals:\n  approvers: ['2']\n  shared_chat_always: false\n"
+    assert answer_refusal(c, s, "1", "ea", "approve").is_empty() && gp_audience(c, s).contains("Bo") && !gp_always(c, s)
+    c.yaml_text = "approvals:\n  approvers: ['3']\n  approvers_only: true\n"
+    assert !answer_refusal(c, s, "2", "ea", "approve").is_empty() && answer_refusal(c, s, "2", "ea", "deny").is_empty() && answer_refusal(c, s, "2", "cl", "").is_empty()
+    let d = Source { platform: "discord", chat_id: "1", chat_type: "dm", user_id: "2" }
+    c.yaml_text = "discord:\n  require_admin_for_exec_approval: true\n"
+    assert !answer_refusal(c, d, "2", "ea", "approve").is_empty() && answer_refusal(c, d, "2", "ea", "deny").is_empty()
+    c.yaml_text = "discord:\n  require_admin_for_exec_approval: true\n  allow_admin_from: ['2']\n"
+    assert answer_refusal(c, d, "2", "ea", "approve").is_empty()
+    c.yaml_text = "approvals:\n  approvers: ['3']\n  approvers_only: true\n"
+    s.chat_type = "dm"
+    assert !answer_refusal(c, s, "2", "ea", "approve").is_empty()
+    c.yaml_text = "approvals:\n  approvers: ['*']\ntelegram:\n  group_allow_admin_from: ['9']\n"
+    s.chat_type = "group"
+    assert !answer_refusal(c, s, "1", "ea", "approve").is_empty()
+}
+
+test "turns that hang, hidden ids and news of commands" {
+    let r = IdleRule { warn: 900_000, end: 1_800_000, stall: 300_000 }
+    assert idle_due(r, 200_000, true, "") == "" && idle_due(r, 300_000, true, "") == "stall" && idle_due(r, 300_000, false, "") == "" && idle_due(r, 900_000, true, "stall") == "warn" && idle_due(r, 1_000_000, true, "stall warn") == "" && idle_due(r, 1_800_000, false, "warn") == "end" && idle_due(IdleRule {}, 9_000_000, true, "") == ""
+    assert idle_words(r, "warn", 900_000, "").contains("no activity for 15 min") && idle_words(r, "end", 1_800_000, "terminal").contains("tool `terminal`")
+    let c = test_config("policy")
+    assert !hides_ids(c, "telegram")
+    c.yaml_text = "privacy:\n  redact_pii: true\ngateway:\n  message_timestamps:\n    enabled: true\ntimezone: UTC\n"
+    assert hides_ids(c, "telegram") && !hides_ids(c, "discord") && hidden_chat("group:12").starts_with("group:") && !hidden_chat("group:12").contains(":12")
+    provide { std.sys.Host } { assert time_stamp(c, 1_777_376_453_000) == "[Tue 2026-04-28 11:40:53 UTC] " }
+    assert ended_words("concise", "make", 0, "x") == "✅ Background task finished — `make`" && ended_words("concise", "make", 2, "bad").contains("bad") && ended_words("error", "make", 0, "x") == "" && ended_words("all", "make", 0, "x").contains("Final output")
+    assert confirm_words(c, Source { platform: "telegram", chat_id: "1" }, "undo", "3").contains("last 3 user turns") && confirm_words(c, Source { platform: "telegram", chat_id: "1" }, "stop", "") == "" && confirm_words(c, Source { platform: "a2a", chat_id: "1" }, "new", "") == ""
+}

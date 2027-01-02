@@ -1,0 +1,251 @@
+/// `/handoff PLATFORM`: the running gateway goes on with this session in the home chat of a messaging
+/// platform. The two sides meet in the store, so a phone continues what a terminal or the app began.
+/// The steps, the limits and the texts are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// How long a request waits for a gateway, and how long the gateway's first turn may take.
+const HO_WAIT: i64 = 60_000
+const HO_TURN: i64 = 900_000
+
+const HO_SCHEMA: str = "CREATE TABLE IF NOT EXISTS handoffs(sid TEXT PRIMARY KEY, platform TEXT NOT NULL, state TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);"
+
+@derive(sql.Row) pub struct HandOff { pub sid: str, pub platform: str, pub state: str, pub error: str, pub at: i64 }
+@derive(sql.Row) struct KnownChat { pub origin: str }
+
+/// What speaks against `platform` as a goal: the number of the RPC error and its text.
+pub fn handoff_refusal(c: Config, platform: str) -> Option<(i64, str)> {
+    if platform.is_empty() { return .Some((4023, "platform required. Usage: /handoff PLATFORM, such as /handoff telegram")) }
+    if !chat_names(c).contains(platform) { return .Some((4024, "unknown platform '${clip(platform, 40)}'")) }
+    if !chat_enabled(c, platform) { return .Some((4025, "platform '$platform' is not configured/enabled in the gateway")) }
+    if home_chat(c, platform).is_empty() { return .Some((4026, "no home channel configured for $platform — set one with /sethome on the destination chat first")) }
+    .None
+}
+
+pub fn handoff_row(sid: str) -> Option<HandOff> needs { sql.Db } {
+    let rows: Option<Vec<HandOff>> = try sql"SELECT sid, platform, state, error, at FROM handoffs WHERE sid = ${sid}".query_as<HandOff>()
+    let all = rows ?? []
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// Puts the session into the queue. False while it is already on its way.
+pub fn handoff_ask(c: Config, sid: str, platform: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.exec_script(HO_SCHEMA)?
+    if sql"SELECT count(*) FROM sessions WHERE id = ${sid}".scalar<i64>()? == 0 { add_session(sid, "", c.model, "handoff-${clip(sid, 8)}", "")? }
+    let now = now_ms()
+    let old = now - HO_TURN
+    sql"INSERT INTO handoffs(sid, platform, state, at) VALUES(${sid}, ${platform}, 'pending', ${now}) ON CONFLICT(sid) DO UPDATE SET platform = excluded.platform, state = 'pending', error = '', at = excluded.at WHERE handoffs.state NOT IN ('pending', 'running') OR handoffs.at < ${old}".exec()? > 0
+}
+
+/// Gives up on a request that no gateway took. True when it was still waiting.
+pub fn handoff_drop(sid: str, why: str) -> bool needs { sql.Db } {
+    let n: Option<i64> = try sql"UPDATE handoffs SET state = 'failed', error = ${clip(why, 500)} WHERE sid = ${sid} AND state = 'pending'".exec()
+    (n ?? 0) > 0
+}
+
+/// The gateway's word on how a hand-off ended. An empty `why` is a success.
+pub fn handoff_end(sid: str, why: str) needs { sql.Db } {
+    let _: Option<i64> = try sql"UPDATE handoffs SET state = ${if why.is_empty() { "completed" } else { "failed" }}, error = ${clip(why, 500)} WHERE sid = ${sid} AND state = 'running'".exec()
+}
+
+/// `/handoff` in a terminal: asks, and waits until the other side has taken over.
+pub fn handoff_command(ag: Agent, args: str) -> SlashAct needs { sql.Db, std.sys.Clock, std.sys.Random, Front } fails { sql.Error } {
+    let to = std.text.ascii_lower_str(args.trim())
+    if handoff_refusal(ag.cfg, to) is .Some(no) { return .Say { text: no.1.clone() } }
+    ag.begin("")
+    if !handoff_ask(ag.cfg, ag.sid, to)? { return .Say { text: "This session is already in flight for a hand-off. Wait for it to settle, then retry." } }
+    Front.note("Queued for $to. Waiting for the gateway to pick it up (it has to be running: bhermes gateway run).")
+    let begun = now_ms()
+    let taken = false
+    loop {
+        std.sys.Clock.sleep(std.time.millis(500))
+        let .Some(r) = handoff_row(ag.sid) else { return .Say { text: "The request is gone from the store." } }
+        match r.state {
+            "completed" => {
+                Front.note("The conversation goes on in $to. /resume brings it back here; now a new one starts.")
+                return .Fresh { title: "" }
+            }
+            "failed" => return .Say { text: "The hand-off failed: ${r.error}" }
+            "running" => {
+                if !taken { Front.note("The gateway has it and replays the conversation.") }
+                taken = true
+            }
+            _ => if now_ms() - begun > HO_WAIT && handoff_drop(ag.sid, "no gateway took it") {
+                return .Say { text: "No gateway took the session within a minute. Start one with: bhermes gateway run" }
+            }
+        }
+        if now_ms() - begun > HO_TURN { return .Say { text: "The gateway is still at work on it. Look into the chat; /handoff again only when nothing comes." } }
+    }
+}
+
+/// `handoff.request`, `handoff.state` and `handoff.fail` of the apps.
+pub fn handoff_rpc(w: Caller, method: str, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let rid = arg_str(p, "session_id", "")
+    let key = any_key(p, "session_id")?
+    let o = Obj.new()
+    match method {
+        "handoff.request" => {
+            let busy = false
+            Hub.edit({ mut h => let i = h.at(rid); busy = i < h.live.len() && h.live[i].running })
+            if busy { fail rpc_err(4009, "session busy — wait for the current turn to finish, then retry the handoff") }
+            let to = std.text.ascii_lower_str(arg_str(p, "platform", "").trim())
+            let c = w.cfg.reload()
+            if handoff_refusal(c, to) is .Some(no) { fail rpc_err(no.0, no.1) }
+            if !handoff_ask(c, key, to)? { fail rpc_err(4027, "session is already in flight for handoff — wait for it to settle, then retry") }
+            o.flag("queued", true)
+            o.text("session_key", key)
+            o.text("platform", to)
+            o.text("home_name", chat_opt(c, to, "home_channel.name", "", home_chat(c, to)))
+            // Ours: without the messaging service nobody takes the request.
+            o.flag("gateway_running", !gateway_pid(c).is_empty())
+        }
+        "handoff.state" => {
+            let r = handoff_row(key)
+            // What is said over there is in the store only: the agent of this window reads it again.
+            if r is .Some(x) && x.state == "completed" { Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() && !h.live[i].running { h.live[i].agent = .None } }) }
+            o.text("state", match r { .Some(x) => x.state.clone(), .None => "" })
+            o.text("platform", match r { .Some(x) => x.platform.clone(), .None => "" })
+            o.text("error", match r { .Some(x) => x.error.clone(), .None => "" })
+        }
+        _ => {
+            let gone = handoff_drop(key, arg_str(p, "error", "handoff failed"))
+            o.flag("failed", gone)
+            o.text("state", match handoff_row(key) { .Some(x) => x.state.clone(), .None => "" })
+        }
+    }
+    o.done()
+}
+
+// ---- the gateway's side ----------------------------------------------------------------------
+
+/// A thread of its own for the conversation, "" where the platform has none or refuses.
+fn handoff_thread(c: Config, platform: str, chat: str, title: str) -> str needs { Api, GwHub, std.sys.Stdio, std.sys.Clock } {
+    let name = "Handoff — ${clip(title.replace("\n", " "), 80)}"
+    let id: std.Result<str, ChatError> = try {
+        match platform {
+            "telegram" => {
+                let o = Obj.new()
+                if parsed_i64(chat) is .Some(n) { o.num("chat_id", n) } else { o.text("chat_id", chat) }
+                o.text("name", name)
+                json_text(tg_call(c, "createForumTopic", o.done(), 15_000)?, "message_thread_id")
+            }
+            "discord" => {
+                let o = Obj.new()
+                o.text("name", name)
+                o.num("auto_archive_duration", 1440)
+                o.num("type", 11)
+                json_text(dc_call(c, "POST", "/channels/${clip(chat, 40)}/threads", o.done())?, "id")
+            }
+            "slack" => sl_send(c, Source { platform: "slack", chat_id: chat.clone() }, "🔀 $name", "", [])?
+            _ => ""
+        }
+    }
+    match id {
+        .Ok(x) => x.clone()
+        .Err(e) => {
+            gw_log("$platform: no thread for the hand-off, the chat itself takes it: ${e.why}")
+            ""
+        }
+    }
+}
+
+/// The place where the person's next message will arrive, in exactly the words the platform uses for
+/// it. Somebody who wrote there before shows how the chat is named.
+fn handoff_goal(c: Config, platform: str, title: str) -> Source needs { Api, GwHub, sql.Db, std.sys.Stdio, std.sys.Clock } {
+    let chat = home_chat(c, platform)
+    let known: Option<Source> = .None
+    let rows: Option<Vec<KnownChat>> = try sql"SELECT origin FROM gw_sessions WHERE instr(origin, ${chat}) > 0 AND key NOT LIKE 'agent:b%' ORDER BY updated DESC LIMIT 50".query_as<KnownChat>()
+    for r in rows ?? [] {
+        let s: Option<Source> = try std.json.decode<Source>(r.origin)
+        if s is .Some(x) && known is .None && x.platform == platform && x.chat_id == chat { known = .Some(x.clone()) }
+    }
+    let to = match known { .Some(x) => x.clone(), .None => Source { platform: platform.clone(), chat_id: chat.clone(), user_name: "Handoff" } }
+    to.quiet = false
+    if known is .None {
+        to.chat_type = match platform {
+            "telegram" => if chat.starts_with("-") || chat.starts_with("@") { "group" } else { "dm" }
+            "slack" => if chat.starts_with("D") { "dm" } else { "group" }
+            "discord" | "matrix" => "group"
+            _ => "dm"
+        }
+        to.user_id = if to.chat_type == "dm" { chat.clone() } else { "system:handoff" }
+    }
+    let thread = handoff_thread(c, platform, chat, title)
+    if thread.is_empty() {
+        let usual = chat_opt(c, platform, "home_channel.thread_id", "", "")
+        if !usual.is_empty() { to.thread_id = usual }
+        return to
+    }
+    to.thread_id = thread.clone()
+    if platform == "discord" {
+        to.parent_id = chat.clone()
+        to.chat_id = thread
+        to.chat_type = "thread"
+    }
+    to
+}
+
+fn handoff_take(c: Config, r: HandOff) needs { Sys, Chat, Api, GwHub, sql.Db } fails { sql.Error } {
+    let gone = if GwHub.get("up:${r.platform}") != "connected" { "platform '${r.platform}' is not active in this gateway" } else { match handoff_refusal(c, r.platform) { .Some(x) => x.1.clone(), .None => "" } }
+    if !gone.is_empty() { return handoff_end(r.sid, gone) }
+    let named = title_of(r.sid)
+    let title = if named.is_empty() { clip(r.sid, 8) } else { named }
+    let to = handoff_goal(c, r.platform, title)
+    let key = session_key(c, to)
+    // A chat that is at work on something else gets the session when that is done.
+    if GwHub.running_keys().contains(key) { return handoff_again(r.sid) }
+    // No other chat may go on writing into this session.
+    let _ = sql"UPDATE gw_sessions SET sid = ${new_session_id()}, prompt = '' WHERE sid = ${r.sid} AND key <> ${key}".exec()?
+    gw_point(c, key, to, r.sid)?
+    gw_log("$key: takes over the session ${r.sid}")
+    let text = "[Session was just handed off from CLI (\"${clip(title.replace("\n", " "), 200)}\") to this channel. The full prior conversation history is loaded above. Briefly confirm you're working here and summarize what we were working on, so the user can continue from this device.]"
+    GwHub.push(Event { src: to, text, op: "due:handoff", quoted: "resumed", press_ref: key, press: r.sid.clone() })
+}
+
+/// Puts a taken request back into the queue.
+pub fn handoff_again(sid: str) needs { sql.Db } {
+    let _: Option<i64> = try sql"UPDATE handoffs SET state = 'pending' WHERE sid = ${sid} AND state = 'running'".exec()
+}
+
+/// Looks for sessions that want to move here, for as long as the gateway lives. One that a dead
+/// gateway left half done is told so first.
+pub fn handoff_task(c: Config) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client } {
+    let first = true
+    while !std.tasks.scope_cancelled() {
+        let now = fresh_config(c)
+        let done: Option<()> = try {
+            provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } {
+                if first { let _: Option<i64> = try sql"UPDATE handoffs SET state = 'failed', error = 'the gateway ended before it was done' WHERE state = 'running'".exec() }
+                let rows: Option<Vec<HandOff>> = try sql"SELECT sid, platform, state, error, at FROM handoffs WHERE state = 'pending' ORDER BY at LIMIT 5".query_as<HandOff>()
+                for r in rows ?? [] {
+                    // A platform that still signs in gets its time; the asking side gives up after a minute.
+                    if GwHub.get("up:${r.platform}") != "connected" && now_ms() - r.at < HO_WAIT / 2 { continue }
+                    let mine: Option<i64> = try sql"UPDATE handoffs SET state = 'running' WHERE sid = ${r.sid} AND state = 'pending'".exec()
+                    if (mine ?? 0) == 0 { continue }
+                    match try handoff_take(now, r) { .Ok(_) => {}, .Err(e) => handoff_end(r.sid, "$e") }
+                }
+            }
+        }
+        if done is .Some(_) { first = false }
+        gw_nap(2000)
+    }
+}
+
+test "a hand-off is asked for once, and given up only while it waits" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        open_store()?
+        let c = test_config("handoff")
+        assert handoff_refusal(c, "") is .Some(x) && x.0 == 4023
+        assert handoff_refusal(c, "nowhere") is .Some(x) && x.0 == 4024
+        assert handoff_refusal(c, "telegram") is .Some(x) && x.0 == 4025
+        assert handoff_row("s1") is .None
+        assert handoff_ask(c, "s1", "telegram")?
+        assert !handoff_ask(c, "s1", "telegram")?
+        assert handoff_drop("s1", "late") && !handoff_drop("s1", "late")
+        assert handoff_row("s1") is .Some(r) && r.state == "failed" && r.error == "late"
+        assert handoff_ask(c, "s1", "telegram")?
+        let _ = sql"UPDATE handoffs SET state = 'running'".exec()?
+        assert !handoff_drop("s1", "late")
+        handoff_end("s1", "")
+        assert handoff_row("s1") is .Some(r) && r.state == "completed"
+    }
+}

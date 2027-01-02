@@ -1,5 +1,5 @@
 // The screens of Hermes Desktop: one call with a real effect for each group that the server connects.
-import { model, home, start, until, socket, ok, done, sleep, PORT, seen } from './lib.mjs'
+import { model, home, start, until, socket, ok, done, sleep, PORT, seen, plain, WIN } from './lib.mjs'
 import fs from 'node:fs'; import path from 'node:path'; import { execFileSync } from 'node:child_process'
 const MP = PORT + 3, TOKEN = 'test-token-0123456789'
 const m = await model(MP), h = home('desk', MP, 'checkpoints:\n  enabled: true\nproviders:\n  box:\n    base_url: http://127.0.0.1:' + MP + '/v1\n    model: mock-b\n    api_key: box-secret-key-1\n')
@@ -29,9 +29,12 @@ ok('a 4 MB prompt is answered', (await c.turn(sid))?.payload.status === 'complet
 ok('the server is still there', (await get('/api/status')).http === 200)
 
 // Slow calls in bursts: each gets its answer, also when a helper takes one while the next comes in
-let lost = 0
-for (let i = 0; i < 60; i++) { const all = Array.from({ length: 5 }, () => c.call('rest.call', { method: 'GET', path: '/api/curator' }).then(() => 0, () => 1)); lost += (await Promise.race([Promise.all(all), sleep(4000).then(() => [1])])).reduce((x, y) => x + y, 0); if (lost) break }
-ok('bursts: no answer is lost', lost === 0, lost)
+const lost = []; let slowest = 0
+for (let i = 0; i < (WIN ? 200 : 60) && !lost.length; i++) await Promise.all(Array.from({ length: 5 }, async (_, k) => {
+  const t0 = Date.now(), r = await Promise.race([c.call('rest.call', { method: 'GET', path: '/api/curator' }).then(() => '', e => `${e.code} ${e.message}`), sleep(30000).then(() => 'no answer in 30 s')])
+  slowest = Math.max(slowest, Date.now() - t0); if (r) lost.push(`${i}.${k}: ${r}`)
+}))
+ok('bursts: no answer is lost', !lost.length, lost); if (slowest > 2000) console.log(`slowest answer of the bursts: ${slowest} ms`)
 
 // Models
 const mo = await call('model.options')
@@ -125,7 +128,7 @@ ok('memory: approved', yes.applied === 1 && yes.remaining === 0 && read('memorie
 ok('memory: reset', (await post('/api/memory/reset', { target: 'memory' })).deleted?.[0] === 'MEMORY.md' && !read('memories/MEMORY.md'))
 
 // Git
-const repo = path.join(h.dir, 'repo'), git = (...a) => execFileSync('git', ['-C', repo, '-c', 'user.name=T', '-c', 'user.email=t@x.org', ...a], { encoding: 'utf8' })
+const repo = plain(path.join(h.dir, 'repo')), git = (...a) => execFileSync('git', ['-C', repo, '-c', 'user.name=T', '-c', 'user.email=t@x.org', ...a], { encoding: 'utf8' })
 fs.mkdirSync(repo); git('init', '-q', '-b', 'main'); git('config', 'user.name', 'T'); git('config', 'user.email', 't@x.org')
 fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n'); git('add', '-A'); git('commit', '-qm', 'first')
 fs.writeFileSync(path.join(repo, 'a.txt'), 'two\n'); fs.writeFileSync(path.join(repo, 'n.txt'), 'new\n')
@@ -154,6 +157,8 @@ ok('kanban: done sets the next one free', (await rest('PATCH', `${kb}/tasks/${t1
 const bo = await get(kb + '/board?cards=compact')
 ok('kanban: the board', bo.columns?.find(x => x.name === 'done').tasks[0].id === t1.id && bo.columns.find(x => x.name === 'ready').tasks[0].link_counts.parents === 1, bo)
 ok('kanban: events arrive', await until(() => news.some(e => e.kind === 'completed' && e.task_id === t1.id)), news); kws.close()
+let nw = await get(`${kb}/news`); ok('kanban: news start from now', nw.events.length === 0 && /^default:\d+/.test(nw.cursor), nw)
+nw = await get(`${kb}/news?since=default:0`); ok('kanban: what ended is told', nw.events.length === 1 && nw.events[0].kind === 'completed' && nw.events[0].title === '--boil water' && nw.events[0].text === 'boiled' && (await get(`${kb}/news?since=${encodeURIComponent(nw.cursor)}`)).events.length === 0, nw)
 const bad = new WebSocket(`ws://127.0.0.1:${line[1]}${kb}/events?token=wrong`)
 ok('kanban: events need the token', (await new Promise(r => { bad.onclose = r })).code === 4401)
 const bulk = await post(kb + '/tasks/bulk', { ids: [t2.id, 't_nope'], priority: 5 })

@@ -13,6 +13,11 @@ HELPERS (pre-imported): new_tab(url) opens/navigates (use for the FIRST navigati
 
 const EXEC_PARAMS: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"Python using the pre-imported browser helpers."},"session":{"type":"string","description":"Named isolated browser session — its own process and own browser, so concurrent tasks don't share tabs. Reuse the same name on every related call; omit it to drive this conversation's own tab."},"timeout_s":{"type":"integer","default":300,"description":"Max seconds to wait for the code to finish.","maximum":1800}},"required":["code"]}"#
 
+/// What the tool says about pictures, which one engine cannot make.
+const SHOT_LINE: str = "The last screenshot that the code takes is attached to the result if you can see images; otherwise use vision_analyze on its path. Work text-first:"
+/// The way to the user's own browser. Only who allowed it gets this line.
+const LOCAL_PARAM: str = r#""local":{"type":"boolean","default":false,"description":"Drive the user's own local browser (a managed copy of their real default-Chromium profile, logins/cookies included) instead of the configured cloud browser backend. Use when the user asks to act as themselves — their accounts, their sessions. No-op when the backend is already local."},"timeout_s":{"#
+
 const CDP_DOCS: str = "https://chromedevtools.github.io/devtools-protocol/"
 
 const CDP_ABOUT: str = r#"Send a raw Chrome DevTools Protocol (CDP) command. Escape hatch for browser operations the other browser tools don't cover.
@@ -24,7 +29,6 @@ Available when the user has run 'bhermes browser connect' to attach to a running
 **Common patterns:**
 - List tabs: method='Target.getTargets', params={}
 - Handle a native JS dialog: method='Page.handleJavaScriptDialog', params={'accept': true, 'promptText': ''}, target_id=<tabId>
-- Get all cookies: method='Network.getAllCookies', params={}
 - Eval in a specific tab: method='Runtime.evaluate', params={'expression': '...', 'returnByValue': true}, target_id=<tabId>
 - Set viewport for a tab: method='Emulation.setDeviceMetricsOverride', params={'width': 1280, 'height': 720, 'deviceScaleFactor': 1, 'mobile': false}, target_id=<tabId>
 
@@ -48,7 +52,11 @@ const DIALOG_PARAMS: str = r#"{"type":"object","properties":{"action":{"type":"s
 /// The browser tools this configuration can use.
 pub fn browser_schemas(c: Config) -> Vec<str> {
     if c.at("browser.enabled", "true") == "false" { return [] }
-    let out = [tool_schema("browser_exec", EXEC_ABOUT, EXEC_PARAMS), browser_vault_schema()]
+    if camofox_on(c) { return camofox_schemas(c) }
+    let about = EXEC_ABOUT
+    let params = EXEC_PARAMS
+    if real_profile_on(c) { params = params.replace("\"timeout_s\":{", LOCAL_PARAM) } else if lightpanda_on(c) && set_cdp(c).is_empty() && cloud_choice(c).is_empty() { about = about.replace(SHOT_LINE, PANDA_ABOUT.trim()) }
+    let out = [tool_schema("browser_exec", about, params), browser_vault_schema()]
     if !set_cdp(c).is_empty() {
         out.push(tool_schema("browser_cdp", CDP_ABOUT, CDP_PARAMS))
         out.push(tool_schema("browser_dialog", DIALOG_ABOUT, DIALOG_PARAMS))
@@ -78,21 +86,25 @@ pub fn browser_workspace(c: Config, sid: str) -> str {
 }
 
 /// Which browser a call gets, and from which setting. `near`: an address in the call is private.
-priv fn pick_backend(c: Config, near: bool) -> (str, str) needs { std.sys.Fs } {
+/// `mine`: the call asks for the user's own browser.
+priv fn pick_backend(c: Config, near: bool, mine: bool) -> (str, str) needs { std.sys.Fs } {
     let set = set_cdp(c)
     // A connection the user made by hand comes before the settings file, after the environment.
     let live = (std.sys.Fs.read_text(connect_file(c)) ?? "").trim()
     if !live.is_empty() && c.secret("BU_CDP_WS").is_empty() && c.secret("BU_CDP_URL").is_empty() { set = live }
     if !set.is_empty() { return ("cdp", set) }
     let cloud = cloud_choice(c)
-    if cloud.is_empty() || near && c.at("browser.auto_local_for_private_urls", "true") != "false" { return ("local", "") }
-    (cloud, "")
+    let real = real_profile_on(c)
+    if !cloud.is_empty() && !(near && c.at("browser.auto_local_for_private_urls", "true") != "false") && !(mine && real) { return (cloud, "") }
+    // Whoever turned it on wants it or a word why not, never the other engine in silence.
+    if real && (cloud.is_empty() || mine) { return ("real", "${c.at("browser.real_profile_browser", "")}@${c.at("browser.real_profile_pin", "")}") }
+    if lightpanda_on(c) { ("lightpanda", "") } else { ("local", "") }
 }
 
 /// One request to a browser process, over its own connection.
 pub fn browser_ask(socket: str, body: str, secs: f64) -> std.Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     provide { std.sys.Unix.Live } {
-        let .Ok(fd) = try std.sys.Unix.connect(socket) else { return .Err("the browser is not running") }
+        let .Some(fd) = local_dial(socket) else { return .Err("the browser is not running") }
         let end = std.sys.Clock.now() + (secs * 1e9).to_u64()
         let rx = std.bytes.Bytes.new()
         let why = "the browser did not answer in time"
@@ -133,11 +145,13 @@ priv fn end_daemon(c: Config, key: str) needs { Sys } {
     }
     let profile = jtext(v, "profile")
     let browser = arg_i64(v, "browser_pid", 0).to_u64()
-    if profile.starts_with("${browser_dir(c)}/") {
+    if strictly_under(profile, browser_dir(c)) {
         if is_our_process(browser, "--user-data-dir=$profile") {
-            let cmd = std.sys.command("kill")
-            cmd.args = ["-KILL", "--", "-$browser"]
-            let _ = try run_bounded(cmd, 5_000_000_000)
+            if on_windows() { end_tree(browser.to_i64()) } else {
+                let cmd = std.sys.command("kill")
+                cmd.args = ["-KILL", "--", "-$browser"]
+                let _ = try run_bounded(cmd, 5_000_000_000)
+            }
         }
         let _: Option<()> = try std.sys.Fs.remove_tree(profile)
     }
@@ -149,6 +163,7 @@ priv fn end_daemon(c: Config, key: str) needs { Sys } {
 /// number alone says nothing.
 priv fn is_our_process(pid: u64, mark: str) -> bool needs { Sys } {
     if !alive(pid) { return false }
+    if on_windows() { return windows_command_line(pid).replace("\\", "/").contains(mark) }
     let line = (try std.sys.Fs.read("/proc/$pid/cmdline")).ok()
     if line is .Some(b) { return std.text.from_utf8_lossy(b.view_of()).contains(mark) }
     let cmd = std.sys.command("ps")
@@ -165,13 +180,17 @@ priv fn browser_keys(c: Config) -> Vec<str> needs { std.sys.Fs } {
 /// Closes every browser of a session.
 pub fn close_browsers(c: Config, sid: str) needs { Sys } {
     for k in browser_keys(c) { if jtext(info_of(c, k), "sid") == sid { end_daemon(c, k) } }
+    if camofox_on(c) && (std.sys.Fs.exists("${browser_dir(c)}/camofox-${short_hash_browser(sid, 16)}.fox") ?? false) { let _ = self_run(c, ["browser", "end-camofox", sid.clone()], 15) }
 }
 
 /// Makes sure that the browser for this session and name runs, and answers how to reach it.
-pub fn need_browser(c: Config, sid: str, session: str, near: bool) -> std.Result<BrowserUse, str> needs { Sys, Api } {
-    let (backend, cdp) = pick_backend(c, near)
-    let side = near && backend == "local" && !cloud_choice(c).is_empty()
-    let key = short_hash_browser("$sid\n$session${if side { "\nlocal" } else { "" }}", 16)
+pub fn need_browser(c: Config, sid: str, session: str, near: bool, mine: bool, local: bool = false) -> std.Result<BrowserUse, str> needs { Sys, Api } {
+    if real_profile_on(c) { reap_real(c) } else { forget_copies(c) }
+    // A page that a person looks at is always shown by a browser of our own.
+    let (backend, cdp) = if local { ("local", "") } else { pick_backend(c, near, mine) }
+    if !local && backend == "local" && bd_headed(c) && !bd_refusal(c).is_empty() { return .Err(bd_refusal(c)) }
+    let side = is_one(backend, ["local", "lightpanda", "real"]) && !cloud_choice(c).is_empty()
+    let key = short_hash_browser("$sid\n$session${if side { "\n$backend" } else { "" }}", 16)
     let from = short_hash_browser("$backend\n$cdp", 16)
     let workspace = browser_workspace(c, sid)
     match try make_private_dir(workspace) { .Ok(_) => {}, .Err(e) => return .Err("$e") }
@@ -183,6 +202,7 @@ pub fn need_browser(c: Config, sid: str, session: str, near: bool) -> std.Result
         }
         end_daemon(c, key)
     }
+    if !local && bd_headed(c) { bd_wake(c) }
     // Others whose owner is gone: theirs died before it could clean up.
     for k in browser_keys(c) { if !alive(arg_i64(info_of(c, k), "pid", 0).to_u64()) { end_daemon(c, k) } }
     let old = std.sys.Clock.wall().ns - 3_600_000_000_000
@@ -200,7 +220,7 @@ pub fn need_browser(c: Config, sid: str, session: str, near: bool) -> std.Result
     o.text("backend", backend)
     o.text("cdp", cdp)
     match start_daemon(c, "browser-daemon", key, o.done()) {
-        .Ok(note) => .Ok(BrowserUse { socket: browser_socket(c, key), backend: if note.is_empty() { backend } else { "local" }, note, workspace })
+        .Ok(note) => .Ok(BrowserUse { socket: jtext(info_of(c, key), "socket"), backend: if note.is_empty() { backend } else { "local" }, note, workspace })
         .Err(e) => .Err(e)
     }
 }
@@ -217,7 +237,8 @@ priv fn start_daemon(c: Config, what: str, key: str, job: str) -> std.Result<str
     let sent = (try child.write_all(std.bytes.of_str(job).view_of())).ok() is .Some(_)
     child.close_stdin()
     let rx = std.bytes.Bytes.new()
-    let end = std.sys.Clock.now() + 90_000_000_000
+    // A first start of a big profile takes its time; a helper that dies ends the wait at once.
+    let end = std.sys.Clock.now() + (std.num.clamp(parsed_u64(c.at("browser.command_timeout", "30")) ?? 30, 120, 3600) + 90) * 1_000_000_000
     while sent && std.sys.Clock.now() < end && !std.tasks.scope_cancelled() {
         match try child.read_stdout_within(mut rx, 200_000_000) {
             .Ok(0) => break
@@ -295,7 +316,7 @@ priv fn printed_image(out: str, since: i64) -> Option<str> needs { std.sys.Fs } 
     let found: Option<str> = .None
     for l in out.lines() {
         let p = l.trim()
-        if !p.starts_with("/") || !(p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".webp")) { continue }
+        if !is_whole_path(p) || !(p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".webp")) { continue }
         if (try std.sys.Fs.stat(p)).ok() is .Some(m) && m.modified.ns / 1_000_000_000 >= since { found = .Some(p) }
     }
     found
@@ -325,10 +346,11 @@ pub fn run_browser_exec(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Web, 
     for u in urls {
         if url_parts(u) is .Some(p) && host_class(p.host) is .Some(.Private) { near = true }
     }
-    let (backend, _) = pick_backend(c, near)
-    for u in urls { if url_refusal(c, u, backend == "local" || allow_private(c)) is .Some(no) { return exec_error(no.why) } }
+    let mine = arg_bool(a, "local", false)
+    let (backend, _) = pick_backend(c, near, mine)
+    for u in urls { if url_refusal(c, u, is_one(backend, ["local", "real", "lightpanda"]) || allow_private(c)) is .Some(no) { return exec_error(no.why) } }
 
-    let b = match need_browser(c, x.sid, session, near) { .Ok(b) => b, .Err(e) => return exec_error("The browser is not available: ${mask_keys(e)}") }
+    let b = match need_browser(c, x.sid, session, near, mine) { .Ok(b) => b, .Err(e) => return exec_error("The browser is not available: ${mask_keys(e)}") }
     let id = new_id()
     let base = "${browser_dir(c)}/run-$id"
     let helper = "${browser_dir(c)}/helpers.py"
@@ -351,17 +373,26 @@ pub fn run_browser_exec(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Web, 
     env.push("PYTHONUNBUFFERED=1")
     cmd.env = .Some(env)
     let since = std.sys.Clock.wall().ns / 1_000_000_000
-    let r = match try run_bounded(cmd, secs * 1_000_000_000) { .Ok(r) => r, .Err(e) => return exec_error("Python could not be started: $e") }
+    let r = match try run_bounded(hosted(x.cfg, cmd), secs * 1_000_000_000) { .Ok(r) => r, .Err(e) => return exec_error("Python could not be started: $e") }
     let said = (try std.sys.Fs.read("$base.err")).ok()
     let err = match said { .Some(v) => std.text.from_utf8_lossy(v.view_of()), .None => "" }
+
+    let out = r.out.trim_end()
+    // The browser knows which words are the user's cookies and passwords.
+    if b.backend == "real" || b.backend == "cdp" {
+        if browser_ask(b.socket, "{\"id\":1,\"op\":\"mask\",\"texts\":[${js(out)},${js(err)}]}", 30.0) is .Ok(v) && v.len() == 2 {
+            out = match v.at_view(0) { .Some(t) => t.as_str() ?? "", .None => "" }
+            err = match v.at_view(1) { .Some(t) => t.as_str() ?? "", .None => "" }
+        }
+    }
 
     let o = Obj.new()
     o.flag("success", r.code == 0)
     o.num("exit_code", r.code)
-    o.text("output", clip_middle(vault_mask(c, mask_keys(r.out.trim_end())), result_cap(c, 50_000), "Write long data to a file in the workspace and read it in parts."))
+    o.text("output", clip_middle(vault_mask(c, mask_keys(out)), result_cap(c, 50_000), "Write long data to a file in the workspace and read it in parts."))
     o.text("workspace", b.workspace)
     if !session.is_empty() { o.text("session", session) }
-    if !b.note.is_empty() { o.text("cloud_fallback", b.note) }
+    if !b.note.is_empty() { o.text(if b.note.starts_with(REAL_MARK) { "real_profile_unavailable" } else { "cloud_fallback" }, b.note) }
     if r.timed_out { o.text("error", "The code did not finish within ${secs}s and was stopped. The browser keeps its state: look at it with page_info() and go on in smaller steps.") }
     if r.code == 127 { o.text("error", "python3 was not found; browser_exec needs it.") }
     if !err.trim().is_empty() { o.text("stderr", clip_middle(vault_mask(c, mask_keys(err.trim())), 4000, "stderr truncated")) }
@@ -397,7 +428,7 @@ pub fn run_browser_cdp(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Web, A
     let target = arg_str(a, "target_id", "")
     let frame = arg_str(a, "frame_id", "")
     let secs = std.num.clamp(jget(a, "timeout").as_f64() ?? 30.0, 1.0, 300.0)
-    let b = match need_browser(x.cfg, x.sid, "", false) { .Ok(b) => b, .Err(e) => return cdp_error("No CDP endpoint is available: $e", method) }
+    let b = match need_browser(x.cfg, x.sid, "", false, false) { .Ok(b) => b, .Err(e) => return cdp_error("No CDP endpoint is available: $e", method) }
     let session = ""
     let at = if frame.is_empty() { target.clone() } else { frame.clone() }
     if !at.is_empty() {
@@ -435,7 +466,7 @@ priv fn clip_json(s: str, cap: u64) -> str {
 pub fn run_browser_dialog(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Api } {
     let action = arg_str(a, "action", "")
     if action != "accept" && action != "dismiss" { return exec_error("action must be 'accept' or 'dismiss'") }
-    let b = match need_browser(x.cfg, x.sid, "", false) { .Ok(b) => b, .Err(e) => return exec_error(mask_keys(e)) }
+    let b = match need_browser(x.cfg, x.sid, "", false, false) { .Ok(b) => b, .Err(e) => return exec_error(mask_keys(e)) }
     let q = Obj.new()
     q.num("id", 1)
     q.text("op", "dialog")
@@ -458,6 +489,10 @@ bhermes browser connect [URL]     use a running browser (default http://127.0.0.
                                   without URL, one is started if none answers
 bhermes browser disconnect        go back to the configured browser
 bhermes browser stop              close every browser this program started
+bhermes browser profiles          the browsers of this machine and their profiles
+bhermes browser profile on|off    let the agent browse as you, with a copy of your profile
+bhermes browser profile use BROWSER [FOLDER]   which browser and profile that is
+bhermes browser close-profile     quit your browser, so that its profile can be copied
 """
 
 /// `bhermes browser ...`
@@ -466,12 +501,14 @@ pub fn run_browser_command(c: Config, args: Vec<str>) -> u8 needs { Sys, Api } {
     match what {
         "status" => {
             let live = (std.sys.Fs.read_text(connect_file(c)) ?? "").trim()
-            let (backend, cdp) = pick_backend(c, false)
-            say(match backend {
+            let (backend, cdp) = pick_backend(c, false, false)
+            if camofox_on(c) { say("Browser: Camofox at ${hidden_url(camofox_url(c))}\n") } else { say(match backend {
                 "cdp" => "Browser: ${hidden_url(cdp)} (${if live == cdp { "connected by hand" } else { "from the settings" }})\n"
                 "local" => match find_browser(c) { .Some(p) => "Browser: a private local one, $p\n", .None => "Browser: none found. Install Chrome or Chromium, or set browser.executable_path.\n" }
+                "real" => match real_identity(c) { .Ok(w) => "Browser: as you, a copy of \"${std.text.escape_term_hazards(w.profile)}\" of ${w.label}\n", .Err(e) => "Browser: your own profile cannot be used: $e\n" }
+                "lightpanda" => match find_panda(c) { .Some(p) => "Browser: Lightpanda, $p\n", .None => "Browser: lightpanda was not found. $PANDA_HINT.\n" }
                 _ => "Browser: cloud, $backend\n"
-            })
+            }) }
             for k in browser_keys(c) {
                 let v = info_of(c, k)
                 let name = jtext(v, "session")
@@ -518,6 +555,10 @@ pub fn run_browser_command(c: Config, args: Vec<str>) -> u8 needs { Sys, Api } {
             say("Closed ${keys.len()} browser session${if keys.len() == 1 { "" } else { "s" }}.\n")
             0
         }
+        "end-camofox" => { if args.len() > 1 { end_camofox(c, args[1]) }; 0 }
+        "profiles" => print_profiles(c)
+        "profile" => real_profile_command(c, args[1..].to_vec())
+        "close-profile" => close_profile(c, args[1..].to_vec())
         "-h" | "--help" => { say(BROWSER_USAGE.trim_start()); 0 }
         _ => {
             std.sys.Stdio.eprintln(BROWSER_USAGE)

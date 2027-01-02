@@ -6,6 +6,9 @@ pub enum Job {
     Read { who: str, tag: str, path: str }
     Folder { who: str, tag: str, path: str }
     Picture { key: str, path: str, data: str }
+    Sheet { key: str, data: str }
+    Keep { who: str, tag: str, path: str, data: str, more: bool }
+    Part { who: str, tag: str, path: str, at: i64, len: i64 }
     OpenUrl(str)
     Notify { title: str, text: str, sound: bool }
     OpenFile(str)
@@ -43,15 +46,78 @@ pub fn work_run(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, host:
                 let (json, bad): (str, str) = match list { .Some(l) => (folder_json(l), ""), .None => ("[]", "$path cannot be opened.") }
                 let _ = done.try_send(.Told { who, tag, json, bad })
             }
+            .Sheet { key, data } => {
+                let raw: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), .Standard)
+                let got: Option<image.Image> = try image.decode(raw ?? [], image.Caps { max_pixels: 20_000_000 })
+                if got is .Some(p) {
+                    let (fw, fh) = (192u32, 208u32)
+                    for r in 0u32..p.h / fh { for c in 0u32..std.num.min<u32>(8u32, p.w / fw) {
+                        let cut: Option<image.Image> = try image.crop(p, image.Rect { x: c * fw, y: r * fh, w: fw, h: fh })
+                        if cut is .Some(x) { let _ = done.try_send(.Pixels { key: "$key:$r:$c", w: fw, h: fh, rgba: x.pixels.clone() }) }
+                    } }
+                }
+            }
+            .Keep { who, tag, path, data, more } => {
+                let (at, bad) = keep_file(path, data, more)
+                let _ = done.try_send(.Told { who, tag, json: std.json.encode<str>(at), bad })
+            }
+            .Part { who, tag, path, at, len } => {
+                let got = file_part(path, at, len)
+                let (json, bad): (str, str) = match got { .Some(x) => ("{\"size\":${x.0},\"data\":\"${std.enc.base64_str(x.1.view_of(), .Standard)}\"}", ""), .None => ("null", "$path cannot be read.") }
+                let _ = done.try_send(.Told { who, tag, json, bad })
+            }
             .Picture { key, path, data } => {
                 let raw: Vec<u8> = if data.is_empty() { let b: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, READ_MAX); match b { .Some(x) => x.view_of().to_vec(), .None => [] } }
                     else { let v: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), .Standard); v ?? [] }
-                let (w, h, rgba) = pixels(raw)
+                let (w, h, rgba) = pixels(raw, if live_key(key) { 4096u32 } else { PICTURE_MAX })
                 let _ = done.try_send(.Pixels { key, w, h, rgba })
             }
         }
         wake(host)
     }
+}
+
+/// How large a file is, and the bytes from `at` on.
+priv fn file_part(path: str, at: i64, len: i64) -> Option<(u64, Vec<u8>)> needs { std.sys.Fs } {
+    let r: Option<(u64, Vec<u8>)> = try {
+        let f = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move f)
+        let (size, got, from) = (std.sys.Fs.size(f)?, std.bytes.Bytes.new(), at.to_u64())
+        let end = std.num.min<u64>(size, from + len.to_u64())
+        while from + got.len() < end { if std.sys.Fs.read_at(f, from + got.len(), end - from - got.len(), mut got)? == 0 { break } }
+        (size, got.view_of().to_vec())
+    }
+    r
+}
+
+/// Writes what came into a file, or adds to it. A new file never takes the place of another one.
+priv fn keep_file(path: str, data: str, more: bool) -> (str, str) needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), .Standard)
+    let .Some(raw) = raw else { return (path.clone(), "What came is damaged.") }
+    let at = path.clone()
+    if !more {
+        let bits = path_end(path).split(".")
+        let end = if bits.len() > 1 { ".${bits[bits.len() - 1]}" } else { "" }
+        let head = path[..path.len() - end.len()].clone()
+        for n in 2..1000 { if !(std.sys.Fs.exists(at) ?? true) { break }; at = "$head ($n)$end" }
+        let up: Option<str> = try std.path.parent(at)
+        if up is .Some(d) { let _ = try std.sys.Fs.make_dir_all(d) }
+    }
+    let r: std.Result<(), std.sys.IoError> = if more { try add_bytes(at, raw) } else { try new_file(at, raw) }
+    match r { .Ok(_) => (at, ""), .Err(_) => (path.clone(), "$at cannot be written.") }
+}
+
+/// Only its owner can read what comes down: it may be a package with conversations.
+priv fn new_file(path: str, raw: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move f)
+    std.sys.Fs.write_all(f, raw.view_of())?
+}
+
+priv fn add_bytes(path: str, raw: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move f)
+    std.sys.Fs.write_all(f, raw.view_of())?
 }
 
 /// Folders first, then by name.
@@ -66,11 +132,11 @@ priv fn folder_json(list: Vec<std.sys.DirEntry>) -> str {
 }
 
 /// A picture as pixels, (0, 0) when it is none.
-priv fn pixels(raw: Vec<u8>) -> (u32, u32, Vec<u8>) {
+priv fn pixels(raw: Vec<u8>, most: u32) -> (u32, u32, Vec<u8>) {
     let got: Option<image.Image> = try image.decode(raw, image.Caps { max_pixels: 60_000_000 })
     let .Some(p) = got else { return (0u32, 0u32, []) }
     let big = std.num.max<u32>(p.w, p.h)
-    if big <= PICTURE_MAX { return (p.w, p.h, p.pixels.clone()) }
+    if big <= most { return (p.w, p.h, p.pixels.clone()) }
     let (w, h) = (shrunk(p.w, big), shrunk(p.h, big))
     let less: Option<image.Image> = try image.resize(p, w, h)
     match less { .Some(x) => (x.w, x.h, x.pixels.clone()), .None => (0u32, 0u32, []) }
@@ -85,11 +151,19 @@ priv fn open_outside(u: str) needs { std.sys.Process } {
     let child: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { program, args, cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 10_000_000_000, env: .None })
     let _ = child
 }
+priv fn toast_word(s: str) -> str { "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${std.enc.base64_str(std.bytes.of_str(s).view_of(), .Standard)}'))" }
 /// Shows a notification of the system. The words come from chats: each is one argument, never part of
 /// a script or a shell line.
 priv fn notify(title: str, text: str, sound: bool) needs { std.sys.Process } {
     let os = std.os.target_os()
-    if os == WINDOWS { return }
+    if os == WINDOWS {
+        // PowerShell reaches the system's own notifications. The words go in as base64, so that
+        // nothing in them is part of the script.
+        let script = "$$k='HKCU:\\Software\\Classes\\AppUserModelId\\BloodyHermes';if(!(Test-Path $$k)){$$null=New-Item $$k -Force;$$null=New-ItemProperty $$k DisplayName -Value 'Bloody Hermes'};$$m=[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];$$x=$$m::GetTemplateContent('ToastText02');$$t=$$x.GetElementsByTagName('text');$$null=$$t.Item(0).AppendChild($$x.CreateTextNode(${toast_word(title)}));$$null=$$t.Item(1).AppendChild($$x.CreateTextNode(${toast_word(text)}));${if sound { "" } else { "$$a=$$x.CreateElement('audio');$$a.SetAttribute('silent','true');$$null=$$x.DocumentElement.AppendChild($$a);" }}$$m::CreateToastNotifier('BloodyHermes').Show([Windows.UI.Notifications.ToastNotification,Windows.UI.Notifications,ContentType=WindowsRuntime]::new($$x))"
+        let told: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { program: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-Command", script], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 10_000_000_000, env: .None })
+        let _ = told
+        return
+    }
     let (program, args): (str, Vec<str>) = if os == MAC {
         ("osascript", ["-e", "on run argv", "-e", if sound { "display notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\"" } else { "display notification (item 2 of argv) with title (item 1 of argv)" }, "-e", "end run", "--", title.clone(), text.clone()])
     } else { ("notify-send", ["--app-name=Bloody Hermes", if sound { "--hint=string:sound-name:message-new-instant" } else { "--hint=boolean:suppress-sound:true" }, "--", title.clone(), text.replace("&", "&amp;").replace("<", "&lt;")]) }
@@ -101,7 +175,8 @@ priv fn notify(title: str, text: str, sound: bool) needs { std.sys.Process } {
 /// looked at again after links are followed.
 pub fn opens_outside(path: str) -> bool {
     let l = path.lower()
-    if !l.starts_with("/") || path.contains("\n") { return false }
+    let drive = std.os.target_os() == WINDOWS && l.len() > 3 && l.byte(0) >= 'a' && l.byte(0) <= 'z' && (l[1..3] == ":/" || l[1..3] == ":\\")
+    if !(l.starts_with("/") || drive) || path.contains("\n") || path.contains("\"") { return false }
     for e in [".html", ".htm", ".pdf", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp"] { if l.ends_with(e) { return true } }
     false
 }

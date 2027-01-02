@@ -1,0 +1,95 @@
+/// A small web server for webhooks that may be called from some networks only: Blood's own server does
+/// not tell who calls. One request per connection, with a time limit.
+namespace bhermes
+
+pub struct Ip4Net { pub base: u32, pub bits: u64 }
+
+pub fn Ip4Net.holds(n: Ip4Net, ip: u32) -> bool { n.bits == 0 || (ip.to_u64() >> (32 - n.bits)) == (n.base.to_u64() >> (32 - n.bits)) }
+
+pub fn ip4_bits(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let out: u64 = 0
+    for p in parts {
+        let .Some(n) = parsed_u64(p) else { return .None }
+        if n > 255 || p.len() > 3 { return .None }
+        out = out * 256 + n
+    }
+    .Some(out.to_u32())
+}
+
+/// "10.0.0.0/8", or one address.
+pub fn ip4_net(s: str) -> Option<Ip4Net> {
+    let parts = s.trim().split("/")
+    let .Some(base) = ip4_bits(parts[0]) else { return .None }
+    let .Some(bits) = parsed_u64(if parts.len() == 1 { "32" } else { parts[1].clone() }) else { return .None }
+    if bits > 32 || parts.len() > 2 { .None } else { .Some(Ip4Net { base, bits }) }
+}
+
+/// True when a platform on this port asks where a call comes from.
+pub fn asks_who(c: Config, spots: Vec<HookSpot>) -> bool { spots.any({ s => s.platform == "msgraph_webhook" }) && !mg_nets(c).is_empty() }
+
+pub fn serve_known(c: Config, spots: Vec<HookSpot>, l: std.os.Fd) needs { Chat, GwHub, GwHost } {
+    while !std.tasks.scope_cancelled() {
+        match try std.sys.Net.accept(l) {
+            .Ok(fd) => {
+                known_client(c, spots, fd)
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => gw_nap(50)
+        }
+    }
+}
+
+priv fn known_client(c: Config, spots: Vec<HookSpot>, fd: std.os.Fd) needs { Chat, GwHub, GwHost } {
+    let ip: Option<u32> = try std.os.peer_addr(fd)
+    let .Some(ip) = ip else { return }
+    // A stranger is sent away before a byte of his is read, when no one else shares the port.
+    if spots.all({ s => s.platform == "msgraph_webhook" }) && !mg_nets(c).any({ n => n.holds(ip) }) {
+        known_send(fd, HookReply { status: 403 })
+        return
+    }
+    let end = std.sys.Clock.now() + 30 * 1_000_000_000
+    let rx = std.bytes.Bytes.new()
+    let scan: u64 = 0
+    loop {
+        match http.next_request_with_limits(rx.view_of(), mut scan, http.ConnLimits { max_body: 8_388_608 }) {
+            .Whole { req } => {
+                let v = rx.view_of()
+                let path = ""
+                std.enc.push_percent_decode_lossy(mut path, http.path(v, req.head))
+                let target = http.text(v, req.head.target.off.to_u64(), req.head.target.off.to_u64() + req.head.target.len.to_u64()) ?? ""
+                let query = match (try std.text.find(target, "?")).ok() { .Some(i) => target[i + 1..].clone(), .None => "" }
+                let from = req.body.off.to_u64()
+                let h = HookCall { method: (http.text(v, 0, req.head.target.off.to_u64()) ?? "").trim(), path, query, headers: [("x-bhermes-peer", "${ip >> 24}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}")], body: v[from..from + req.body.len.to_u64()].to_vec() }
+                let heads = req.head.headers.off.to_u64()
+                for line in (http.text(v, heads, heads + req.head.headers.len.to_u64()) ?? "").split("\n") {
+                    // The first one wins, so a caller can't name another address.
+                    if (try std.text.find(line, ":")).ok() is .Some(i) { h.headers.push((std.text.ascii_lower_str(line[..i].trim()), line[i + 1..].trim())) }
+                }
+                known_send(fd, if h.method == "GET" || h.method == "POST" { hook_dispatch(c, spots, h) } else { HookReply { status: 405 } })
+                return
+            }
+            .Refused { status, .. } => {
+                known_send(fd, HookReply { status })
+                return
+            }
+            .More => {}
+        }
+        let now = std.sys.Clock.now()
+        if now >= end || std.tasks.scope_cancelled() || !readable_within(std.os.Fd.borrow(fd).raw_fd(), (end - now) / 1_000_000) { return }
+        let n: Option<u64> = try std.sys.Net.recv_upto(fd, mut rx, 262_144)
+        if (n ?? 0) == 0 { return }
+    }
+}
+
+priv fn known_send(fd: std.os.Fd, r: HookReply) needs { std.sys.Net } {
+    let _: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 ${r.status} ${http.reason(r.status)}\r\nContent-Type: ${r.kind}\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n${r.body}").view_of())
+}
+
+test "networks that may call" {
+    let .Some(n) = ip4_net("52.159.23.208/28") else { assert false; return }
+    assert n.holds(ip4_bits("52.159.23.209") ?? 0) && !n.holds(ip4_bits("52.159.23.224") ?? 0)
+    assert ip4_net("1.2.3.4") is .Some(one) && one.holds(ip4_bits("1.2.3.4") ?? 0) && !one.holds(ip4_bits("1.2.3.5") ?? 0)
+    assert ip4_net("0.0.0.0/0") is .Some(all) && all.holds(7) && ip4_net("fe80::/10") is .None && ip4_net("1.2.3.4/33") is .None && ip4_net("1.2.3") is .None
+}

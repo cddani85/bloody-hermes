@@ -38,6 +38,8 @@ export function answer ({ q, r, p, u, a, raw, auth, J, rec, PORT }) {
     if (k === 'gateway/bot') return J({ url: `ws://127.0.0.1:${PORT}/dcgw` }), true
     let m
     if ((m = k.match(/^channels\/(\d+)\/messages\/(\d+)\/threads$/))) { const id = String(++dc.id); THREADS[id] = { id, type: 11, name: a.name, parent_id: m[1], guild_id: 'G1' }; return J(THREADS[id], 201), true }
+    if ((m = k.match(/^channels\/(\d+)\/threads$/))) { const id = String(++dc.id); THREADS[id] = { id, type: 11, name: a.name, parent_id: m[1], guild_id: 'G1' }; return J(THREADS[id], 201), true }
+    if ((m = k.match(/^guilds\/(\d+)\/members\/(\d+)$/))) return J({ user: { id: m[2] }, roles: m[1] === '9' && m[2] === '67' ? ['R9'] : [] }), true
     if (/^channels\/\d+\/messages$/.test(k)) return J(q.method === 'GET' ? dc.old : { id: String(++dc.id) }), true
     if ((m = k.match(/^channels\/(\d+)$/))) return J(THREADS[m[1]] ?? (m[1] === '55' ? { id: '55', type: 1 } : { id: m[1], type: 0, name: 'general', guild_id: 'G1' })), true
     return J({}), true

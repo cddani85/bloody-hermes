@@ -1,0 +1,325 @@
+/// A spoken conversation with the usual parts: a take is written down, the agent answers, the answer is
+/// read aloud sentence by sentence while it is still being written. Also dictation, which is the first of
+/// these parts alone, and reading aloud, which is the last. Times and thresholds are Hermes Agent's
+/// (MIT, Nous Research), `speech/voice/mode.py` and the voice chat of its desktop app.
+namespace bhermes
+
+const CUT_NOTE: str = "[Note: the user interrupted your previous spoken reply before it finished.]"
+
+/// In place of words: an answer to something typed comes.
+const TYPED: str = "\0typed"
+
+/// A take that is being recorded, with its live transcript where there is one.
+priv struct ListenTake {
+    pcm: Vec<u8> = []
+    fed: u64 = 0
+    ear: Ear
+    shown: str = ""
+    looked: i64 = 0
+}
+
+fn new_take(c: Config, hands_free: bool, over: bool) -> ListenTake {
+    let most = millis_at(c, "voice.max_recording_seconds", 120.0)
+    let hold = if hands_free && stt_wire(c) && stt_streams(c, true) { millis_or(c, "voice.endpoint_ms", 600) } else { millis_at(c, "voice.silence_duration", 3.0) }
+    // Somebody who dictates says when it is over.
+    ListenTake { ear: Ear { limit: seconds_at(c, "voice.silence_threshold", 200.0), hold: if hands_free { hold } else { 1_000_000_000 }, most, wait: if over { 2500 } else if hands_free { 1_000_000_000 } else { 15_000 } } }
+}
+
+fn millis_or(c: Config, key: str, usual: i64) -> u64 { std.num.clamp(parsed_i64(c.at(key, "$usual")) ?? usual, 100, 20_000).to_u64() }
+
+/// The words sound as if more was coming: a comma, or a word that joins.
+pub fn sounds_open(text: str) -> bool { re_has(text.trim(), r#"(?i)(?:[,;:–-]|\b(?:and|or|but|so|because|that|the|a|an|to|of|for|with|in|on|at|um|uh|und|oder|aber|weil|dass|der|die|das|et|ou|mais|y|o|pero))$"#) }
+
+fn scribe_drop(move v: Vec<Scribe>) -> Vec<Scribe> needs { Chat } {
+    Vec.drain_with(move v) { move x => x.close() }
+    Vec.new_linear<Scribe>()
+}
+
+/// Listens for one take and gives its words, "" when there were none. `first` is what was already heard.
+/// `.None` ends the talk.
+fn hear_take(t: VoiceTalk, first: Vec<u8>, dictate: bool) -> Option<str> needs { Chat, Api, Hub } {
+    let c = t.cfg.clone()
+    let k = new_take(c, !dictate, !first.is_empty())
+    let live = stt_wire(c) && stt_streams(c, !dictate)
+    let preview = stt_previews(c, !dictate)
+    let most_open = millis_or(c, "voice.endpoint_max_ms", 1400)
+    // The newest second before somebody speaks is kept, so that the first word is whole.
+    let waiting = first.clone()
+    let heard_any = !first.is_empty()
+    let s = Vec.new_linear<Scribe>()
+    let broken = false
+    let words: Option<str> = .None
+    let (quit, over) = (false, false)
+    talk_say(t.id, .State { now: if heard_any { "hearing" } else { "listening" } })
+    while !over {
+        let ends = false
+        talk_edit(t.id, { mut x => ends = x.ends })
+        if talk_closing(t.id) { quit = true; break }
+        let typed = false
+        if !dictate && !heard_any { talk_edit(t.id, { mut x => typed = x.typed; x.typed = false }) }
+        if typed { words = .Some(TYPED); break }
+        let pcm = talk_mic(t.id)
+        if !first.is_empty() && k.pcm.is_empty() { pcm = first.clone(); pcm.append_cloned(talk_mic(t.id)) }
+        if pcm.is_empty() && !ends { gw_nap(20) }
+        k.pcm.append_cloned(pcm)
+        while k.pcm.len() - k.fed >= MIC_BLOCK {
+            if k.ear.feed(loudness(k.pcm.view_of()[k.fed..k.fed + MIC_BLOCK]), 30) { over = true }
+            k.fed += MIC_BLOCK
+        }
+        let speaks = k.ear.start > 0 || k.ear.spoken || heard_any || dictate
+        if speaks && !heard_any {
+            heard_any = true
+            talk_say(t.id, .State { now: "hearing" })
+        }
+        if !heard_any && k.pcm.len() > 48_000 { let cut = k.pcm.len() - 32_000; cut = cut - cut % MIC_BLOCK; k.pcm = k.pcm[cut..].to_vec(); k.fed = if k.fed > cut { k.fed - cut } else { 0 } }
+        // A noise that was no word: the sound is thrown away and it waits again.
+        if !dictate && heard_any && !k.ear.spoken && k.ear.start == 0 && first.is_empty() {
+            heard_any = false
+            s = scribe_drop(move s)
+            k.shown = ""
+            waiting = []
+            talk_say(t.id, .State { now: "listening" })
+        }
+        // Nothing leaves this computer before somebody has spoken.
+        if live && !broken && heard_any && (k.ear.start > 0 || k.ear.spoken) {
+            if s.len() == 0 {
+                match try scribe_open(c) { .Ok(x) => { s.push_linear(move x); waiting = k.pcm.clone(); pcm = [] }, .Err(_) => broken = true }
+            }
+        }
+        if s.len() > 0 {
+            let more = if waiting.is_empty() { pcm } else { std.mem.replace(mut waiting, []) }
+            let put = try s[0].put(more)
+            let changed: Option<bool> = if put is .Ok(_) { try s[0].look(1) } else { .None }
+            if changed is .None { broken = true } else if changed == .Some(true) { k.shown = s[0].text(); talk_say(t.id, .Heard { text: k.shown.clone(), done: false }) }
+        }
+        if broken { s = scribe_drop(move s) }
+        if preview && heard_any && now_ms() - k.looked > 700 && k.pcm.len() > 19_200 && holds_speech(k.pcm.view_of()) {
+            let from = if k.pcm.len() > 960_000 { k.pcm.len() - 960_000 } else { 0 }
+            let h = transcribe_pcm(c, k.pcm[from..].to_vec())
+            if !h.text.is_empty() && h.text != k.shown { k.shown = h.text.clone(); talk_say(t.id, .Heard { text: re_sub(h.text, r#"(?:\s+[^\w\s]+)+\s*$"#, ""), done: false }) }
+            k.looked = now_ms()
+        }
+        if ends { over = true }
+        // The words say that more will come: then a longer pause is allowed.
+        if over && !ends && !dictate && live && !broken && sounds_open(k.shown) && k.ear.hold < most_open { k.ear.hold = most_open; over = false }
+    }
+    if s.len() > 0 && !quit { talk_say(t.id, .State { now: "thinking" }) }
+    Vec.drain_with(move s) { move x => if quit { x.close() } else { words = scribe_finish(move x) } }
+    if quit { return .None }
+    if words is .Some(w) && !w.is_empty() { return .Some(w) }
+    // Too short, or nobody has spoken.
+    if k.pcm.len() < 9600 || !k.ear.spoken && !dictate || k.ear.peak < k.ear.limit { return .Some("") }
+    talk_say(t.id, .State { now: "thinking" })
+    let h = transcribe_pcm(c, k.pcm)
+    if !h.error.is_empty() && !h.silent { talk_say(t.id, .Show { text: "Transcription failed: ${h.error}" }) }
+    .Some(h.text.trim())
+}
+
+/// Dictation: one take, then it is over.
+pub fn run_dictation(t: VoiceTalk) needs { Chat, Api, Hub } {
+    let why = stt_missing(t.cfg)
+    if !why.is_empty() { talk_done(t.id, why, true); return }
+    talk_say(t.id, .Ready { engine: stt_provider(t.cfg), model: "", voice: "", moved: "" })
+    match hear_take(t, [], true) {
+        .Some(w) => { talk_say(t.id, .Heard { text: w.clone(), done: true }); talk_done(t.id, if w.is_empty() { "No speech detected." } else { "" }, false) }
+        .None => talk_done(t.id, "", false)
+    }
+}
+
+fn talk_done(id: str, why: str, bad: bool) needs { Hub } {
+    talk_say(id, .Over { why: why.clone(), bad })
+    talk_edit(id, { mut x => x.over = true })
+}
+
+/// Reads a text aloud, from its first sentence to its last.
+pub fn run_reading(t: VoiceTalk) needs { Chat, Api, http.Client, Hub } {
+    let c = t.cfg.clone()
+    let text = spoken_text(t.text)
+    if text.is_empty() { talk_done(t.id, "There is nothing to read aloud here.", true); return }
+    if !tts_ready(c) { talk_done(t.id, "No text-to-speech provider is set up. Choose one in Settings, Voice.", true); return }
+    talk_say(t.id, .Ready { engine: tts_provider(c), model: "", voice: "", moved: "" })
+    talk_say(t.id, .State { now: "speaking" })
+    let (why, before, began) = ("", "", now_ms())
+    let k = cutter_for(c)
+    let parts = k.feed("$text\n\n")
+    let last = k.flush()
+    if !last.is_empty() { parts.push(last) }
+    for p in parts {
+        if talk_closing(t.id) { break }
+        why = speak_into(c, t.id, 0, p, before)
+        if !why.is_empty() { break }
+        before = p.clone()
+        // Not further than a minute ahead of the ear: what nobody hears has not to be paid.
+        while talk_ahead(t.id, began) > 60_000 && !talk_closing(t.id) { gw_nap(100) }
+    }
+    while why.is_empty() && talk_ahead(t.id, began) > -300 && !talk_closing(t.id) { gw_nap(50) }
+    talk_done(t.id, why, !why.is_empty())
+}
+
+/// How many milliseconds of sound the owner has not played yet, had it begun at `began`.
+fn talk_ahead(id: str, began: i64) -> i64 needs { Hub, std.sys.Clock } {
+    let ms: i64 = 0
+    talk_edit(id, { mut t => ms = t.sounded })
+    began + ms - now_ms()
+}
+
+// ── the conversation ────────────────────────────────────────────────────────────────────────────
+
+/// What is read aloud while it is still written.
+priv struct Reader { cut: Cutter, seen: str = "", lines: Vec<str> = [], ended: bool = false, whole: str = "" }
+
+/// Takes the answer as it stands. A new message of the same turn starts anew.
+fn Reader.more(mut r: Reader, text: str) {
+    if !text.starts_with(r.seen) {
+        let rest = r.cut.flush()
+        if !rest.is_empty() { r.line(rest) }
+        r.seen = ""
+    }
+    let new = text[r.seen.len()..].clone()
+    r.seen = text.clone()
+    for s in r.cut.feed(new) { r.line(s) }
+}
+fn Reader.line(mut r: Reader, text: str) {
+    let s = spoken_text(text).trim()
+    if s.is_empty() { return }
+    r.lines.push(s.clone())
+    r.whole.push("$s ")
+}
+fn Reader.end(mut r: Reader, text: str) {
+    r.more(text)
+    let rest = r.cut.flush()
+    if !rest.is_empty() { r.line(rest) }
+    r.ended = true
+}
+
+/// The lines for the one who speaks wait here; it is a task of its own, as making speech takes its time.
+fn chain_speaker(c: Config, id: str) needs { Chat, Api, http.Client, Hub } {
+    let before = ""
+    while !talk_closing(id) {
+        let (line, turn): (str, i64) = ("", 0)
+        talk_edit(id, { mut t => turn = t.hush; if !t.lines.is_empty() { line = t.lines[0].clone(); t.lines = t.lines[1..].to_vec(); t.making = true } })
+        if line.is_empty() { gw_nap(20); continue }
+        let why = speak_into(c, id, turn, line, before)
+        before = line
+        talk_edit(id, { mut t => t.making = false; if !why.is_empty() && t.hush == turn { t.lines = []; t.outs.push(.Show { text: "Speech failed: $why" }) } })
+    }
+}
+
+/// A conversation in turns, until it is closed or the stop phrase falls.
+pub fn run_chain(t: VoiceTalk) needs { Chat, Api, http.Client, Hub } {
+    let c = t.cfg.clone()
+    let why = stt_missing(c)
+    if !why.is_empty() { talk_done(t.id, why, true); return }
+    if !t.silent && !tts_ready(c) { talk_done(t.id, "No text-to-speech provider is set up. Choose one in Settings, Voice.", true); return }
+    talk_say(t.id, .Ready { engine: "chained", model: stt_provider(c), voice: tts_provider(c), moved: "" })
+    scope {
+        let speaker = fork { chain_speaker(c, t.id) }
+        chain_loop(t)
+        talk_edit(t.id, { mut x => x.close = true })
+        speaker.join_ok()
+    }
+    talk_edit(t.id, { mut x => x.over = true })
+}
+
+fn chain_loop(t: VoiceTalk) needs { Chat, Api, http.Client, Hub } {
+    let c = t.cfg.clone()
+    let barge = c.flag_at("voice.barge_in", true)
+    let grace = std.num.max(1, millis_at(c, "voice.barge_in_grace_seconds", 0.5))
+    let multiple = std.num.max(1.0, seconds_at(c, "voice.barge_in_threshold_multiplier", 3.0))
+    let (first, cut_at): (Vec<u8>, i64) = ([], 0)
+    let quiet_since = now_ms()
+    let r = Reader { cut: cutter_for(c) }
+    // The agent still works on what was asked before somebody spoke over it.
+    let running = false
+    let (asked, progress, tool): (i64, i64, str) = (0, 0, "")
+    loop {
+        let took = hear_take(t, first, false)
+        let barged = !first.is_empty()
+        first = []
+        let .Some(words) = took else { talk_say(t.id, .Over { why: "", bad: false }); return }
+        if words == TYPED { running = true; r = Reader { cut: cutter_for(c) }; asked = now_ms(); progress = 0; tool = "" } else if words.is_empty() || barged && is_echo(words, r.whole) {
+            if now_ms() - quiet_since > 600_000 { talk_say(t.id, .Over { why: "Nobody has spoken for ten minutes.", bad: false }); return }
+            if !running { continue }
+        } else {
+            quiet_since = now_ms()
+            talk_say(t.id, .Heard { text: words.clone(), done: true })
+            if is_stop_phrase(c, words) { if running { talk_say(t.id, .Cancel) }; talk_say(t.id, .Over { why: "stop phrase", bad: false }); return }
+            talk_say(t.id, .State { now: "thinking" })
+            talk_edit(t.id, { mut x => x.told = [] })
+            if running { talk_say(t.id, .Steer { text: words }) } else { talk_say(t.id, .Ask { text: words, words: if cut_at > 0 && now_ms() - cut_at < 120_000 { CUT_NOTE.clone() } else { "" } }) }
+            cut_at = 0
+            r = Reader { cut: cutter_for(c) }
+            asked = now_ms()
+            progress = 0
+            tool = ""
+        }
+        // The answer comes, and is spoken, unless somebody speaks over it.
+        running = true
+        let o = Overhear { multiple, grace }
+        let (kept, left): (Vec<u8>, Vec<u8>) = ([], [])
+        let (began, base, speaking): (i64, i64, bool) = (0, 0, false)
+        talk_edit(t.id, { mut x => base = x.sounded })
+        loop {
+            if talk_closing(t.id) { talk_say(t.id, .Over { why: "", bad: false }); return }
+            let (told, sounded, busy, silent): (Vec<TalkIn>, i64, bool, bool) = ([], 0, false, false)
+            talk_edit(t.id, { mut x => silent = x.silent; told = std.mem.replace(mut x.told, []); sounded = x.sounded; busy = x.making || !x.lines.is_empty() })
+            for x in told { match x {
+                .More { text } => r.more(text)
+                .Done { text } => r.end(text)
+                .Failed { why } => { r.end(""); talk_say(t.id, .Show { text: why.clone() }); r.line("That did not work.") }
+                .Stopped => r.ended = true
+                .Waits { text } => r.line(text)
+                .Say { text } => r.line(text)
+                .Tool { name } => tool = name.clone()
+            } }
+            let now = now_ms()
+            // A long silence while tools run: one line for it, then seldom.
+            if !r.ended && r.lines.is_empty() && !busy && !speaking && !tool.is_empty() && now - std.num.max(asked, progress) > (if progress == 0 { 12_000 } else { 40_000 }) { r.lines.push("Still on it, ${tool_words(tool)} now."); progress = now }
+            if silent { r.lines = [] }
+            if !r.lines.is_empty() { let more = std.mem.replace(mut r.lines, []); talk_edit(t.id, { mut x => x.lines.append_cloned(more) }); busy = true }
+            if sounded > base && !speaking { speaking = true; began = now; o = Overhear { multiple, grace }; talk_say(t.id, .State { now: "speaking" }) }
+            let left_ms = began + (sounded - base) - now
+            if speaking && left_ms < -250 && !busy { speaking = false; base = sounded; if !r.ended { talk_say(t.id, .State { now: "thinking" }) } }
+            if r.ended && !speaking && !busy && r.lines.is_empty() && sounded <= base {
+                if t.once { talk_say(t.id, .Over { why: "", bad: false }); return }
+                running = false
+                break
+            }
+            let pcm = talk_mic(t.id)
+            if pcm.is_empty() { gw_nap(20); continue }
+            if !barge { continue }
+            left.append_cloned(pcm)
+            let (at, spoke): (u64, bool) = (0, false)
+            while left.len() - at >= MIC_BLOCK {
+                if o.feed(loudness(left.view_of()[at..at + MIC_BLOCK])) { spoke = true }
+                at += MIC_BLOCK
+            }
+            kept.append_cloned(left[..at].to_vec())
+            left = left[at..].to_vec()
+            if kept.len() > 40 * MIC_BLOCK { kept = kept[kept.len() - 40 * MIC_BLOCK..].to_vec() }
+            if spoke {
+                if speaking { cut_at = now }
+                talk_edit(t.id, { mut x => x.hush += 1; x.lines = []; x.sounded = 0; x.outs = x.outs.filter({ y => !(y is .Sound { .. }) }); x.outs.push(.Flush) })
+                running = !r.ended
+                first = kept.clone()
+                break
+            }
+        }
+    }
+}
+
+/// Runs a talk of any kind to its end.
+pub fn run_talk_of(t: VoiceTalk) needs { Chat, Api, http.Client, Hub } {
+    match t.kind { "live" => run_live_voice(t), "dictate" => run_dictation(t), "read" => run_reading(t), _ => run_chain(t) }
+    talk_edit(t.id, { mut x => if !x.over { x.over = true } })
+}
+
+test "an answer is read while it is written" {
+    let r = Reader { cut: Cutter { least: 20 } }
+    r.more("It is warm and")
+    r.more("It is warm and sunny today. You")
+    assert r.lines == ["It is warm and sunny today."]
+    r.end("It is warm and sunny today. You need no coat.")
+    assert r.lines.len() == 2 && r.lines[1] == "You need no coat." && r.ended
+    assert sounds_open("I want to see the") && sounds_open("first,") && !sounds_open("That is all.")
+}

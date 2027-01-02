@@ -1,0 +1,328 @@
+/// `bhermes photon`: signs in at Photon with a code, finds or makes the project, takes its secret,
+/// registers the person's phone and waits until the phone has written once. Addresses, steps and texts
+/// are Hermes Agent's (MIT, Nous Research). Hermes signs in with the client id of Photon's own program;
+/// this one brings none, so PHOTON_CLIENT_ID has to name one.
+namespace bhermes
+
+pub const PH_PROJECT: str = "Hermes Agent"
+
+priv fn ps_host(c: Config, name: str, usual: str) -> str fails { ChatError } {
+    let h = c.secret(name)
+    if h.is_empty() { return usual.clone() }
+    if !h.starts_with("https://") && !is_loopback_url(h) { fail ChatError { why: "$name must begin with https://" } }
+    if h.ends_with("/") { h[..h.len() - 1].clone() } else { h }
+}
+priv fn ps_dash(c: Config) -> str fails { ChatError } { ps_host(c, "PHOTON_DASHBOARD_HOST", "https://app.photon.codes")? }
+priv fn ps_spectrum(c: Config) -> str fails { ChatError } { ps_host(c, "PHOTON_SPECTRUM_HOST", "https://spectrum.photon.codes")? }
+
+/// What the sign-in leaves behind: the token of the person, the project, the two phone numbers.
+priv fn ps_file(c: Config) -> str { "${c.home}/photon.json" }
+pub fn ps_known(c: Config) -> Rec needs { std.sys.Fs } { Rec.parse(std.sys.Fs.read_text(ps_file(c)) ?? "") ?? Rec.new() }
+priv fn ps_keep(c: Config, k: str, v: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let r = ps_known(c)
+    r.put(k, v)
+    store_private(ps_file(c), r.done())
+}
+
+pub struct PhCode { pub device: str, pub code: str, pub page: str, pub every: i64, pub secs: i64 }
+
+/// Asks Photon for a code that the person enters on its page.
+pub fn ps_code(c: Config) -> PhCode needs { Api } fails { ChatError } {
+    let id = c.secret("PHOTON_CLIENT_ID")
+    if id.is_empty() { fail ChatError { why: "Signing in at Photon needs a client id, and this program brings none of another company. Set PHOTON_CLIENT_ID to one that Photon gave you. Without it, copy the project id and the project secret from https://app.photon.codes into PHOTON_PROJECT_ID and PHOTON_PROJECT_SECRET." } }
+    let o = Obj.new()
+    o.text("client_id", id)
+    o.text("scope", "openid profile email")
+    let v = ps_call(c, "POST", "${ps_dash(c)?}/api/auth/device/code", "", o.done())?
+    let page = json_text(v, "verification_uri_complete")
+    if page.is_empty() { page = json_text(v, "verification_uri") }
+    if json_text(v, "device_code").is_empty() || json_text(v, "user_code").is_empty() || !page.starts_with("https://") && !is_loopback_url(page) { fail ChatError { why: "Photon's answer has no code" } }
+    PhCode { device: json_text(v, "device_code"), code: json_text(v, "user_code"), page, every: std.num.clamp(arg_i64(v, "interval", 5), 1, 60), secs: std.num.clamp(arg_i64(v, "expires_in", 1800), 60, 3600) }
+}
+
+/// Looks once whether the person has agreed. "" when not yet; `every` grows when Photon asks for it.
+pub fn ps_poll(c: Config, device: str, mut every: i64) -> str needs { Sys, Api } fails { ChatError } {
+    let o = Obj.new()
+    o.text("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+    o.text("device_code", device)
+    o.text("client_id", c.secret("PHOTON_CLIENT_ID"))
+    let r = match try Api.call(json_call("POST", "${ps_dash(c)?}/api/auth/device/token", "", o.done())) { .Ok(r) => r, .Err(_) => return "" }
+    let v = r.json()
+    let why = json_text(v, "error")
+    if why.is_empty() { why = json_text(v, "message") }
+    if r.status == 429 { every += 10 } else if r.status == 400 {
+        if why == "slow_down" { every += 5 } else if why != "authorization_pending" { fail ChatError { why: "Photon login failed: ${clip(why, 200)}" } }
+    }
+    if r.status != 200 { return "" }
+    // The token has stood in several places over time. The one that the projects accept is the right one.
+    let bad = "Photon's answer has no token"
+    let all: Vec<str> = []
+    for k in ["access_token", "accessToken", "session.access_token", "data.access_token", "data.accessToken"] { all.push(json_text(v, k)) }
+    all.push(r.header("set-auth-token"))
+    for t in all {
+        let token = t.trim()
+        if std.text.ascii_lower_str(clip(token, 7)) == "bearer " { token = token[7..].trim() }
+        if token.is_empty() { continue }
+        if (try ps_valid(c, token)) is .Err(e) { bad = e.why.clone() } else {
+            if !ps_keep(c, "token", token) { fail ChatError { why: "the sign-in could not be stored" } }
+            return token
+        }
+    }
+    fail ChatError { why: bad }
+}
+
+priv fn ps_valid(c: Config, token: str) needs { Api } fails { ChatError } {
+    let v = ps_call(c, "GET", "${ps_dash(c)?}/api/auth/get-session", token, "")?
+    if json_member(v, "user").len() == 0 { fail ChatError { why: "Photon gave a token that its own pages do not know" } }
+    let _ = ps_call(c, "GET", "${ps_dash(c)?}/api/projects/", token, "")?
+}
+
+priv fn ps_call(c: Config, method: str, url: str, token: str, body: str) -> std.json.Value needs { Api } fails { ChatError } {
+    let call = json_call(method, url, if token.starts_with("Basic ") { "" } else { token.clone() }, body)
+    if token.starts_with("Basic ") { call.headers.push(("Authorization", token.clone())) }
+    call.timeout_ms = 30_000
+    let r = match try chat_call(call, [token.clone(), c.secret("PHOTON_PROJECT_SECRET")]) { .Ok(r) => r, .Err(e) => fail ChatError { why: "Photon: ${e.why}", retry: e.retry } }
+    let v = r.json()
+    if !json_text(v, "error").is_empty() { fail ChatError { why: "Photon: ${clip(json_text(v, "error"), 300)}" } }
+    v
+}
+
+/// The rows of an answer, which Photon wraps now this way and now that.
+priv fn ps_rows(v: std.json.Value) -> Vec<std.json.Value> {
+    if v.is_array() { return json_items(v) }
+    for k in ["data", "projects", "users", "lines", "items"] {
+        let x = json_member(v, k)
+        if x.is_array() { return json_items(x) }
+        for j in ["projects", "users", "lines", "items"] { let y = json_member(x, j); if y.is_array() { return json_items(y) } }
+    }
+    []
+}
+
+priv fn ps_basic(project: str, secret: str) -> str { "Basic ${std.enc.base64_str(std.bytes.of_str("$project:$secret").view_of(), .Standard)}" }
+
+pub fn ps_phone(s: str) -> str {
+    let out = ""
+    for ch in s.chars() { if ch >= '0' && ch <= '9' || ch == '+' && out.is_empty() { out.push_char(ch) } }
+    if out.starts_with("+") && out.len() >= 8 && out.len() <= 16 && !out.starts_with("+0") { out } else { "" }
+}
+
+/// The project called `name`, made when it is not there.
+pub fn ps_project(c: Config, token: str, name: str) -> str needs { Sys, Api } fails { ChatError } {
+    let kept = ps_known(c).str("project")
+    if !kept.is_empty() && kept == c.secret("PHOTON_PROJECT_ID") { return kept }
+    let id = ""
+    for p in ps_rows(ps_call(c, "GET", "${ps_dash(c)?}/api/projects", token, "")?) { if id.is_empty() && std.text.ascii_lower_str(json_text(p, "name").trim()) == std.text.ascii_lower_str(name.trim()) { id = json_text(p, "id") } }
+    if id.is_empty() {
+        let o = Obj.new()
+        o.text("name", name)
+        o.text("location", "United States")
+        o.flag("template", false)
+        o.flag("observability", false)
+        let v = ps_call(c, "POST", "${ps_dash(c)?}/api/projects", token, o.done())?
+        id = json_text(v, "id")
+        if id.is_empty() { id = json_text(v, "data.id") }
+    }
+    if id.is_empty() { fail ChatError { why: "Photon gave no project" } }
+    let _ = ps_keep(c, "project", id)
+    id
+}
+
+/// The secret of the project. A new one ends the old, so one that still works stays.
+pub fn ps_secret(c: Config, token: str, project: str) -> str needs { Sys, Api } fails { ChatError } {
+    let old = c.secret("PHOTON_PROJECT_SECRET")
+    if !old.is_empty() && c.secret("PHOTON_PROJECT_ID") == project && (try ps_users(c, project, old)) is .Ok(_) { return old }
+    let v = ps_call(c, "POST", "${ps_dash(c)?}/api/projects/${chat_url_part(project)}/regenerate-secret", token, "{}")?
+    let s = json_text(v, "projectSecret")
+    if s.is_empty() { fail ChatError { why: "Photon gave no project secret" } }
+    s
+}
+
+priv fn ps_users(c: Config, project: str, secret: str) -> Vec<std.json.Value> needs { Api } fails { ChatError } {
+    ps_rows(ps_call(c, "GET", "${ps_spectrum(c)?}/projects/${chat_url_part(project)}/users/", ps_basic(project, secret), "")?)
+}
+
+pub struct PhUser { pub line: str, pub open: bool, pub found: bool }
+
+/// How `phone` stands: the number it writes to, and whether it has written there once.
+pub fn ps_user(c: Config, project: str, secret: str, phone: str) -> PhUser needs { Api } fails { ChatError } {
+    let out = PhUser { line: "", open: false, found: false }
+    for u in ps_users(c, project, secret)? {
+        if ps_phone(json_text(u, "phoneNumber")) != phone { continue }
+        let open = !json_text(u, "meta.opt_in").is_empty() && json_text(u, "meta.opt_in") != "false" || json_member(json_member(u, "meta"), "opt_in").len() > 0
+        if !out.found || open && !out.open { out = PhUser { line: json_text(u, "assignedPhoneNumber"), open, found: true } }
+    }
+    out
+}
+
+/// Registers `phone` unless it is there, and answers how it stands.
+pub fn ps_register(c: Config, token: str, project: str, secret: str, phone: str, more: Vec<(str, str)>) -> PhUser needs { Sys, Api } fails { ChatError } {
+    let u = ps_user(c, project, secret, phone)?
+    if !u.found {
+        let o = Obj.new()
+        o.text("type", "shared")
+        o.text("phoneNumber", phone)
+        for m in more { if !m.1.is_empty() { o.text(m.0, m.1) } }
+        let _ = ps_call(c, "POST", "${ps_spectrum(c)?}/projects/${chat_url_part(project)}/users/", ps_basic(project, secret), o.done())?
+        u = ps_user(c, project, secret, phone)?
+    }
+    if u.line.is_empty() { u.line = ps_line(c, token, project) }
+    let _ = ps_keep(c, "phone", phone)
+    let _ = ps_keep(c, "line", u.line)
+    u
+}
+
+/// The number of a project that has one of its own, "" without.
+priv fn ps_line(c: Config, token: str, project: str) -> str needs { Api } {
+    let got: Option<str> = try {
+        let url = "${ps_dash(c)?}/api/projects/${chat_url_part(project)}/lines"
+        let line = ""
+        for l in ps_rows(ps_call(c, "GET", url, token, "")?) { if line.is_empty() && std.text.ascii_lower_str(json_text(l, "platform")) == "imessage" { line = json_text(l, "phoneNumber") } }
+        if line.is_empty() {
+            let v = ps_call(c, "POST", url, token, "{\"platform\":\"imessage\"}")?
+            line = json_text(v, "line.phoneNumber")
+            if line.is_empty() { line = json_text(v, "phoneNumber") }
+        }
+        line
+    }
+    got ?? ""
+}
+
+/// Writes what the gateway needs. Who may write and where the jobs answer stay as the person set them.
+pub fn ps_store(mut c: Config, project: str, secret: str, phone: str) needs { std.sys.Fs } fails { EditError } {
+    gw_save_secret(mut c, "PHOTON_PROJECT_ID", project)?
+    gw_save_secret(mut c, "PHOTON_PROJECT_SECRET", secret)?
+    if !phone.is_empty() { for k in ["PHOTON_ALLOWED_USERS", "PHOTON_HOME_CHANNEL"] { if c.secret(k).is_empty() { gw_save_secret(mut c, k, phone)? } } }
+    set_config(mut c, ["platforms", "photon", "enabled"], .Some("true"))?
+}
+
+const PS_USAGE: str = """
+Usage: bhermes photon COMMAND
+
+  setup                    sign in with a code, then project, secret and phone number
+        [--project-name N] [--phone +15551234567] [--first-name N] [--last-name N] [--email E]
+        [--no-browser] [--skip-sidecar-install]
+  status                   how everything stands
+  install-sidecar          fetch the packages of the program that talks to Photon
+  telemetry [on|off]       what Photon's library reports to Photon
+"""
+
+pub fn photon_command(c0: Config, args: Vec<str>) -> u8 needs { Chat, Mcp, Api } {
+    let c = c0.clone()
+    let a = CliArgs.read(args, "project-name phone first-name last-name email", "no-browser skip-sidecar-install help")
+    if !a.bad.is_empty() || a.has("help") {
+        say_line(PS_USAGE.trim())
+        return if a.has("help") { 0 } else { 2 }
+    }
+    match if a.plain.is_empty() { "status" } else { a.at(0) } {
+        "setup" => match try ps_setup(mut c, a) { .Ok(_) => 0, .Err(e) => say_error(shown_text(e.why)) }
+        "status" => ps_status(c)
+        "install-sidecar" => match try node_ready(c, ph_job(c)) {
+            .Ok(_) => {
+                say_line("✓ The packages are there.")
+                0
+            }
+            .Err(e) => say_error(shown_text(e.why))
+        }
+        "telemetry" => {
+            if a.at(1).is_empty() {
+                say_line("Photon telemetry: ${if is_yes(c.secret("PHOTON_TELEMETRY")) { "on" } else { "off" }}")
+                return 0
+            }
+            if a.at(1) != "on" && a.at(1) != "off" { return say_error("on or off?") }
+            if (try gw_save_secret(mut c, "PHOTON_TELEMETRY", if a.at(1) == "on" { "true" } else { "false" })) is .Err(e) { return say_error(e.why) }
+            say_line("✓ Telemetry is ${a.at(1)}. Apply it with `bhermes gateway restart`.")
+            0
+        }
+        _ => {
+            say_line(PS_USAGE.trim())
+            2
+        }
+    }
+}
+
+priv fn ps_sign_in(c: Config, browser: bool) -> str needs { Sys, Api } fails { ChatError } {
+    let token = ps_known(c).str("token")
+    if !token.is_empty() && (try ps_valid(c, token)) is .Ok(_) {
+        say_line("[1/5] The sign-in from before still holds")
+        return token
+    }
+    let k = ps_code(c)?
+    say_line("[1/5] Sign in at Photon\n\n  Open this page:  ${shown_text(k.page)}\n  Enter the code:  ${shown_text(k.code)}\n\n${qr_art(k.page)}\n  Waiting for your agreement (Ctrl-C to cancel) ...")
+    if browser { open_in_browser(c, k.page) }
+    let end = now_ms() / 1000 + k.secs
+    let every = k.every
+    while now_ms() / 1000 < end {
+        gw_nap((every * 1000).to_u64())
+        let t = ps_poll(c, k.device, mut every)?
+        if !t.is_empty() {
+            say_line("  ✓ signed in")
+            return t
+        }
+    }
+    fail ChatError { why: "nobody agreed in time. Run `bhermes photon setup` again." }
+}
+
+priv fn ps_setup(mut c: Config, a: CliArgs) needs { Chat, Mcp, Api } fails { ChatError } {
+    let asks = std.sys.Stdio.is_tty(0)
+    let phone = a.get("phone")
+    if !phone.is_empty() && ps_phone(phone).is_empty() { fail ChatError { why: "a phone number looks like +15551234567" } }
+    let token = ps_sign_in(c, !a.has("no-browser"))?
+    let name = a.get("project-name")
+    let project = ps_project(c, token, if name.is_empty() { PH_PROJECT.clone() } else { name })?
+    say_line("[2/5] ✓ Project ${shown_text(project)}")
+    let had = c.secret("PHOTON_PROJECT_SECRET")
+    let secret = ps_secret(c, token, project)?
+    say_line(if secret == had { "[3/5] ✓ The project secret still works" } else { "[3/5] ✓ A new project secret. A gateway that runs needs `bhermes gateway restart`." })
+    // Kept before anything else can go wrong: Photon shows a secret once.
+    if (try ps_store(mut c, project, secret, "")) is .Err(e) { fail ChatError { why: e.why } }
+    if phone.is_empty() && asks {
+        say("[4/5] Your iMessage phone number (+15551234567, empty: later): ")
+        phone = (answer_line() ?? "").trim()
+        if !phone.is_empty() && ps_phone(phone).is_empty() { fail ChatError { why: "a phone number looks like +15551234567" } }
+    }
+    phone = ps_phone(phone)
+    let u = PhUser { line: "", open: false, found: false }
+    if phone.is_empty() { say_line("[4/5] No phone number yet. Run this again with --phone.") } else {
+        u = ps_register(c, token, project, secret, phone, [("firstName", a.get("first-name")), ("lastName", a.get("last-name")), ("email", a.get("email"))])?
+        if (try ps_store(mut c, project, secret, phone)) is .Err(e) { fail ChatError { why: e.why } }
+        say_line("[4/5] ✓ $phone is registered${if u.line.is_empty() { ". Photon has not given it a number to write to yet" } else { ". Your agent's number: ${shown_text(u.line)}" }}")
+        if !u.open && !u.line.is_empty() {
+            say_line("  Send one message from $phone to ${shown_text(u.line)}. Only then does Photon deliver.")
+            if asks {
+                say_line("  Waiting up to 5 minutes for it ...")
+                for _ in 0..60 {
+                    gw_nap(5000)
+                    if (try ps_user(c, project, secret, phone)) is .Ok(x) && x.open {
+                        u.open = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if a.has("skip-sidecar-install") { say_line("[5/5] The packages are left out") } else {
+        node_ready(c, ph_job(c))?
+        say_line("[5/5] ✓ The packages are there")
+    }
+    say_line(if u.open { "\n✓ Photon is ready. Start with `bhermes gateway start`." } else { "\nSaved, but messages do not arrive yet: Photon waits for the first one from your phone. See `bhermes photon status`." })
+}
+
+priv fn ps_status(c: Config) -> u8 needs { Chat, Api } {
+    let k = ps_known(c)
+    let (project, secret) = (c.secret("PHOTON_PROJECT_ID"), c.secret("PHOTON_PROJECT_SECRET"))
+    let yes: fn(bool) -> str = |b| if b { "yes" } else { "no" }
+    say_line("Photon\n  signed in         ${yes(!k.str("token").is_empty())}\n  project           ${if project.is_empty() { "none" } else { shown_text(project) }}\n  project secret    ${if secret.is_empty() { "not set" } else { "set" }}\n  your number       ${if k.str("phone").is_empty() { "none" } else { k.str("phone") }}\n  agent's number    ${if k.str("line").is_empty() { "none" } else { shown_text(k.str("line")) }}\n  packages          ${if node_missing(c, ph_job(c)).is_empty() { "there" } else { node_missing(c, ph_job(c)) }}\n  telemetry         ${if is_yes(c.secret("PHOTON_TELEMETRY")) { "on" } else { "off" }}")
+    if !project.is_empty() && !secret.is_empty() && !k.str("phone").is_empty() {
+        say_line(match try ps_user(c, project, secret, k.str("phone")) {
+            .Ok(u) => if u.open { "  delivery          works" } else { "  delivery          waits for one message from ${k.str("phone")} to ${shown_text(u.line)}" }
+            .Err(e) => "  delivery          ${shown_text(e.why)}"
+        })
+    }
+    0
+}
+
+test "phone numbers and lists" {
+    assert ps_phone("+1 (555) 123-4567") == "+15551234567" && ps_phone("555") == "" && ps_phone("+0123456789") == ""
+    assert ps_rows(json_value("{\"data\":{\"users\":[{\"id\":1}]}}")).len() == 1 && ps_rows(json_value("[{},{}]")).len() == 2 && ps_rows(json_value("{}")).is_empty()
+    assert ps_basic("p", "s") == "Basic cDpz"
+}

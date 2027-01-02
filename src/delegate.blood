@@ -19,7 +19,7 @@ pub fn open_delegations() needs { sql.Db } {
 }
 
 /// One subagent to run.
-priv struct ChildJob { n: u64, sid: str, goal: str, context: str, model: str, toolsets: Vec<str>, schema: str, again: bool }
+priv struct ChildJob { n: u64, sid: str, goal: str, context: str, model: str, toolsets: Vec<str>, schema: str, again: bool, route: std.json.Value }
 
 /// The entries of a tool list whose name is in `names` or in one of `toolsets`.
 pub fn only_tools(tools: str, names: Vec<str>, toolsets: Vec<str>) -> str {
@@ -64,7 +64,7 @@ pub fn delegation_tools(c: Config, tools: str, later: bool) -> str {
         out = out.replace("Parallel children are joined and their results return in this tool call.\\n\\n", "Runs in the background: dispatch returns at once and results re-enter as a new message when subagents finish (one message per call). Background results are delivered only BETWEEN your turns: finish whatever does not depend on them, then give a one-line status and END YOUR TURN. Never wait or poll for a child.\\n\\n")
         out = out.replace("\"maxItems\":${max_children(c)}}},\"required\":[]}", "\"maxItems\":${max_children(c)}},$CONTROL_PARAMS},\"required\":[]}")
     }
-    out
+    routed_schema(c, out)
 }
 
 const CONTROL_PARAMS: str = r#""action":{"type":"string","enum":["spawn","list","steer","stop","continue"],"default":"spawn","description":"Live control of running children: 'list' = ids/goals/status; 'steer' = queue course-correction text into one child without stopping it; 'stop' = end one child early (partial result still returns); 'continue' = give a FINISHED child a follow-up: it resumes its own conversation and returns like a spawn. Control actions return immediately; tasks are ignored unless spawning."},"subagent_id":{"type":"string","description":"Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."},"message":{"type":"string","description":"Required for action='steer': the course correction, delivered to the child as a user message after its current tool calls. Be directive and specific. For 'continue': the child's next instruction."}"#
@@ -90,16 +90,21 @@ priv fn child_system(c: Config, cwd: str, depth: i64) -> str needs { std.sys.Fs 
     out
 }
 
+/// The character of the profile that a route names.
+priv fn route_soul(c: Config, route: std.json.Value) -> str needs { std.sys.Fs } {
+    if arg_str(route, "profile", "").is_empty() { return "" }
+    let t = (std.sys.Fs.read_text("${c.home}/SOUL.md") ?? "").trim()
+    if t.is_empty() { "" } else { "\n\nWHO YOU ARE:\n${clip(t, 20_000)}" }
+}
+
 /// One subagent, on its own database connection: a connection cannot be shared between tasks.
 priv fn run_child(ag: Agent, j: ChildJob) -> str needs { Sys, Llm, Web, Api, Front } {
     try {
-        provide { sql.sqlite.Open(db_path(ag.cfg), .{ trusted: true }) } {
-            let url = ag.cfg.at("delegation.base_url", "")
-            if url.is_empty() {
-                child_result(ag, j)
-            } else {
-                let key = ag.cfg.at("delegation.api_key", "")
-                provide { Llm.OverApi("${without_tail(url, "/")}/chat/completions", if key.is_empty() { ag.cfg.api_key.clone() } else { key }) } { child_result(ag, j) }
+        provide { sql.sqlite.Open(held_path(db_path(ag.cfg)), .{ trusted: true }), Brief(db_path(ag.cfg)) } {
+            let end: Option<(str, str)> = if route_sender(ag.cfg, j.route) is .Some(_) { .None } else { routed_endpoint(ag.cfg, j.route) }
+            match end {
+                .None => child_result(ag, j)
+                .Some(e) => provide { Llm.OverApi("${e.0}/chat/completions", e.1.clone()) } { child_result(ag, j) }
             }
         }
     } catch { e => "{\"task_index\":${j.n},\"status\":\"failed\",\"error\":${std.json.encode<str>("Could not open the session store: $e")}}" }
@@ -122,20 +127,28 @@ priv fn child_event(ag: Agent, kid: Agent) -> Obj {
     o
 }
 
+/// The toolsets of a child that got a list: those of it that its parent has, and the parent's MCP
+/// servers unless `delegation.inherit_mcp_toolsets` is off.
+priv fn narrowed(c: Config, names: Vec<str>) -> str needs { Mcp } {
+    let box = toolbox(c)
+    let out: Vec<str> = []
+    for n in names { if toolset_tools(n) is .Some(_) || box.has_group(n) || box.has_server(n) { out.push(n.clone()) } }
+    if is_on(c.at("delegation.inherit_mcp_toolsets", "true")) { for st in Mcp.states() { if box.has_server(st.name) && !out.contains(st.name) { out.push(st.name.clone()) } } }
+    out.push(ONLY_THESE.clone())
+    std.text.join(out, ",")
+}
+
 priv fn child_result(ag: Agent, j: ChildJob) -> str needs { Sys, sql.Db, Llm, Web, Api, Front } {
     let begun = std.sys.Clock.now()
     let depth = ag.depth + 1
-    let c = ag.cfg.clone()
-    let model = if !j.model.is_empty() { j.model.clone() } else { c.at("delegation.model", "") }
-    if !model.is_empty() {
-        c.model = model
-        if !c.at("agent.job_base_url", "").is_empty() { c.put("agent.job_base_url", "") }
-    }
+    let (c, no) = routed_config(ag.cfg, j.route, j.model)
+    if !no.is_empty() { return "{\"task_index\":${j.n},\"status\":\"failed\",\"error\":${js("The route of this task cannot be taken: $no.")}}" }
     c.max_turns = parsed_u64(c.at("delegation.max_iterations", "")) ?? c.max_turns
     let bold = ag.mode == .Yolo || is_on(c.at("delegation.subagent_auto_approve", "false"))
-    let kid = Agent.new(c, j.sid, ag.cwd, if bold { .Yolo } else { .Deny }, child_system(c, ag.cwd, depth))
+    let kid = Agent.new(c, j.sid, ag.cwd, if bold { .Yolo } else { .Deny }, "${child_system(c, ag.cwd, depth)}${route_soul(c, j.route)}${if arg_str(j.route, "instructions", "").trim().is_empty() { "" } else { "\n\nSTANDING INSTRUCTIONS OF YOUR ROUTE:\n${clip(arg_str(j.route, "instructions", ""), 20_000)}" }}")
     kid.parent = ag.sid.clone()
     kid.depth = depth
+    kid.sender = match route_sender(ag.cfg, j.route) { .Some(own) => .Some(own), .None => if j.route.is_null() { ag.sender.clone() } else { .None } }
     kid.alone = ag.alone.clone()
     kid.tools = tools_within(tool_list(c, true), ag.known_tools())
     if depth < spawn_depth(c) && ag.may_use("delegate_task") {
@@ -143,6 +156,13 @@ priv fn child_result(ag: Agent, j: ChildJob) -> str needs { Sys, sql.Db, Llm, We
         kid.tools = if kid.tools.len() > 2 { "${kid.tools[0..kid.tools.len() - 1]},${mine[1..]}" } else { mine }
     }
     if !j.toolsets.is_empty() { kid.tools = only_tools(kid.tools, [], j.toolsets) }
+    let few = json_strings(json_member(j.route, "toolsets"))
+    // Also what is found later, by searching: a list narrows servers and plugins too.
+    if !few.is_empty() || !j.toolsets.is_empty() { kid.cfg.toolsets = narrowed(ag.cfg, if few.is_empty() { j.toolsets } else if j.toolsets.is_empty() { few } else { few.filter({ n => j.toolsets.contains(n) }) }) }
+    if !few.is_empty() {
+        kid.tools = only_tools(kid.tools, [], few)
+        if json_items(json_value(kid.tools)).is_empty() { return "{\"task_index\":${j.n},\"status\":\"failed\",\"error\":\"The route of this task leaves it no tool.\"}" }
+    }
     let context = j.context.clone()
     if !j.schema.is_empty() {
         if !context.is_empty() { context.push("\n\n") }
@@ -285,8 +305,9 @@ pub fn schema_errors(v: std.json.Value, s: std.json.Value) -> Vec<str> {
 
 /// A detached copy of this program. Answers its process id, which also leads its process group.
 pub fn start_self(c: Config, args: Vec<str>, log: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if on_windows() { return start_copy(c, ["BHERMES_HOME=${c.home}"], args, "", log) }
     let cmd = std.sys.command("bash")
-    cmd.args = ["--norc", "--noprofile", "-c", "umask 077; export BHERMES_HOME=\"$$1\"; l=$$2; shift 2; setsid \"$$@\" > \"$$l\" 2>&1 < /dev/null & echo $$!", "bhermes", c.home.clone(), log.clone(), std.sys.Fs.resolve("/proc/self/exe") ?? "bhermes"]
+    cmd.args = ["--norc", "--noprofile", "-c", "${SETSID}umask 077; export BHERMES_HOME=\"$$1\"; l=$$2; shift 2; setsid \"$$@\" > \"$$l\" 2>&1 < /dev/null & echo $$!", "bhermes", c.home.clone(), log.clone(), own_exe()]
     for a in args { cmd.args.push(a.clone()) }
     match try run_bounded(cmd, 10_000_000_000) { .Ok(r) => parsed_u64(r.out.trim()) ?? 0, .Err(_) => 0 }
 }
@@ -300,7 +321,7 @@ priv fn delegations_of(sid: str) -> Vec<DelegationRow> needs { sql.Db } {
     rows ?? []
 }
 
-priv fn jobs_of(ag: Agent, a: std.json.Value) -> std.Result<Vec<ChildJob>, str> needs { std.sys.Random } {
+priv fn jobs_of(ag: Agent, a: std.json.Value, routed: bool) -> std.Result<Vec<ChildJob>, str> needs { Sys } {
     let jobs: Vec<ChildJob> = []
     let list = a.get("tasks") ?? std.json.Value.Null
     for i in 0..list.len() {
@@ -310,11 +331,20 @@ priv fn jobs_of(ag: Agent, a: std.json.Value) -> std.Result<Vec<ChildJob>, str> 
         let sets: Vec<str> = []
         if t.get_view("toolsets") is .Some(s) { for k in 0..s.len() { if s.at_view(k) is .Some(x) { sets.push(x.as_str() ?? "") } } }
         let schema = if t.get_view("output_schema") is .Some(s) && s.is_object() { s.encode() } else { "" }
-        jobs.push(ChildJob { n: i, sid: arg_str(t, "sid", "${ag.sid}-c${new_id()}"), goal, context: arg_str(t, "context", ""), model: arg_str(t, "model", ""), toolsets: sets, schema, again: arg_bool(t, "again", false) })
+        jobs.push(ChildJob { n: i, sid: arg_str(t, "sid", "${ag.sid}-c${new_id()}"), goal, context: arg_str(t, "context", ""), model: arg_str(t, "model", ""), toolsets: sets, schema, again: arg_bool(t, "again", false), route: route_back(ag.cfg, json_member(t, "route")) })
     }
     if jobs.is_empty() { return .Err("delegate_task needs tasks") }
     let most = max_children(ag.cfg)
     if jobs.len() > most { return .Err("At most $most tasks can run in one call; you sent ${jobs.len()}. The limit is delegation.max_concurrent_children.") }
+    // What the model sent is no route: only the backend's answer is, or the one stored with a job.
+    if routed {
+        let got = match routes_for(ag, list) { .Ok(g) => g, .Err(e) => return .Err(e) }
+        for i in 0..jobs.len() {
+            let bad = arg_str(got[i], "error", "")
+            if !bad.is_empty() { return .Err(bad) }
+            jobs[i].route = json_member(got[i], "route")
+        }
+    }
     .Ok(jobs)
 }
 
@@ -331,6 +361,7 @@ priv fn job_json(j: ChildJob) -> str {
     o.raw("toolsets", std.json.encode<Vec<str>>(j.toolsets))
     if !j.schema.is_empty() { o.raw("output_schema", j.schema) }
     o.flag("again", j.again)
+    if !j.route.is_null() { o.raw("route", route_stored(j.route)) }
     o.done()
 }
 
@@ -404,7 +435,7 @@ priv fn control(ag: Agent, a: std.json.Value, action: str) -> str needs { Sys, s
             if action == "continue" {
                 if busy { return tool_error("Subagent '$who' is still running. Use action='steer'.") }
                 if said.is_empty() { return tool_error("action='continue' needs a message") }
-                return dispatch(ag, [ChildJob { n: 0, sid: who, goal: said, context: "", model: arg_str(t, "model", ""), toolsets: [], schema: "", again: true }])
+                return dispatch(ag, [ChildJob { n: 0, sid: who, goal: said, context: "", model: arg_str(t, "model", ""), toolsets: [], schema: "", again: true, route: route_back(ag.cfg, json_member(t, "route")) }])
             }
             if !busy { return tool_error("Subagent '$who' is not running any more.") }
             if action == "steer" && said.is_empty() { return tool_error("action='steer' needs a message") }
@@ -437,7 +468,7 @@ pub fn run_delegate(ag: Agent, a: std.json.Value) -> str needs { Sys, sql.Db, Ll
         if !ag.later { return tool_error("Live control needs a session that runs subagents in the background") }
         return control(ag, a, action)
     }
-    match jobs_of(ag, a) {
+    match jobs_of(ag, a, true) {
         .Err(why) => tool_error(why)
         .Ok(jobs) => {
             if spawn_paused(ag.cfg) { return tool_error("The user has paused new subagents. Do the work yourself, or tell the user that it waits.") }
@@ -461,7 +492,7 @@ pub fn delegation_command(c: Config, args: Vec<str>) -> u8 needs { Sys, sql.Db, 
     let ag = Agent.new(mine, rows[0].session, arg_str(spec, "cwd", "/"), if arg_bool(spec, "yolo", false) { .Yolo } else { .Deny }, "")
     ag.depth = arg_i64(spec, "depth", 0)
     ag.hooks = session_hooks(mine)
-    let out = match jobs_of(ag, spec) { .Ok(jobs) => run_children(ag, jobs), .Err(why) => "[${tool_error(why)}]" }
+    let out = match jobs_of(ag, spec, false) { .Ok(jobs) => run_children(ag, jobs), .Err(why) => "[${tool_error(why)}]" }
     let _: Option<i64> = try sql"UPDATE delegations SET state = 'done', result = ${out} WHERE id = ${args[0]} AND state = 'running'".exec()
     0
 }
@@ -503,7 +534,7 @@ pub fn has_delegations(sid: str) -> bool needs { sql.Db } {
 pub fn stop_delegations(sid: str) needs { Sys, sql.Db } {
     let rows: Option<Vec<DelegationRow>> = try sql"SELECT id, session, spec, pid, state, result FROM delegations WHERE session = ${sid} AND state = 'running'".query_as<DelegationRow>()
     for r in rows ?? [] {
-        if child_alive(r.pid) {
+        if child_alive(r.pid) && on_windows() { end_tree(r.pid) } else if child_alive(r.pid) {
             let cmd = std.sys.command("bash")
             cmd.args = ["--norc", "--noprofile", "-c", "kill -TERM -- -$$1", "bhermes", "${r.pid}"]
             let _ = try run_bounded(cmd, 5_000_000_000)

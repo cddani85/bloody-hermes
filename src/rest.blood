@@ -151,7 +151,7 @@ pub fn trees_of(c: Config, who: str, previews: i64) -> str needs { Hub, Sys } {
     for x in asked_profiles(c, who) {
         let (name, all) = (profile_name(x), live_projects(x))
         try {
-            provide { sql.sqlite.Open(db_path(x), .{ trusted: true }) } {
+            provide { sql.sqlite.Open(held_path(db_path(x)), .{ trusted: true }), Brief(db_path(x)) } {
                 open_serve_store()?
                 let (a, b) = tree_nodes(all, std.num.clamp(previews, 0, 100), "", name)?
                 for n in a { nodes.push(n.clone()) }
@@ -353,6 +353,11 @@ priv fn status_json(s: Site, known: bool) -> str needs { Hub, std.sys.Fs } {
     let up: Vec<str> = []
     for n in said.rec("platforms").keys() { up.push("${js(n)}:{\"state\":${js(said.rec("platforms").str(n))}}") }
     o.raw("gateway_platforms", "{${std.text.join(up, ",")}}")
+    let parked: Vec<str> = []
+    for n in profile_list(s.cfg) { if std.sys.Fs.exists("${main_home(home)}/profiles/$n/gateway.parked") ?? false { parked.push(js(n)) } }
+    o.raw("parked_profiles", json_array(parked))
+    o.raw("served_profiles", if said.has("served_profiles") { said.raw("served_profiles") } else { "[]" })
+    if said.has("multiplex_standalone_reason") { o.raw("multiplex_standalone_reason", said.raw("multiplex_standalone_reason")) }
     o.num("active_sessions", n.to_i64())
     o.flag("auth_required", false)
     o.raw("auth_providers", "[]")
@@ -412,7 +417,7 @@ priv fn language_of(path: str) -> str {
 priv fn stamp_of(s: std.sys.Stat) -> str { "${s.modified.ns}-${s.len}-${s.inode}" }
 
 /// The file a request names, or the answer that refuses it.
-priv fn asked_path(s: Site, r: Req, path: str) -> std.Result<str, Res> needs { Hub, std.sys.Fs } {
+fn asked_path(s: Site, r: Req, path: str) -> std.Result<str, Res> needs { Hub, std.sys.Fs } {
     if path.trim().is_empty() { return .Err(Res.fail(400, "path required")) }
     let sid = r.param("session_id")
     let cwd = if !sid.is_empty() && has_live(sid) { live_cwd(sid) } else { s.cwd.clone() }
@@ -450,7 +455,7 @@ priv fn rest_fs(s: Site, r: Req) -> Res needs { Hub, std.sys.Fs } {
         let seen = arg_str(body, "stamp", arg_str(body, "expectedStamp", ""))
         let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
         if st is .Some(x) && (x.kind != .File || !seen.is_empty() && stamp_of(x) != seen) { return Res.fail(409, "The file changed on disk") }
-        let real = std.sys.Fs.resolve(path) ?? path.clone()
+        let real = resolved(path) ?? path.clone()
         let ok: Option<()> = try std.sys.Fs.write_atomic(real, std.bytes.of_str(text).view_of())
         let now: Option<std.sys.Stat> = try std.sys.Fs.stat(real)
         return if ok is .Some(_) { Res.ok("{\"ok\":true,\"path\":${js(path)},\"byteSize\":${text.len()},\"stamp\":${js(match now { .Some(x) => stamp_of(x), .None => "" })}}") } else { Res.fail(400, "The file could not be written") }
@@ -459,7 +464,7 @@ priv fn rest_fs(s: Site, r: Req) -> Res needs { Hub, std.sys.Fs } {
         if r.method != "POST" { return Res.fail(405, "Method Not Allowed") }
         let name = arg_str(body, "new_name", arg_str(body, "newName", arg_str(body, "name", "")))
         if name.is_empty() || name.contains("/") || name == "." || name == ".." { return Res.fail(400, "Invalid name") }
-        let to = std.path.join(std.path.parent(path) ?? "/", name)
+        let to = std.path.join(path_parent(path) ?? "/", name)
         for p in [path.clone(), to.clone()] {
             let no = write_refusal(s.cfg, p)
             if !no.is_empty() { return Res.fail(403, no) }
@@ -636,20 +641,24 @@ priv fn rest_session(c: Config, key: str, tail: str, r: Req) -> Res needs { Hub,
 }
 
 /// Answers one API request whose caller has been checked.
-pub fn rest_call(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+pub fn rest_call(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, http.Client, crypto.Crypto } {
     try { rest_route(s, r)? } catch {
         RpcError { code, why } => Res.fail(if code == 4022 || code == 4009 { 409 } else { 400 }, why)
         _ => Res.fail(500, "Database error")
     }
 }
 
-priv fn rest_route(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { sql.Error, RpcError } {
+priv fn rest_route(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, http.Client, crypto.Crypto } fails { sql.Error, RpcError } {
     // Another program, or the call before this one, may have changed the files.
     let c = s.cfg.reload()
     let get = r.method == "GET" || r.method == "HEAD"
     let p = r.path
     if p.starts_with("/api/fs/") { return rest_fs(s, r) }
     if learning_rest(c, r) is .Some(x) { return x }
+    if news_rest(c, r) is .Some(x) { return x }
+    if channels_rest(c, r) is .Some(x) { return x }
+    if routing_rest(c, r) is .Some(x) { return x }
+    if transfer_rest(c, r) is .Some(x) { return x }
     if share_rest(c, r) is .Some(x) { return x }
     if profiles_rest(c, r)? is .Some(x) { return x }
     if cron_rest(c, r) is .Some(x) { return x }
@@ -659,7 +668,15 @@ priv fn rest_route(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, h
     if models_rest(c, r) is .Some(x) { return x }
     if settings_rest(c, r) is .Some(x) { return x }
     if git_rest(c, r) is .Some(x) { return x }
+    if local_rest(c, r) is .Some(x) { return x }
+    if cards_rest(c, r) is .Some(x) { return x }
+    if more_files_rest(s, r) is .Some(x) { return x }
+    if computer_rest(c, r) is .Some(x) { return x }
+    if window_plugins_rest(c, r) is .Some(x) { return x }
     if kanban_rest(c, r) is .Some(x) { return x }
+    if badges_rest(c, r) is .Some(x) { return x }
+    if more_rest(s, c, r) is .Some(x) { return x }
+    if dash_rest(c, r) is .Some(x) { return x }
     if p.starts_with("/api/sessions/") && p != "/api/sessions/search" && p != "/api/sessions/owner-backfill" && p != "/api/sessions/stats" && p != "/api/sessions/bulk-delete" && !p.starts_with("/api/sessions/empty") {
         let rest: str = p["/api/sessions/".len()..].clone()
         let parts = rest.split("/")
@@ -759,16 +776,16 @@ priv fn rest_route(s: Site, r: Req) -> Res needs { Hub, Sys, sql.Db, Web, Api, h
         }
         "/api/files" if r.method == "DELETE" => {
             let v = r.json()
-            let path = match asked_path(s, r, arg_str(v, "path", "")) { .Ok(p) => std.path.normalize(p), .Err(e) => return e }
+            let path = match asked_path(s, r, arg_str(v, "path", "")) { .Ok(p) => tidy_path(p), .Err(e) => return e }
             let no = write_refusal(s.cfg, path)
             if !no.is_empty() { return Res.fail(403, no) }
             // Neither the disk, nor a home folder, nor the folder that the server works in, nor one above them.
-            for k in ["/", s.cfg.user_home.clone(), s.cfg.home.clone(), s.cwd.clone()] { if k == path || k.starts_with("$path/") { return Res.fail(400, "This folder cannot be deleted") } }
+            for k in ["/", s.cfg.user_home.clone(), s.cfg.home.clone(), s.cwd.clone()] { if k == path || strictly_under(k, path) { return Res.fail(400, "This folder cannot be deleted") } }
             let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
             let .Some(st) = st else { return Res.fail(404, "Path not found") }
             // A folder has to be empty: a whole tree is never deleted from here.
             let gone: Option<()> = try std.sys.Fs.remove(path)
-            if gone is .Some(_) { Res.ok("{\"ok\":true,\"path\":${js(path)}}") } else { Res.fail(if st.kind is .Dir { 409 } else { 500 }, "Could not delete path") }
+            if gone is .Some(_) { Res.ok("{\"ok\":true,\"path\":${js(path)}}") } else if st.kind is .Dir { Res.fail(409, "The folder is not empty") } else { Res.fail(500, "Could not delete path") }
         }
         "/api/chat/image-upload" | "/api/chat/file-upload" | "/api/chat/media-upload" | "/api/files/upload" if r.method == "POST" => rest_upload(s, r)
         "/api/media" if get => {

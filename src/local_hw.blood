@@ -1,0 +1,281 @@
+/// The memory and the graphics cards of this machine, as far as models need to know. What counts as
+/// usable, and which build of the engine a card gets, is Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+pub struct LmCard {
+    pub name: str = ""
+    /// nvidia, amd or intel.
+    pub vendor: str = ""
+    pub total: i64 = 0
+    pub free: i64 = 0
+    pub used: i64 = 0
+    /// Percent, or -1 when the card does not say.
+    pub busy: i64 = -1
+    /// It shares the memory of the machine.
+    pub shared: bool = false
+}
+
+pub struct LmMachine {
+    pub ram: i64 = 0
+    pub ram_free: i64 = 0
+    pub cards: Vec<LmCard> = []
+    /// The driver's main version, for NVIDIA.
+    pub driver: i64 = 0
+}
+
+const LM_GIB: i64 = 1_073_741_824
+
+/// Where the engine, its settings and its state live: one place for all profiles.
+pub fn lm_dir(c: Config) -> str { "${main_home(c.home)}/runtimes/llamacpp" }
+pub fn lm_models_dir(c: Config) -> str { "${main_home(c.home)}/models" }
+
+priv fn lm_mib(s: str) -> i64 { (parsed_i64(s) ?? 0) * 1_048_576 }
+
+/// `total, free, name, used, busy, driver` of each NVIDIA card.
+pub fn lm_smi_cards(text: str) -> (Vec<LmCard>, i64) {
+    let out: Vec<LmCard> = []
+    let driver: i64 = 0
+    for l in text.lines() {
+        let f = [x.trim() for x in l.split(",")]
+        if f.len() != 6 { continue }
+        if lm_mib(f[0]) <= 0 { continue }
+        out.push(LmCard { name: clip(std.text.escape_term_hazards(f[2]), 120), vendor: "nvidia", total: lm_mib(f[0]), free: lm_mib(f[1]), used: lm_mib(f[3]), busy: parsed_i64(f[4]) ?? -1 })
+        driver = parsed_i64(f[5].split(".")[0]) ?? 0
+    }
+    (out, driver)
+}
+
+/// The devices that `llama-server --list-devices` names: `  Vulkan0: NAME (16368 MiB, 15000 MiB free)`.
+pub fn lm_listed(text: str) -> Vec<LmCard> {
+    let out: Vec<LmCard> = []
+    for l in text.lines() {
+        let s = l.trim()
+        if !s.ends_with(" MiB free)") { continue }
+        let .Some(colon) = find_at(s, ": ") else { continue }
+        let open = colon
+        for i in colon..s.len() { if s.byte(i) == '(' { open = i } }
+        let n = s[open + 1..s.len() - 10].clone().split(" MiB, ")
+        if open == colon || n.len() != 2 { continue }
+        let (.Some(t), .Some(f)) = (parsed_i64(n[0]), parsed_i64(n[1])) else { continue }
+        let name = s[colon + 2..open].trim()
+        let low = std.text.ascii_lower_str(name)
+        let vendor = if s.starts_with("CUDA") || low.contains("nvidia") { "nvidia" } else if low.contains("intel") || low.contains("arc") { "intel" } else { "amd" }
+        out.push(LmCard { name: clip(std.text.escape_term_hazards(name), 120), vendor, total: t * 1_048_576, free: f * 1_048_576, used: (t - f) * 1_048_576, shared: lm_built_in(vendor, name) })
+    }
+    out
+}
+
+/// Whether a card of this name is part of the processor. Names are all that Windows and the engine
+/// tell without loading a driver here.
+pub fn lm_built_in(vendor: str, name: str) -> bool {
+    let n = std.text.ascii_lower_str(name).replace("(tm)", "").replace("(r)", "")
+    if vendor == "nvidia" { return false }
+    if vendor == "amd" { return !(n.contains(" rx ") || n.contains("radeon pro") || n.contains("instinct") || n.contains("navi") || n.contains("radeon vii") || n.contains("firepro")) }
+    for a in [" a310", " a350", " a370", " a380", " a550", " a580", " a730", " a750", " a770", " b570", " b580", " pro b", " pro a", "data center", "(dg2)", "battlemage"] { if n.contains(a) { return false } }
+    true
+}
+
+priv fn lm_sys_num(p: str) -> i64 needs { std.sys.Fs } { parsed_i64((std.sys.Fs.read_text(p) ?? "").trim()) ?? 0 }
+
+priv fn lm_linux_cards() -> Vec<LmCard> needs { std.sys.Fs } {
+    let out: Vec<LmCard> = []
+    let all: Vec<std.sys.DirEntry> = std.sys.Fs.list("/sys/class/drm") ?? []
+    for e in all {
+        if !e.name.starts_with("card") || e.name.contains("-") { continue }
+        let d = "/sys/class/drm/${e.name}/device"
+        let vendor = match (std.sys.Fs.read_text("$d/vendor") ?? "").trim() { "0x1002" => "amd", "0x8086" => "intel", "0x10de" => "nvidia", _ => "" }
+        if vendor.is_empty() { continue }
+        let total = lm_sys_num("$d/mem_info_vram_total")
+        let used = lm_sys_num("$d/mem_info_vram_used")
+        let name = (std.sys.Fs.read_text("$d/product_name") ?? "").trim()
+        let busy = if total > 0 { lm_sys_num("$d/gpu_busy_percent") } else { -1 }
+        out.push(LmCard { name: if name.is_empty() { match vendor { "amd" => "AMD graphics", "intel" => "Intel graphics", _ => "NVIDIA graphics" } } else { clip(name, 120) }, vendor, total, free: std.num.max(total - used, 0), used, busy, shared: total < 4 * LM_GIB })
+    }
+    out
+}
+
+/// (all, free) in bytes from the text of /proc/meminfo.
+pub fn lm_meminfo(text: str) -> (i64, i64) {
+    let free = lm_mem_line(text, "MemAvailable")
+    (std.num.max(lm_mem_line(text, "MemTotal"), 0) * 1024, std.num.max(if free < 0 { lm_mem_line(text, "MemFree") } else { free }, 0) * 1024)
+}
+priv fn lm_mem_line(text: str, key: str) -> i64 {
+    for l in text.lines() { if l.starts_with("$key:") { return parsed_i64(l[key.len() + 1..].clone().replace("kB", "").trim()) ?? -1 } }
+    -1
+}
+
+/// Free memory on a Mac: what nothing holds and what can be taken back at once.
+pub fn lm_vm_stat(text: str) -> i64 {
+    let page: i64 = 16384
+    let pages: i64 = 0
+    for l in text.lines() {
+        if find_at(l, "page size of ") is .Some(n) { page = parsed_i64(l[n + 13..].clone().split(" ")[0]) ?? 16384 }
+        for k in ["Pages free:", "Pages inactive:", "Pages purgeable:", "Pages speculative:"] { if l.starts_with(k) { pages += parsed_i64(l[k.len()..].clone().replace(".", "").trim()) ?? 0 } }
+    }
+    pages * page
+}
+
+/// What a program prints, or "" when it fails or takes too long.
+pub fn lm_out(cmd: std.sys.Command, secs: u64) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    match try run_bounded(cmd, secs * 1_000_000_000) { .Ok(r) if r.code == 0 && !r.timed_out => r.out, _ => "" }
+}
+
+priv fn lm_smi(c: Config) -> str needs { std.sys.Fs } {
+    if find_program_media(c, "nvidia-smi") is .Some(p) { return p }
+    let usual: Vec<str> = if on_windows() { ["C:/Windows/System32/nvidia-smi.exe", "C:/Program Files/NVIDIA Corporation/NVSMI/nvidia-smi.exe"] } else { ["/usr/lib/wsl/lib/nvidia-smi"] }
+    for p in usual { if std.sys.Fs.exists(p) ?? false { return p.clone() } }
+    ""
+}
+
+/// A reading that costs a program is kept this long, in `lm_dir`, for everything that asks.
+priv fn lm_kept(c: Config, name: str, secs: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let text = std.sys.Fs.read_text("${lm_dir(c)}/$name.probe") ?? ""
+    let .Some(n) = find_at(text, "\n") else { return .None }
+    let age = now_s() - (parsed_i64(text[..n].clone()) ?? 0)
+    if age < 0 || age > secs { .None } else { .Some(text[n + 1..].clone()) }
+}
+
+priv fn lm_keep(c: Config, name: str, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    let _: Option<()> = try make_private_dir(lm_dir(c))
+    let _: Option<()> = try std.sys.Fs.write_atomic("${lm_dir(c)}/$name.probe", "${now_s()}\n$text")
+}
+
+/// What this machine has. `fresh` reads everything again.
+pub fn lm_machine(c: Config, fresh: bool) -> LmMachine needs { Sys } {
+    let m = LmMachine {}
+    let secs: i64 = if fresh { -1 } else { 4 }
+    let smi = lm_smi(c)
+    if !smi.is_empty() {
+        let text = match lm_kept(c, "nvidia", secs) { .Some(t) => t, .None => {
+            let t = lm_out(std.sys.argv_command([smi, "--query-gpu=memory.total,memory.free,name,memory.used,utilization.gpu,driver_version", "--format=csv,noheader,nounits"]), 10)
+            lm_keep(c, "nvidia", t)
+            t
+        } }
+        let (cards, driver) = lm_smi_cards(text)
+        m.cards = cards
+        m.driver = driver
+    }
+    if on_windows() {
+        let text = match lm_kept(c, "windows", if fresh { -1 } else { 20 }) { .Some(t) => t, .None => {
+            let t = lm_out(windows_tool("WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "$$o = Get-CimInstance Win32_OperatingSystem; 'ram|' + $$o.TotalVisibleMemorySize + '|' + $$o.FreePhysicalMemory; Get-CimInstance Win32_VideoController | ForEach-Object { 'card|' + $$_.Name + '|' + $$_.PNPDeviceID }"]), 20)
+            if !t.is_empty() { lm_keep(c, "windows", t) }
+            t
+        } }
+        for l in text.lines() {
+            let f = l.trim().split("|")
+            if f.len() != 3 { continue }
+            if f[0] == "ram" {
+                m.ram = (parsed_i64(f[1]) ?? 0) * 1024
+                m.ram_free = (parsed_i64(f[2]) ?? 0) * 1024
+            } else {
+                let id = std.text.ascii_lower_str(f[2])
+                let vendor = if id.contains("ven_1002") { "amd" } else if id.contains("ven_8086") { "intel" } else { "" }
+                if !vendor.is_empty() { m.cards.push(LmCard { name: clip(std.text.escape_term_hazards(f[1]), 120), vendor, shared: lm_built_in(vendor, f[1]) }) }
+            }
+        }
+    } else if mac_host() {
+        m.ram = parsed_i64(lm_out(std.sys.argv_command(["/usr/sbin/sysctl", "-n", "hw.memsize"]), 5).trim()) ?? 0
+        m.ram_free = lm_vm_stat(lm_out(std.sys.argv_command(["/usr/bin/vm_stat"]), 5))
+        if m.ram_free <= 0 { m.ram_free = m.ram / 2 }
+    } else {
+        let (all, free) = lm_meminfo(std.sys.Fs.read_text("/proc/meminfo") ?? "")
+        m.ram = all
+        m.ram_free = free
+        for x in lm_linux_cards() { if x.vendor != "nvidia" { m.cards.push(x.clone()) } }
+    }
+    // The engine itself knows best what it can use. Asking it starts the driver, so not often.
+    let e = lm_engine(c)
+    if !e.exe.is_empty() && (e.backend != "cpu") && !mac_host() {
+        let text = match lm_kept(c, "devices-${e.backend}", if fresh { 5 } else { 600 }) { .Some(t) => t, .None => {
+            let t = lm_out(std.sys.argv_command([e.exe, "--list-devices"]), 30)
+            lm_keep(c, "devices-${e.backend}", t)
+            t
+        } }
+        for d in lm_listed(text) {
+            let found = false
+            for i in 0..m.cards.len() {
+                let x = m.cards[i]
+                if x.vendor != d.vendor { continue }
+                found = true
+                if x.vendor == "nvidia" {
+                    // A chip that shares the machine's memory shows only a part of it to its own tool.
+                    if d.total >= x.total / 2 * 3 && d.total >= m.ram / 4 * 3 {
+                        m.cards[i].total = d.total
+                        m.cards[i].shared = true
+                    }
+                } else if x.total == 0 || on_windows() {
+                    m.cards[i].total = d.total
+                    m.cards[i].free = d.free
+                    m.cards[i].used = d.used
+                    m.cards[i].shared = d.shared
+                    m.cards[i].name = d.name.clone()
+                }
+                break
+            }
+            if !found { m.cards.push(d.clone()) }
+        }
+    }
+    m
+}
+
+/// The card that models go to: one of its own memory before one that shares, the largest first.
+pub fn lm_main_card(m: LmMachine) -> Option<LmCard> {
+    let best: Option<LmCard> = .None
+    for x in m.cards {
+        let better = match best { .Some(b) => !x.shared && b.shared || x.shared == b.shared && x.total > b.total, .None => true }
+        if better { best = .Some(x.clone()) }
+    }
+    best
+}
+
+/// Which builds of the engine to try for `asked`, "auto" or a name.
+pub fn lm_backends(m: LmMachine, asked: str) -> Vec<str> {
+    if asked != "auto" && !asked.is_empty() { return [asked.clone()] }
+    if mac_host() { return ["metal"] }
+    let .Some(x) = lm_main_card(m) else { return ["cpu"] }
+    if x.vendor == "nvidia" { return if m.driver > 0 && m.driver < 580 { ["vulkan", "cpu", "cuda"] } else { ["cuda", "vulkan", "cpu"] } }
+    ["vulkan", "cpu"]
+}
+
+/// What models may use: of the whole machine for choosing one, or of what is free now.
+pub fn lm_budget(m: LmMachine, backend: str, now: bool) -> LmBudget {
+    let card = if backend == "cpu" { Option<LmCard>.None } else { lm_main_card(m) }
+    if card is .Some(x) && !x.shared && x.total > 0 {
+        let keep = std.num.max(2 * LM_GIB, x.total / 100 * 9)
+        return LmBudget { usable: std.num.max((if now { x.free } else { x.total }) - keep, 0), total: x.total, ram: if now { m.ram_free } else { m.ram }, gpu: x.name.clone() }
+    }
+    // One memory for everything: a fifth stays for the other programs.
+    let pool = if card is .Some(x) && x.total > m.ram { x.total } else { m.ram }
+    let free = if card is .Some(x) && x.total > m.ram { std.num.min(x.total, x.free + m.ram_free) } else { m.ram_free }
+    LmBudget { usable: (if now { free } else { pool }) / 10 * 8, total: pool, shared: true, cpu: backend == "cpu", lazy_reads: backend == "cpu" || !(card is .Some(x) && x.vendor != "nvidia"), gpu: match card { .Some(x) => x.name.clone(), .None => "" } }
+}
+
+/// What is left on the card beside other programs, for the start of a model. `own` is what the
+/// engine itself holds and gives back first.
+pub fn lm_start_budget(m: LmMachine, backend: str, own: i64) -> Option<LmBudget> {
+    let b = lm_budget(m, backend, false)
+    if b.shared { return .None }
+    let .Some(x) = lm_main_card(m) else { return .None }
+    if x.free == 0 && x.used == 0 { return .None }
+    let others = std.num.max(x.total - x.free - own, 0)
+    b.usable = std.num.min(b.usable, std.num.max(x.total - others - LM_GIB, 0))
+    .Some(b)
+}
+
+test "cards and memory are read from what programs print" {
+    let (cards, driver) = lm_smi_cards("24564, 20000, NVIDIA GeForce RTX 4090, 4100, 12, 581.29\n[N/A], x, y\n8192, 8000, NVIDIA Old, 100, [N/A], 581.29\n")
+    assert cards.len() == 2 && driver == 581 && cards[0].total == 24564 * 1_048_576 && cards[0].busy == 12 && cards[1].busy == -1
+    let l = lm_listed("Available devices:\n  Vulkan0: AMD Radeon RX 7900 XTX (RADV NAVI31) (24560 MiB, 24000 MiB free)\n  Vulkan1: Intel(R) UHD Graphics 770 (15000 MiB, 14000 MiB free)\n")
+    assert l.len() == 2 && l[0].name == "AMD Radeon RX 7900 XTX (RADV NAVI31)" && !l[0].shared && l[1].shared && l[1].vendor == "intel"
+    let (all, free) = lm_meminfo("MemTotal:       32768 kB\nMemFree: 5 kB\nMemAvailable:   1024 kB\n")
+    assert all == 33_554_432 && free == 1_048_576
+    assert lm_vm_stat("Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free:   10.\nPages inactive:   5.\n") == 61440
+    let m = LmMachine { ram: 64 * LM_GIB, ram_free: 32 * LM_GIB, cards, driver }
+    assert lm_main_card(m) is .Some(x) && x.busy == 12
+    if !mac_host() { assert lm_backends(m, "auto") == ["cuda", "vulkan", "cpu"] && lm_backends(LmMachine {}, "auto") == ["cpu"] && lm_backends(m, "cpu") == ["cpu"] }
+    let b = lm_budget(m, "cuda", false)
+    assert !b.shared && b.usable < b.total && b.total - b.usable >= 2 * LM_GIB && b.ram == 64 * LM_GIB
+    let x = lm_budget(m, "cpu", false)
+    assert x.shared && x.cpu && x.total == 64 * LM_GIB && x.ram == 0
+    assert lm_start_budget(m, "cuda", 0) is .Some(s) && s.usable < b.usable && lm_start_budget(m, "cpu", 0) is .None
+}

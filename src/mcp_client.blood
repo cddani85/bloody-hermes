@@ -31,6 +31,9 @@ pub struct RpcFail {
     pub after: u64 = 0
     /// Trying again soon cannot help.
     pub final: bool = false
+    /// The number and the data of a JSON-RPC error.
+    pub code: i64 = 0
+    pub data: str = ""
 }
 
 impl std.Show for RpcFail {
@@ -100,6 +103,9 @@ priv fn mcp_answer(c: Config, s: McpServer, id: std.json.Value, result: std.Resu
 /// Sends a message that gets no answer.
 priv fn mcp_tell(c: Config, s: McpServer, line: str) needs { Sys, Api } fails { RpcFail } {
     if is_local(s) {
+        // Who reads holds the pipes: many readers must not keep a writer out.
+        let _ = Mcp.bump("sending:${s.name}", 1)
+        defer { let _ = Mcp.bump("sending:${s.name}", -1) }
         for _n in 0..2000 {
             let why = Mcp.send(s.name, line)
             if why.is_empty() { return }
@@ -109,7 +115,7 @@ priv fn mcp_tell(c: Config, s: McpServer, line: str) needs { Sys, Api } fails { 
         fail RpcFail { kind: .NotSent, why: "the server does not read its input" }
     }
     let st = Mcp.state(s.name) ?? McpState { name: s.name.clone() }
-    let h = mcp_post(c, s, st, line, 30_000)?
+    let h = mcp_post(c, s, st, line, 30_000, [])?
     Mcp.close(h.stream)
 }
 
@@ -155,7 +161,8 @@ priv fn mcp_http(c: Config, s: McpServer, st: McpState, r: McpRequest) -> McpHea
             .Err(e) => fail e
         }
         if h.status < 300 { return h }
-        let text = mcp_clean_error(clip(mcp_body_text(h.stream).trim(), 500))
+        let whole = mcp_body_text(h.stream)
+        let text = mcp_clean_error(clip(whole.trim(), 500))
         Mcp.close(h.stream)
         let challenge = h.header("www-authenticate")
         if h.status == 401 && again {
@@ -167,34 +174,38 @@ priv fn mcp_http(c: Config, s: McpServer, st: McpState, r: McpRequest) -> McpHea
         if h.status == 401 { fail RpcFail { kind: .Auth, why: what } }
         if h.status == 403 && challenge.contains("insufficient_scope") { fail RpcFail { kind: .Scope, why: challenge_part(challenge, "scope") } }
         if (h.status == 404 || h.status == 400 && std.text.ascii_lower_str(text).contains("session")) && !st.session.is_empty() { fail RpcFail { kind: .Expired, why: what } }
+        // A server of 2026-07-28 puts its JSON-RPC errors into answers such as 400 and 404.
+        if is_modern(st) && h.status < 500 && h.status != 403 && h.status != 429 { if (try rpc_result(json_value(whole))) is .Err(e) { fail e } }
         let wait = if h.status == 429 || h.status == 503 { std.num.min(parsed_u64(h.header("retry-after").trim()) ?? 0, 300) * 1000 } else { 0 }
         fail RpcFail { kind: .Refused, why: what, after: wait, final: h.status == 403 || h.status == 404 || h.status == 405 }
     }
 }
 
-priv fn mcp_post(c: Config, s: McpServer, st: McpState, line: str, wait_ms: u64) -> McpHead needs { Sys, Api } fails { RpcFail } {
+priv fn mcp_post(c: Config, s: McpServer, st: McpState, line: str, wait_ms: u64, heads: Vec<(str, str)>) -> McpHead needs { Sys, Api } fails { RpcFail } {
     let url = if s.sse { st.endpoint.clone() } else { s.url.clone() }
     if url.is_empty() { fail RpcFail { kind: .NotSent, why: "MCP server '${s.name}' is not connected" } }
-    mcp_http(c, s, st, McpRequest { method: "POST", url, body: line.clone(), wait_ms, idle_ms: wait_ms })?
+    mcp_http(c, s, st, McpRequest { method: "POST", url, headers: heads.clone(), body: line.clone(), wait_ms, idle_ms: wait_ms })?
 }
 
 /// What a JSON-RPC answer says.
 priv fn rpc_result(v: std.json.Value) -> std.json.Value fails { RpcFail } {
     let e = json_member(v, "error")
-    if !e.is_null() { fail RpcFail { kind: .Refused, why: mcp_clean_error(clip(arg_str(e, "message", e.encode()), 4000)) } }
+    if !e.is_null() { fail RpcFail { kind: .Refused, why: mcp_clean_error(clip(arg_str(e, "message", e.encode()), 4000)), code: arg_i64(e, "code", 0), data: if has_arg(e, "data") { clip(json_member(e, "data").encode(), 4000) } else { "" } } }
     json_member(v, "result")
 }
 
 /// Calls `method` and waits for its result. `ask` allows the server to put questions to the person
 /// and prompts to the model while the call runs.
-pub fn mcp_rpc(c: Config, s: McpServer, st: McpState, method: str, params: str, wait_ms: u64, ask: bool) -> std.json.Value
+priv fn mcp_rpc_once(c: Config, s: McpServer, st: McpState, method: str, params: str, wait_ms: u64, ask: bool) -> std.json.Value
     needs { Sys, Front, Llm, Api } fails { RpcFail } {
     let id = std.sync.next_unique_id()
-    let line = rpc_line("$id", method, params)
+    let new = is_modern(st)
+    let full = if new { modern_params(s, params) } else { params.clone() }
+    let line = rpc_line("$id", method, full)
     if ask { let _ = Mcp.bump("busy:${s.name}", 1) }
     defer if ask { let _ = Mcp.bump("busy:${s.name}", -1) }
     let until = std.sys.Clock.now() + wait_ms * 1_000_000
-    if !is_local(s) && !s.sse { return mcp_rpc_http(c, s, st, id, line, until, ask)? }
+    if !is_local(s) && !s.sse { return mcp_rpc_http(c, s, st, id, line, until, ask, if new { modern_heads(st.tools, method, json_value(full)) } else { [] })? }
 
     Mcp.set_count("wait:$id", 1)
     defer Mcp.set_count("wait:$id", 0)
@@ -215,6 +226,10 @@ pub fn mcp_rpc(c: Config, s: McpServer, st: McpState, method: str, params: str, 
             quiet = std.num.min(quiet * 2, 20)
             continue
         }
+        if Mcp.count("sending:${s.name}") > 0 {
+            mcp_pause(1)
+            continue
+        }
         match Mcp.recv(s.name, std.num.min((until - now) / 1_000_000 + 1, 100)) {
             .Line { text } => mcp_arrived(c, s, text)
             .Quiet => {}
@@ -224,17 +239,21 @@ pub fn mcp_rpc(c: Config, s: McpServer, st: McpState, method: str, params: str, 
     }
 }
 
-priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, until: u64, ask: bool) -> std.json.Value
+priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, until: u64, ask: bool, heads: Vec<(str, str)>) -> std.json.Value
     needs { Sys, Front, Llm, Api } fails { RpcFail } {
     let begun = std.sys.Clock.now()
     let left = std.num.max(until - std.num.min(begun, until), 1_000_000) / 1_000_000
-    let h = match try mcp_post(c, s, st, line, left) {
+    let h = match try mcp_post(c, s, st, line, left, heads) {
         .Ok(h) => h
-        .Err(e) => fail mcp_late(s, id, e, left)
+        .Err(e) => {
+            // What the server wants in a header changed: its list is read again.
+            if e.code == -32020 { Mcp.set_count("stale:${s.name}", 1) }
+            fail mcp_late(s, st, id, e, left)
+        }
     }
     // The server hands out its session with the answer to `initialize`.
     let session = h.header("mcp-session-id")
-    if !session.is_empty() && st.session.is_empty() { Mcp.push(s.name, 1, session) }
+    if !session.is_empty() && st.session.is_empty() && !is_modern(st) { Mcp.push(s.name, 1, session) }
     let last = ""
     let tries: u64 = 0
     loop {
@@ -245,7 +264,7 @@ priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, 
             let v = json_value(text)
             if v.is_array() { for x in json_items(v) { if (json_member(x, "id").as_u64() ?? 0) == id { return rpc_result(x)? } } }
             if (json_member(v, "id").as_u64() ?? 0) != id && !has_arg(v, "error") {
-                fail if std.tasks.scope_cancelled() { RpcFail { kind: .Cancelled, why: "cancelled" } } else { mcp_late(s, id, RpcFail { kind: .Lost, why: "the answer was not a JSON-RPC message" }, left) }
+                fail if std.tasks.scope_cancelled() { RpcFail { kind: .Cancelled, why: "cancelled" } } else { mcp_late(s, st, id, RpcFail { kind: .Lost, why: "the answer was not a JSON-RPC message" }, left) }
             }
             return rpc_result(v)?
         }
@@ -291,7 +310,7 @@ priv fn mcp_rpc_http(c: Config, s: McpServer, st: McpState, id: u64, line: str, 
         Mcp.close(h.stream)
         let now = std.sys.Clock.now()
         // A server that numbers its events lets us pick up a broken stream.
-        if std.tasks.scope_cancelled() || last.is_empty() || now >= until || tries >= 3 { fail mcp_late(s, id, RpcFail { kind: if slow { .Timeout } else { .Lost }, why: broke }, left) }
+        if std.tasks.scope_cancelled() || last.is_empty() || is_modern(st) || now >= until || tries >= 3 { fail mcp_late(s, st, id, RpcFail { kind: if slow { .Timeout } else { .Lost }, why: broke }, left) }
         tries += 1
         mcp_pause(1000)
         let wait = std.num.max(until - std.num.min(now, until), 1_000_000) / 1_000_000
@@ -309,11 +328,12 @@ priv fn mcp_cancelled(s: McpServer, id: u64, why: str) needs { Mcp } {
 }
 
 /// Says what a failed HTTP call really was, and tells the server to stop when we stopped waiting.
-priv fn mcp_late(s: McpServer, id: u64, e: RpcFail, wait_ms: u64) -> RpcFail needs { Mcp, std.tasks.Tasks } {
+priv fn mcp_late(s: McpServer, st: McpState, id: u64, e: RpcFail, wait_ms: u64) -> RpcFail needs { Mcp, std.tasks.Tasks } {
     let over = std.tasks.scope_cancelled()
     let slow = e.kind == .Timeout
     if !over && !slow { return e.clone() }
-    mcp_cancelled(s, id, if over { "cancelled" } else { "timeout" })
+    // The newest protocol takes the closed stream as the word.
+    if !is_modern(st) { mcp_cancelled(s, id, if over { "cancelled" } else { "timeout" }) }
     if over { RpcFail { kind: .Cancelled, why: "cancelled" } } else { RpcFail { kind: .Timeout, why: "MCP call timed out after ${std.text.fmt_f64_fixed(wait_ms.to_f64() / 1000.0, 1)}s" } }
 }
 
@@ -360,13 +380,15 @@ priv fn mcp_connect(c: Config, s: McpServer, life: i64) -> McpState needs { Sys,
         for e in env { vars.push("${e.0}=${e.1}") }
         let _: Option<()> = try make_private_dir("${c.home}/logs")
         let cwd = if s.cwd.is_empty() { "" } else { full_path(c, c.user_home, s.cwd) }
-        let why = Mcp.start(s.name, std.sys.Command { program: "/bin/sh", args, cwd, env: .Some(vars), stdout: .Capture, stderr: .Null, timeout_ns: 0 })
+        let why = Mcp.start(s.name, hosted(c, std.sys.Command { program: "/bin/sh", args, cwd, env: .Some(vars), stdout: .Capture, stderr: .Null, timeout_ns: 0 }))
         if !why.is_empty() { fail RpcFail { kind: .NotSent, why } }
     }
-    let able = Obj.new()
-    if mcp_allows(s, "elicitation") { able.raw("elicitation", "{}") }
-    if mcp_allows(s, "sampling") { able.raw("sampling", if flag_of(json_member(json_member(s.raw, "sampling"), "expose_client_tools"), false) { "{\"tools\":{}}" } else { "{}" }) }
-    let hello = mcp_rpc(c, s, st, "initialize", "{\"protocolVersion\":\"$MCP_VERSION\",\"capabilities\":${able.done()},\"clientInfo\":{\"name\":\"bhermes\",\"version\":\"0.1.0\"}}", s.connect_ms, false)?
+    if mcp_tries_modern(s) && Mcp.count("legacy:${s.name}") == 0 && mcp_discover(c, s, mut st)? {
+        st.phase = .Ready
+        mcp_refresh(c, s, mut st)?
+        return st
+    }
+    let hello = mcp_rpc(c, s, st, "initialize", "{\"protocolVersion\":\"$MCP_VERSION\",\"capabilities\":${mcp_able(s)},\"clientInfo\":{\"name\":\"bhermes\",\"version\":\"0.1.0\"}}", s.connect_ms, false)?
     st.version = arg_str(hello, "protocolVersion", "")
     if st.version.is_empty() { fail RpcFail { kind: .Refused, why: "the server did not answer 'initialize' properly" } }
     st.caps = json_member(hello, "capabilities").encode()
@@ -548,7 +570,9 @@ priv fn mcp_live_once(c: Config, s: McpServer, round: i64, life: i64) -> RpcFail
         match met {
             .Err(e) => end = e
             .Ok(st) => {
-                let listen = fork { if !is_local(s) && !s.sse { mcp_read_sse(c, s, round) } }
+                let first = st.clone()
+                let listen = fork { if is_modern(first) { mcp_listen(c, s, first, round) } else if !is_local(s) && !s.sse { mcp_read_sse(c, s, round) } }
+                let events = fork { mcp_event_loop(c, s, first, round) }
                 if !is_local(s) && !s.sse && !st.session.is_empty() {
                     let heads = mcp_heads(s, st)
                     if s.oauth { if (try oauth_token(c, s, false)) is .Ok(t) { heads.push(("Authorization", "Bearer $t")) } }
@@ -558,6 +582,7 @@ priv fn mcp_live_once(c: Config, s: McpServer, round: i64, life: i64) -> RpcFail
                 mcp_bye(c, s, st)
                 scope_end.cancel()
                 listen.join_ok()
+                events.join_ok()
             }
         }
         scope_end.cancel()
@@ -604,7 +629,7 @@ priv fn mcp_watch(c: Config, s: McpServer, mut st: McpState, round: i64) -> RpcF
         }
         if gap > 0 && idle >= gap {
             idle = 0
-            if (try mcp_rpc(c, s, st, "ping", "", 30_000, false)) is .Err(e) { if e.kind != .Refused || e.final { return e } }
+            if (try mcp_rpc(c, s, st, if is_modern(st) { "server/discover" } else { "ping" }, if is_modern(st) { "{}" } else { "" }, 30_000, false)) is .Err(e) { if e.kind != .Refused || e.final { return e } }
         }
         mcp_pause(200)
         idle += 200
@@ -649,7 +674,7 @@ pub fn mcp_config_changed(c: Config) -> Option<Config> needs { std.sys.Fs } {
     next.yaml_text = text
     for p in c.session_puts { next.put(p.0, p.1) }
     if !env_same { next.env_text = "${c.env_text[0..at]}$ENV_MARK$env" }
-    next.plugin_mcp = plugin_mcp(next)
+    plugin_parts(mut next)
     for k in ["mcp_servers", "platform_toolsets", "plugins", "hooks", "tools"] { if next.section([k.clone()]) != c.section([k.clone()]) { return .Some(next) } }
     if env_same { .None } else { .Some(next) }
 }

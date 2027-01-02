@@ -1,7 +1,7 @@
 // Account sign-ins against invented identity and model servers: device code, browser and code flows,
 // renewal (also by many processes at once), tokens that end or are taken back in the middle of a run,
 // used-up plans, sign-ins of other programs, and the calls of the desktop app. Nothing real is asked.
-import { start, until, ok, done, sleep, socket, PORT } from './lib.mjs'
+import { start, until, ok, done, sleep, socket, PORT, WIN } from './lib.mjs'
 import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os'; import crypto from 'node:crypto'
 const P = PORT + 1, S = `http://127.0.0.1:${P}`, CID = 'test-app-id'
 const now = () => Math.floor(Date.now() / 1000), b64 = s => Buffer.from(s).toString('base64url')
@@ -123,7 +123,7 @@ for (const [id, model] of [['nous', 'm-one'], ['openai-codex', 'gpt-6-sol'], ['x
   ok(`${id}: answers`, x.out.trim() === 'hello ann', x)
   ok(`${id}: says our own name`, /^BloodyHermes/.test(asked[a]?.h['user-agent']), asked[a]?.h)
 }
-ok('files are private', (fs.statSync(path.join(h.dir, 'auth.json')).mode & 0o77) === 0)
+ok('files are private', WIN || (fs.statSync(path.join(h.dir, 'auth.json')).mode & 0o77) === 0)
 const cx = asked.find(a => a.p === '/backend/codex/responses')
 ok('chatgpt: workspace, place and our own originator', cx.h['chatgpt-account-id'] === 'ws-ann' && cx.h['x-openai-internal-codex-residency'] === 'eu' && cx.h.originator === 'bhermes' && cx.j.store === false && !('max_output_tokens' in cx.j), cx.h)
 ok('copilot: a person asked', asked.find(a => a.p === '/cop/chat/completions')?.h['x-initiator'] === 'user')
@@ -178,33 +178,33 @@ fs.appendFileSync(path.join(h.dir, 'config.yaml'), ''); fs.writeFileSync(path.jo
 await run(h, ['auth', 'reset', 'openai-codex']); const e0 = asked.length; await run(h, ['-z', 'hi']); ok('a token goes to its own provider only', asked.slice(e0).every(y => y.p.startsWith('/backend/')) && asked.length > e0, asked.slice(e0).map(y => y.p))
 
 // Sign-ins of other programs
-h = house('import', []); const hd = path.join(h.dir, '.hermes'), put = (f, o) => { fs.mkdirSync(path.dirname(path.join(h.dir, f)), { recursive: true }); fs.writeFileSync(path.join(h.dir, f), typeof o === 'string' ? o : JSON.stringify(o)) }, get = f => JSON.parse(fs.readFileSync(path.join(h.dir, f)))
+const HH = WIN ? 'hermes' : '.hermes'; h = house('import', []); const hd = path.join(h.dir, HH), put = (f, o) => { fs.mkdirSync(path.dirname(path.join(h.dir, f)), { recursive: true }); fs.writeFileSync(path.join(h.dir, f), typeof o === 'string' ? o : JSON.stringify(o)) }, get = f => JSON.parse(fs.readFileSync(path.join(h.dir, f)))
 life = 60; const nt = mint('nous', 'ann'), ct = mint('openai-codex', 'cody'); life = 3600
-put('.hermes/auth.json', { version: 1, active_provider: 'nous', keep: 1767225600.123456, providers: { nous: { ...nt, client_id: CID, portal_base_url: `${S}/nous`, obtained_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60000).toISOString(), agent_key: nt.access_token }, other: { x: 1 } }, credential_pool: { nous: [{ id: 'h1', auth_type: 'oauth', source: 'device_code', access_token: nt.access_token, refresh_token: nt.refresh_token }] } })
-put('.hermes/shared/nous_auth.json', { _schema: 1, ...nt, client_id: CID })
+put(HH + '/auth.json', { version: 1, active_provider: 'nous', keep: 1767225600.123456, providers: { nous: { ...nt, client_id: CID, portal_base_url: `${S}/nous`, obtained_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60000).toISOString(), agent_key: nt.access_token }, other: { x: 1 } }, credential_pool: { nous: [{ id: 'h1', auth_type: 'oauth', source: 'device_code', access_token: nt.access_token, refresh_token: nt.refresh_token }] } })
+put(HH + '/shared/nous_auth.json', { _schema: 1, ...nt, client_id: CID })
 put('.codex/auth.json', { tokens: { access_token: ct.access_token, refresh_token: ct.refresh_token, id_token: 'x', account_id: 'ws-cody' }, last_refresh: 'z' })
 const codexFile = fs.readFileSync(path.join(h.dir, '.codex/auth.json'), 'utf8')
 put('.qwen/oauth_creds.json', { ...mint('qwen-oauth', 'quinn'), resource_url: 'portal.qwen.ai', expiry_date: Date.now() + 3600000 })
 put('.config/gh/hosts.yml', 'github.com:\n  user: ann\n'); const gh = mint('copilot', 'ghann', true).access_token; put('bin/gh', `#!/bin/sh\n[ "$1 $2" = "auth token" ] && echo ${gh}\n`); fs.chmodSync(path.join(h.dir, 'bin/gh'), 0o755)
-const E = { PATH: `${path.join(h.dir, 'bin')}:${process.env.PATH}` }
+const E = { PATH: `${path.join(h.dir, 'bin')}${path.delimiter}${process.env.PATH}`, ...(WIN ? { LOCALAPPDATA: h.dir } : {}) }
 x = await run(h, ['auth', 'import'], E); ok('import: lists and changes nothing unasked', ['hermes', 'codex', 'qwen', 'gh'].every(k => x.out.includes(k)) && !fs.existsSync(path.join(h.dir, 'auth.json')), x.out)
 x = await run(h, ['auth', 'import', 'all'], E); ok('import: all', x.code === 0, x.all)
 ok('import: keeps no copy of a token', !/eyJ|"rt-|gho_/.test(JSON.stringify(auth(h))))
 const two = await Promise.all([say(h, 'nous:m-one', 'hi', E), say(h, 'nous:m-one', 'hi', E)])
 ok('hermes: answers', two.every(y => y.out.trim() === 'hello ann'), two)
-let hf = get('.hermes/auth.json'), st = hf.providers.nous, sh = get('.hermes/shared/nous_auth.json')
+let hf = get(HH + '/auth.json'), st = hf.providers.nous, sh = get(HH + '/shared/nous_auth.json')
 ok('hermes: its file has the new tokens everywhere', fresh.has(st.refresh_token) && st.access_token !== nt.access_token && st.agent_key === st.access_token && hf.credential_pool.nous[0].refresh_token === st.refresh_token && sh.refresh_token === st.refresh_token && Date.parse(st.expires_at) > Date.now() + 3e6, hf)
-ok('hermes: the rest of its file is as it was', hf.providers.other.x === 1 && hf.active_provider === 'nous' && /1767225600\.123456/.test(fs.readFileSync(path.join(hd, 'auth.json'), 'utf8')) && (fs.statSync(path.join(hd, 'auth.json')).mode & 0o77) === 0)
+ok('hermes: the rest of its file is as it was', hf.providers.other.x === 1 && hf.active_provider === 'nous' && /1767225600\.123456/.test(fs.readFileSync(path.join(hd, 'auth.json'), 'utf8')) && (WIN || (fs.statSync(path.join(hd, 'auth.json')).mode & 0o77) === 0))
 // Hermes renewed in another profile: only the shared file has the newest tokens
 const nw = mint('nous', 'ann'); spent.add(st.refresh_token); fresh.delete(st.refresh_token); live.delete(st.access_token)
-put('.hermes/auth.json', { ...hf, providers: { ...hf.providers, nous: { ...st, access_token: jwt(claims('nous', 'ann'), 30), obtained_at: undefined, expires_at: undefined } } }); put('.hermes/shared/nous_auth.json', { ...sh, ...nw })
-x = await say(h, 'nous:m-one', 'hi', E); ok('hermes: the newer shared token is used, the spent one never sent', x.out.trim() === 'hello ann' && get('.hermes/auth.json').providers.nous.refresh_token === nw.refresh_token, x)
+put(HH + '/auth.json', { ...hf, providers: { ...hf.providers, nous: { ...st, access_token: jwt(claims('nous', 'ann'), 30), obtained_at: undefined, expires_at: undefined } } }); put(HH + '/shared/nous_auth.json', { ...sh, ...nw })
+x = await say(h, 'nous:m-one', 'hi', E); ok('hermes: the newer shared token is used, the spent one never sent', x.out.trim() === 'hello ann' && get(HH + '/auth.json').providers.nous.refresh_token === nw.refresh_token, x)
 x = await say(h, 'openai-codex:gpt-6-sol', 'hi', E); ok('codex: Codex CLI\'s sign-in answers', x.out.trim() === 'hello cody' || /ended/.test(x.all), x)
 live.delete(ct.access_token); x = await say(h, 'openai-codex:gpt-6-sol', 'hi', E)
 ok('codex: when refused, the user starts Codex; its file is untouched', /Start Codex CLI/.test(x.all) && fs.readFileSync(path.join(h.dir, '.codex/auth.json'), 'utf8') === codexFile && fresh.has(ct.refresh_token), x.all)
-x = await say(h, 'copilot:gpt-4.1', 'hi', E); ok('gh: the GitHub CLI\'s sign-in answers', x.out.trim() === 'hello ghann', x)
+x = await say(h, 'copilot:gpt-4.1', 'hi', E); if (WIN) console.log('not checked on Windows: the sign-in of the GitHub CLI, whose stand-in is a shell script'); else ok('gh: the GitHub CLI\'s sign-in answers', x.out.trim() === 'hello ghann', x)
 x = await say(h, 'qwen-oauth:qwen-max', 'hi', E); ok('qwen: its sign-in answers', x.out.trim() === 'hello quinn', x)
-x = await run(h, ['auth', 'logout', 'nous'], E); ok('logout leaves the other program signed in', x.code === 0 && get('.hermes/auth.json').providers.nous.refresh_token === nw.refresh_token && /stays signed in/.test(x.all), x.all)
+x = await run(h, ['auth', 'logout', 'nous'], E); ok('logout leaves the other program signed in', x.code === 0 && get(HH + '/auth.json').providers.nous.refresh_token === nw.refresh_token && /stays signed in/.test(x.all), x.all)
 
 // The desktop app
 h = house('desk'); const T = 'test-token-0123456789', s = start(h, ['serve', '--host', '127.0.0.1', '--port', '0'], { ...WHERE, HERMES_DASHBOARD_SESSION_TOKEN: T })

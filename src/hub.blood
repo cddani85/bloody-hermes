@@ -19,6 +19,10 @@ pub struct Prompt {
     pub report: str = ""
     /// "user", or what the program itself goes on with: see `Due`.
     pub kind: str = "user"
+    /// Names it in the queue.
+    pub id: str = ""
+    /// Runs although the queue is held.
+    pub go: bool = false
 }
 
 /// A session somebody has open. `rid` names it on the wire; `key` names it in the database.
@@ -48,6 +52,10 @@ pub struct Live {
     pub started: i64 = 0
     pub active: i64 = 0
     pub queue: Vec<Prompt> = []
+    /// The person stopped the run and the queue with it: it goes on when they say so.
+    pub held: bool = false
+    /// Counts the prompts, to name them.
+    pub asked_n: i64 = 0
     pub nudges: Vec<str> = []
     pub images: Vec<str> = []
     pub asked: str = ""
@@ -79,6 +87,11 @@ pub struct Open {
     /// Answers to single questions of a set that came in early, by question id.
     pub locked: Vec<(str, str)> = []
     pub qids: Vec<str> = []
+    /// How long it waits, and until when at least: somebody who answers gets the whole time again.
+    pub wait: u64 = 0
+    pub until: u64 = 0
+    /// The one client that was asked, by its number, when it is about no session.
+    pub only: u64 = 0
 }
 
 pub struct Client { pub used: bool = false, pub gen: u64 = 0, pub answers: bool = false, pub dead: bool = false }
@@ -98,11 +111,30 @@ pub struct Hubs {
     /// An editor's prompts that wait for the end of their turn: live session and request id.
     pub prompts: Vec<(str, str)> = []
     pub shells: Vec<HostShell> = []
+    pub talks: Vec<VoiceTalk> = []
+    pub harks: Vec<Hark> = []
+    /// Why listeners did not start, by their number.
+    pub hark_faults: Vec<(u64, HarkFault)> = []
+    /// The voice mode of a terminal without a server.
+    pub voice: Voice = Voice {}
+    /// `/voice` of a terminal at this server: listening is on, answers are read aloud.
+    pub voice_on: bool = false
+    pub voice_tts: bool = false
+    pub views: Vec<BdView> = []
+    /// Words that are in no file: see `Front.held`.
+    pub words: Vec<(str, str)> = []
+    /// The page of a plugin that is shown.
+    pub plug: PlugSite = PlugSite {}
+    /// Tickets that open one file each.
+    pub files: Vec<FilePass> = []
+    /// What GitHub and Linear said about links.
+    pub cards: Vec<KeptCard> = []
 }
 
 pub struct Out { pub gen: u64, pub line: str, pub end: bool = false }
 
-const SLOTS: u64 = 256
+/// How many clients a server takes.
+pub const SLOTS: u64 = 256
 const RING: u64 = 2048
 const RING_BYTES: u64 = 4_000_000
 
@@ -123,6 +155,9 @@ pub shareable service Hub {
     fn request(rid: str, id: str, method: str, params: str, qids: Vec<str>);
     /// A slot for a new client, and its number, or `.None` when the server is full.
     fn join() -> Option<(u64, u64)>;
+    /// Ends the writer of a client. Its slot is given away only by `leave`, which has to come after the
+    /// writer has ended: two readers of one slot would take each other's lines.
+    fn quit(slot: u64);
     fn leave(slot: u64);
     /// The next line for a client, or `.None` when its connection should end.
     fn next(slot: u64, gen: u64) -> Option<str>;
@@ -134,9 +169,9 @@ pub shareable service Hub {
 
 priv fn hub_end(move c: std.sync.Channel<u64>) { let _ = std.sync.Channel.into_vec(move c) }
 priv fn hub_end_all(move v: Vec<std.sync.Channel<Out>>) { Vec.drain_with(move v) { move c => { let _ = std.sync.Channel.into_vec(move c) } } }
-priv fn hub_slots() -> Vec<std.sync.Channel<Out>> {
+priv fn hub_slots(n: u64) -> Vec<std.sync.Channel<Out>> {
     let v = Vec.new_linear<std.sync.Channel<Out>>()
-    for _i in 0..SLOTS { v.push_linear(std.sync.Channel.new(8192)) }
+    for _i in 0..n { v.push_linear(std.sync.Channel.new(8192)) }
     v
 }
 
@@ -178,11 +213,12 @@ priv fn Live.keep(mut l: Live, params: str) {
     }
 }
 
-pub layer Hub.Live: Hub {
+/// For at most `slots` clients: each has a queue, and making and closing hundreds of them takes a millisecond or two.
+pub layer Hub.Live(slots: u64): Hub {
     let st: std.sync.Shared<std.sync.Mutex<Hubs>> = std.sync.Shared.new_mutex<Hubs>(Hubs {})
     let jobs: std.sync.Channel<u64> = std.sync.Channel.new(0)
     defer hub_end(move jobs)
-    let outs: Vec<std.sync.Channel<Out>> = hub_slots()
+    let outs: Vec<std.sync.Channel<Out>> = hub_slots(slots)
     defer hub_end_all(move outs)
     fn edit(f: |mut Hubs| -> ()) { std.sync.Shared.with_mutex(st, { mut s => f(mut s) }) }
     fn take_agent(rid: str) -> Option<Agent> {
@@ -246,11 +282,24 @@ pub layer Hub.Live: Hub {
         std.sync.Shared.with_mutex(st, { mut s =>
             let at: u64 = 0
             while at < s.clients.len() && s.clients[at].used { at += 1 }
-            if at >= SLOTS { .None } else {
+            if at >= slots { .None } else {
                 s.gen += 1
                 if at == s.clients.len() { s.clients.push(Client {}) }
                 s.clients[at] = Client { used: true, gen: s.gen }
                 .Some((at, s.gen))
+            }
+        })
+    }
+    fn quit(slot: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            if slot < s.clients.len() {
+                let gen = s.clients[slot].gen
+                for i in 0..s.live.len() {
+                    let left: Vec<u64> = []
+                    for c in s.live[i].clients { if c != slot { left.push(c) } }
+                    s.live[i].clients = move left
+                }
+                if outs[slot].try_send(Out { gen, line: "", end: true }) is .Err(_) { s.clients[slot].dead = true }
             }
         })
     }
@@ -301,18 +350,27 @@ priv fn has_live(rid: str) -> bool needs { Hub } {
 
 /// Puts a question to the people of a session and waits. `.None` after `ms`, or when the turn stops.
 pub fn ask_people(rid: str, method: str, mut params: Obj, qids: Vec<str>, ms: u64) -> Option<str>
-    needs { Hub, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    needs { Hub, Sys } {
     let id = "srq-${new_id()}"
     params.text("session_id", rid)
     params.text("request_id", id)
-    Hub.request(rid, id, method, params.done(), qids)
+    let conf: Option<(Config, str)> = .None
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { conf = .Some((h.live[i].cfg.clone(), h.live[i].key.clone())) } })
+    let asked = params.done()
+    Hub.request(rid, id, method, asked, qids)
+    if conf is .Some(x) { tell_prompt(x.0, x.1, method, id, asked, "") }
     let end = std.sys.Clock.now() + ms * 1_000_000
+    Hub.edit({ mut h => for i in 0..h.open.len() { if h.open[i].id == id { h.open[i].wait = ms * 1_000_000 } } })
     let why = "timeout"
     let answer: Option<str> = .None
     loop {
         let done = false
         Hub.edit({ mut h =>
-            for i in 0..h.open.len() { if h.open[i].id == id && h.open[i].answer is .Some(_) { answer = h.open[i].answer.clone(); done = true } }
+            for i in 0..h.open.len() {
+                if h.open[i].id != id { continue }
+                if h.open[i].answer is .Some(_) { answer = h.open[i].answer.clone(); done = true }
+                if h.open[i].until > end { end = h.open[i].until }
+            }
         })
         if done || std.sys.Clock.now() >= end { break }
         let on: Option<()> = try std.tasks.sleep(std.time.millis(20))
@@ -331,7 +389,16 @@ pub fn ask_people(rid: str, method: str, mut params: Obj, qids: Vec<str>, ms: u6
     o.text("method", method)
     o.text("reason", if answer is .Some(_) { "answered" } else { why })
     Hub.emit(rid, "request.cancel", o.done())
+    if conf is .Some(x) { tell_prompt(x.0, x.1, method, id, "", if answer is .Some(_) { "answered" } else { why }) }
     answer
+}
+
+/// How long a question waits for its answer: `clarify.timeout` or `agent.clarify_timeout` in seconds, else ten minutes.
+priv fn clarify_ms(rid: str) -> u64 needs { Hub } {
+    let s = ""
+    Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { s = h.live[i].cfg.at("clarify.timeout", h.live[i].cfg.at("agent.clarify_timeout", "")) } })
+    let n = parsed_u64(s) ?? 600
+    if n == 0 { 600_000 } else { std.num.min<u64>(n, 86_400) * 1000 }
 }
 
 priv fn take_nudges(rid: str) -> str needs { Hub } {
@@ -361,7 +428,7 @@ pub fn call_context(args: str) -> str {
 priv fn number_s(ns: i64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1e9, 3) }
 
 /// Asks everyone who has the session open. Answers "once", "session", "always", or "" for no.
-priv fn wire_approval(rid: str, why: str, command: str, session: bool, always: bool) -> str needs { Hub, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+priv fn wire_approval(rid: str, why: str, command: str, session: bool, always: bool) -> str needs { Hub, Sys } {
     let o = Obj.new()
     o.text("command", command)
     o.text("description", why)
@@ -381,7 +448,7 @@ priv fn wire_approval(rid: str, why: str, command: str, session: bool, always: b
 }
 
 /// A front end at the other end of a WebSocket or of standard input: everything becomes an event.
-pub layer Front.Wire(rid: str): Front needs { Hub, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+pub layer Front.Wire(rid: str): Front needs { Hub, Sys } {
     fn text(delta: str) {
         Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].said.push(delta) } })
         let o = Obj.new()
@@ -433,6 +500,17 @@ pub layer Front.Wire(rid: str): Front needs { Hub, std.sys.Fs, std.sys.Random, s
             return
         }
         Hub.emit(rid, "tool.complete", o.done())
+        if name == "desktop_preview" && r is .Some(r) && arg_bool(r, "success", false) {
+            if has_arg(r, "opened") { Hub.emit(rid, "preview.open", "{\"url\":${js(arg_str(r, "opened", ""))},\"label\":${js(arg_str(r, "label", ""))}}") }
+            if has_arg(r, "closed") { Hub.emit(rid, "preview.close", "{\"url\":\"\"}") }
+        }
+        if name == "react_to_message" && r is .Some(r) && arg_bool(r, "success", false) {
+            let x = Obj.new()
+            x.num("row_id", arg_i64(r, "row_id", 0))
+            x.raw("reactions", json_member(r, "reactions").encode())
+            x.text("role", "user")
+            Hub.emit(rid, "message.reaction", x.done())
+        }
     }
     fn steer() -> str {
         take_nudges(rid)
@@ -461,7 +539,7 @@ pub layer Front.Wire(rid: str): Front needs { Hub, std.sys.Fs, std.sys.Random, s
         q.flag("multi_select", many)
         let o = Obj.new()
         o.raw("questions", "[${q.done()}]")
-        let .Some(got) = ask_people(rid, "clarify", mut o, ["q1"], 600_000) else { return .None }
+        let .Some(got) = ask_people(rid, "clarify", mut o, ["q1"], clarify_ms(rid)) else { return .None }
         let v = std.json.Value.parse(got) ?? std.json.Value.Null
         let .Some(a) = v.get_view("answers") else { return .None }
         let .Some(x) = a.get_view("q1") else { return .None }
@@ -470,6 +548,8 @@ pub layer Front.Wire(rid: str): Front needs { Hub, std.sys.Fs, std.sys.Random, s
         if many && said.starts_with("[") { said = std.text.join(json_strings(json_of(said)), "\n") }
         if said.is_empty() { .None } else { .Some(said) }
     }
+    fn held(key: str) -> Vec<str> { hub_words(key) }
+    fn hold(key: str, word: str) { hub_keep_word(key, word) }
     fn secret(question: str) -> Option<str> {
         let o = Obj.new()
         o.text("prompt", question)
@@ -479,14 +559,14 @@ pub layer Front.Wire(rid: str): Front needs { Hub, std.sys.Fs, std.sys.Random, s
         if said.is_empty() { .None } else { .Some(said) }
     }
     fn edit_ok(path: str, name: str, args: str) -> bool {
-        let (policy, cwd, home) = ("", "", "")
-        Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { policy = h.live[i].edits.clone(); cwd = h.live[i].cwd.clone(); home = h.live[i].cfg.home.clone() } })
+        let (policy, cwd, home, tmp) = ("", "", "", "/tmp")
+        Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { policy = h.live[i].edits.clone(); cwd = h.live[i].cwd.clone(); home = h.live[i].cfg.home.clone(); tmp = temp_dir(h.live[i].cfg) } })
         if policy.is_empty() { return true }
         // Judged by where the edit ends up, because a link in the workspace can point anywhere.
         let real = real_target(path)
-        let root = std.sys.Fs.resolve(cwd) ?? cwd
-        let wide = !real.is_empty() && !delicate_path(path) && !delicate_path(real) && (real.starts_with("$root/") || !real.starts_with("${std.sys.Fs.resolve(home) ?? home}/"))
-        if wide && (policy == "session" || policy == "workspace_session" && (real.starts_with("$root/") || real.starts_with("/tmp/"))) { return true }
+        let root = resolved(cwd) ?? cwd
+        let wide = !real.is_empty() && !delicate_path(path) && !delicate_path(real) && (strictly_under(real, root) || !strictly_under(real, resolved(home) ?? home))
+        if wide && (policy == "session" || policy == "workspace_session" && (strictly_under(real, root) || strictly_under(real, resolved(tmp) ?? tmp))) { return true }
         let v = std.json.Value.parse(args) ?? std.json.Value.Null
         let d = Obj.new()
         d.text("path", path)
@@ -515,19 +595,19 @@ pub layer Front.Wire(rid: str): Front needs { Hub, std.sys.Fs, std.sys.Random, s
 
 /// Where a write to `path` ends up, with every link followed. "" when that cannot be told.
 priv fn real_target(path: str) -> str needs { std.sys.Fs } {
-    let there: Option<str> = try std.sys.Fs.resolve(path)
+    let there: Option<str> = try resolved(path)
     if there is .Some(p) { return p }
     // A new file: the nearest folder that exists decides.
     let rest = ""
     let at = path.clone()
-    while at.len() > 1 && at.starts_with("/") {
+    while at.len() > 1 && is_whole_path(at) {
         // A link that leads nowhere yet.
         let link: Option<str> = try std.sys.Fs.read_link(at)
         if link is .Some(_) { return "" }
         rest = "/${base_name_server(at)}$rest"
-        at = std.path.parent(at) ?? "/"
-        let up: Option<str> = try std.sys.Fs.resolve(at)
-        if up is .Some(u) { return if u == "/" { rest } else { "$u$rest" } }
+        at = path_parent(at) ?? "/"
+        let up: Option<str> = try resolved(at)
+        if up is .Some(u) { return if u == "/" { rest } else { tidy_path("$u$rest") } }
     }
     ""
 }
@@ -549,4 +629,18 @@ test "events are numbered, replayed and forgotten in order" {
     assert event_line("a", "", "", 0) == r#"{"jsonrpc":"2.0","method":"event","params":{"type":"a"}}"#
     assert event_line("a", "s", "{}", 4) == r#"{"jsonrpc":"2.0","method":"event","params":{"type":"a","session_id":"s","payload":{},"seq":4}}"#
     assert call_context(r#"{"path":"/a\nb"}"#) == "/a b" && call_context("no") == "" && call_context(r#"{"urls":["u"]}"#) == "u"
+}
+
+test "a slot is given away when its writer has ended" {
+    provide { Hub.Live(SLOTS) } {
+        let .Some(a) = Hub.join() else { assert false; return }
+        Hub.tell(a.0, "one")
+        Hub.quit(a.0)
+        let .Some(b) = Hub.join() else { assert false; return }
+        assert b.0 != a.0 && Hub.next(a.0, a.1) == .Some("one") && Hub.next(a.0, a.1) is .None
+        Hub.leave(a.0)
+        let .Some(d) = Hub.join() else { assert false; return }
+        Hub.tell(d.0, "two")
+        assert d.0 == a.0 && Hub.next(d.0, d.1) == .Some("two")
+    }
 }

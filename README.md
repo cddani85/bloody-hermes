@@ -11,8 +11,8 @@
 > Nous Research or the Blood project.
 
 [Hermes Agent](https://github.com/nousresearch/hermes-agent), written again in
-[Blood](https://github.com/anomalyco/blood). One 46 MB program called `bhermes` and a native desktop app,
-about 115,000 lines of source.
+[Blood](https://github.com/anomalyco/blood). One 56 MB program called `bhermes` and a native desktop app,
+about 154,000 lines of source.
 
 It covers most of what Hermes does in a terminal, in chat apps, as a server and on the desktop. Much of it has only been tried
 against stand-ins for the real services. See [What is not ported](#what-is-not-ported) and
@@ -71,7 +71,7 @@ Claude works with API keys only. bhermes tells every provider its real name, so 
 
 ### The desktop app
 
-<img src="assets/desktop.png" width="720" alt="The desktop app on its page for accounts: a list of providers with a button to sign in to each">
+<img src="assets/desktop.png" width="720" alt="The desktop app: a chat where the agent fixed an export and asks before it runs a command">
 
 ```
 cd desktop
@@ -79,7 +79,11 @@ blood build -o bhermes-desktop --release
 ./bhermes-desktop
 ```
 
-It starts `bhermes` itself or connects to a running `bhermes serve`. See [desktop/README.md](desktop/README.md) for what it needs and
+Ready-made downloads for Windows and for Macs with Apple silicon, and how to open them, are in [docs/install.md](docs/install.md).
+A ChatGPT plan is used through [Codex](https://github.com/openai/codex) on the same computer: the app finds its sign-in, or starts it for you
+(`bhermes auth codex` in a terminal).
+
+The app starts `bhermes` itself or connects to a running `bhermes serve`. See [desktop/README.md](desktop/README.md) for what it needs and
 [desktop/SCREENS.md](desktop/SCREENS.md) for its screens.
 
 ## What works
@@ -90,14 +94,17 @@ It starts `bhermes` itself or connects to a running `bhermes serve`. See [deskto
 | Models | Chat completions, OpenAI Responses, Anthropic, Gemini and Bedrock protocols; 44 providers by name; API keys, accounts and coding plans, several of each; `bhermes model`, `auth`, `fallback` |
 | Tools | Files, search, patches, terminal and background processes, `execute_code` with a lasting Python session, web search and reading, browser, vision, image and video generation, speech, subagents, memory, skills, sessions, to-do list, kanban, jobs, questions to the user |
 | Where commands run | This machine, Docker, SSH, Singularity, Modal, Daytona or Vercel Sandbox (`terminal.backend`) |
-| Interfaces | Full-screen terminal with skins, pickers and a plain mode (`--cli`) with voice; 83 slash commands |
-| Chat apps | `bhermes gateway`: Telegram, Discord with voice channels, Slack, Signal, Matrix with encrypted rooms, Mattermost, WhatsApp (linked phone or Cloud API), email, Google Chat, Teams, LINE, ntfy, iMessage through BlueBubbles or Photon, Buzz, Microsoft Graph notifications, and other agents (A2A). One bot can serve several profiles. Feature by feature: [docs/parity-chat.md](docs/parity-chat.md) |
+| Interfaces | Full-screen terminal with skins, pickers and a plain mode (`--cli`); nearly all of Hermes's slash commands |
+| Voice | Dictation, spoken conversation and live voices (GPT-Live, Gemini Live, Grok Voice, ElevenLabs Realtime) in the terminal and the app. "Hey Hermes" wakes it. Linux needs alsa-utils, pulseaudio-utils, sox or ffmpeg |
+| Local models | `bhermes local` and the app find, download and run models with llama.cpp, in a size that fits the machine |
+| Browser | Chrome, Edge, Brave, Chromium, Lightpanda, Camofox or a hosted one; with your own sign-ins after you agree; logins from Bitwarden or 1Password without the model seeing them. On Linux the agent can have a screen of its own that you can watch and take over |
+| Chat apps | `bhermes gateway`: Telegram, Discord with voice channels, Slack, Signal, Matrix with encrypted rooms, Mattermost, WhatsApp (linked phone or Cloud API), email, Google Chat, Teams, LINE, ntfy, iMessage through BlueBubbles or Photon, Buzz, Microsoft Graph notifications, and other agents (A2A). One gateway runs the bots of every profile. Live speech in Discord, summaries of Teams meetings, `/handoff` from a terminal to a chat, and sign-in with a code for Telegram (own server, `TELEGRAM_ONBOARDING_URL`), WhatsApp and Photon (own client ID, `PHOTON_CLIENT_ID`). Feature by feature: [docs/parity-chat.md](docs/parity-chat.md) |
 | On its own | Scheduled jobs (`cron`), a task board with workers (`kanban`), goals, loops and webhooks. `bhermes pause` holds all of it back |
-| Extending it | MCP servers, both as client and as server (`mcp`), Hermes's Python plugins and our own kind, the plugin catalogue with a security scan and updates, hooks, skills from GitHub, LobeHub, browse.sh and URLs, skill bundles. Compared in [docs/parity-mcp-memory.md](docs/parity-mcp-memory.md) |
-| Desktop app | Chat with tabs, agents, skills and plugins, routines, messaging, inbox, board, library, files, review of changes, terminal, learning map, settings, first start, updates |
+| Extending it | MCP servers, both as client and as server (`mcp`), with the protocol of 2026-07-28 and events that start a turn. Hermes's Python plugins, also those that add chat platforms, model providers, search, media and speech services, dashboard pages and themes, and our own kind. Plugins are off until you enable them and get only the keys they name. Also the plugin catalogue with a security scan and updates, hooks, skills from GitHub, LobeHub, browse.sh and URLs, skill bundles. Compared in [docs/parity-mcp-memory.md](docs/parity-mcp-memory.md) |
+| Desktop app | Chat with tabs, agents, skills and plugins, routines, messaging, inbox, board, library, files, review of changes, terminal, learning map, settings, first start, updates; group chats of several agents, pets, web and plugin pages in the window, PDF pages, cards for GitHub and Linear links, moving a whole setup to another computer |
 | Servers | `serve` for desktop apps, `dashboard` for the browser, `api-server` (OpenAI-compatible, with `/api/jobs`), `acp` for editors, `proxy` |
 | Memory | `MEMORY.md` and `USER.md`, a local fact store with holographic vectors, external memory services, memory kept apart for each person in a chat app, a curator for skills the agent wrote |
-| Keeping order | Profiles, worktrees, backups, snapshots of changed files with `/rollback`, session export, pin, archive, repair and import from Claude Code and Codex |
+| Keeping order | Profiles and profile archives, services for systemd, launchd and Windows, achievements, worktrees, backups, snapshots of changed files with `/rollback`, session export, pin, archive, repair and import from Claude Code and Codex |
 | Safety | Risky commands and edits of `AGENTS.md` and shell startup files ask first, a few commands never run, credential files and private addresses are off limits |
 | Secrets | Child programs, jobs and webhook scripts do not get API keys unless `terminal.env_passthrough` names them. Keys in tool output are replaced by a mark before the model or the session store sees them. Passwords for `sudo` and the browser vault never echo |
 | Planted instructions | Context files, memory, skills, MCP tools and commit messages are checked before they enter the prompt, and web pages are marked as data. It knows common wordings, not every attack |
@@ -108,22 +115,23 @@ Settings keep the names Hermes uses. Files on LINE need `LINE_PUBLIC_URL` (https
 
 ## What is not ported
 
-- **Nous Research's hosted services**: billing, connectors, Hermes Mail, cloud machines, relay, hosted search and media.
+[docs/parity-rest.md](docs/parity-rest.md) goes through Hermes's own lists of tools, commands, settings and routes. What is missing:
+
+- **Nous Research's hosted services**: billing, connectors, Hermes Mail, cloud machines, relay, hosted search, media and rooms. Left out on purpose.
 - **Accounts**: Claude subscriptions, which Anthropic keeps for its own programs, new Qwen sign-ins, which have ended, and Nous's guest access.
-- **Chat apps**: several bots of one platform in one gateway, Discord's live speech-to-speech mode, meeting summaries in Teams and its sign-in by certificate, sign-in with a code for Telegram and Photon.
-- **Python plugins** that add chat platforms, model providers, web search, picture or video services, themes or dashboard pages. Plugins with tools, hooks, commands, skills, memory or middleware work.
-- **MCP**: the protocol draft of 2026-07-28 and turns started by events of a server.
-- **Desktop app**: group chats of agents, downloading and running local models, the remote display, wake word and live voice, moving a whole setup to another machine, pets, the app's own plugins, web pages inside the window (they open in the browser).
-- **Voice**: real-time speech models and live transcription.
-- **Browser**: copying a real Chrome profile, Camofox, Lightpanda.
-- **Small things**: achievements, reading pictures of text, Windows and launchd specifics.
-- Hermes's original web app and its session hand-off between machines.
+- **Chat apps**: `/moa`, cards of plugins and vault codes in chats, and some options of Slack, Matrix, Google Chat and A2A. Platforms that Hermes fetches from its
+  catalogue (Feishu, DingTalk, WeCom, IRC, SMS and others) are not in its source. Their Python plugins may run here, but that was not tried.
+- **Python plugins** that add Telegram buttons, skill catalogues, schedulers, sign-in backends, desktop control or browser backends, and plugin routes over WebSocket.
+- **Desktop app**: pets in a window of their own, direct moves between two computers (it goes through a file), file choosers inside web pages, tools that press
+  buttons of the app itself. On Windows, folders are typed rather than picked, and there are no system notifications.
+- **Voice**: some settings of single services, listed in the table.
+- **Small things**: vim mode, `browser install`, filling vault logins in Camofox, the iron-proxy for sandboxes, export of monitoring data, hand-off to a gateway on another machine.
 
 ## Benchmark
 
 Both agents got the same scripted model server, the same skills and the same tool calls. The server
 answers at once, so the times show what the agent itself adds. They say nothing about answer quality.
-Hermes 2026.9.24, bhermes at commit a6f10cb, before the accounts, the newer chat apps and Python plugins, 4 cores, Ubuntu 24.04. Medians; the raw numbers are in `bench/results.jsonl`.
+Hermes 2026.9.24, bhermes at commit a6f10cb, before the accounts, the newer chat apps, Python plugins, voice, local models and most of the desktop app, 4 cores, Ubuntu 24.04. Medians; the raw numbers are in `bench/results.jsonl`.
 
 | Scenario | Runs | Hermes | bhermes | Ratio |
 | --- | --- | --- | --- | --- |
@@ -150,6 +158,8 @@ How to read it:
 - Memory for Hermes is its client plus its background process.
 
 To repeat it, see `bench/`. The paths at the top of `bench.py` are from the machine it ran on.
+
+To compare both with a real hosted model on your own plan, sign in with both, set `agent.service_tier` to `fast` in both, and run `python bench/live.py`.
 
 ## Real-world tests
 
@@ -251,6 +261,14 @@ The newer parts (accounts, desktop app, more of chats, MCP and memory) had their
 5. A large paste into a program that does not read froze the desktop app's terminal and kept the server from ending.
 6. In the desktop app, a question that appeared while you typed took the rest of the text, and Enter could overwrite a file that had changed on the disk.
 
+So did the last round (voice, browser, groups, local models, moving to another computer). The worst it found:
+
+1. A web page in the project could lead the preview to the file with the API keys, and the model could read it there.
+2. The folder with the sign-ins of the agent's own screen was open to the file calls of the app.
+3. A copied Chrome profile went into the package for another computer, and into backups.
+4. A package opened without a passphrase could bring hooks and tasks that started by themselves.
+5. On Windows, importing sessions always failed.
+
 ## Known limits
 
 - **Most services have only been tried against stand-ins.** No account or key was available, so the chat apps, hosted models,
@@ -260,7 +278,8 @@ The newer parts (accounts, desktop app, more of chats, MCP and memory) had their
 - The check of risky commands was compared with 7,357 commands from Hermes's own tests. PowerShell commands and scripts piped
   into a remote shell still run without asking.
 - **No account sign-in was tried with a real provider.** They ran against stand-ins that follow Hermes's code.
-- Only Linux was tested. The desktop app was drawn with software Vulkan; on macOS and Windows it has never run.
+- Linux, Windows x64 and macOS on Apple silicon are tested on GitHub's machines, not on anybody's own computer. On Windows, commands need Git for Windows,
+  and starting its bash makes each command slower than on the other systems.
 - Blood is at version 0.0.30 and calls itself pre-alpha, so expect breaking changes. Two gaps needed
   workarounds: its SQLite has no `snippet()`, and a database connection cannot be shared between tasks.
 - Blood downloads its TLS library from `anoma.ly`. That host was blocked on the build machine, so the

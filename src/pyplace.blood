@@ -1,0 +1,235 @@
+/// Terminal backends, approval transports and delegation backends of Python plugins
+/// (`terminal.backend: NAME`, `security.approval.transport: NAME`, `delegation.backend: NAME`). Their
+/// contracts, settings and what follows a failure are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+// ---- Where commands run ----
+
+/// The terminal backend of a plugin that the settings choose, or null.
+pub fn plugin_backend(c: Config, kind: str) -> std.json.Value { if c.plugin_kinds.is_empty() { .Null } else { svc_of(c, "terminal", kind) } }
+
+/// What `bhermes plugin-terminal` said about an open environment.
+pub struct Opened { pub head: Vec<str>, pub head_in: Vec<str>, pub host: bool, pub no_background: str }
+
+pub fn opened_of(line: str) -> Option<Opened> {
+    let v = json_value(line)
+    let head = json_strings(json_member(v, "head"))
+    if head.is_empty() || head[0].is_empty() { return .None }
+    .Some(Opened { head, head_in: json_strings(json_member(v, "head_in")), host: arg_bool(v, "host", false), no_background: arg_str(v, "no_background", "") })
+}
+
+/// Asks the plugin for the words in front of a shell. A process of its own does it, because places
+/// are opened where no helper may run; an environment outlives it, as it outlives a session.
+pub fn terminal_plugin(c: Config, op: str, key: str, cwd: str, scratch: str) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let words: Vec<str> = []
+    if profile_name(c) != "default" { words.append_cloned(["-p", profile_name(c)]) }
+    words.append_cloned(["plugin-terminal", op.clone(), backend(c), key.clone(), cwd.clone(), scratch.clone()])
+    let cmd = std.sys.command(own_program())
+    cmd.args = words
+    cmd.timeout_ns = 640_000_000_000
+    let said = match try std.sys.Process.run_status(cmd) { .Ok(r) => r.stdout.clone(), .Err(e) => return .Err("$e") }
+    let l = said.trim().split("\n")
+    let v = json_value(l[l.len() - 1].clone())
+    if !v.is_object() { return .Err("no enabled plugin offers this backend") }
+    let bad = arg_str(v, "error", "")
+    if bad.is_empty() { .Ok(json_member(v, "ok").encode()) } else { .Err(bad) }
+}
+
+/// `bhermes plugin-terminal open|close NAME KEY CWD SCRATCH`, for the function above.
+pub fn plugin_terminal_command(c: Config, args: Vec<str>) -> u8 needs { Sys } {
+    if args.len() < 5 || std.sys.Stdio.is_tty(1) { return 2 }
+    let o = Obj.new()
+    for i in 0..5 { o.text(["op", "name", "key", "cwd", "scratch"][i], args[i]) }
+    o.num("timeout", parsed_i64(term_setting(c, "timeout", "180")) ?? 180)
+    let set = Obj.new()
+    for n in ["cpu", "memory", "disk"] { set.num("container_$n", parsed_i64(term_setting(c, "container_$n", match n { "cpu" => "1", "memory" => "5120", _ => "51200" })) ?? 0) }
+    set.flag("container_persistent", is_on(term_setting(c, "container_persistent", "true")))
+    o.raw("config", set.done())
+    say_line("\n${match py_call(c, "terminal", o.done(), "", "", 620_000) { .Ok(v) => "{\"ok\":${v.encode()}}", .Err(e) => "{\"error\":${js(mcp_clean_error(e))}}" }}")
+    0
+}
+
+// ---- Who answers questions about risky commands ----
+
+/// The answer of the approval transport in `security.approval.transport`. `.None` when our own way of
+/// asking is the one to use. Everything that goes wrong is a no, unless `transport_fallback: builtin`.
+pub fn transported_answer(ag: Agent, keys: Vec<str>, why: str, command: str, scopes: bool) -> Option<str> needs { Sys, Front } {
+    let c = ag.cfg
+    let name = std.text.ascii_lower_str(c.at("security.approval.transport", "builtin").trim())
+    if name.is_empty() || name == "builtin" { return .None }
+    let wait = std.num.clamp(parsed_u64(c.at("approvals.timeout", "300")) ?? 300, 5, 86_400)
+    let o = Obj.new()
+    o.text("name", name)
+    o.text("command", redact(c, command))
+    o.text("description", redact(c, why))
+    o.raw("keys", std.json.encode<Vec<str>>(keys))
+    o.text("surface", c.platform)
+    o.flag("lasting", scopes)
+    o.num("timeout", wait.to_i64())
+    if ag.live { Front.note("[waiting for an answer through '${visible_text(name)}']") }
+    let said: std.Result<std.json.Value, str> = if svc_has(c, "approval", name) { py_call(c, "approval", o.done(), ag.sid, ag.cwd, (wait + 2) * 1000) } else { .Err("no enabled plugin offers it") }
+    match said {
+        .Ok(v) => { let a = json_plain(v); .Some(if a == "deny" { "" } else if scopes { consent(a) } else if consent(a).is_empty() { "" } else { "once" }) }
+        .Err(e) => {
+            log_line(c, "WARNING", ag.sid, "approval transport $name: $e")
+            if std.text.ascii_lower_str(c.at("security.approval.transport_fallback", "deny")) == "builtin" && !std.tasks.scope_cancelled() { return .None }
+            if ag.live { Front.note("[the approval transport '${visible_text(name)}' failed, so the answer is no: ${clip(visible_text(e), 200)}]") }
+            .Some("")
+        }
+    }
+}
+
+// ---- The route of a subagent ----
+
+/// The delegation backend of a plugin in `delegation.backend`, or "" for the one built in.
+pub fn route_backend(c: Config) -> str {
+    let n = c.at("delegation.backend", "default").trim()
+    if n.is_empty() || n == "default" { "" } else { n }
+}
+
+/// Adds the fields and the description of the backend to the schema of `delegate_task`.
+pub fn routed_schema(c: Config, tools: str) -> str {
+    let n = route_backend(c)
+    if n.is_empty() { return tools.clone() }
+    if own_backend(n) { return own_routed_schema(c, n, tools) }
+    let v = svc_of(c, "delegation", n)
+    let out = tools.clone()
+    let more = ""
+    let fields = json_member(v, "fields")
+    for k in json_keys(fields) { more.push("${js(k)}:${json_member(fields, k).encode()},") }
+    if !more.is_empty() { out = out.replace("\"goal\":{\"type\":\"string\"", "$more\"goal\":{\"type\":\"string\"") }
+    let about = arg_str(v, "description", "")
+    if !about.is_empty() {
+        let j = js("\n\n${clip(about, 4000)}")
+        out = out.replace("\"name\":\"delegate_task\",\"description\":\"Spawn isolated subagents.", "\"name\":\"delegate_task\",\"description\":\"Spawn isolated subagents.${j[1..j.len() - 1]}\\n\\n")
+    }
+    out
+}
+
+/// A route for each task of a call, as JSON objects. An error is for the model, which may fix its call.
+pub fn routes_for(ag: Agent, tasks: std.json.Value) -> std.Result<Vec<std.json.Value>, str> needs { Sys } {
+    let n = route_backend(ag.cfg)
+    let list = json_items(tasks)
+    if n.is_empty() {
+        let out: Vec<std.json.Value> = []
+        for t in list { out.push(.Null) }
+        return .Ok(out)
+    }
+    if own_backend(n) { return own_routes_for(ag.cfg, n, tasks) }
+    if !svc_has(ag.cfg, "delegation", n) { return .Err("The delegation backend '$n' (delegation.backend) is not there: no enabled plugin offers it. Tell the user; do the work yourself meanwhile.") }
+    let rows: Vec<str> = []
+    for i in 0..list.len() {
+        let o = Obj.new()
+        o.num("index", i.to_i64())
+        for k in json_keys(list[i]) { if !one_of(["output_schema", "toolsets", "sid", "again", "model", "index", "images"], k) { o.raw(json_key(k), json_member(list[i], k).encode()) } }
+        rows.push(o.done())
+    }
+    match py_call(ag.cfg, "routes", "{\"name\":${js(n)},\"tasks\":${json_array(rows)},\"source\":${js(ag.cfg.platform)},\"cron\":${ag.cfg.platform == "cron"}}", ag.sid, ag.cwd, 90_000) {
+        .Ok(v) => { let got = json_items(v); if got.len() == list.len() { .Ok(got) } else { .Err("The delegation backend '$n' gave no route for each task.") } }
+        .Err(e) => .Err("The delegation backend '$n' failed: ${mcp_clean_error(e)}")
+    }
+}
+
+priv fn route_word(c: Config, route: std.json.Value, k: str) -> str { if route.is_null() { c.at("delegation.$k", "") } else { arg_str(route, k, "") } }
+
+/// The settings of a child on this route: `delegation.*`, and what the backend said about this task.
+/// The second part is why the route cannot be taken, or "".
+pub fn routed_config(base: Config, route: std.json.Value, asked: str) -> (Config, str) needs { std.sys.Fs } {
+    let c = base.clone()
+    let own = !route.is_null()
+    if !arg_str(route, "gone", "").is_empty() { return (c, "the route '${visible_text(clip(arg_str(route, "gone", ""), 80))}' is no longer in the settings") }
+    let who = arg_str(route, "profile", "")
+    if !who.is_empty() {
+        let .Some(x) = route_profile(base, who) else { return (c, "there is no profile '${visible_text(clip(who, 80))}'") }
+        c = x
+    }
+    let model = if asked.is_empty() { route_word(base, route, "model") } else { asked.clone() }
+    let provider = route_word(base, route, "provider").trim()
+    if !provider.is_empty() && route_word(base, route, "base_url").is_empty() { model = "$provider:${if model.is_empty() { c.model.clone() } else { model }}" }
+    if !model.is_empty() {
+        c.model = model
+        if !c.at("agent.job_base_url", "").is_empty() { c.put("agent.job_base_url", "") }
+    }
+    let effort = route_word(base, route, "reasoning_effort").trim()
+    if !effort.is_empty() {
+        if !one_of(["none", "minimal", "low", "medium", "high", "xhigh", "max"], effort) { return (c, "'${visible_text(effort)}' is no reasoning effort") }
+        c.put("agent.reasoning_effort", effort)
+    }
+    let tier = if own { arg_str(route, "service_tier", "") } else { "" }
+    if !tier.is_empty() {
+        if !one_of(["normal", "fast", "ultrafast"], tier) { return (c, "'${visible_text(tier)}' is no service tier") }
+        c.put("agent.service_tier", tier)
+    }
+    (c, "")
+}
+
+/// The endpoint of a route that names one: address and key. Our own key goes only where it belongs.
+pub fn routed_endpoint(c: Config, route: std.json.Value) -> Option<(str, str)> {
+    let own = !route.is_null()
+    let url = if own { arg_str(route, "base_url", "") } else { c.at("delegation.base_url", "") }
+    if url.is_empty() { return .None }
+    let key = if own { arg_str(route, "api_key", "") } else { c.at("delegation.api_key", "") }
+    if key.is_empty() && (!own || without_tail(url, "/") == without_tail(c.base_url, "/")) { key = c.api_key.clone() }
+    .Some((without_tail(url, "/"), key))
+}
+
+// ---- Routes on the API server ----
+
+/// `METHOD /plugins/NAME/…` of the API server, for callers that hold its key.
+pub fn plugin_route(c: Config, r: Req) -> Res needs { Sys } {
+    let path: str = r.path["/plugins/".len()..].clone()
+    let name = before(path, "/")
+    if !svc_names(c, "route").any({ k => arg_str(svc_of(c, "route", k), "plugin", "") == name }) { return Res.fail(404, "Not found") }
+    let o = Obj.new()
+    o.text("plugin", name)
+    o.text("method", r.method)
+    o.text("path", path[name.len()..].clone())
+    o.text("query", r.query)
+    o.text("content_type", r.header("content-type"))
+    o.text("body", std.enc.base64_str(r.body.view_of(), .Standard))
+    match py_call(c, "route", o.done(), "", "", 310_000) {
+        .Ok(v) => {
+            let status = arg_i64(v, "status", 500)
+            if !has_arg(v, "body") { return Res.fail(status.to_u16(), if status == 405 { "Method not allowed" } else { "Not found" }) }
+            Res { status: (if status >= 200 && status < 600 { status } else { 500 }).to_u16(), kind: arg_str(v, "kind", "text/plain"), body: std.enc.base64_decode_vec(std.bytes.of_str(arg_str(v, "body", "")).view_of(), .Standard) ?? [] }
+        }
+        .Err(e) => {
+            log_line(c, "WARNING", "", "route of plugin $name: $e")
+            Res.fail(500, "The plugin failed")
+        }
+    }
+}
+
+test "a route says model, provider, effort and endpoint" {
+  provide { std.sys.Host } {
+    let c = test_config("routes")
+    c.yaml_text = "delegation: {model: small, provider: openrouter, reasoning_effort: low}\n"
+    let (a, why) = routed_config(c, .Null, "")
+    assert why.is_empty() && a.model == "openrouter:small" && a.at("agent.reasoning_effort", "") == "low"
+    let (b, _) = routed_config(c, json_value(r#"{"model":"big","service_tier":"fast"}"#), "")
+    assert b.model == "big" && b.at("agent.service_tier", "") == "fast" && b.at("agent.reasoning_effort", "") == ""
+    assert !routed_config(c, json_value(r#"{"profile":"other"}"#), "").1.is_empty() && !routed_config(c, json_value(r#"{"reasoning_effort":"huge"}"#), "").1.is_empty()
+    c.api_key = "ours"
+    assert routed_endpoint(c, json_value(r#"{"base_url":"https://else.example/v1"}"#)) is .Some(e) && e.1.is_empty()
+    assert routed_endpoint(c, json_value(r#"{"base_url":"https://else.example/v1/","api_key":"k"}"#)) is .Some(f) && f.1 == "k" && f.0 == "https://else.example/v1"
+    c.plugin_kinds = r#"{"delegation":{"mine":{"fields":{"who":{"type":"string","enum":["a","b"]}},"description":"Pick who."}}}"#
+    c.yaml_text = "delegation: {backend: mine}\n"
+    let t = routed_schema(c, TOOLS)
+    assert json_items(json_value(t)).len() == json_items(json_value(TOOLS)).len() && t.contains("\"who\":{") && t.contains("Pick who.")
+  }
+}
+
+test "no part of the helper program takes a name of another" {
+    let had: Vec<str> = []
+    for part in [PYHOST, PYKINDS, PYCHAT, PYSDK] {
+        for l in part.split("\n") {
+            for w in ["def ", "async def ", "class "] {
+                if !l.starts_with(w) { continue }
+                let n = before(before(l[w.len()..].clone(), "("), ":")
+                if n == "RouteRequest" || n == "RouteResponse" { continue }
+                assert !had.contains(n)
+                had.push(n)
+            }
+        }
+    }
+}

@@ -64,6 +64,7 @@ priv fn hook_comment(to: Rec, text: str) -> str needs { Sys } {
 priv fn hook_take(now: i64) -> Vec<HookJob> needs { Sys, sql.Db } fails { CronError } {
     // Eight workers look twice a second, and only a look that finds something needs the write lock.
     if cron_ok(try sql"SELECT count(*) FROM webhook_queue WHERE status = 'new' AND due <= ${now}".scalar<i64>())? == 0 { return [] }
+    if brief_path() is .Some(p) { return step_end(try { provide { sql.sqlite.Open(p, .{ trusted: true }) } { try hook_take(now) } })? }
     let tx = cron_ok(try sql.Db.begin(sql.TxMode.Immediate))?
     let out = provide { sql.InTx(tx) } { try hook_take_in(now) }
     kb_close(tx, move out)?
@@ -198,14 +199,14 @@ priv fn hook_agent(c: Config, j: HookJob) needs { Sys, sql.Db, Llm, Web, Api, De
 /// Works through the queue until its task is cancelled.
 pub fn webhook_work(c: Config) needs { Sys, Llm, Web, Api, Deliver } {
     // Before any worker takes something: what an earlier server left behind, also in this process.
-    let r: Option<()> = try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { hook_recover(true)? } }
+    let r: Option<()> = try { provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } { hook_recover(true)? } }
     if r is .None { hook_log("could not look for work that was cut off") }
     let _ = std.tasks.run_workers<bool>(HOOK_WORKERS, { w => hook_worker(c, w) })
 }
 
 priv fn hook_worker(c: Config, w: u64) -> bool needs { Sys, Llm, Web, Api, Deliver } {
     while !std.tasks.scope_cancelled() {
-        try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { hook_loop(c, w) } } catch { e => hook_log("the database: $e") }
+        try { provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } { hook_loop(c, w) } } catch { e => hook_log("the database: $e") }
         let slept: Option<()> = try std.tasks.sleep(std.time.seconds(2))
         if slept is .None { break }
     }
@@ -239,7 +240,7 @@ priv fn hook_loop(c: Config, w: u64) needs { Sys, sql.Db, Llm, Web, Api, Deliver
 
 /// Listens on `platforms.webhook.extra.host` and `port`, handles requests and works through the
 /// queue, until its task is cancelled. The gateway forks this; `bhermes webhook serve` runs it alone.
-pub fn webhook_serve(c: Config, host: str, port: u16) needs { Sys, Llm, Web, Api, Deliver } fails { CronError } {
+pub fn webhook_serve(c: Config, host: str, port: u16) needs { Sys, Llm, Web, Api, Deliver, GwHost } fails { CronError } {
     hook_check(c, host)?
     let ip: Option<std.sys.IpAddr> = if host == "localhost" { .Some(.V4(std.sys.Ipv4Addr.LOCALHOST)) } else { try std.sys.IpAddr.parse(host) }
     let .Some(ip) = ip else { fail cron_bad("Not an address to listen on: $host") }
@@ -258,7 +259,7 @@ pub fn webhook_serve(c: Config, host: str, port: u16) needs { Sys, Llm, Web, Api
     std.sys.Net.close_quiet(move l)
 }
 
-priv fn hook_clients(c: Config, host: str, l: std.os.Fd) -> bool needs { Sys, Deliver } {
+priv fn hook_clients(c: Config, host: str, l: std.os.Fd) -> bool needs { Sys, Deliver, GwHost } {
     while !std.tasks.scope_cancelled() {
         match try std.sys.Net.accept(l) {
             .Ok(fd) => {
@@ -272,7 +273,7 @@ priv fn hook_clients(c: Config, host: str, l: std.os.Fd) -> bool needs { Sys, De
 }
 
 /// One request per connection. A whole request has 30 seconds to arrive.
-priv fn hook_client(c: Config, host: str, fd: std.os.Fd) needs { Sys, Deliver } {
+priv fn hook_client(c: Config, host: str, fd: std.os.Fd) needs { Sys, Deliver, GwHost } {
     let most = parsed_u64(hook_extra(c, "max_body_bytes", "")) ?? 1_048_576
     let end = std.sys.Clock.now() + 30 * 1_000_000_000
     let rx = std.bytes.Bytes.new()
@@ -290,7 +291,12 @@ priv fn hook_client(c: Config, host: str, fd: std.os.Fd) needs { Sys, Deliver } 
                 for line in (http.text(v, heads, heads + req.head.headers.len.to_u64()) ?? "").split("\n") {
                     if (try std.text.find(line, ":")).ok() is .Some(i) { h.headers.push((std.text.ascii_lower_str(line[..i].trim()), line[i + 1..].trim())) }
                 }
-                let out = try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }) } { webhook_handle(c, host, h) } } catch {
+                if mounted_path(h.path) is .Some(to) && to.0 != hook_profile(c) {
+                    let r = GwHost.ask(to.0, "webhook", HookCall { method: h.method.clone(), path: to.1.clone(), query: "", headers: h.headers.clone(), body: h.body.clone() }, 30_000) ?? HookReply { status: 404 }
+                    hook_send(fd, HookOut { status: r.status, body: if r.body.starts_with("{") { r.body.clone() } else { "{\"error\":\"Unknown or unconfigured profile\"}" } })
+                    return
+                }
+                let out = try { provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } { webhook_handle(c, host, h) } } catch {
                     e => {
                         hook_log("the database: $e")
                         HookOut { status: 503, body: "{\"error\":\"Admission unavailable; retry this delivery\"}" }
@@ -479,7 +485,7 @@ priv fn hook_cli(c: Config, p: CliArgs, sig: i32) -> u8 needs { Sys, Deliver, sq
                 let all = std.tasks.scope_token()
                 scope {
                     let w = fork { watch(sig, all) }
-                    r = try webhook_serve(c, host, port)
+                    provide { GwHost.Live } { r = try webhook_serve(c, host, port) }
                     w.cancel()
                 }
             }
@@ -493,7 +499,7 @@ priv fn hook_cli(c: Config, p: CliArgs, sig: i32) -> u8 needs { Sys, Deliver, sq
 priv fn hook_subscribe(c: Config, p: CliArgs, name: str) needs { Sys } fails { CronError } {
     if !hook_name_ok(name) { fail cron_bad("Invalid name '$name'. Use lowercase alphanumeric with hyphens/underscores.") }
     let to = if p.get("deliver").is_empty() { "log" } else { p.get("deliver") }
-    if !hook_known_target(to) { fail cron_bad("Unknown delivery target '$to'. Use a platform name such as 'telegram'; pass its chat ID separately with --deliver-chat-id.") }
+    if !hook_known_target(c, to) { fail cron_bad("Unknown delivery target '$to'. Use a platform name such as 'telegram'; pass its chat ID separately with --deliver-chat-id.") }
     let who = p.get("route-profile")
     if !who.is_empty() && who != "default" && who != hook_profile(c) { fail cron_bad("This home's server only serves its own profile. Subscribe with BHERMES_HOME set to the home of '$who'.") }
     let old = hook_subs(c)
@@ -637,7 +643,7 @@ test "templates and filters" {
 }
 
 test "a request is checked, queued once and worked on" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Deliver.Kept("/tmp/bhermes-test-hookrun/sent"), Web.Fake, Api.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Deliver.Kept("${test_tmp()}/bhermes-test-hookrun/sent"), Web.Fake, Api.Off } {
         let c = cron_test_home("hookrun")
         c.model = "m"
         c.yaml_text = "platforms:\n  webhook:\n    enabled: true\n    extra:\n      secret: top\n      rate_limit: 12\n      routes:\n        say:\n          deliver: telegram\n          deliver_only: true\n          prompt: 'Hi {who}'\n          deliver_extra: {chat_id: '{to}', thread_id: 5}\n        down: {deliver: slack, deliver_only: true, prompt: x, deliver_extra: {chat_id: down}}\n        run: {prompt: 'Do {n}', deliver: telegram, events: [go], deliver_extra: {chat_id: 7}}\n        pr: {prompt: 'PR {n}', coalesce: {key: id, window_seconds: 5}}\n        open: {secret: INSECURE_NO_AUTH}\n        off: {enabled: false}\n"
@@ -673,7 +679,7 @@ test "a request is checked, queued once and worked on" {
 }
 
 test "events for one job are kept together" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Deliver.Kept("/tmp/bhermes-test-hookbatch/sent"), Web.Fake, Api.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Deliver.Kept("${test_tmp()}/bhermes-test-hookbatch/sent"), Web.Fake, Api.Off } {
         let c = cron_test_home("hookbatch")
         c.model = "m"
         let j = cron_create(c, cron_want(r#"{"prompt":"look","schedule":"0 0 1 1 *","deliver":"telegram:1"}"#), .None, cron_now())?

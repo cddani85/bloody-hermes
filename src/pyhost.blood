@@ -26,12 +26,14 @@ priv fn py_path(c: Config) -> Option<str> needs { std.sys.Fs } {
 
 /// The variables a plugin may see: what its manifest names, and every key that stands in its code as
 /// a quoted word. `enable` shows them.
-pub fn py_env_names(c: Config, dir: str, manifest: std.json.Value) -> Vec<str> needs { std.sys.Fs } {
+pub fn py_env_names(c: Config, plugin: str, dir: str, manifest: std.json.Value) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for k in ["requires_env", "optional_env"] { for e in json_items(json_member(manifest, k)) {
         let n = if e.is_object() { arg_str(e, "name", "") } else { json_plain(e) }
         if rx_hit("^[A-Za-z_][A-Za-z0-9_]*$$", n) && !out.contains(n) { out.push(n) }
     } }
+    for n in schema_env(plugin, plugin_schema(manifest)) { if !out.contains(n) { out.push(n.clone()) } }
+    out = out.filter({ n => !env_taken(n) })
     let text = ""
     py_sources(dir, 0, mut text)
     let b = std.bytes.of_str(text)
@@ -63,7 +65,7 @@ priv fn py_sources(dir: str, depth: u64, mut text: str) needs { std.sys.Fs } {
 
 /// The plugins that should be loaded, as the helper wants them: the enabled ones, and the one that
 /// `memory.provider` names.
-priv fn py_wanted(c: Config) -> Vec<Plugin> needs { std.sys.Fs } { active_plugins(c).filter({ p => p.python }) }
+priv fn py_wanted(c: Config) -> Vec<Plugin> needs { Mcp, std.sys.Fs } { active_plugins(c).filter({ p => p.python && (!p.web_only || Mcp.count("py:web") > 0) }) }
 
 priv fn py_plugin_json(p: Plugin, c: Config) -> str {
     let o = Obj.new()
@@ -71,15 +73,16 @@ priv fn py_plugin_json(p: Plugin, c: Config) -> str {
     o.text("dir", p.dir)
     o.flag("memory", memory_choice(c) == p.name)
     o.raw("manifest", p.manifest.encode())
+    if p.web_only { o.flag("web_only", true) }
     o.done()
 }
 
 /// What the helper reads when it starts.
-priv fn py_start_json(c: Config, more: str) -> str needs { std.sys.Fs } {
+priv fn py_start_json(c: Config, more: str) -> str needs { Sys } {
     let o = Obj.new()
     o.text("home", c.home)
     o.raw("config", c.section([]).encode())
-    o.raw("self", std.json.encode<Vec<str>>([std.sys.Fs.resolve("/proc/self/exe") ?? "bhermes"]))
+    o.raw("self", std.json.encode<Vec<str>>([own_exe()]))
     o.raw("path", std.json.encode<Vec<str>>(json_strings(c.section(["plugins", "python_path"]))))
     if more.is_empty() { o.done() } else { json_with(json_value(o.done()), ["cli"], .Some(more.clone())) }
 }
@@ -92,7 +95,7 @@ priv fn py_argv(c: Config, start: str) -> std.Result<Vec<str>, str> needs { std.
     let opts = "$dir/start-${new_id()}.json"
     let ready: Option<()> = try {
         make_private_dir(dir)?
-        if (std.sys.Fs.read_text(code) ?? "") != PYHOST { std.sys.Fs.write_atomic(code, PYHOST)? }
+        for f in [(code.clone(), PYHOST), ("$dir/pykinds.py", PYKINDS), ("$dir/pykinds_chat.py", PYCHAT), ("$dir/pykinds_sdk.py", PYSDK), ("$dir/pyweb.py", PYWEB)] { if (std.sys.Fs.read_text(f.0) ?? "") != f.1 { std.sys.Fs.write_atomic(f.0, f.1)? } }
     }
     if ready is .None || !store_private(opts, start) { return .Err("$dir cannot be written") }
     let out = json_strings(c.section(["plugins", "host", "launcher"]))
@@ -124,7 +127,7 @@ pub fn py_ready(c: Config) -> str needs { Sys } {
     }
     defer { let _ = Mcp.bump("py:lock", -1) }
     had = Mcp.state(PY_NAME)
-    for i in 0..all.len() { if arg_str(py_about(c, all[i].name), "stamp", "") != all[i].stamp { all[i].wants_env = py_env_names(c, all[i].dir, all[i].manifest) } }
+    for i in 0..all.len() { if arg_str(py_about(c, all[i].name), "stamp", "") != all[i].stamp { all[i].wants_env = py_env_names(c, all[i].name, all[i].dir, all[i].manifest) } }
     let env = py_env(c, all)
     let who = "${c.home}"
     for p in all { who.push("\n${py_plugin_json(p, c)}${p.stamp}") }
@@ -217,6 +220,9 @@ priv fn py_now(c: Config, sid: str, cwd: str) -> str {
 }
 
 priv fn py_send(line: str) -> str needs { Sys } {
+    // Who reads holds the pipes: many readers must not keep a writer out.
+    let _ = Mcp.bump("py:sending", 1)
+    defer { let _ = Mcp.bump("py:sending", -1) }
     for _n in 0..4000 {
         let why = Mcp.send(PY_NAME, line)
         if why != "busy" { return why }
@@ -236,6 +242,10 @@ priv fn py_next(id: u64, wait_ms: u64) -> PyGot needs { Sys } {
     if Mcp.pull(PY_NAME, id) is .Some(t) {
         let v = json_value(t)
         return if has_arg(v, "ask") { .Ask { v } } else if has_arg(v, "error") { .Failed { why: arg_str(v, "error", "it failed") } } else { .Done { v: json_member(v, "ok") } }
+    }
+    if Mcp.count("py:sending") > 0 {
+        mcp_pause(1)
+        return .Wait
     }
     match Mcp.recv(PY_NAME, wait_ms) {
         .Line { text } => py_arrived(text)
@@ -280,6 +290,12 @@ priv fn py_ask(c: Config, call: str, args: str, sid: str, cwd: str, wait_ms: u64
         }
         if py_over(id, c, until) is .Some(why) { return .Err(why) }
     }
+}
+
+/// One call whose answer nobody waits for, also when this task ends.
+pub fn py_tell(c: Config, call: str, args: str) needs { Sys } {
+    if Mcp.state(PY_NAME) is .None { return }
+    if py_begin(call, args, py_now(c, "", "")) is .Ok(id) { Mcp.set_count("py:wait:$id", 0) }
 }
 
 /// The same, starting the helper when it is needed.
@@ -395,7 +411,7 @@ pub fn py_worker(c: Config) needs { Sys, Llm, Web, Api, Front } {
             let v = json_value(t)
             let mine = c.clone()
             mine.yaml_text = std.sys.Fs.read_text("${c.home}/config.yaml") ?? c.yaml_text
-            let opened: std.Result<(), sql.Error> = try { provide { sql.sqlite.Open(db_path(c), .{ trusted: true }), Front.Nobody } { py_serve(ToolCtx { cfg: mine, sid: "", cwd: std.sys.Fs.resolve(".") ?? "/", mode: .Deny, child: true }, v) } }
+            let opened: std.Result<(), sql.Error> = try { provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)), Front.Nobody } { py_serve(ToolCtx { cfg: mine, sid: "", cwd: resolved(".") ?? "/", mode: .Deny, child: true }, v) } }
             if opened is .Err(e) { py_answer(v, .Err("$e")) }
         }
     }

@@ -1,0 +1,601 @@
+/// The wake word: a program beside this one listens for "hey hermes" and the phrases of other agents, on this
+/// computer only. It gets samples from this computer's microphone or from a client (`wake.feed`), and what it
+/// hears goes nowhere else. Engines, settings, calls and their answers are Hermes Agent's
+/// (`speech/wake_word`, `tui_gateway/methods_voice.py`; MIT, Nous Research). Its packages live in an
+/// environment of their own, `cache/wakewords/env`, and are fetched when the wake word is turned on.
+namespace bhermes
+
+/// A listener. There is one at a time, for the client that started it.
+pub struct Hark {
+    pub num: u64 = 0
+    /// The client, or `NO_SLOT` for the terminal, which looks into `hits` itself.
+    pub slot: u64
+    pub gen: u64 = 0
+    pub surface: str
+    pub sid: str = ""
+    pub cfg: Config
+    pub engine: str
+    pub phrase: str
+    /// The client has the microphone.
+    pub client: bool = false
+    pub ready: bool = false
+    pub paused: bool = false
+    pub close: bool = false
+    /// The microphone has gone and did not come back.
+    pub lost: bool = false
+    /// When listening was last asked for.
+    pub since: i64 = 0
+    pub frame: u64 = 1280
+    pub mic: Vec<u8> = []
+    pub unheard: str = "[]"
+    pub silent: bool = false
+    pub trouble: str = ""
+    pub hits: Vec<(str, str)> = []
+}
+
+/// Why a listener did not start or has ended: "unheard", "misconfigured", "owned" or "broken".
+pub struct HarkFault { pub kind: str, pub why: str, pub unheard: str = "[]" }
+
+const NO_SLOT: u64 = 1_000_000
+const HARK_QUIET: i64 = 10
+const HARK_SILENT_MS: u64 = 10_000
+
+// ── what is set up ──────────────────────────────────────────────────────────────────────────────
+
+/// The engine by its settled name, "" for a word that is none.
+pub fn hark_engine(c: Config) -> str {
+    match std.text.ascii_lower_str(c.at("wake_word.provider", "auto").trim()) {
+        "" | "auto" | "null" => if hark_runs("openwakeword") { "openwakeword" } else { "sherpa" }
+        "openwakeword" | "oww" | "local" => "openwakeword"
+        "sherpa" | "sherpa-onnx" | "kws" | "open" => "sherpa"
+        "porcupine" => "porcupine"
+        _ => ""
+    }
+}
+
+/// openWakeWord has no library for Windows on ARM and for Macs with Intel.
+fn hark_runs(engine: str) -> bool {
+    let arm = std.os.host_cpu() is .Aarch64
+    engine != "openwakeword" || !(on_windows() && arm) && !(mac_host() && !arm)
+}
+
+fn hark_pins(engine: str) -> Vec<str> {
+    match engine {
+        "sherpa" => ["sherpa-onnx==1.13.8", "sherpa-onnx-core==1.13.8", "sentencepiece==0.2.2"]
+        "porcupine" => ["pvporcupine==4.0.3"]
+        _ => ["pyopen-wakeword==1.1.0"]
+    }
+}
+
+fn hark_dir(c: Config) -> str { "${c.home}/cache/wakewords" }
+fn hark_python(c: Config) -> str { if on_windows() { "${hark_dir(c)}/env/Scripts/python.exe" } else { "${hark_dir(c)}/env/bin/python3" } }
+fn hark_here(c: Config, engine: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("${hark_dir(c)}/env/$engine.txt") ?? "") == std.text.join(hark_pins(engine), "\n") && (std.sys.Fs.exists(hark_python(c)) ?? false) }
+
+fn hark_base_python(c: Config) -> Option<str> needs { std.sys.Fs } {
+    let names: Vec<str> = if on_windows() { ["python", "py", "python3"] } else { ["python3", "python"] }
+    for n in names { if find_program(c, n, mcp_child_env(c, [])) is .Some(p) { return .Some(p) } }
+    .None
+}
+
+fn hark_env(c: Config, key: bool) -> Vec<str> {
+    let more: Vec<(str, str)> = []
+    for k in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_CERT", "SSL_CERT_FILE", "SSL_CERT_DIR"] { if !c.secret(k).is_empty() { more.push((k.clone(), c.secret(k))) } }
+    if key { more.push(("PORCUPINE_ACCESS_KEY", c.secret("PORCUPINE_ACCESS_KEY").trim())) }
+    mcp_child_env(c, more).map({ e => "${e.0}=${e.1}" })
+}
+
+/// Makes the environment and fetches the packages of `engine` where they are missing. "" or why not.
+pub fn hark_ready(c: Config, engine: str) -> str needs { Sys } {
+    let dir = hark_dir(c)
+    let made: std.Result<(), std.sys.IoError> = try {
+        make_private_dir(dir)?
+        let model = "$dir/hey_hermes.tflite"
+        let (size, now): (u64, Option<std.sys.Stat>) = (206_764, try std.sys.Fs.stat(model))
+        if engine == "openwakeword" && (now is .None || now is .Some(s) && s.len != size) { gw_write_private(model, pcm_of(HARK_MODEL))? }
+    }
+    if made is .Err(e) { return "The wake word cannot keep its files: $e" }
+    if hark_here(c, engine) { return "" }
+    let .Some(py) = hark_base_python(c) else { return "The wake word engine is a Python package, and python3 was not found. Install Python 3.10 or newer (https://python.org)." }
+    let steps: Vec<Vec<str>> = []
+    if !(std.sys.Fs.exists(hark_python(c)) ?? false) { steps.push([py, "-m", "venv", "$dir/env"]) }
+    let pip: Vec<str> = [hark_python(c), "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--only-binary", ":all:", "-q"]
+    pip.append_cloned(hark_pins(engine))
+    steps.push(pip)
+    for s in steps {
+        let cmd = std.sys.command(s[0])
+        cmd.args = s[1..].to_vec()
+        cmd.env = .Some(hark_env(c, false))
+        match try run_bounded(cmd, 600_000_000_000) {
+            .Err(e) => return "${s[0]} did not start: $e"
+            .Ok(r) => if r.code != 0 || r.timed_out { return "The wake word engine could not be installed: ${clip_tail(r.out.trim(), 300)}" }
+        }
+    }
+    if (try gw_write_private("$dir/env/$engine.txt", std.bytes.of_str(std.text.join(hark_pins(engine), "\n")))) is .Err(e) { return "$e" }
+    ""
+}
+
+// ── whose phrase it is ──────────────────────────────────────────────────────────────────────────
+
+fn phrase_of(c: Config, name: str) -> str { first_text([c.at("wake_word.phrase", "").trim(), if name == "default" { "hey hermes" } else { "hey $name" }]) }
+
+/// What to say. Only the engine for free phrases knows the agent's own one.
+pub fn hark_phrase(c: Config) -> str { if hark_engine(c) == "sherpa" { phrase_of(c, profile_name(c)) } else { first_text([c.at("wake_word.phrase", "").trim(), "hey hermes"]) } }
+
+/// Every phrase and its agent, the ones that win a contest first: a phrase that was set beats a usual one,
+/// then the default agent comes first, then the order of the profiles.
+pub fn hark_phrases(c: Config) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let own = profile_name(c)
+    let (first, rest): (Vec<(str, str)>, Vec<(str, str)>) = ([], [])
+    let names: Vec<str> = ["default"]
+    for n in profile_list(c) { names.push(n.clone()) }
+    for i in 0..names.len() {
+        let n = names[i].clone()
+        if n != own && !c.flag_at("wake_word.profile_routing", true) { continue }
+        let o = c.clone()
+        if n != own {
+            o.home = if n == "default" { main_home(c.home) } else { "${main_home(c.home)}/profiles/$n" }
+            o.session_puts = []
+            o = o.reload()
+            // The default agent answers unless it was turned off there.
+            let on = o.flag_at("wake_word.enabled", n == "default")
+            if !on { continue }
+        }
+        if o.at("wake_word.phrase", "").trim().is_empty() { rest.push((phrase_of(o, n), n)) } else { first.push((phrase_of(o, n), n)) }
+    }
+    first.append_cloned(rest)
+    first
+}
+
+pub struct HarkCheck { pub engine: str, pub phrase: str, pub client: bool, pub local: bool, pub hint: str, pub available: bool, pub deps: bool }
+
+/// Whether the wake word can work, and what is missing. `remote` is for a client that can send its own sound,
+/// which is then used when there is no microphone here.
+pub fn hark_check(c: Config, remote: bool) -> HarkCheck needs { Sys } {
+    let engine = hark_engine(c)
+    let want = std.text.ascii_lower_str(c.at("wake_word.capture", "auto").trim())
+    let g = gear_of(c)
+    let deaf = g.lacks(true)
+    let local = deaf.is_empty() && g.devices().any({ d => d.input })
+    let client = want == "client" || want == "remote" || want == "external" || want != "local" && remote && !local
+    let k = HarkCheck { engine, phrase: hark_phrase(c), client, local, hint: "", available: false, deps: false }
+    if k.engine.is_empty() { k.hint = "Unknown wake_word provider: '${clip(c.at("wake_word.provider", ""), 40)}'. Use openwakeword, sherpa or porcupine."; return k }
+    k.deps = hark_here(c, k.engine)
+    let parts: Vec<str> = []
+    if !stt_missing(c).is_empty() { parts.push("speech-to-text") }
+    if !tts_ready(c) { parts.push("text-to-speech") }
+    k.hint = if !hark_runs(k.engine) { "The ${k.engine} wake engine is not supported on this platform. Set wake_word.provider to sherpa or porcupine." } else if k.engine == "porcupine" && c.secret("PORCUPINE_ACCESS_KEY").trim().is_empty() { "Set PORCUPINE_ACCESS_KEY (free key at https://console.picovoice.ai)." } else if !k.deps && hark_base_python(c) is .None { "The wake word engine is a Python package, and python3 was not found. Install Python 3.10 or newer." } else if !client && !deaf.is_empty() { deaf } else if !parts.is_empty() { "Wake word needs ${std.text.join(parts, " and ")} configured: run `bhermes media`, or open Settings, Voice." } else { "" }
+    k.available = k.hint.is_empty()
+    k
+}
+
+fn hark_on(c: Config) -> bool { c.flag_at("wake_word.enabled", false) }
+
+/// Whether `surface` (cli, tui, gui) may have the listener.
+pub fn hark_surface(c: Config, surface: str) -> bool {
+    let want = std.text.ascii_lower_str(c.at("wake_word.surface", "auto").trim())
+    want.is_empty() || want == "auto" || want == surface
+}
+
+fn hark_opts(c: Config, engine: str, phrase: str) -> str needs { std.sys.Fs } {
+    let o = Obj.new()
+    let named = c.at("wake_word.openwakeword.model", "").trim()
+    o.text("engine", engine)
+    o.text("model", if text_in(std.text.ascii_lower_str(named), ["", "hey_hermes", "hey hermes", "hermes"]) { "${hark_dir(c)}/hey_hermes.tflite" } else { named })
+    o.text("phrase", phrase)
+    o.raw("phrases", if engine == "sherpa" { json_array(hark_phrases(c).map({ x => "[${js(x.0)},${js(x.1)}]" })) } else { "[]" })
+    o.raw("sensitivity", "${std.num.clamp(parsed_f64(c.at("wake_word.sensitivity", "0.6")) ?? 0.6, 0.0, 1.0)}")
+    o.num("confirm", std.num.clamp(parsed_i64(c.at("wake_word.confirmation_frames", "3")) ?? 3, 1, 10))
+    o.text("keyword", first_text([c.at("wake_word.porcupine.keyword", "").trim(), "jarvis"]))
+    let model = c.at("wake_word.sherpa.model_dir", "").trim()
+    o.text("model_dir", if model.is_empty() { "" } else { full_path(c, c.home, model) })
+    o.text("cache", hark_dir(c))
+    o.done()
+}
+
+// ── the listener ────────────────────────────────────────────────────────────────────────────────
+
+pub fn hark_edit(num: u64, f: |mut Hark| -> ()) needs { Hub } { Hub.edit({ mut h => for i in 0..h.harks.len() { if h.harks[i].num == num { f(mut h.harks[i]) } } }) }
+
+fn hark_get(num: u64) -> Option<Hark> needs { Hub } {
+    let out: Option<Hark> = .None
+    hark_edit(num, { mut k => out = .Some(k.clone()) })
+    out
+}
+
+/// The listener that somebody has now.
+pub fn hark_now() -> Option<Hark> needs { Hub } {
+    let out: Option<Hark> = .None
+    Hub.edit({ mut h => for k in h.harks { if !k.close { out = .Some(k.clone()) } } })
+    out
+}
+
+/// Starts a listener and waits until it hears. The packages must be there.
+pub fn hark_start(k: Hark) -> std.Result<Hark, HarkFault> needs { Hub, std.sys.Clock, std.tasks.Tasks } {
+    let num = hark_begin(k)
+    let end = now_ms() + 300_000
+    while now_ms() < end && !std.tasks.scope_cancelled() {
+        match hark_state(num) {
+            .Ok(y) => if y.ready { return .Ok(y) }
+            .Err(f) => return .Err(f)
+        }
+        gw_nap(30)
+    }
+    hark_edit(num, { mut y => y.close = true })
+    .Err(HarkFault { kind: "broken", why: "The wake word engine did not start." })
+}
+
+/// The listener as it is, or why it has ended.
+pub fn hark_state(num: u64) -> std.Result<Hark, HarkFault> needs { Hub } {
+    let out: std.Result<Hark, HarkFault> = .Err(HarkFault { kind: "broken", why: "The wake word listener has ended." })
+    Hub.edit({ mut h =>
+        for f in h.hark_faults { if f.0 == num { out = .Err(f.1.clone()) } }
+        for y in h.harks { if y.num == num { out = .Ok(y.clone()) } }
+    })
+    out
+}
+
+/// Starts a listener and gives its number. One for the terminal fetches its packages by itself.
+pub fn hark_begin(k: Hark) -> u64 needs { Hub, std.sys.Clock } {
+    let x = k.clone()
+    Hub.edit({ mut h =>
+        for i in 0..h.harks.len() { h.harks[i].close = true }
+        h.hark_faults = []
+        h.opened += 1
+        x.num = h.opened
+        x.since = now_ms()
+        h.harks.push(x.clone())
+    })
+    Hub.job(x.num)
+    x.num
+}
+
+/// Runs the listener with this number. False when there is none.
+pub fn run_hark(num: u64) -> bool needs { Hub, Sys } {
+    let .Some(k) = hark_get(num) else { return false }
+    let why = hark_locked(k)
+    Hub.edit({ mut h =>
+        h.harks = h.harks.filter({ x => x.num != num })
+        if why is .Some(f) { h.hark_faults.push((num, f.clone())) }
+    })
+    true
+}
+
+/// One microphone, one listener: another program of this home folder may have it.
+fn hark_locked(k: Hark) -> Option<HarkFault> needs { Hub, Sys } {
+    let dir = "${k.cfg.home}/runtime"
+    let _: Option<()> = try make_private_dir(dir)
+    let end = now_ms() + 3000
+    loop {
+        match try std.sys.Fs.try_lock_path("$dir/wake-word.lock") {
+            .Err(e) => return .Some(HarkFault { kind: "broken", why: "$e" })
+            .Ok(got) => match move got {
+                .Some(lock) => {
+                    let why = hark_serve(k)
+                    std.sys.Fs.Lock.release(move lock)
+                    return why
+                }
+                .None => {}
+            }
+        }
+        // The one that was just closed needs a moment.
+        if now_ms() > end || hark_done(k) { return .Some(HarkFault { kind: "owned", why: "Another program listens for the wake word." }) }
+        gw_nap(50)
+    }
+    .None
+}
+
+fn hark_done(k: Hark) -> bool needs { Hub } {
+    let end = true
+    hark_edit(k.num, { mut x => end = x.close })
+    end || std.tasks.scope_cancelled() || k.slot != NO_SLOT && !client_here(k.slot, k.gen)
+}
+
+/// Whether it must let go of the microphone: it was told to, or a spoken turn on this computer has it.
+fn hark_rests(num: u64) -> bool needs { Hub } {
+    let rest = false
+    Hub.edit({ mut h =>
+        for x in h.harks { if x.num == num && (x.paused || x.lost) { rest = true } }
+        if h.talks.any({ t => t.kind == "record" && !t.over }) { rest = true }
+    })
+    rest
+}
+
+/// The program that hears, and what it has said so far.
+priv struct Hearer { child: std.sys.IoChild, rx: std.bytes.Bytes, gone: bool = false, fired: i64 = 0 }
+
+fn Hearer.give(mut p: Hearer, pcm: Vec<u8>) {
+    let n = pcm.len()
+    let all: Vec<u8> = [(n & 255).to_u8(), (n >> 8 & 255).to_u8(), (n >> 16 & 255).to_u8(), 0]
+    all.append_cloned(pcm)
+    if (try p.child.write_all(all.view_of())) is .Err(_) { p.gone = true }
+}
+
+/// The lines that came within `ms`.
+fn Hearer.lines(mut p: Hearer, ms: u64) -> Vec<std.json.Value> {
+    match try p.child.read_stdout_within(mut p.rx, ms * 1_000_000) {
+        .Ok(0) => p.gone = true
+        .Ok(_) => {}
+        .Err(e) => if !(e.kind is .TimedOut) { p.gone = true }
+    }
+    let out: Vec<std.json.Value> = []
+    loop {
+        let n = std.bytes.find_byte(p.rx.view_of(), 0, p.rx.len(), '\n')
+        if n >= p.rx.len() { break }
+        let v = json_value(std.text.from_utf8_lossy(p.rx.view_of()[0..n]))
+        p.rx.consume(n + 1)
+        if v.is_object() { out.push(v) }
+    }
+    if p.rx.len() > 1_000_000 { p.gone = true }
+    out
+}
+
+fn hark_serve(k: Hark) -> Option<HarkFault> needs { Hub, Sys } {
+    let c = k.cfg.clone()
+    if k.slot == NO_SLOT { let why = hark_ready(c, k.engine); if !why.is_empty() { return hark_broken(why) } }
+    let cmd = std.sys.command(hark_python(c))
+    cmd.args = ["-I", "-c", HARK_PY.clone(), hark_opts(c, k.engine, k.phrase)]
+    cmd.cwd = hark_dir(c)
+    cmd.env = .Some(hark_env(c, k.engine == "porcupine"))
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) { .Ok(x) => x, .Err(e) => return .Some(HarkFault { kind: "broken", why: "The wake word engine did not start: $e" }) }
+    let p = Hearer { child: move child, rx: std.bytes.Bytes.new() }
+    let why = hark_loop(k, mut p)
+    let Hearer { child, rx: _, gone: _, fired: _ } = move p
+    child.close_stdin()
+    let _: Option<Option<std.sys.Exit>> = try child.wait_within(1_000_000_000)
+    child.abort()
+    why
+}
+
+fn hark_broken(why: str) -> Option<HarkFault> { .Some(HarkFault { kind: "broken", why: why.clone() }) }
+
+fn hark_loop(k: Hark, mut p: Hearer) -> Option<HarkFault> needs { Hub, Sys } {
+    let ready = false
+    while !ready {
+        for v in p.lines(50) {
+            match arg_str(v, "event", "") {
+                "ready" => { ready = true; let (n, u) = (arg_i64(v, "frame_length", 1280), json_member(v, "unheard").encode()); hark_edit(k.num, { mut x => x.frame = n.to_u64(); x.unheard = u.clone() }) }
+                "error" => return .Some(HarkFault { kind: arg_str(v, "kind", "broken"), why: arg_str(v, "why", "The wake word engine failed."), unheard: if has_arg(v, "unheard") { json_member(v, "unheard").encode() } else { "[]" } })
+                _ => {}
+            }
+        }
+        if hark_done(k) { return .None }
+        if !ready && p.gone { return hark_broken("The wake word engine ended at once.") }
+    }
+    if k.client { hark_edit(k.num, { mut x => x.ready = true }) }
+    let (worked, tries): (bool, u64) = (false, 0)
+    while !hark_done(k) {
+        if p.gone { return hark_broken("The wake word engine has ended.") }
+        if hark_rests(k.num) { let _ = p.lines(40); hark_edit(k.num, { mut x => x.mic = []; x.silent = false }); tries = 0; continue }
+        // What was heard before the pause is forgotten.
+        p.give([])
+        if k.client { hark_hear(k, mut p); continue }
+        let (why, heard) = hark_mic(k, mut p)
+        if heard { worked = true; tries = 0 }
+        if hark_rests(k.num) || p.gone || hark_done(k) { continue }
+        if !worked { return hark_broken(first_text([why, "Timed out while opening the wake-word microphone."])) }
+        // After a spoken turn the device can be busy for a while.
+        let since: i64 = 0
+        hark_edit(k.num, { mut x => since = x.since })
+        tries += 1
+        if tries > 3 && now_ms() - since > 15_000 { hark_edit(k.num, { mut x => x.lost = true; x.trouble = first_text([why.clone(), "The microphone is gone."]) }); continue }
+        let until = now_ms() + if tries == 1 { 500 } else if tries == 2 { 1000 } else { 2000 }
+        while now_ms() < until && !hark_done(k) { gw_nap(50) }
+    }
+    .None
+}
+
+/// Listens to this computer's microphone until it has to stop. Why it ended, and whether sound came.
+fn hark_mic(k: Hark, mut p: Hearer) -> (str, bool) needs { Hub, Sys } {
+    let g = gear_of(k.cfg)
+    let own = device_at(k.cfg, "wake_word.input_device")
+    if !own.is_empty() { g.input = own }
+    let (why, heard) = ("", false)
+    let ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(BOX)
+    scope {
+        let rec = fork { sound.record(g, TALK_RATE, ch) }
+        let (began, still): (i64, u64) = (now_ms(), 0)
+        while !p.gone && !rec.is_finished() && !hark_rests(k.num) && !hark_done(k) {
+            let pcm: Vec<u8> = []
+            loop { match ch.try_recv() { .Ok(x) => pcm.append_cloned(x), .Err(_) => break } }
+            if pcm.is_empty() && !heard && now_ms() - began > 20_000 { break }
+            if !pcm.is_empty() {
+                if !heard { heard = true; hark_edit(k.num, { mut x => x.ready = true; x.trouble = "" }) }
+                let was = still
+                if pcm_peak(pcm.view_of()) <= HARK_QUIET { still += pcm.len() / 32 } else { still = 0 }
+                if still >= HARK_SILENT_MS && was < HARK_SILENT_MS || still == 0 && was >= HARK_SILENT_MS { let s = still > 0; hark_edit(k.num, { mut x => x.silent = s }) }
+                p.give(pcm)
+            }
+            hark_heard(k, mut p, 15)
+        }
+        std.sync.Channel.close(ch)
+        why = rec.join().ok() ?? ""
+    }
+    let _ = std.sync.Channel.into_vec(move ch)
+    (why, heard)
+}
+
+/// The same with the sound that a client sends.
+fn hark_hear(k: Hark, mut p: Hearer) needs { Hub, Sys } {
+    while !p.gone && !hark_rests(k.num) && !hark_done(k) {
+        let pcm: Vec<u8> = []
+        hark_edit(k.num, { mut x => pcm = std.mem.replace(mut x.mic, []) })
+        if !pcm.is_empty() { p.give(pcm) }
+        hark_heard(k, mut p, 20)
+    }
+}
+
+fn pcm_peak(b: [u8]) -> i64 {
+    let (most, i): (i64, u64) = (0, 0)
+    while i + 1 < b.len() {
+        let v = b[i].to_i64() + b[i + 1].to_i64() * 256
+        if v > 32767 { v = 65536 - v }
+        most = std.num.max(most, v)
+        i += 2
+    }
+    most
+}
+
+fn hark_heard(k: Hark, mut p: Hearer, ms: u64) needs { Hub, std.sys.Clock } {
+    for v in p.lines(ms) {
+        match arg_str(v, "event", "") {
+            "trouble" => { let why = arg_str(v, "why", ""); hark_edit(k.num, { mut x => x.trouble = why.clone() }) }
+            "wake" => {
+                // One phrase wakes once.
+                if p.fired > 0 && now_ms() - p.fired < 2000 { continue }
+                p.fired = now_ms()
+                let (phrase, who) = (first_text([arg_str(v, "phrase", ""), k.phrase.clone()]), arg_str(v, "profile", ""))
+                // It stops listening by itself: the one who started it says when to go on.
+                hark_edit(k.num, { mut x => x.paused = true; if x.slot == NO_SLOT { x.hits.push((phrase.clone(), who.clone())) } })
+                if k.slot != NO_SLOT { Hub.tell(k.slot, event_line("wake.detected", k.sid, "{\"phrase\":${js(phrase)},\"profile\":${if who.is_empty() { "null" } else { js(who) }},\"start_new_session\":${k.cfg.flag_at("wake_word.start_new_session", true)}}", 0)) }
+                return
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn hark_pause(num: u64, on: bool) needs { Hub, std.sys.Clock } { let now = now_ms(); hark_edit(num, { mut x => x.paused = on; if !on { x.lost = false; x.since = now } }) }
+
+pub fn hark_silent_hint(c: Config) -> str {
+    if mac_host() { return "Microphone delivers only silence. Grant the Hermes backend microphone access in System Settings > Privacy & Security > Microphone, then toggle the wake word." }
+    "Microphone delivers only silence from ${first_text([device_at(c, "wake_word.input_device"), device_at(c, "voice.input_device"), "system default"])}. Check the selected input device, then toggle the wake word."
+}
+
+// ── calls ───────────────────────────────────────────────────────────────────────────────────────
+
+/// What `config.yaml` has for the switch, as a word that a client can hand back.
+fn hark_saved(c: Config) -> str needs { std.sys.Fs } {
+    let v = c.reload().at("wake_word.enabled", "").trim()
+    if v.is_empty() || v == "null" { "null" } else if v == "true" || v == "false" { v } else { js(v) }
+}
+
+fn hark_owner(field: str, ok: bool) -> str { "{\"$field\":$ok,\"reason\":${if ok { "null" } else { "\"not_owner\"" }}}" }
+fn hark_no(reason: str, more: str) -> str { "{\"started\":false,\"reason\":${js(reason)}$more}" }
+
+/// `wake.*`. `.None` for a name that is not one of them.
+pub fn hark_rpc(w: Caller, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys } fails { RpcError } {
+    let mine: Option<Hark> = match hark_now() { .Some(k) => if k.slot == w.slot && k.gen == w.gen { .Some(k) } else { .None }, .None => .None }
+    .Some(match method {
+        "wake.start" => hark_call(w, p)?
+        "wake.stop" => {
+            if mine is .Some(k) { hark_edit(k.num, { mut x => x.close = true }) }
+            let off = arg_bool(p, "persist", false) && hark_on(w.cfg) && save_setting_server(w.cfg, "wake_word.enabled", "false").is_empty()
+            "{\"stopped\":${mine is .Some(_)},\"reason\":${if mine is .Some(_) { "null" } else { "\"not_owner\"" }},\"disabled_persisted\":$off}"
+        }
+        "wake.pause" | "wake.resume" => {
+            let on = method == "wake.pause"
+            if mine is .Some(k) { hark_pause(k.num, on) }
+            hark_owner(if on { "paused" } else { "resumed" }, mine is .Some(_))
+        }
+        "wake.feed" => {
+            let text = first_text([arg_str(p, "pcm", ""), arg_str(p, "pcm_b64", "")]).trim()
+            if text.is_empty() { fail rpc_err(4001, "wake.feed requires base64 pcm") }
+            let pcm = pcm_of(text)
+            if pcm.is_empty() { fail rpc_err(4001, "invalid base64 pcm") }
+            if pcm.len() > 64_000 { fail rpc_err(4001, "pcm frame too large") }
+            let rate = arg_i64(p, "sample_rate", 0)
+            if rate != 0 && rate != 16_000 || pcm.len() % 2 != 0 { fail rpc_err(4001, "wake.feed only accepts 16 kHz PCM") }
+            let fed = false
+            // Sound that nobody has taken yet is dropped, so that it stays with the speaker.
+            if mine is .Some(k) { hark_edit(k.num, { mut x => if x.client && !x.paused { fed = true; if x.mic.len() > 160_000 { x.mic = [] }; x.mic.append_cloned(pcm) } }) }
+            hark_owner("fed", fed)
+        }
+        "wake.status" => hark_status(w, p, mine)
+        _ => return .None
+    })
+}
+
+fn hark_remote(p: std.json.Value) -> bool { let s = arg_str(p, "surface", ""); s == "gui" || s == "desktop" || arg_bool(p, "client_capture", false) }
+
+fn hark_status(w: Caller, p: std.json.Value, mine: Option<Hark>) -> str needs { Hub, Sys } {
+    let c = w.cfg.reload()
+    let (k, o) = (hark_check(c, hark_remote(p)), Obj.new())
+    let now = mine ?? Hark { slot: 0, surface: "", cfg: c.clone(), engine: "", phrase: "", client: k.client }
+    let listening = mine is .Some(_) && now.ready && !now.paused && !now.lost
+    let hint = first_text([k.hint.clone(), if listening && now.silent { hark_silent_hint(c) } else { "" }, if !now.trouble.is_empty() && !now.lost { "The wake engine fails on every frame, so the phrase cannot be detected: ${now.trouble}" } else { now.trouble.clone() }])
+    o.flag("listening", listening)
+    o.flag("owned_by_caller", mine is .Some(_))
+    o.raw("owner_surface", match hark_now() { .Some(x) => js(x.surface), .None => "null" })
+    o.text("phrase", k.phrase)
+    o.text("provider", k.engine)
+    o.text("configured_surface", first_text([c.at("wake_word.surface", ""), "auto"]))
+    o.raw("input_device", "{\"selector\":${js(first_text([device_at(c, "wake_word.input_device"), device_at(c, "voice.input_device")]))}}")
+    o.flag("available", k.available)
+    o.text("hint", hint)
+    o.flag("enabled", hark_on(c))
+    o.flag("audio_silent", listening && now.silent)
+    o.text("engine_error", if listening { now.trouble.clone() } else { "" })
+    o.text("capture", if now.client { "client" } else { "local" })
+    o.flag("local_input_available", k.local)
+    o.raw("unheard", now.unheard)
+    o.num("sample_rate", 16000)
+    o.num("frame_length", now.frame.to_i64())
+    o.done()
+}
+
+/// `wake.start`. A refusal leaves the settings as they are; the switch is written only once it listens.
+fn hark_call(w: Caller, p: std.json.Value) -> str needs { Hub, Sys } fails { RpcError } {
+    let c = w.cfg.reload()
+    let surface = first_text([std.text.ascii_lower_str(arg_str(p, "surface", "").trim()), "auto"])
+    let k = hark_check(c, hark_remote(p))
+    let capture = if k.client { "client" } else { "local" }
+    if !k.available { return hark_no("unavailable", ",\"hint\":${js(k.hint)},\"capture\":\"$capture\"") }
+    let enable = arg_bool(p, "persist", false) && !hark_on(c)
+    let saved = hark_saved(c)
+    if enable && !arg_str(p, "persist_if", "").is_empty() && arg_str(p, "persist_if", "") != saved { return hark_no("disabled_elsewhere", "") }
+    if !enable && !hark_on(c) { return hark_no("disabled", "") }
+    if !hark_surface(c, surface) { return hark_no("disabled_for_surface", "") }
+    if hark_now() is .Some(x) && !(x.slot == w.slot && x.gen == w.gen) && (x.slot == NO_SLOT || client_here(x.slot, x.gen)) { return hark_no("owned", ",\"owner_surface\":${js(x.surface)}") }
+    let why = hark_ready(c, k.engine)
+    if !why.is_empty() { fail rpc_err(5026, why) }
+    match hark_start(Hark { slot: w.slot, gen: w.gen, surface: surface.clone(), sid: arg_str(p, "session_id", ""), cfg: c.clone(), engine: k.engine.clone(), phrase: k.phrase.clone(), client: k.client }) {
+        .Err(f) => match f.kind {
+            "owned" => hark_no("owned", ",\"owner_surface\":null")
+            "unheard" => hark_no("unheard", ",\"unheard\":${f.unheard}")
+            "misconfigured" => hark_no("misconfigured", ",\"hint\":${js(f.why)}")
+            _ => fail rpc_err(5026, f.why)
+        }
+        .Ok(h) => {
+            let wrote = ",\"enabled_persisted\":false"
+            if enable {
+                // Somebody may have decided otherwise meanwhile. The later choice holds.
+                let now = hark_saved(c)
+                if now != saved {
+                    if !hark_on(c.reload()) { hark_edit(h.num, { mut x => x.close = true }); return hark_no("disabled_elsewhere", "") }
+                } else {
+                    let why = save_setting_server(c, "wake_word.enabled", "true")
+                    wrote = if why.is_empty() { ",\"enabled_persisted\":true" } else { ",\"enabled_persisted\":false,\"persist_error\":${js(why)},\"persist_if\":${js(saved)}" }
+                }
+            }
+            "{\"started\":true,\"phrase\":${js(h.phrase)},\"provider\":${js(h.engine)},\"owner_surface\":${js(surface)},\"capture\":\"$capture\"$wrote,\"unheard\":${h.unheard},\"sample_rate\":16000,\"frame_length\":${h.frame}}"
+        }
+    }
+}
+
+test "the wake word's engines and phrases" {
+    provide { std.sys.Host } {
+        let c = test_config("hark")
+        assert hark_engine(c) == "openwakeword" && hark_phrase(c) == "hey hermes" && !hark_on(c)
+        for w in [("kws", "sherpa"), ("OWW", "openwakeword"), ("porcupine", "porcupine"), ("other", "")] { c.put("wake_word.provider", w.0); assert hark_engine(c) == w.1 }
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        for n in ["nova", "quiet", "twin"] { std.sys.Fs.make_dir_all("${c.home}/profiles/$n")? }
+        std.sys.Fs.write_atomic("${c.home}/profiles/nova/config.yaml", "wake_word:\n  enabled: true\n")?
+        std.sys.Fs.write_atomic("${c.home}/profiles/twin/config.yaml", "wake_word:\n  enabled: true\n  phrase: hey hermes\n")?
+        assert hark_phrases(c) == [("hey hermes", "twin"), ("hey hermes", "default"), ("hey nova", "nova")]
+        c.put("wake_word.profile_routing", "false")
+        assert hark_phrases(c) == [("hey hermes", "default")]
+        let quiet = c.clone()
+        quiet.home = "${c.home}/profiles/quiet"
+        quiet.session_puts = []
+        quiet.yaml_text = ""
+        quiet.put("wake_word.provider", "sherpa")
+        assert hark_phrase(quiet) == "hey quiet" && hark_phrases(quiet).contains(("hey quiet", "quiet"))
+        std.sys.Fs.write_atomic("${c.home}/config.yaml", "wake_word:\n  enabled: false\n")?
+        assert !hark_phrases(quiet).any({ x => x.1 == "default" })
+        c.put("wake_word.surface", "tui")
+        assert hark_surface(c, "tui") && !hark_surface(c, "gui")
+        let o = json_value(hark_opts(c, "openwakeword", "hey hermes"))
+        assert arg_str(o, "model", "").ends_with("/cache/wakewords/hey_hermes.tflite") && arg_i64(o, "confirm", 0) == 3
+        assert pcm_of(HARK_MODEL).len() == 206_764 && pcm_peak([0u8, 128, 5, 0]) == 32768
+    }
+}
