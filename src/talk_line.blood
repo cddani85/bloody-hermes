@@ -1,0 +1,283 @@
+/// The connection of a live voice. xAI, ElevenLabs and Google take a WebSocket with sound in JSON.
+/// GPT-Live takes WebRTC only, which a small Node program does with werift (MIT) and the Opus codec
+/// opusscript (MIT): it is given sound and events as JSON lines and gives the same back. Its packages are
+/// fetched once, when somebody first starts GPT-Live.
+namespace bhermes
+
+const RTC_PACKAGE: str = r#"{"name":"bhermes-live-voice","private":true,"type":"module","dependencies":{"opusscript":"0.1.1","werift":"0.29.5"}}"#
+
+const RTC_SCRIPT: str = r#"import { createRequire } from 'node:module';
+import readline from 'node:readline';
+import { RTCPeerConnection, RTCRtpCodecParameters, MediaStreamTrack, RtpPacket, RtpHeader } from 'werift';
+const OpusScript = createRequire(import.meta.url)('opusscript');
+const opts = JSON.parse(process.argv[2] || '{}');
+const tell = o => process.stdout.write(JSON.stringify(o) + '\n');
+const end = why => { tell({ event: 'over', why: String(why) }); setTimeout(() => process.exit(0), 50); };
+process.on('uncaughtException', e => end(e && e.message || e));
+process.on('unhandledRejection', e => end(e && e.message || e));
+const RATE = 48000, FRAME = 960, BYTES = FRAME * 2;
+const pc = new RTCPeerConnection({
+  codecs: { audio: [new RTCRtpCodecParameters({ mimeType: 'audio/opus', clockRate: RATE, channels: 2, parameters: 'minptime=10;useinbandfec=1' })] },
+  iceServers: opts.ice || [], ...(opts.local ? { iceAdditionalHostAddresses: ['127.0.0.1'] } : {}),
+});
+const mic = new MediaStreamTrack({ kind: 'audio' });
+const way = pc.addTransceiver(mic, { direction: 'sendrecv' });
+const line = pc.createDataChannel('oai-events');
+const enc = new OpusScript(RATE, 1, OpusScript.Application.VOIP), dec = new OpusScript(RATE, 1, OpusScript.Application.AUDIO);
+let waiting = Buffer.alloc(0), seq = Math.floor(Math.random() * 30000), stamp = Math.floor(Math.random() * 1e9), live = false, next = 0;
+const ssrc = way.sender.ssrc;
+const silence = Buffer.alloc(BYTES);
+const beat = () => {
+  const now = performance.now();
+  if (!next || now - next > 500) next = now;
+  while (next <= now) {
+    next += 20;
+    let pcm = silence;
+    if (waiting.length >= BYTES) { pcm = waiting.subarray(0, BYTES); waiting = waiting.subarray(BYTES); }
+    const body = Buffer.from(enc.encode(pcm, FRAME));
+    seq = (seq + 1) & 65535; stamp = (stamp + FRAME) >>> 0;
+    mic.writeRtp(new RtpPacket(new RtpHeader({ sequenceNumber: seq, timestamp: stamp, payloadType: way.codecs[0]?.payloadType ?? 111, ssrc, marker: false }), body));
+  }
+};
+const heard = track => track.onReceiveRtp.subscribe(p => {
+  if (!p.payload.length) return;
+  let pcm;
+  try { pcm = Buffer.from(dec.decode(p.payload)); } catch { return; }
+  // 48 kHz to 24 kHz: each pair becomes its mean.
+  const out = Buffer.alloc(pcm.length >> 1 & ~1);
+  let loud = false;
+  for (let i = 0; i + 1 < out.length; i += 2) { const v = (pcm.readInt16LE(i * 2) + pcm.readInt16LE(i * 2 + 2)) >> 1; if (v > 24 || v < -24) loud = true; out.writeInt16LE(v, i); }
+  // Silence between the sentences is no sound that has to be played.
+  if (loud) tell({ event: 'audio', data: out.toString('base64') });
+});
+pc.onTrack.subscribe(heard);
+way.onTrack?.subscribe?.(heard);
+line.onMessage.subscribe(m => { let v; try { v = JSON.parse(m.toString()); } catch { return; } tell({ event: 'message', value: v }); });
+line.stateChanged.subscribe(s => { if (s === 'open' && !live) { live = true; setInterval(beat, 10); tell({ event: 'open' }); } if (s === 'closed') end('the voice has hung up'); });
+pc.connectionStateChange.subscribe(s => { if (s === 'failed' || s === 'disconnected' || s === 'closed') end('the connection was lost'); });
+const send = o => { if (live) line.send(JSON.stringify(o)); };
+readline.createInterface({ input: process.stdin }).on('line', async l => {
+  let o; try { o = JSON.parse(l); } catch { return; }
+  if (o.op === 'audio') { if (live && waiting.length < BYTES * 100) waiting = Buffer.concat([waiting, Buffer.from(o.data, 'base64')]); }
+  else if (o.op === 'event') send(o.event);
+  else if (o.op === 'answer') { try { await pc.setRemoteDescription({ type: 'answer', sdp: o.sdp }); } catch (e) { end('the answer of the voice cannot be read: ' + e.message); } setTimeout(() => { if (!live) end('no connection for sound (UDP may be blocked here)'); }, 20000); }
+}).on('close', () => { try { pc.close(); } catch {} process.exit(0); });
+const offer = await pc.createOffer();
+await pc.setLocalDescription(offer);
+await Promise.race([new Promise(r => { if (pc.iceGatheringState === 'complete') r(); else pc.iceGatheringStateChange.subscribe(s => s === 'complete' && r()); }), new Promise(r => setTimeout(r, 3000))]);
+tell({ event: 'offer', sdp: pc.localDescription.sdp });
+"#
+
+fn rtc_job() -> NodeJob { NodeJob { name: "live-voice", script: RTC_SCRIPT.clone(), package: RTC_PACKAGE.clone(), opts: "{}" } }
+
+/// What stands in the way of GPT-Live on this computer, or "". Missing packages do not: they are fetched.
+pub fn rtc_missing(c: Config) -> str needs { std.sys.Fs } {
+    let why = node_missing(c, rtc_job())
+    if why.starts_with("the packages") { if node_program(c, "npm") is .None { "npm is not installed, and GPT-Live needs two packages" } else { "" } } else { why }
+}
+
+fn history_of(t: VoiceTalk, m: Mind) -> Vec<(str, str)> {
+    let all = t.ask.history.clone()
+    for x in m.turns { all.push(x.clone()) }
+    all
+}
+
+/// Hands out what has gathered: frames to `send`, the rest to the owner of the talk. False when a frame
+/// could not be sent.
+fn talk_flush(id: str, mut m: Mind) needs { Hub } {
+    let outs = std.mem.replace(mut m.outs, [])
+    if !outs.is_empty() { talk_edit(id, { mut t => for x in outs { t.outs.push(x.clone()) } }) }
+}
+
+/// What the owner handed in since the last look.
+fn talk_gather(id: str, mut m: Mind, now: i64, limit: f64) needs { Hub } {
+    let told: Vec<TalkIn> = []
+    talk_edit(id, { mut t => told = std.mem.replace(mut t.told, []) })
+    for x in told { m.told(x, now) }
+    let pcm = talk_mic(id)
+    m.mic(pcm, now, limit)
+}
+
+/// Runs a live voice until it is closed, somebody says the stop phrase or the service gives up. A lost
+/// connection is made again with what was said so far.
+pub fn run_live_voice(t: VoiceTalk) needs { Chat, Api, Hub } {
+    let c = t.cfg.clone()
+    let at = talk_section(t.engine)
+    let multiple = std.num.max(1.0, seconds_at(c, "voice.barge_in_threshold_multiplier", 3.0))
+    let limit = if c.flag_at("voice.barge_in", true) { std.num.clamp(200.0 * multiple, 1500.0, 4000.0) } else { 1_000_000.0 }
+    let m = Mind { engine: t.engine.clone(), greeting: talk_greeting(c), full_duplex: c.flag_at("$at.full_duplex", false), stops: stop_phrases(c) }
+    let (tries, idle): (i64, i64) = (0, if t.engine == "grok-live" { (seconds_at(c, "$at.idle_pause_seconds", 120.0) * 1000.0).to_i64() } else { 0 })
+    let (why, bad) = ("", false)
+    m.look(now_ms())
+    talk_flush(t.id, mut m)
+    loop {
+        if talk_closing(t.id) { break }
+        let began = now_ms()
+        let ask = t.ask.clone()
+        ask.history = history_of(t, m)
+        ask.handle = m.handle.clone()
+        m.loud_at = began
+        let end = if t.engine == "gpt-live" { rtc_talk(t, ask, mut m, limit) } else { socket_talk(t, ask, mut m, limit, idle) }
+        let again = m.again.clone()
+        m.lost(now_ms())
+        talk_flush(t.id, mut m)
+        match end {
+            .Ok(x) => {
+                if x == "paused" {
+                    talk_say(t.id, .State { now: "paused" })
+                    if !talk_wakes(t.id, 300.0) { break }
+                    m.state = ""
+                    continue
+                }
+                if again.is_empty() { why = x; break }
+            }
+            .Err(e) => {
+                if !e.retry { why = e.why; bad = true; break }
+                // A connection that held for a while counts anew. A handle that is refused is given up.
+                if now_ms() - began > 60_000 { tries = 0 } else { m.handle = "" }
+                tries += 1
+                if tries > 4 { why = e.why; bad = true; break }
+                let wait = now_ms() + std.num.min(8000, 500 * (1 << tries.to_u64()).to_i64())
+                while now_ms() < wait && !talk_closing(t.id) { gw_nap(50) }
+            }
+        }
+    }
+    if !m.over || bad { m.tell(.Over { why: why.clone(), bad }) }
+    talk_flush(t.id, mut m)
+    talk_edit(t.id, { mut x => x.over = true })
+}
+
+/// Waits until somebody speaks. False when the talk ends before that. The first words are kept.
+fn talk_wakes(id: str, limit: f64) -> bool needs { Hub, Chat } {
+    let kept: Vec<u8> = []
+    while !talk_closing(id) {
+        gw_nap(40)
+        let pcm = talk_mic(id)
+        let told = false
+        talk_edit(id, { mut t => told = !t.told.is_empty() })
+        kept.append_cloned(pcm)
+        if kept.len() > 32_000 { kept = kept[kept.len() - 32_000..].to_vec() }
+        if told || loudness(pcm.view_of()) > limit {
+            talk_edit(id, { mut t => let all = kept.clone(); all.append_cloned(t.mic); t.mic = all })
+            return true
+        }
+    }
+    false
+}
+
+fn grant_fault(e: TalkFault) -> ChatError { ChatError { why: e.why.clone(), retry: e.status == 502 && e.key.is_empty() && e.why.contains("could not reach") } }
+
+/// One connection over a WebSocket. `.Ok` has the reason for an end that was wanted, "paused" when nobody
+/// has spoken for `idle` milliseconds.
+fn socket_talk(t: VoiceTalk, ask: TalkAsk, mut m: Mind, limit: f64, idle: i64) -> std.Result<str, ChatError> needs { Chat, Api, Hub } {
+    let g = match try talk_grant(t.cfg, t.engine, ask) { .Ok(g) => g, .Err(e) => return .Err(grant_fault(e)) }
+    let own = g.url.starts_with("ws://")
+    let (url, subs): (str, str) = match t.engine {
+        "gemini-live" => ("${g.url}?access_token=${chat_url_part(g.token)}", "")
+        "elevenlabs-live" => (g.url.clone(), "realtime, openai-insecure-api-key.${g.token}")
+        _ => (g.url.clone(), "xai-client-secret.${g.token}")
+    }
+    let s = match try socket_open_as(url, [], subs, own) { .Ok(s) => s, .Err(e) => return .Err(ChatError { why: scrub(e.why, [g.token.clone()]), retry: true }) }
+    m.tell(.Ready { engine: g.engine, model: g.model, voice: g.voice, moved: g.moved })
+    m.begin(g.update, now_ms())
+    let (opened, fed) = (now_ms(), now_ms())
+    let end: std.Result<str, ChatError> = .Ok("closed")
+    loop {
+        if talk_closing(t.id) || m.over { break }
+        if !m.again.is_empty() && m.say.is_empty() && !m.answering { break }
+        let now = now_ms()
+        talk_gather(t.id, mut m, now, limit)
+        m.tick(now)
+        if m.wire.is_empty() && m.ready && now - fed > 20_000 { m.append(quiet_of(640)) }
+        let wire = std.mem.replace(mut m.wire, [])
+        if !wire.is_empty() { fed = now }
+        for w in wire { if (try socket_send(mut s, w)) is .Err(e) { end = .Err(e); break } }
+        talk_flush(t.id, mut m)
+        if end is .Err(_) { break }
+        if !m.ready && now - opened > 20_000 { end = .Err(ChatError { why: "${talk_label(t.engine)} did not answer", retry: true }); break }
+        if idle > 0 && m.ready && !m.busy && !m.answering && m.say.is_empty() && m.play_end < now && now - m.loud_at > idle { end = .Ok("paused"); break }
+        match try socket_take(mut s, 20) {
+            .Ok(x) => if !x.is_empty() { m.hear(json_value(x), now_ms()) }
+            .Err(e) => {
+                let said = scrub(e.why, [g.token.clone()])
+                // 1007 and 1008 are refusals: the same frames would be refused again.
+                end = .Err(ChatError { why: "${talk_label(t.engine)}: $said", retry: !re_has(said, r#"closed (1007|1008|4001|4003)|(?i)quota|billing"#) })
+                break
+            }
+        }
+    }
+    talk_flush(t.id, mut m)
+    http.WsConn.close(move s, .Status { code: 1000, reason: "" }, 500)
+    end
+}
+
+/// The same through the program that speaks WebRTC.
+fn rtc_talk(t: VoiceTalk, ask0: TalkAsk, mut m: Mind, limit: f64) -> std.Result<str, ChatError> needs { Chat, Api, Hub } {
+    let (c, job) = (t.cfg.clone(), rtc_job())
+    // No use to fetch packages for somebody who is not signed in.
+    let state = talk_state(c, "gpt-live")
+    if !state.ready { return .Err(ChatError { why: "GPT-Live needs a credential: ${state.why}" }) }
+    if !node_missing(c, job).is_empty() { m.tell(.Show { text: "GPT-Live needs two small packages (werift, opusscript). npm fetches them once…" }); talk_flush(t.id, mut m) }
+    if (try node_ready(c, job)) is .Err(e) { return .Err(ChatError { why: "GPT-Live: ${e.why}" }) }
+    let cmd = std.sys.command(node_itself(c, job) ?? "node")
+    let local = bare_url(first_text([c.at("voice.gpt_live.base_url", ""), c.secret("BHERMES_CODEX_BASE_URL")])).starts_with("http://127.0.0.1")
+    cmd.args = ["bridge.mjs", "{\"local\":$local}"]
+    cmd.cwd = node_dir(c, job.name)
+    cmd.env = .Some(node_vars(c))
+    let p = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) { .Ok(p) => p, .Err(e) => return .Err(ChatError { why: "node did not start: $e" }) }
+    let rx = std.bytes.Bytes.new()
+    let (open, opened) = (false, now_ms())
+    let end: std.Result<str, ChatError> = .Ok("closed")
+    loop {
+        if talk_closing(t.id) || m.over || !m.again.is_empty() { break }
+        let now = now_ms()
+        talk_gather(t.id, mut m, now, limit)
+        m.live_quiet(now)
+        m.tick(now)
+        if open {
+            let wire = std.mem.replace(mut m.wire, [])
+            for w in wire { if (try p.write_all(std.bytes.of_str("$w\n").view_of())) is .Err(_) { end = .Err(ChatError { why: "the voice program has ended", retry: true }); break } }
+        }
+        talk_flush(t.id, mut m)
+        if end is .Err(_) { break }
+        if !m.ready && now - opened > 75_000 { end = .Err(ChatError { why: "GPT-Live did not answer", retry: true }); break }
+        match try p.read_stdout_within(mut rx, 20_000_000) {
+            .Ok(0) => { end = .Err(ChatError { why: "the voice program has ended", retry: true }); break }
+            .Ok(_) => {}
+            .Err(e) => if !(e.kind is .TimedOut) { end = .Err(ChatError { why: "$e", retry: true }); break }
+        }
+        let stop = false
+        loop {
+            let n = std.bytes.find_byte(rx.view_of(), 0, rx.len(), '\n')
+            if n >= rx.len() { break }
+            let v = json_value(std.text.from_utf8_lossy(rx.view_of()[0..n]))
+            rx.consume(n + 1)
+            match arg_str(v, "event", "") {
+                "audio" => m.sounds(pcm_of(arg_str(v, "data", "")), now_ms())
+                "message" => m.hear(json_member(v, "value"), now_ms())
+                "open" => { open = true; m.begin("", now_ms()); if m.frameless { m.works(now_ms()) } }
+                "over" => { end = .Err(ChatError { why: "GPT-Live: ${clip(arg_str(v, "why", ""), 300)}", retry: true }); stop = true; break }
+                "offer" => {
+                    let ask = ask0.clone()
+                    ask.sdp = arg_str(v, "sdp", "")
+                    match try talk_grant(c, "gpt-live", ask) {
+                        .Err(e) => { end = .Err(grant_fault(e)); stop = true; break }
+                        .Ok(g) => {
+                            m.frameless = g.frameless
+                            m.tell(.Ready { engine: g.engine, model: g.model, voice: g.voice, moved: g.moved })
+                            let _: Option<()> = try p.write_all(std.bytes.of_str("{\"op\":\"answer\",\"sdp\":${js(g.sdp)}}\n").view_of())
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if stop { break }
+    }
+    talk_flush(t.id, mut m)
+    if open { let _: Option<()> = try p.write_all(std.bytes.of_str("{\"op\":\"event\",\"event\":{\"type\":\"session.close\"}}\n").view_of()); gw_nap(50) }
+    p.close_stdin()
+    let _: Option<Option<std.sys.Exit>> = try p.wait_within(1_500_000_000)
+    p.abort()
+    end
+}
