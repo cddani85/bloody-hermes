@@ -77,7 +77,7 @@ if (!line) { console.error('no server', srv.out, srv.err); process.exit(1) }
 await bridge(PORT, `ws://127.0.0.1:${line[1]}/api/ws?token=${TOKEN}`)
 const out = process.env.OUT || fs.mkdtempSync(path.join(h.dir, 'out-'))
 // Nothing may open a browser on the machine of a test.
-const bin = path.join(h.dir, 'bin'); fs.mkdirSync(bin); fs.writeFileSync(path.join(bin, 'xdg-open'), `#!/bin/sh\necho "$1" >> ${h.dir}/opened\n`, { mode: 0o755 })
+const bin = path.join(h.dir, 'bin'); fs.mkdirSync(bin); for (const x of ['xdg-open', 'open']) fs.writeFileSync(path.join(bin, x), `#!/bin/sh\necho "$1" >> ${h.dir}/opened\n`, { mode: 0o755 })
 const ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/TOKEN|KEY|SECRET|PROXY|^GIT_/i.test(k)))
 async function app(name, steps, route = 'settings/providers', more = []) {
   if (process.env.ONLY && process.env.ONLY !== name) return false

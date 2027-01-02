@@ -6,7 +6,7 @@ import { PORT, BIN, ok, done, model, home } from './lib.mjs'
 const APP = process.env.DESKTOP || fileURLToPath(new URL('../../desktop/bhermes-desktop', import.meta.url))
 await model(PORT)
 const h = home('settings', PORT), out = process.env.OUT || fs.mkdtempSync(path.join(h.dir, 'out-'))
-const bin = path.join(h.dir, 'bin'); fs.mkdirSync(bin); for (const x of ['xdg-open', 'notify-send']) fs.writeFileSync(path.join(bin, x), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+const bin = path.join(h.dir, 'bin'); fs.mkdirSync(bin); for (const x of ['xdg-open', 'open', 'notify-send']) fs.writeFileSync(path.join(bin, x), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
 const desk = path.join(h.dir, 'desktop.json'); fs.writeFileSync(desk, JSON.stringify({ cwd: h.work }))
 const cfg = () => fs.readFileSync(path.join(h.dir, 'config.yaml'), 'utf8'), env = () => { try { return fs.readFileSync(path.join(h.dir, '.env'), 'utf8') } catch { return '' } }
 // No key or proxy of this machine: nothing here may look set up by chance, or reach the outside.

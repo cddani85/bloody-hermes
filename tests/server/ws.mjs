@@ -1,6 +1,8 @@
 // The WebSocket protocol of `bhermes serve`, end to end.
 import { model, home, start, until, socket, ok, done, sleep, PORT, seen } from './lib.mjs'
 import fs from 'node:fs'; import http from 'node:http'
+// The last question of a chat. A look back at it may follow at once by itself.
+const last = () => seen.filter(x => !JSON.stringify(x.body.messages?.at(-1)).includes('Review the conversation above')).at(-1)
 const MP = PORT + 1, TOKEN = 'test-token-0123456789'
 const m = await model(MP), h = home('ws', MP)
 const s = start(h, ['serve', '--host', '127.0.0.1', '--port', '0'], { HERMES_DASHBOARD_SESSION_TOKEN: TOKEN })
@@ -93,18 +95,18 @@ await c.call('prompt.submit', { session_id: a.session_id, text: plan({ steps: [[
 await c.event('tool.start', a.session_id, from)
 ok('steer', (await c.call('session.steer', { session_id: a.session_id, text: 'mind the gap' })).status === 'queued')
 await c.turn(a.session_id, from)
-ok('steer reached the model', JSON.stringify(seen.at(-1).body.messages.at(-1)).includes('mind the gap'), seen.at(-1).body.messages.at(-1))
+ok('steer reached the model', JSON.stringify(last().body.messages.at(-1)).includes('mind the gap'), last().body.messages.at(-1))
 
 // Clarify
 c.asks.length = 0; from = c.events.length; c.onask = q => c.send(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { answers: { [q.params.questions[0].qid]: JSON.stringify(['red', 'blue']) } } }))
 await c.call('prompt.submit', { session_id: a.session_id, text: plan({ steps: [[['clarify', { questions: [{ question: 'Which ones?', choices: ['red', 'blue', 'green'], multi_select: true }] }]]], final: 'ok' }) })
 await c.turn(a.session_id, from)
-ok('clarify: pick several', c.asks[0]?.params.questions[0].multi_select === true && c.asks[0].params.questions[0].question === 'Which ones?' && JSON.parse(seen.at(-1).body.messages.at(-1).content).responses[0].user_response.join() === 'red,blue', [c.asks[0], seen.at(-1).body.messages.at(-1)])
+ok('clarify: pick several', c.asks[0]?.params.questions[0].multi_select === true && c.asks[0].params.questions[0].question === 'Which ones?' && JSON.parse(last().body.messages.at(-1).content).responses[0].user_response.join() === 'red,blue', [c.asks[0], last().body.messages.at(-1)])
 from = c.events.length; c.asks.length = 0
 c.onask = q => c.send(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { answers: { [q.params.questions[0].qid]: 'blue' } } }))
 await c.call('prompt.submit', { session_id: a.session_id, text: plan({ steps: [[['clarify', { questions: [{ question: 'Which?', choices: ['red', 'blue'] }] }]]], final: 'ok' }) })
 await c.turn(a.session_id, from)
-ok('clarify answer', c.asks.length === 1 && JSON.stringify(seen.at(-1).body.messages.at(-1)).includes('blue'))
+ok('clarify answer', c.asks.length === 1 && JSON.stringify(last().body.messages.at(-1)).includes('blue'))
 
 // Failure of the model
 from = c.events.length
@@ -133,7 +135,7 @@ ok('config.get', JSON.stringify(await c.call('config.get', { key: 'busy' })).inc
 const mo = await c.call('model.options', { session_id: a.session_id }); ok('models', JSON.stringify(mo).includes('mock-b'), mo)
 ok('model switch', await c.call('config.set', { session_id: a.session_id, key: 'model', value: 'mock-b' }))
 from = c.events.length; await c.call('prompt.submit', { session_id: a.session_id, text: plan({ final: 'x' }) }); await c.turn(a.session_id, from)
-ok('model used', seen.at(-1).body.model === 'mock-b', seen.at(-1).body.model)
+ok('model used', last().body.model === 'mock-b', last().body.model)
 ok('config file keeps its rest', fs.readFileSync(h.dir + '/config.yaml', 'utf8').includes('upstream-secret'))
 
 // Slash commands, completion, attachments
@@ -143,7 +145,8 @@ ok('complete path', JSON.stringify(await c.call('complete.path', { session_id: a
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
 const im = await c.raw('image.attach_bytes', { session_id: a.session_id, content_base64: png, filename: 'x.png' }); ok('attach', im.result, im)
 from = c.events.length; await c.call('prompt.submit', { session_id: a.session_id, text: 'look ' + plan({ final: 'seen' }) }); await c.turn(a.session_id, from)
-ok('picture sent', JSON.stringify(seen.at(-1).body.messages.at(-1)).includes('data:image/png;base64'), seen.at(-1).body.messages.at(-1))
+// Other questions, such as the look back at a chat, may follow it at once.
+ok('picture sent', seen.slice(-4).some(x => JSON.stringify(x.body.messages?.at(-1)).includes('data:image/png;base64')), last().body.messages.at(-1))
 
 // REST
 for (const p of ['/api/sessions', '/api/config', '/api/config/schema', '/api/env', '/api/model/info', '/api/model/options', '/api/skills', '/api/memory', '/api/logs', '/api/analytics/usage', '/api/profiles', '/api/profiles/projects/tree', '/api/profiles/sessions/sidebar', `/api/sessions/${a.stored_session_id}`, `/api/sessions/${a.stored_session_id}/messages`, '/api/sessions/search?q=first', `/api/fs/list?path=${h.work}`, '/api/tools/toolsets', '/api/sessions/stats']) { const r = await get(p); const b = await r.text(); let v; try { v = JSON.parse(b) } catch { } ; ok('GET ' + p, r.status === 200 && v, [r.status, b.slice(0, 300)]) }

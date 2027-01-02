@@ -1,6 +1,6 @@
 // What the panels of the desktop app ask for: shells, the versions of one file, chats of other programs.
-import { model, home, start, until, socket, ok, done, sleep, PORT } from './lib.mjs'
-import fs from 'node:fs'; import path from 'node:path'
+import { model, home, start, until, socket, ok, done, sleep, PORT, WIN } from './lib.mjs'
+import { execFileSync } from 'node:child_process'; import fs from 'node:fs'; import path from 'node:path'
 const MP = PORT + 7, TOKEN = 'test-token-0123456789'
 await model(MP); const h = home('panels', MP, 'checkpoints:\n  enabled: true\n'); process.umask(0o022)
 const put = (p, t) => { const f = path.join(h.dir, p); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, t) }
@@ -17,15 +17,17 @@ const rest = async (method, p, body) => { const r = await fetch(`http://127.0.0.
 // Shells
 const text = (c, id) => Buffer.concat(c.events.filter(e => e.type === 'terminal.output' && e.payload.id === id).map(e => Buffer.from(e.payload.data, 'base64'))).toString()
 const t = await c.ask('terminal.open', { cwd: h.work, rows: 30, cols: 100 })
-ok('shell: opens where it was asked to', t.id && t.cwd === h.work && t.shell === 'bash', t)
-await c.ask('terminal.write', { id: t.id, data: 'stty size; echo key=[$OPENAI_API_KEY$TMUX$HERMES_DASHBOARD_SESSION_TOKEN] $TERM; pwd; echo höhe\n' })
-ok('shell: size, environment, folder and accents', await until(() => /30 100/.test(text(c, t.id)) && /key=\[\] xterm-256color/.test(text(c, t.id)) && text(c, t.id).includes('\n' + h.work) && /\nhöhe/.test(text(c, t.id))), text(c, t.id))
-await c.ask('terminal.resize', { id: t.id, rows: 10, cols: 40 }); await c.ask('terminal.write', { id: t.id, data: 'stty size\n' })
+ok('shell: opens where it was asked to', t.id && t.cwd === h.work && (WIN ? /^(pwsh|powershell)/ : /^bash$/).test(t.shell), t); if (WIN) await until(() => /PS .*>/.test(text(c, t.id)), 30000)
+// The same questions in the words of PowerShell, which answers Return and not a line feed.
+const end = WIN ? '\r' : '\n', size = WIN ? '"$($Host.UI.RawUI.WindowSize.Height) $($Host.UI.RawUI.WindowSize.Width)"' : 'stty size'
+await c.ask('terminal.write', { id: t.id, data: WIN ? size + '; "key=[$env:OPENAI_API_KEY$env:TMUX$env:HERMES_DASHBOARD_SESSION_TOKEN] $env:TERM"; "in " + (Get-Location).Path; "h\u00f6" + "he"\r' : 'stty size; echo key=[$OPENAI_API_KEY$TMUX$HERMES_DASHBOARD_SESSION_TOKEN] $TERM; pwd; echo höhe\n' })
+ok('shell: size, environment, folder and accents', await until(() => /30 100/.test(text(c, t.id)) && /key=\[\] xterm-256color/.test(text(c, t.id)) && (WIN ? text(c, t.id).includes('in ' + h.work.replaceAll('/', '\\')) && /höhe/.test(text(c, t.id)) : text(c, t.id).includes('\n' + h.work) && /\nhöhe/.test(text(c, t.id)))), text(c, t.id))
+await c.ask('terminal.resize', { id: t.id, rows: 10, cols: 40 }); await c.ask('terminal.write', { id: t.id, data: size + end })
 ok('shell: a new size', await until(() => /10 40/.test(text(c, t.id))))
 const lag = []
-for (let i = 0; i < 20; i++) { const at = Date.now(); await c.ask('terminal.write', { id: t.id, data: `echo mark$((${i}+1000))\n` }); await until(() => text(c, t.id).includes(`mark${1000 + i}`)); lag.push(Date.now() - at) }
-ok('shell: an answer comes at once', lag.sort((a, b) => a - b)[10] < 60, lag)
-await c.ask('terminal.write', { id: t.id, data: 'yes 0123456789012345678901234567890 | head -c 30000000; echo THE-END\n' }); await sleep(1500)
+for (let i = 0; i < 20; i++) { const at = Date.now(); await c.ask('terminal.write', { id: t.id, data: WIN ? `"mark" + (${i}+1000)\r` : `echo mark$((${i}+1000))\n` }); await until(() => text(c, t.id).includes(`mark${1000 + i}`)); lag.push(Date.now() - at) }
+ok('shell: an answer comes at once', lag.sort((a, b) => a - b)[10] < (WIN ? 250 : 60), lag)
+await c.ask('terminal.write', { id: t.id, data: WIN ? '"0123456789012345678901234567890`n" * 300000; "THE-" + "END"\r' : 'yes 0123456789012345678901234567890 | head -c 30000000; echo THE-END\n' }); await sleep(1500)
 const last = () => c.events.filter(e => e.type === 'terminal.output').at(-1).payload.at, held = last()
 ok('shell: one that prints too fast waits for its reader', held < 2_500_000, held)
 const ack = setInterval(() => c.raw('terminal.ack', { id: t.id, at: last() }), 20)
@@ -34,13 +36,13 @@ ok('shell: and goes on', await until(() => tail().includes('THE-END'), 30000)); 
 ok('shell: the server answers meanwhile', (await rest('GET', '/api/status')).http === 200)
 const d = await open(); const again = await d.ask('terminal.attach', { id: t.id })
 ok('shell: another window takes it over with the last lines', Buffer.from(again.data ?? '', 'base64').toString().includes('THE-END') && again.running, { ...again, data: 0 })
-await d.ask('terminal.write', { id: t.id, data: 'exit 3\n' })
+await d.ask('terminal.write', { id: t.id, data: 'exit 3' + end })
 ok('shell: its end', (await d.event('terminal.exit'))?.payload.code === 3, d.events.filter(e => e.type === 'terminal.exit'))
 await d.ask('terminal.close', { id: t.id }); ok('shell: forgotten', (await d.ask('terminal.list')).terminals.length === 0 && (await d.ask('terminal.write', { id: t.id, data: 'x' })).code === 4007)
-const long = await d.ask('terminal.open', { cwd: '/does/not/exist' }); await d.ask('terminal.write', { id: long.id, data: 'stty raw -echo; echo R$((1+1)); sleep 7654\n' }); await until(() => text(d, long.id).includes('R2'))
+const long = await d.ask('terminal.open', { cwd: '/does/not/exist' }); await d.ask('terminal.write', { id: long.id, data: WIN ? '"R" + (1+1); Start-Sleep 7654\r' : 'stty raw -echo; echo R$((1+1)); sleep 7654\n' }); await until(() => text(d, long.id).includes('R2'))
 await d.ask('terminal.write', { id: long.id, data: 'x'.repeat(300000) })
 ok('shell: a lost folder is the home folder', long.cwd === h.dir, long); await sleep(300); await d.ask('terminal.close', { id: long.id })
-ok('shell: closing ends what runs in it, also when it never reads', await until(() => !fs.readdirSync('/proc').some(p => { try { return fs.readFileSync(`/proc/${p}/cmdline`, 'utf8') === 'sleep\x007654\x00' } catch { return false } })))
+ok('shell: closing ends what runs in it, also when it never reads', await until(() => WIN ? execFileSync('powershell', ['-NoProfile', '-Command', `@(Get-CimInstance Win32_Process -Filter "ParentProcessId=${s.pid}" | Where-Object { $_.Name -match 'pwsh|powershell' }).Count`], { encoding: 'utf8' }).trim() === '0' : !execFileSync('ps', ['-axo', 'args'], { encoding: 'utf8' }).split('\n').includes('sleep 7654')))
 
 // Versions of one file
 const a = await c.call('session.create', { cwd: h.work, source: 'desktop' }), sid = a.session_id, plan = o => `{{${JSON.stringify(o).slice(1, -1)}}}`, A = path.join(h.work, 'a.txt')
@@ -56,8 +58,8 @@ fs.writeFileSync(A, 'mine\n')
 ok('versions: a file that changed since is left alone', (await c.ask('rollback.file_restore', { session_id: sid, path: 'a.txt', hash: old, current_hash: v.current_hash })).error?.includes('changed on disk') && fs.readFileSync(A, 'utf8') === 'mine\n')
 v = await c.ask('rollback.file_history', { session_id: sid, path: 'a.txt' }); const back = await c.ask('rollback.file_restore', { session_id: sid, path: 'a.txt', hash: old, current_hash: v.current_hash })
 v = await c.ask('rollback.file_history', { session_id: sid, path: 'a.txt' })
-ok('versions: put back, with its rights, and the other kept', back.ok && fs.readFileSync(A, 'utf8') === 'one\n' && (fs.statSync(A).mode & 0o777) === 0o640 && v.versions.length >= 3, { back, v })
-fs.symlinkSync('/etc/passwd', path.join(h.work, 'link'))
+ok('versions: put back, with its rights, and the other kept', back.ok && fs.readFileSync(A, 'utf8') === 'one\n' && (WIN || (fs.statSync(A).mode & 0o777) === 0o640) && v.versions.length >= 3, { back, v })
+fs.symlinkSync(WIN ? 'C:/Windows/win.ini' : '/etc/passwd', path.join(h.work, 'link'))
 for (const p of ['../config.yaml', '/etc/passwd', 'link', 'gone.txt', '']) ok('versions: refused ' + p, (await c.ask('rollback.file_history', { session_id: sid, path: p })).error)
 
 // Chats of other programs

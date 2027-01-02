@@ -94,7 +94,8 @@ ok('runs: asked twice while the session is busy, done once', two[0].run_id === t
 const job = (await (await call('/api/jobs', { prompt: 'say hi', schedule: 'every 2h', name: 'hi' })).json()).job
 ok('jobs: made and listed', job?.name === 'hi' && (await (await call('/api/jobs')).json()).jobs.length === 1, job)
 
-// Limits
+// Limits. What ran before may take a moment to end.
+await sleep(1500)
 const ten = await Promise.all(Array.from({ length: 14 }, () => call('/v1/runs', { input: plan({ final: 'w '.repeat(20), wait: 50 }) })))
 ok('ten at most', ten.filter(x => x.status === 202).length === 10 && ten.filter(x => x.status === 429).length === 4, ten.map(x => x.status))
 if (s.err.trim()) console.log('stderr:', s.err.slice(0, 1000))
