@@ -67,6 +67,19 @@ pub fn say_later(src: Source, text: str, reply_to: str) needs { GwHub } {
     let _ = GwHub.hook_put("out:${src.platform}", o.done())
 }
 
+/// As `say_later`, for what the gateway says about itself: gone after `display.ephemeral_system_ttl`
+/// seconds where messages can be taken back.
+fn say_briefly(c: Config, src: Source, text: str, reply_to: str) needs { GwHub } {
+    let ttl = std.num.clamp(parsed_i64(c.at("display.ephemeral_system_ttl", "0")) ?? 0, 0, 86_400)
+    if ttl == 0 || text.is_empty() { return say_later(src, text, reply_to) }
+    let o = Obj.new()
+    o.raw("src", std.json.encode<Source>(src))
+    o.text("text", text)
+    o.text("reply", reply_to)
+    o.num("ttl", ttl)
+    let _ = GwHub.hook_put("out:${src.platform}", o.done())
+}
+
 fn press_later(e: Event, note: str) needs { GwHub } {
     if e.press_ref.is_empty() { return }
     let o = Obj.new()
@@ -111,7 +124,7 @@ fn asks_in(s: Source, near: bool) -> Vec<OpenAsk> needs { GwHub } {
 }
 
 /// True when the sender may answer a question that `a.user` caused.
-fn may_answer(c: Config, s: Source, a: OpenAsk) -> bool { s.chat_type == "dm" || a.user.is_empty() || a.user == s.user_id || is_named_admin(c, s) || s.platform == "matrix" && std.text.ascii_lower_str(c.secret("MATRIX_APPROVAL_REQUIRE_SENDER")) == "false" }
+fn may_answer(c: Config, s: Source, a: OpenAsk, yes: bool) -> str { answer_refusal(c, s, a.user, a.kind, match a.kind { "ea" | "ed" => if yes { "approve" } else { "deny" }, "sc" => if yes { "new" } else { "" }, _ => "" }) }
 
 /// A pressed button: "ea:<id>:once". Everything in it came over the network, so all of it is checked.
 pub fn answer_press(c: Config, e: Event) needs { GwHub } {
@@ -119,13 +132,26 @@ pub fn answer_press(c: Config, e: Event) needs { GwHub } {
     if p.len() == 3 {
         for a in open_asks(e.src) {
             if !gw_same_secret(a.id, p[1]) || a.kind != p[0] { continue }
-            if !may_answer(c, e.src, a) {
-                press_later(e, "Only the person who asked can answer this.")
+            let no = may_answer(c, e.src, a, p[2] != "deny" && p[2] != "cancel")
+            if !no.is_empty() {
+                press_later(e, no)
+                return
+            }
+            if a.kind == "cm" {
+                match pick_press(a.id, a.labels.len(), p[2]) {
+                    .Ok(all) => {
+                        GwHub.set("answered:${a.id}", "✅ answered: $all")
+                        GwHub.set("answer:${a.id}", all)
+                        press_later(e, "✅")
+                    }
+                    .Err(note) => press_later(e, note)
+                }
                 return
             }
             let who = clip(if e.src.user_name.is_empty() { e.src.user_id.clone() } else { e.src.user_name.clone() }, 60)
             let note = match (a.kind, p[2]) {
                 ("ea", "once") => "✅ Approved once by $who", ("ea", "session") => "✅ Approved for this session by $who", ("ea", "always") => "✅ Approved permanently by $who"
+                ("sc", "once") => "✅ Approved once by $who", ("sc", "always") => "🔒 Always approved by $who", ("sc", _) => "❌ Cancelled by $who"
                 ("cl", x) => {
                     let n = parsed_u64(x) ?? 0
                     "✅ answered: ${if n >= 1 && n <= a.labels.len() { a.labels[n - 1].clone() } else { x.clone() }}"
@@ -144,7 +170,7 @@ pub fn answer_press(c: Config, e: Event) needs { GwHub } {
 /// Takes plain text as the answer to an open question. False when there is none for this person.
 pub fn answer_text(c: Config, e: Event) -> bool needs { GwHub } {
     for a in open_asks(e.src) {
-        if a.kind != "cl" || a.user != e.src.user_id || e.text.trim().is_empty() { continue }
+        if a.kind != "cl" && a.kind != "cm" || a.user != e.src.user_id || e.text.trim().is_empty() { continue }
         let said = e.text.trim()
         for i in 0..a.labels.len() { if std.text.eq_ignore_ascii_case(a.labels[i], said) { said = "${i + 1}" } }
         GwHub.set("answer:${a.id}", clip(said, 20_000))
@@ -166,11 +192,22 @@ pub fn approval_word(text: str) -> str {
 }
 
 /// True when a command of this very person waits for a yes or no, so that their bare "yes" is one.
-pub fn waits_for_word(s: Source) -> bool needs { GwHub } { !s.is_bot && open_asks(s).any({ a => (a.kind == "ea" || a.kind == "ed") && (s.chat_type == "dm" || a.user == s.user_id) }) }
+pub fn waits_for_word(s: Source) -> bool needs { GwHub } { !s.is_bot && open_asks(s).any({ a => (a.kind == "ea" || a.kind == "ed" || a.kind == "sc") && (s.chat_type == "dm" || a.user == s.user_id) }) }
 
 fn run_approval(c: Config, e: Event, yes: bool, args: str) -> str needs { GwHub } {
     let waiting: Vec<OpenAsk> = []
-    for a in asks_in(e.src, e.src.platform == "slack") { if (a.kind == "ea" || a.kind == "ed" && !yes) && may_answer(c, e.src, a) { waiting.push(a.clone()) } }
+    let no = ""
+    for a in asks_in(e.src, e.src.platform == "slack") {
+        if a.kind != "ea" && a.kind != "sc" && !(a.kind == "ed" && !yes) { continue }
+        let why = may_answer(c, e.src, a, yes)
+        if why.is_empty() { waiting.push(a.clone()) } else { no = why }
+    }
+    if waiting.is_empty() && !no.is_empty() { return no }
+    // A command that asks before it throws something away stands alone in its chat.
+    if waiting.len() == 1 && waiting[0].kind == "sc" {
+        GwHub.set("answer:${waiting[0].id}", if !yes { "cancel" } else if std.text.ascii_lower_str(args).contains("always") { "always" } else { "once" })
+        return ""
+    }
     if waiting.is_empty() { return if yes { "No pending command to approve." } else { "No pending command to deny." } }
     let words = std.text.split_whitespace(std.text.ascii_lower_str(args))
     let all = words.contains("all")
@@ -182,7 +219,7 @@ fn run_approval(c: Config, e: Event, yes: bool, args: str) -> str needs { GwHub 
         if pick.is_empty() { return "Nothing was approved, because I can't tell which of the ${waiting.len()} requests you mean. Use its buttons if it has any, send `/approve NUMBER` (1 is the oldest), or `/approve all` for all of them. `/deny` still denies the oldest one." }
     }
     // Some commands are only ever allowed once, and then that is what a longer yes means.
-    if !pick.all({ a => a.labels.contains("Allow Session") }) { scope_ = "once" }
+    if !pick.all({ a => a.labels.contains("Allow Session") }) { scope_ = "once" } else if scope_ == "always" && !pick.all({ a => a.labels.contains("Always Allow") }) { scope_ = "session" }
     for a in pick { GwHub.set("answer:${a.id}", if yes { scope_ } else { "deny" }) }
     let many = if pick.len() > 1 { " (${pick.len()} commands)" } else { "" }
     if !yes { return "❌ Command${if many.is_empty() { "" } else { "s" }} denied$many." }

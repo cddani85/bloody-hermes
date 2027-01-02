@@ -119,10 +119,36 @@ pub fn hide_media(c: Config, text: str) -> str {
     shown
 }
 
+priv fn cm_flag(v: str, careful: bool) -> Option<bool> {
+    match std.text.ascii_lower_str(v.trim()) { "" => .None, "1" | "true" | "yes" | "on" => .Some(true), "0" | "false" | "no" | "off" => .Some(false), _ => .Some(careful) }
+}
+
+/// A switch of the media rules. A value that nobody can read takes the careful side.
+priv fn cm_switch(c: Config, key: str, var_: str, usual: bool, careful: bool) -> bool {
+    let (own, set) = (cm_flag(c.secret(var_), careful), cm_flag(c.at("gateway.$key", ""), careful))
+    // Either place may ask for care, and neither takes it back.
+    if own == .Some(careful) || set == .Some(careful) { return careful }
+    own ?? set ?? usual
+}
+
+/// How old a file outside the allowed folders may be in strict mode, in seconds; 0 when its age is no reason.
+priv fn cm_recent(c: Config) -> i64 {
+    if !cm_switch(c, "trust_recent_files", "HERMES_MEDIA_TRUST_RECENT_FILES", true, false) { return 0 }
+    let v = c.secret("HERMES_MEDIA_TRUST_RECENT_SECONDS")
+    std.num.max(parsed_i64(if v.is_empty() { c.at("gateway.trust_recent_files_seconds", "600") } else { v }) ?? 600, 0)
+}
+
+/// The largest attachment that is fetched (`gateway.max_inbound_media_bytes`, 128 MiB). 0 takes the limit away.
+pub fn media_most(c: Config) -> u64 {
+    let n = parsed_i64(c.at("gateway.max_inbound_media_bytes", "134217728")) ?? 134_217_728
+    if n <= 0 { 4_000_000_000 } else { n.to_u64() }
+}
+
 fn media_cache_dirs(c: Config) -> Vec<str> {
     let out: Vec<str> = []
     for d in ["images", "audio", "videos", "documents", "screenshots", "generated"] { out.push("${c.home}/cache/$d") }
     for d in c.secret("HERMES_MEDIA_ALLOW_DIRS").split(if on_windows() { ";" } else { ":" }) { if is_whole_path(d.trim()) || d.starts_with("~/") { out.push(chat_home_path(c, d.trim())) } }
+    for d in c.names("gateway.media_delivery_allow_dirs") { if d.trim().len() > 1 { out.push(chat_home_path(c, d.trim())) } }
     out
 }
 
@@ -151,9 +177,9 @@ pub fn media_allowed(c: Config, path: str) -> std.Result<str, str> needs { std.s
         for d in ["auth.json", "shared", "credentials", "config.yaml", "google_token.json", "google_client_secret.json", "google_chat_user_tokens", "google_chat_user_token.json", "google_chat_user_client_secret.json", "google_chat_user_oauth_pending", "webhook_subscriptions.json", "sessions", "pairing", "platforms", "shell", "mcp-tokens", "logs", "gateway_state.json", "gateway", "a2a_conversations", "a2a_audit.jsonl", "channel_directory.json"] { if under(real, "$root/$d") { return .Err("a private file of the agent") } }
         for f in ["bhermes.db", "state.db"] { if path_key(real).starts_with(path_key("$root/$f")) { return .Err("a private file of the agent") } }
     }
-    if c.secret("HERMES_MEDIA_DELIVERY_STRICT") == "1" {
+    if cm_switch(c, "strict", "HERMES_MEDIA_DELIVERY_STRICT", false, true) {
         let age = (std.sys.Clock.wall().ns - st.modified.ns) / 1_000_000_000
-        if age > 600 { return .Err("outside the allowed folders") }
+        if cm_recent(c) == 0 || age > cm_recent(c) { return .Err("outside the allowed folders") }
     }
     .Ok(real)
 }
@@ -194,6 +220,8 @@ pub fn safe_leaf(name: str) -> str {
 pub fn keep_incoming(c: Config, name: str, mime: str, bytes: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let sniffed = std.mime.sniff(bytes)
     let leaf = safe_leaf(name)
+    // Telegram's name for voice messages, which speech services don't know.
+    if leaf.ends_with(".oga") { leaf = "${leaf[..leaf.len() - 4]}.ogg" }
     if chat_file_ext(leaf).is_empty() {
         let ext = match (if sniffed.starts_with("image/") || mime.is_empty() { sniffed.clone() } else { mime.split(";")[0].trim() }) {
             "image/png" => "png", "image/jpeg" => "jpg", "image/gif" => "gif", "image/webp" => "webp"
@@ -226,6 +254,25 @@ test "tags are taken from answers, examples stay" {
     assert take_media(c, "[[audio_as_voice]]MEDIA:/v.ogg").as_voice
     assert hide_media(c, "Look MEDIA:/aa/b") == "Look"
     assert hide_media(c, "a\nMEDIA:/x.png\nb") == "a\n\nb"
+}
+
+test "the strict rules for files that leave" {
+    provide { std.sys.Host, Mcp.Off } {
+        let c = test_config("mediastrict")
+        let _: Option<()> = try std.sys.Fs.remove_tree(c.home)
+        c.user_home = "${c.home}/u"
+        std.sys.Fs.make_dir_all("${c.user_home}/out")?
+        std.sys.Fs.make_dir_all("${c.user_home}/.ssh")?
+        for f in ["u/a.pdf", "u/out/b.pdf", "u/.ssh/k.pdf"] { std.sys.Fs.write("${c.home}/$f", [1])? }
+        c.yaml_text = "gateway:\n  strict: maybe\n"
+        assert media_ok(c, "${c.user_home}/a.pdf")
+        c.yaml_text = "gateway:\n  strict: true\n  trust_recent_files: false\n  media_delivery_allow_dirs: ['~/out', /]\n"
+        assert !media_ok(c, "${c.user_home}/a.pdf") && media_ok(c, "${c.user_home}/out/b.pdf") && !media_ok(c, "${c.user_home}/.ssh/k.pdf")
+        assert media_most(c) == 134_217_728
+        c.yaml_text = "gateway:\n  max_inbound_media_bytes: 5\n  trust_recent_files: perhaps\n"
+        assert media_most(c) == 5 && cm_recent(c) == 0
+        std.sys.Fs.remove_tree(c.home)?
+    }
 }
 
 test "secrets never leave through a chat, also through links" {

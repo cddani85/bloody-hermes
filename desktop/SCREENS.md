@@ -35,7 +35,7 @@ A call marked with * has no answer from `bhermes serve` yet: see `docs/desktop-p
 | First start | `screens/setup` | Account, key, own server or another computer, then the model | `setup.status`, `/api/providers/…`, `/api/model/…` |
 | Updates | `screens/updates` | New changes, install, restart. Only where the program runs from its source folder | `/api/hermes/update…` |
 | Routines and Cron | `screens/routines*` `work_when` | List with next run, page of one with its runs, form, templates, run now, pause, delete | `/api/cron/jobs…` `blueprints…` `delivery-targets`, `cron.changed` |
-| Messaging | `screens/messaging` | Platforms, keys, test, switch, pairing requests, approved people, gateway. No sign-in with a code | `/api/messaging/platforms…`, `/api/pairing…`, `/api/gateway/…` |
+| Messaging | `screens/messaging` | Platforms, keys, test, switch, pairing requests, approved people, gateway, sign-in with a code for Telegram, WhatsApp and Photon | `/api/messaging/platforms…`, `/api/pairing…`, `/api/gateway/…` |
 | Webhooks | `screens/webhooks` | List, create with a secret shown once, switch, delete | `/api/webhooks…` |
 | Inbox | `screens/inbox` | Results of routines and chats, unread, mark as read | `inbox.list` `.read`, `inbox.changed` |
 | Command center | `screens/command` | Server and gateway state, logs; tokens and cost; doctor, security check, backup | `/api/status` `logs` `analytics/usage`, `/api/ops/…`, `/api/actions/ID/status` |

@@ -12,7 +12,7 @@ Each feature of the original `gateway/` and `plugins/platforms/`, from reading b
 | Reset policy (idle, daily, both, none) | yes |  |
 | `reset_triggers` words | yes |  |
 | Forget old sessions (`session_store_max_age_days`) | yes |  |
-| Several profiles in one process (`multiplex_profiles`, `profile_routes`) | different | one bot for each platform; a route sends a chat to another profile with its own settings, keys, memory and sessions. Several bots of the same platform need a gateway each |
+| Several profiles in one process (`multiplex_profiles`, `profile_routes`), each with its own bots | yes | every profile keeps its own keys, sessions, schedule and queue; web calls go to `/p/NAME/...` on the port of the default profile. One bot is never run twice |
 | Allow lists, allow-all, pairing codes, owner/user tiers, refusals | yes |  |
 | Own words for strangers (`unauthorized_dm_decline_message`) | yes |  |
 | Mention rules, `mention_patterns`, free, allowed and ignored chats, strict mention | yes |  |
@@ -20,7 +20,7 @@ Each feature of the original `gateway/` and `plugins/platforms/`, from reading b
 | Busy modes interrupt, queue, steer | yes |  |
 | Albums and split long messages become one turn | yes |  |
 | Edits by the user | different | as in the original only Slack's are read again, the others have none there either |
-| Reactions of the user as a note (`display.message_reactions`) | no | in the original only for its desktop and web app, not for chat platforms |
+| Reactions of the user as a note (`display.message_reactions`) | yes | in the desktop app, as in the original; chat platforms have none there either |
 | Streaming by edits with its interval, threshold and cursor | yes |  |
 | Tool progress (off, new, all, verbose), interim texts | yes |  |
 | `tool_progress_grouping`, `cleanup_progress`, `long_running_notifications`, `show_reasoning` | yes |  |
@@ -41,6 +41,18 @@ Each feature of the original `gateway/` and `plugins/platforms/`, from reading b
 | Restart and shutdown notices in running chats, `/restart`, welcome back | yes |  |
 | Notice in the home channel on start and stop | yes |  |
 | A turn that a restart cut goes on by itself | yes |  |
+| Who may answer for others (`approvals.approvers`, `approvers_only`, `shared_chat_always`) | different | the same settings; without them only the person who asked and admins may answer, where the original lets every allowed person |
+| `/new` and `/undo` ask first (`approvals.destructive_slash_confirm`) | yes |  |
+| A turn in which nothing happens: warning, end, word to who waits (`agent.gateway_timeout`, `gateway_timeout_warning`, `session_stall_timeout`) | yes |  |
+| Ids hidden from the model (`privacy.redact_pii`), time of each message (`gateway.message_timestamps`), pauses like a person's (`human_delay`) | yes |  |
+| News of background commands (`display.background_process_notifications`), `busy_steer_ack_enabled`, `ephemeral_system_ttl`, `friendly_tool_labels` | yes | the words are English only |
+| A half-written answer that took long comes as a new message (`streaming.fresh_final_after_seconds`) | yes |  |
+| Turns on another machine (`gateway.proxy_url`, `GATEWAY_PROXY_KEY`) | yes |  |
+| Files that leave (`gateway.strict`, `media_delivery_allow_dirs`, `trust_recent_files`), size of files that arrive (`max_inbound_media_bytes`) | yes |  |
+| The gateway ends when every platform is down (`on_all_adapters_down`) | different | it stays and tries again, which is the original's `stay_alive` |
+| `display.status_phrases`, `suppress_warning_notifications`, `compression.progress_notices`, `idle_compact_after_seconds`, `delegation.auto_resume`, `restart_loop_guard` limits, `unmanaged_idle_exit_seconds`, `platform_connect_timeout`, `reconnect_attention_after` | no | settings of texts and limits that are fixed here |
+| `/moa`, cards of plugins (`post_card`), one-time codes of the browser vault | no |  |
+| Feishu, DingTalk, WeCom, IRC, SMS, Home Assistant, QQ, Weixin, Yuanbao, SimpleX, Raft | no | plugins that the original fetches from a catalog; they are not in its source tree. Python plugins for chat platforms can be used |
 | Goals, loops and background news start turns in idle chats | yes | looked for when the database changes, else every 10 s |
 | systemd and launchd service, `gateway setup` for each platform | yes |  |
 | Hosted rooms, relay connector, desktop session authority | no | parts of Nous's hosted service and of the desktop app, not of a gateway one runs |
@@ -54,9 +66,9 @@ In `telegram.blood`, `telegram_topics.blood`.
 | Long polling and webhook, offset kept over restarts | yes |  |
 | Forum topics, `/topic` private topics | yes |  |
 | HTML text, falls back to plain | yes |  |
-| Native rich messages and drafts (`sendRichMessage`, `sendMessageDraft`) | different | `rich_messages` for tables; drafts are not used, answers grow by edits |
+| Native rich messages and drafts (`sendRichMessage`, `sendMessageDraft`) | yes | `rich_messages`; drafts in private chats, edits where Telegram refuses them |
 | Buttons for approvals and choices | yes |  |
-| Multiple choice and model picker buttons | different | `/model` shows providers and models as buttons; several choices at once are typed |
+| Multiple choice and model picker buttons | yes |  |
 | Replies, quotes, media of the answered message | yes |  |
 | Edited messages | no | not acted on in the original either |
 | Albums in | yes |  |
@@ -71,11 +83,13 @@ In `telegram.blood`, `telegram_topics.blood`.
 | `disable_link_previews`, `notifications` | yes |  |
 | Chat becomes a supergroup | yes |  |
 | A topic that is gone: answer without it | yes |  |
-| 409: another poller | different | plain retry |
+| 409: another poller | yes | waits longer each time and says so in the log |
 | Flood waits | yes |  |
 | Reactions | yes |  |
-| Own API server (`base_url`, `local_mode`) | different | address only; `local_mode` (files by path on the same disk) is missing |
-| Fallback addresses (`fallback_ips`) | no | a way around networks where Telegram's name does not resolve; a proxy or `base_url` does the same |
+| Own API server (`base_url`, `local_mode`) | yes | files by path only from the folder of the bot itself |
+| Fallback addresses (`fallback_ips`) | yes |  |
+| `dm_threads: shared`, `ignore_root_dm`, inline commands, online mark, live places | different | with `dm_threads: shared` the command `/topic` is refused |
+| Making a bot by a code (managed bot) | different | on the messaging page and in `gateway setup telegram`, but only with a server of one's own in `TELEGRAM_ONBOARDING_URL`: the original's is a hosted service of Nous Research |
 
 ## Discord
 
@@ -86,7 +100,7 @@ In `discord.blood`, `discord_voice.blood`, `discord_tools.blood`.
 | Gateway socket with resume and heartbeats | yes |  |
 | Threads for mentions, names | yes |  |
 | Roles and users on the allow list | yes |  |
-| Slash commands, kept in step | different | one free text argument each |
+| Slash commands, kept in step, with typed options and suggestions | yes | also `/thread` and `/skill` |
 | Skills as slash commands, `hide_slash_commands` | yes | the list is made when the bot connects |
 | Buttons | yes |  |
 | Edits and deletions by the user | no | not acted on in the original either |
@@ -96,7 +110,9 @@ In `discord.blood`, `discord_voice.blood`, `discord_tools.blood`.
 | Messages missed while offline | yes |  |
 | `thread_require_mention`, `bots_require_inline_mention`, `ignore_no_mention`, `allow_bots` | yes |  |
 | Stickers | yes |  |
-| Voice channels: join, listen, speak | different | `@discordjs/voice` in a helper program; the live mode with Grok's speech-to-speech is missing |
+| Voice channels: join, listen, speak | yes | `@discordjs/voice` in a helper program |
+| Live speech-to-speech in voice channels (`voice.grok_live.discord`) | different | only people who may talk to the bot are sent to xAI; an answer that was cut short before it was said stands in the chat |
+| `dm_role_auth_guild`, `require_admin_for_exec_approval`, `max_attachment_bytes` | yes |  |
 | Voice notes as voice bubbles | yes |  |
 | Ping on approvals (`approval_mentions`) | yes |  |
 | Reactions as marks | yes |  |
@@ -123,6 +139,8 @@ In `slack.blood`.
 | `reply_broadcast`, link previews off | yes |  |
 | Several files in one message | yes |  |
 | Files in | yes |  |
+| `api_human_users`, posts of apps under a person's name count as a bot's | yes |  |
+| `cron_continuable_surface` | no | a scheduled answer goes on in its thread |
 
 ## WhatsApp (phone link)
 
@@ -131,7 +149,8 @@ In `whatsapp.blood`, `chat_node.blood`.
 | Feature of the original | Here | Note |
 |---|---|---|
 | Bridge on Baileys, started and watched by the gateway | yes | our own small bridge, messages over a pipe instead of a local port |
-| Pairing by QR code | yes | `bhermes whatsapp` |
+| Pairing by QR code | yes | `bhermes whatsapp` and the messaging page |
+| What the owner types on the phone (`forward_owner_messages`) | yes | only in chats of people who may use the bot |
 | Self-chat and bot modes, own prefix | yes |  |
 | DM and group policies, LID aliases | yes |  |
 | Text, edits, quotes, reactions, typing, read marks | yes |  |
@@ -183,7 +202,7 @@ In `signal.blood`.
 |---|---|---|
 | signal-cli stream, groups, self notes, reactions, quotes, styles | yes |  |
 | Several attachments in one message | yes |  |
-| Attachment rate limit | different | a refusal is waited out; the original also reckons ahead |
+| Attachment rate limit | yes | counted ahead, and learnt from refusals |
 | Stickers | no | nor in the original |
 | Stories ignored | yes |  |
 
@@ -205,9 +224,9 @@ In `teams.blood`.
 | Feature of the original | Here | Note |
 |---|---|---|
 | Signed calls, text, edits, files, buttons | yes |  |
-| Delivery by incoming webhook or Graph | no | both belong to the optional meeting pipeline plugin |
-| Meeting summaries | no | optional plugin of the original, not ported |
-| Certificate or managed identity for shared files | no | files shared by anybody in the chat come with their own link; signing in works with the client secret only |
+| Delivery by incoming webhook or Graph | yes |  |
+| Meeting summaries | yes | `bhermes teams-pipeline`, from transcripts or recordings |
+| Certificate or managed identity | yes | a certificate with a password or a .pfx file needs the `openssl` program |
 
 ## Google Chat
 
@@ -245,7 +264,7 @@ In `bluebubbles.blood`.
 |---|---|---|
 | Webhook, text, files, typing | yes |  |
 | Read marks | yes |  |
-| Tapbacks | different | left out on the way in, as there; none are sent |
+| Tapbacks | yes | left out on the way in and none sent, as there |
 
 ## Microsoft Graph webhooks
 
@@ -253,7 +272,7 @@ In `msgraph.blood`.
 
 | Feature of the original | Here | Note |
 |---|---|---|
-| Validation, client state, resources, source ranges, repeats, prompts | different | all but source ranges: Blood's web server does not tell who calls, so it only listens on 127.0.0.1 behind a tunnel or proxy |
+| Validation, client state, resources, source ranges, repeats, prompts | yes |  |
 
 ## Buzz
 
@@ -261,7 +280,7 @@ In `buzz.blood`.
 
 | Feature of the original | Here | Note |
 |---|---|---|
-| Relay or program, channels, threads | different | everything through the `buzz` program; the original also listens on a socket, here new messages are asked for every 4 s |
+| Relay or program, channels, threads | yes | `transport`: the relay's socket, or asking when there is none; sending goes through the `buzz` program |
 
 ## Photon (iMessage)
 
@@ -269,5 +288,5 @@ In `photon.blood`.
 
 | Feature of the original | Here | Note |
 |---|---|---|
-| Sidecar, text, media, reactions | different | Node 24 as there; no sign-in from the terminal, the project keys come from Photon's page |
-
+| Sidecar, text, media, reactions | yes | Node 24 as there |
+| Device sign-in, project, phone | different | `bhermes photon setup` and the messaging page; needs `PHOTON_CLIENT_ID`, since no client id of somebody else is shipped |

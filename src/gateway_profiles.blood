@@ -1,0 +1,436 @@
+/// One gateway for every profile: the default profile's process also runs the bots of the others. Each
+/// has its own keys, database, sessions, schedule and message queue, and none sees another's. Settings,
+/// marker files and rules are Hermes Agent's (MIT, Nous Research), `gateway/` and
+/// `user-guide/multi-profile-gateways`.
+namespace bhermes
+
+// ---- what the profiles of one process share ---------------------------------------------------
+
+/// A web call for a bot of another profile, which came in on somebody else's port.
+pub struct HostCall { pub n: u64, pub kind: str, pub call: HookCall }
+
+pub struct HostState {
+    pub vars: Map<str, str> = Map.new()
+    pub calls: Map<str, Vec<HostCall>> = Map.new()
+    pub open: Map<str, bool> = Map.new()
+    pub done: Map<str, HookReply> = Map.new()
+    pub last: u64 = 0
+}
+
+/// What the bots of one process tell each other: who runs, who owns which port, and web calls that are
+/// for another profile. Messages and sessions never pass through here.
+pub shareable service GwHost {
+    fn set(k: str, v: str);
+    fn get(k: str) -> str;
+    fn take(k: str) -> str;
+    fn names(prefix: str) -> Vec<str>;
+    /// True when `k` was free or is `v`'s already.
+    fn own(k: str, v: str) -> bool;
+    /// Gives a call to the profile `who` and waits for what it answers. `.None` when nobody runs it.
+    fn ask(who: str, kind: str, call: HookCall, wait_ms: u64) -> Option<HookReply>;
+    fn wanted(who: str) -> Option<HostCall>;
+    fn answer(n: u64, r: HookReply);
+}
+
+pub layer GwHost.Live: GwHost needs { std.tasks.Tasks } {
+    let st: std.sync.Mutex<HostState> = std.sync.Mutex.new<HostState>(HostState {})
+    defer host_free(move st)
+
+    fn set(k: str, v: str) { st.with { mut s => s.vars.insert(k.clone(), v.clone()) } }
+    fn get(k: str) -> str { st.with { mut s => s.vars.lookup(k) ?? "" } }
+    fn take(k: str) -> str { st.with { mut s => s.vars.remove(k) ?? "" } }
+    fn names(prefix: str) -> Vec<str> {
+        st.with { mut s =>
+            let out: Vec<str> = []
+            for k in s.vars.keys_view() { if k.starts_with(prefix) { out.push(k.clone()) } }
+            out.sort()
+            out
+        }
+    }
+    fn own(k: str, v: str) -> bool {
+        st.with { mut s =>
+            let who = s.vars.lookup(k) ?? ""
+            if who.is_empty() { s.vars.insert(k.clone(), v.clone()) }
+            who.is_empty() || who == v
+        }
+    }
+    fn ask(who: str, kind: str, call: HookCall, wait_ms: u64) -> Option<HookReply> {
+        let n: u64 = st.with { mut s =>
+            if !s.vars.contains("live:$who") { return 0 }
+            let q = s.calls.remove(who) ?? Vec<HostCall>.new()
+            let room = q.len() < 100
+            if room {
+                s.last += 1
+                s.open.insert("${s.last}", true)
+                q.push(HostCall { n: s.last, kind: kind.clone(), call: call.clone() })
+            }
+            s.calls.insert(who.clone(), move q)
+            if room { s.last } else { 1_000_000_000_000 }
+        }
+        if n == 0 { return .None }
+        if n == 1_000_000_000_000 { return .Some(HookReply { status: 503, body: "busy" }) }
+        let left = wait_ms
+        loop {
+            let got: Option<HookReply> = st.with { mut s => s.done.remove("$n") }
+            if got is .Some(_) { return got }
+            if left == 0 || std.tasks.scope_cancelled() { break }
+            let step = std.num.min(left, 15)
+            gw_nap(step)
+            left -= step
+        }
+        st.with { mut s =>
+            let _ = s.open.remove("$n")
+            let _ = s.done.remove("$n")
+        }
+        .Some(HookReply { status: 504, body: "no answer in time" })
+    }
+    fn wanted(who: str) -> Option<HostCall> {
+        st.with { mut s =>
+            let q = s.calls.remove(who) ?? Vec<HostCall>.new()
+            let first = if q.is_empty() { Option<HostCall>.None } else { Option<HostCall>.Some(q[0].clone()) }
+            if q.len() > 1 { s.calls.insert(who.clone(), q.slice(1, q.len())) }
+            first
+        }
+    }
+    fn answer(n: u64, r: HookReply) { st.with { mut s => if s.open.remove("$n") is .Some(_) { s.done.insert("$n", r.clone()) } } }
+}
+
+priv fn host_free(move m: std.sync.Mutex<HostState>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+/// `/p/NAME/rest` as (NAME, /rest).
+pub fn mounted_path(path: str) -> Option<(str, str)> {
+    if !path.starts_with("/p/") { return .None }
+    let rest = path[3..].clone()
+    let .Some(at) = (try std.text.find(rest, "/")).ok() else { return .None }
+    let who = rest[..at].clone()
+    if !good_profile(who) { return .None }
+    .Some((who, rest[at..].clone()))
+}
+
+// ---- who is served ------------------------------------------------------------------------------
+
+/// What a second bot with the same account would share, "" for a platform without an account.
+pub fn bot_identity(c: Config, p: str) -> str {
+    let keys: Vec<str> = match p {
+        "telegram" => ["TELEGRAM_BOT_TOKEN"], "discord" => ["DISCORD_BOT_TOKEN"], "slack" => ["SLACK_BOT_TOKEN"]
+        "signal" => ["SIGNAL_ACCOUNT"], "matrix" => ["MATRIX_ACCESS_TOKEN", "MATRIX_USER_ID"], "mattermost" => ["MATTERMOST_TOKEN"]
+        "whatsapp_cloud" => ["WHATSAPP_CLOUD_PHONE_NUMBER_ID"], "ntfy" => ["NTFY_TOPIC"], "line" => ["LINE_CHANNEL_ACCESS_TOKEN"]
+        "bluebubbles" => ["BLUEBUBBLES_SERVER_URL"], "google_chat" => ["GOOGLE_CHAT_SUBSCRIPTION_NAME", "GOOGLE_CHAT_PROJECT_NUMBER"], "teams" => ["TEAMS_CLIENT_ID"]
+        "email" => ["EMAIL_ADDRESS"], "buzz" => ["BUZZ_PRIVATE_KEY"], "photon" => ["PHOTON_PROJECT_ID"]
+        _ => []
+    }
+    for k in keys {
+        let v = c.secret(k)
+        if !v.is_empty() { return "$p:$v" }
+    }
+    ""
+}
+
+/// The platforms of `p` whose bot `others` already run.
+pub fn same_bots(p: Config, others: Vec<Config>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in chat_platforms() {
+        if !chat_enabled(p, x) { continue }
+        let mine = bot_identity(p, x)
+        if !mine.is_empty() && others.any({ o => chat_enabled(o, x) && bot_identity(o, x) == mine }) { out.push(x.clone()) }
+    }
+    out
+}
+
+/// The settings of a profile as its bots see them. Chat accounts that the environment of this process
+/// holds belong to the default profile, and so does what its secret store gave.
+pub fn served_config(c: Config, name: str) -> Option<Config> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if name == "default" { return .None }
+    let d = c.clone()
+    d.env_text = own_environment(c)
+    d.env_own = d.env_text.len()
+    d.session_puts = []
+    d.toolsets = ""
+    let .Some(p) = profile_config(d, name) else { return .None }
+    let _ = apply_secrets(mut p, false)
+    .Some(p)
+}
+
+priv fn own_environment(c: Config) -> str {
+    let heads: Vec<str> = ["WEBHOOK_", "GATEWAY_", "MSGRAPH_"]
+    for p in chat_platforms() { heads.push("${env_name(p)}_") }
+    let out = ""
+    let mine = c.env_text[..std.num.min(c.env_own, c.env_text.len())].clone()
+    for l in mine.split("\n") { if !l.is_empty() && !heads.any({ h => l.starts_with(h) }) { out.push("$l\n") } }
+    out
+}
+
+pub fn parked_file(c: Config) -> str { "${c.home}/gateway.parked" }
+
+fn is_parked(c: Config) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(parked_file(c)) ?? false }
+
+fn is_standalone(c: Config) -> bool { is_yes(c.at("gateway.standalone", "false")) }
+
+fn hosted_mark(c: Config) -> str { "${c.home}/gateway/hosted" }
+
+/// True when the gateway that runs `c` is the one of the default profile.
+pub fn is_hosted(c: Config) -> bool needs { std.sys.Fs } {
+    let pid = gateway_pid(c)
+    !pid.is_empty() && (std.sys.Fs.read_text(hosted_mark(c)) ?? "").trim() == pid
+}
+
+/// Why the gateway of the default profile does not run `p`, "" when it does.
+pub fn not_served(p: Config) -> str needs { std.sys.Fs } {
+    let name = file_leaf(p.home)
+    if std.sys.Fs.exists("${main_home(p.home)}/profiles_run_elsewhere/$name.json") ?? false { return "a plugin runs it elsewhere" }
+    if is_standalone(p) { return "it is standalone (gateway.standalone: true)" }
+    if is_parked(p) { return "it is parked (bhermes -p $name gateway start)" }
+    if !gateway_pid(p).is_empty() && !is_hosted(p) { return "it runs its own gateway (pid ${gateway_pid(p)})" }
+    ""
+}
+
+/// Whether the default profile's gateway serves the others, and if not, why. An unset
+/// `gateway.multiplex_profiles` means yes, unless that would take a bot over from somebody.
+pub fn multiplex_plan(c: Config) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if c.home != main_home(c.home) { return (false, "") }
+    let set = c.at("gateway.multiplex_profiles", c.at("multiplex_profiles", ""))
+    if set.is_empty() { set = c.secret("GATEWAY_MULTIPLEX_PROFILES") }
+    if !set.is_empty() { return (is_yes(set), "") }
+    let all: Vec<Config> = [c.clone()]
+    for n in profile_list(c) {
+        let .Some(p) = served_config(c, n) else { continue }
+        let no = not_served(p)
+        if no.contains("its own gateway") { return (false, "profile $n: $no") }
+        if !no.is_empty() { continue }
+        if has_service(p) { return (false, "profile $n has an installed gateway service (bhermes -p $n gateway uninstall)") }
+        let twice = same_bots(p, all)
+        if !twice.is_empty() { return (false, "profile $n uses the same ${std.text.join(twice, ", ")} bot as another profile") }
+        all.push(p)
+    }
+    (all.len() > 1, "")
+}
+
+/// True when a gateway of the default profile runs that takes care of the others.
+pub fn host_runs(c: Config) -> bool needs { std.sys.Fs } {
+    let .Some(h) = profile_config(c, "default") else { return false }
+    !gateway_pid(h).is_empty() && !json_member(json_value(std.sys.Fs.read_text("${h.home}/gateway_state.json") ?? "{}"), "served_profiles").is_null()
+}
+
+/// Takes a profile out of the gateway of the default one for a moment, to move or delete its folder.
+pub fn leave_host(p: Config) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let _: Option<()> = try gw_write_private(parked_file(p), std.bytes.of_str(""))
+    for _i in 0..300 { if !gateway_pid(p).is_empty() { gw_nap(100) } }
+    let _: Option<()> = try std.sys.Fs.remove(parked_file(p))
+    gateway_pid(p).is_empty()
+}
+
+// ---- running them -------------------------------------------------------------------------------
+
+/// Starts and ends the bots of the other profiles, for as long as the gateway lives. Looks at their
+/// markers every second and at everything else every 30.
+pub fn profiles_task(c: Config) needs { Chat, Api, GwHub, GwHost, Llm, Web, Mcp, http.Client, Front } {
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let said: Map<str, str> = Map.new()
+        let tries: Map<str, i64> = Map.new()
+        let rest: Map<str, i64> = Map.new()
+        let looked: i64 = 0
+        while GwHost.get("drain").is_empty() && !std.tasks.scope_cancelled() {
+            let now = now_ms() / 1000
+            let names = profile_list(c)
+            for k in GwHost.names("live:") {
+                let n = k[5..].clone()
+                if n == "default" { continue }
+                let home = "${c.home}/profiles/$n"
+                let again = std.sys.Fs.exists("$home/gateway/reconnect") ?? false
+                if again || !names.contains(n) || is_parked(Config { home, user_home: "", base_url: "", model: "", api_key: "" }) { GwHost.set("stop:$n", if again { "restart" } else { "stop" }) }
+            }
+            // One that was asked to start again does so as soon as it has ended.
+            let hurry = names.any({ n => GwHost.get("live:$n").is_empty() && (std.sys.Fs.exists("${c.home}/profiles/$n/gateway/wake") ?? false) })
+            if now - looked >= 30 || hurry {
+                looked = now
+                let f = fresh_config(c)
+                let others: Vec<Config> = [f.clone()]
+                for n in names { if !GwHost.get("live:$n").is_empty() && served_config(f, n) is .Some(p) { others.push(p) } }
+                for n in names {
+                    let .Some(p) = served_config(f, n) else { continue }
+                    let no = not_served(p)
+                    if !GwHost.get("live:$n").is_empty() {
+                        if !no.is_empty() { GwHost.set("stop:$n", "stop") }
+                        continue
+                    }
+                    let asked: Option<()> = try std.sys.Fs.remove("${p.home}/gateway/wake")
+                    if !no.is_empty() {
+                        if (said.lookup(n) ?? "") != no { gw_log("profile $n is not served: $no") }
+                        said.insert(n.clone(), no)
+                        continue
+                    }
+                    said.insert(n.clone(), "")
+                    if asked is .None && (rest.lookup(n) ?? 0) > now { continue }
+                    let k = if asked is .None { (tries.lookup(n) ?? 0) + 1 } else { 1 }
+                    tries.insert(n.clone(), k)
+                    rest.insert(n.clone(), now + std.num.min(k * 10, 600))
+                    let skip = same_bots(p, others)
+                    for x in skip { gw_log("profile $n: its $x bot is another profile's already, so it is left out here") }
+                    others.push(p.clone())
+                    let _: Option<()> = try std.sys.Fs.remove("${p.home}/gateway/reconnect")
+                    GwHost.set("live:$n", "1")
+                    GwHost.set("start:$n", if skip.is_empty() { "-" } else { std.text.join(skip, ",") })
+                    all.push_linear(fork { profile_run(c) })
+                }
+                GwHub.set("served", json_array(GwHost.names("live:").map({ k => quoted(k[5..].clone()) })))
+            }
+            gw_nap(1000)
+        }
+        Vec.drain_with(move all) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// The gateway of the next profile that waits for its start, inside this process, until it is parked,
+/// changed or the process ends.
+fn profile_run(host: Config) needs { Chat, Api, GwHost, Web, http.Client, Front } {
+    let (name, skip) = ("", "")
+    for k in GwHost.names("start:") {
+        skip = GwHost.take(k)
+        if !skip.is_empty() {
+            name = k[6..].clone()
+            break
+        }
+    }
+    if name.is_empty() { return }
+    let why = match served_config(fresh_config(host), name) { .Some(p) => profile_serve(host, p, name, chat_commas(skip)), .None => "it is gone" }
+    if !why.is_empty() { gw_log("profile $name: $why") }
+    for k in GwHost.names("port:") { if GwHost.get(k) == name { let _ = GwHost.take(k) } }
+    let _ = GwHost.take("stop:$name")
+    let _ = GwHost.take("live:$name")
+}
+
+priv fn profile_serve(host: Config, p: Config, name: str, skip: Vec<str>) -> str needs { Chat, Api, GwHost, Web, http.Client, Front } {
+    let lock: Option<std.sys.Fs.Lock> = match try std.sys.Fs.try_lock_path("${p.home}/gateway.lock") { .Ok(l) => move l, .Err(_) => .None }
+    let .Some(lock) = move lock else { return "another gateway runs it" }
+    defer std.sys.Fs.Lock.release(move lock)
+    let pid = own_pid()
+    let _: Option<()> = try gw_write_private(hosted_mark(p), std.bytes.of_str(pid))
+    let on: Vec<str> = []
+    for x in chat_platforms() { if chat_enabled(p, x) && !skip.contains(x) { on.push(x.clone()) } }
+    gw_log("profile $name is served${if on.is_empty() { "" } else { " with: ${std.text.join(on, ", ")}" }}")
+    let back = ""
+    provide { GwHub.Live, Mcp.Live, Llm.Router(p) } {
+        GwHub.set("bot", name)
+        GwHub.set("routes", bot_routes(host))
+        scope {
+            let side = std.tasks.scope_token()
+            let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..4 { all.push_linear(fork { profile_side(host, p, name, i) }) }
+            provide { Front.Nobody } { ask_about_hooks(p, false) }
+            let _ = gateway_live(p, on, pid, -1)
+            back = GwHub.get("restart")
+            post_flush(p)
+            py_stop(p)
+            side.cancel()
+            Vec.drain_with(move all) { move t => std.tasks.Task.join_ok(move t) }
+        }
+    }
+    if back.starts_with("{") { let _: Option<()> = try gw_write_private("${p.home}/gateway/restarted.json", std.bytes.of_str(back)) }
+    if !back.is_empty() { let _: Option<()> = try gw_write_private("${p.home}/gateway/wake", std.bytes.of_str("1")) }
+    let _: Option<()> = try std.sys.Fs.remove(hosted_mark(p))
+    ""
+}
+
+/// The routes of the default profile, as they stand now.
+fn bot_routes(host: Config) -> str needs { std.sys.Fs } { fresh_config(host).section(["gateway", "profile_routes"]).encode() }
+
+/// What runs beside one profile's bots: its tool servers, its plugins, and the watch on what the
+/// process around it wants.
+fn profile_side(host: Config, p: Config, name: str, i: u64) needs { Chat, Api, GwHub, GwHost, Llm, Web, Mcp, http.Client, Front } {
+    match i {
+        0 => mcp_worker()
+        1 => py_worker(p)
+        2 => post_worker(p)
+        _ => {
+            let n: u64 = 0
+            while !std.tasks.scope_cancelled() {
+                let stop = GwHost.get("stop:$name")
+                if stop.is_empty() { stop = GwHost.get("drain") }
+                if !stop.is_empty() && GwHub.get("drain").is_empty() {
+                    if stop == "restart" { GwHub.set("restart", "-") }
+                    GwHub.set("drain", stop)
+                }
+                n += 1
+                if n % 20 == 0 { GwHub.set("routes", bot_routes(host)) }
+                gw_nap(250)
+            }
+        }
+    }
+}
+
+/// Answers the web calls that came for this profile under `/p/NAME/`.
+pub fn mounts_task(c: Config) needs { Chat, Api, GwHub, GwHost, Deliver, Llm, Web, Mcp, http.Client } {
+    let who = GwHub.get("bot")
+    while !std.tasks.scope_cancelled() {
+        let .Some(x) = GwHost.wanted(who) else {
+            gw_nap(40)
+            continue
+        }
+        GwHost.answer(x.n, mounted_answer(c, x))
+    }
+}
+
+priv fn mounted_answer(c: Config, x: HostCall) -> HookReply needs { Chat, Api, GwHub, Deliver, Llm, Web, Mcp, http.Client } {
+    if x.kind == "webhook" {
+        if !hook_enabled(c) { return HookReply { status: 404 } }
+        let h = HookIn { method: x.call.method.clone(), path: x.call.path.clone(), headers: x.call.headers.clone(), body: x.call.body.clone() }
+        let out = try { provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } { webhook_handle(c, hook_extra(c, "host", "0.0.0.0"), h) } } catch { _ => HookOut { status: 503, body: "{\"error\":\"Admission unavailable; retry this delivery\"}" } }
+        return hook_json(out.status, out.body)
+    }
+    let full = "/p/${GwHub.get("bot")}${x.call.path}"
+    for s in chat_spots(c) {
+        if GwHub.get("on:${s.platform}").is_empty() { continue }
+        for p in [x.call.path.clone(), full.clone()] {
+            if spot_takes(s, p) {
+                let call = x.call.clone()
+                call.path = p.clone()
+                return chat_hook(c, s.platform, call)
+            }
+        }
+    }
+    HookReply { status: 404 }
+}
+
+pub fn spot_takes(s: HookSpot, path: str) -> bool {
+    let open = (try std.text.find(s.path, "{")).ok() ?? 0
+    s.path == path || open > 0 && path.starts_with(s.path[..open])
+}
+
+/// True for a session or an answer that this bot has to look after: `place` is where it belongs,
+/// and `borrowed` says that the database is another profile's, which a route leads to.
+pub fn is_ours(place: Source, borrowed: bool) -> bool needs { GwHub } {
+    if borrowed { !place.profile.is_empty() && place.bot == GwHub.get("bot") } else { place.profile.is_empty() }
+}
+
+test "a path names its profile" {
+    assert mounted_path("/p/work/line/webhook") is .Some(("work", "/line/webhook"))
+    for bad in ["/p/work", "/p//x", "/p/../x", "/q/a/b", "/p/a b/c"] { assert mounted_path(bad) is .None }
+}
+
+test "the environment's accounts stay with the default profile" {
+    let c = test_config("served")
+    c.env_text = "PATH=/bin\nTELEGRAM_BOT_TOKEN=t1\nWEBHOOK_ENABLED=1\nOPENAI_API_KEY=k\n"
+    c.env_own = c.env_text.len()
+    assert own_environment(c) == "PATH=/bin\nOPENAI_API_KEY=k\n"
+    let d = c.clone()
+    assert same_bots(d, [c.clone()]) == ["telegram"]
+    d.env_text = "TELEGRAM_BOT_TOKEN=t2\n"
+    assert same_bots(d, [c]).is_empty()
+}
+
+test "a call waits for its profile" {
+    provide { std.sys.Host, Mcp.Off, std.tasks.PoolTasks, GwHost.Live } {
+        let call = HookCall { method: "GET", path: "/x", query: "", headers: [], body: [] }
+        assert GwHost.ask("work", "chat", call, 50) is .None
+        GwHost.set("live:work", "1")
+        scope {
+            let got = fork { GwHost.ask("work", "chat", call, 5000) }
+            while GwHost.names("zz").is_empty() { if GwHost.wanted("work") is .Some(x) { GwHost.answer(x.n, HookReply { body: x.call.path.clone() }); break } else { gw_nap(5) } }
+            assert std.tasks.Task.join_ok(move got) is .Some(r) && r.body == "/x"
+        }
+        assert GwHost.ask("work", "chat", call, 30) is .Some(r) && r.status == 504
+        GwHost.answer(2, HookReply {})
+        assert GwHost.own("port:1", "a") && GwHost.own("port:1", "a") && !GwHost.own("port:1", "b")
+    }
+}

@@ -58,12 +58,13 @@ pub fn heard_text(c: Config, e: Event, text: str) -> str needs { Sys, Api, GwHub
     if !is_yes(c.at("stt.enabled", "true")) { return out }
     for f in e.files {
         if file_kind(f) != "audio" { continue }
-        let h = transcribe(c, f, "")
+        let known = GwHub.take("heard:$f")
+        let h = if known.is_empty() { transcribe(c, f, "") } else { HeardMedia { text: known } }
         let note = "[The user sent a voice message: $f]"
         if h.error.is_empty() && !h.text.trim().is_empty() {
             out = out.replace(note, "\"${h.text.trim()}\"")
             // The person sees what was understood.
-            if is_yes(gateway_opt(c, "stt_echo_transcripts", "true")) && e.src.platform != "a2a" { say_later(e.src, "🎙️ \"${clip(h.text.trim(), 3000)}\"", e.id) }
+            if is_yes(c.at("stt.echo_transcripts", gateway_opt(c, "stt_echo_transcripts", "true"))) && e.src.platform != "a2a" { say_later(e.src, "🎙️ \"${clip(h.text.trim(), 3000)}\"", e.id) }
         } else {
             gw_log("${e.src.platform}: a voice message was not transcribed: ${h.error}")
             out = out.replace(note, "[voice message could not be transcribed automatically; the audio is at $f]")
@@ -72,15 +73,43 @@ pub fn heard_text(c: Config, e: Event, text: str) -> str needs { Sys, Api, GwHub
     out
 }
 
+/// Listens whether a voice message calls the bot by name, and then hands it in again as one for the bot.
+pub fn ear_listen(c: Config, e: Event) needs { Sys, Api, GwHub } {
+    if !is_yes(c.at("stt.enabled", "true")) { return }
+    let called = false
+    for f in e.files {
+        if file_kind(f) != "audio" { continue }
+        let h = transcribe(c, f, "")
+        if !h.error.is_empty() { gw_log("${e.src.platform}: a voice message was not transcribed: ${h.error}") }
+        if h.text.trim().is_empty() { continue }
+        GwHub.set("heard:$f", h.text)
+        if is_called(c, e.src.platform, h.text) { called = true }
+    }
+    if called {
+        let x = e.clone()
+        x.op = "heard"
+        x.quoted = e.before.clone()
+        x.before = ""
+        x.to_me = true
+        GwHub.push(x)
+        return
+    }
+    for f in e.files {
+        let _ = GwHub.take("heard:$f")
+        let _: Option<()> = try std.sys.Fs.remove(f)
+    }
+}
+
 pub fn has_audio(e: Event) -> bool {
     for f in e.files { if file_kind(f) == "audio" { return true } }
     false
 }
 
 /// A spoken answer as a file, "" when there should be none or none could be made.
-pub fn spoken_answer(c: Config, e: Event, sid: str, cwd: str, said: str) -> str needs { Sys, Api, sql.Db } {
+pub fn spoken_answer(c: Config, e: Event, sid: str, cwd: str, said: str) -> str needs { Sys, Api, sql.Db, GwHub } {
     let mode = voice_mode(e.src)
-    if mode == "off" || mode == "voice_only" && !e.spoken && !has_audio(e) || said.trim().is_empty() || said.contains("MEDIA:") { return "" }
+    // The live voice speaks for itself, and nothing talks over it.
+    if dl_speaks(e.src) || mode == "off" || mode == "voice_only" && !e.spoken && !has_audio(e) || said.trim().is_empty() || said.contains("MEDIA:") { return "" }
     let a = Obj.new()
     a.text("text", clip(said, 4000))
     let v = json_of(run_text_to_speech(ToolCtx { cfg: for_platform(c, e.src.platform), cwd: cwd.clone(), sid: sid.clone(), mode: .Deny, child: false }, json_of(a.done())))
@@ -94,14 +123,19 @@ pub fn spoken_answer(c: Config, e: Event, sid: str, cwd: str, said: str) -> str 
 @derive(sql.Row) priv struct IdleRow { key: str, sid: str, origin: str }
 
 /// Looks whether background work, goals or loops of idle chats want a turn, and starts it.
-fn due_round(c: Config, queue: std.sync.Channel<Start>) needs { Chat, GwHub, Sys } {
+fn due_round(c: Config, borrowed: bool, queue: std.sync.Channel<Start>) needs { Chat, GwHub, Sys } {
     let _done: Option<()> = try {
         provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } {
             let since = now_ms() / 1000 - 30 * 86_400
             for r in sql"SELECT key, sid, origin FROM gw_sessions WHERE updated > ${since} AND key NOT LIKE 'agent:b%' AND key NOT LIKE 'a2a%' ORDER BY updated DESC LIMIT 200".query_as<IdleRow>()? {
-                if GwHub.running(r.key) { continue }
                 let src: Option<Source> = try std.json.decode<Source>(r.origin)
                 let .Some(src) = src else { continue }
+                if !is_ours(src, borrowed) { continue }
+                if GwHub.running(r.key) {
+                    // The model hears of it after this turn. The person need not wait that long.
+                    for p in ended_unread(c, r.sid) { if GwHub.claim("bgdone:${p.0}") { say_later(src, redact_output(c, ended_words(c.at("display.background_process_notifications", "concise"), p.1, p.2, p.3), ""), "") } }
+                    continue
+                }
                 let .Some(d) = due_for(c, r.sid) else { continue }
                 if !d.show.is_empty() && d.kind != "news" { say_later(src, d.show, "") }
                 if d.text.is_empty() { continue }
@@ -134,11 +168,13 @@ priv fn due_watch(c: Config, queue: std.sync.Channel<Start>) needs { Chat, Api, 
             seen = mark
             last = now
             let f = fresh_config(c)
-            outbox_retry(f)
-            due_round(f, queue)
+            outbox_retry(f, false)
+            name_round(f)?
+            due_round(f, false, queue)
             for d in routed_configs(f) {
-                due_round(d, queue)
-                let _: Option<()> = try { provide { sql.sqlite.Open(held_path(db_path(d)), .{ trusted: true }), Brief(db_path(d)) } { outbox_retry(d) } }
+                due_round(d, true, queue)
+                let _: Option<()> = try { provide { sql.sqlite.Open(held_path(db_path(d)), .{ trusted: true }), Brief(db_path(d)) } { outbox_retry(d, true)
+                    name_round(d)? } }
             }
         }
         gw_nap(500)
@@ -146,13 +182,15 @@ priv fn due_watch(c: Config, queue: std.sync.Channel<Start>) needs { Chat, Api, 
 }
 
 /// Scheduled jobs, kanban boards and webhooks, for as long as the gateway lives.
-fn side_service(c: Config, name: str) needs { Chat, Api, GwHub, Llm, Web, Mcp, http.Client } {
+fn side_service(c: Config, name: str) needs { Chat, Api, GwHub, GwHost, Llm, Web, Mcp, http.Client, Front } {
     provide { Deliver.Gateway(c) } {
         match name {
             "minute" => minute_task(c)
             "cron" => cron_serve(c, 15)
             "hooks" => gw_hooks_task(c)
             "profiles" => profiles_task(c)
+            "mounts" => mounts_task(c)
+            "meetings" => tp_task(c)
             "kanban" => {
                 let end: std.Result<(), sql.Error> = try { provide { sql.sqlite.Open(held_path(db_path(c)), .{ trusted: true }), Brief(db_path(c)) } { kb_serve(c, 0) } }
                 if end is .Err(e) { gw_log("kanban is not running: $e") }
@@ -160,6 +198,12 @@ fn side_service(c: Config, name: str) needs { Chat, Api, GwHub, Llm, Web, Mcp, h
             _ => {
                 // The webhooks page of the apps asks for this state.
                 GwHub.set("up:webhook", "connected")
+                let who = GwHub.get("bot")
+                if !GwHost.own("port:${hook_port(c)}", if who.is_empty() { "default" } else { who.clone() }) {
+                    gw_log("profile $who: its webhooks are at /p/$who/webhooks/NAME on port ${hook_port(c)}")
+                    webhook_work(c)
+                    return
+                }
                 if (try webhook_serve(c, hook_extra(c, "host", "0.0.0.0"), hook_port(c))) is .Err(e) { GwHub.set("up:webhook", "not served: ${e.why}"); gw_log("webhooks are not served: ${e.why}") }
             }
         }
@@ -168,11 +212,16 @@ fn side_service(c: Config, name: str) needs { Chat, Api, GwHub, Llm, Web, Mcp, h
 
 /// The housekeeping and the services that the settings ask for. They share one `fork` because Blood
 /// 0.0.30 refuses more than a few in one scope.
-fn side_services(c: Config) -> Vec<str> {
+fn side_services(c: Config) -> Vec<str> needs { GwHub } {
     let out: Vec<str> = ["minute", "hooks"]
-    if serves_profiles(c) { out.push("profiles") }
+    if !GwHub.get("multiplex").is_empty() { out.push("profiles") }
+    // A bot inside the gateway of the default profile gets calls through its web server, and leaves
+    // the one kanban board to it.
+    let guest = !GwHub.get("bot").is_empty()
+    if guest { out.push("mounts") }
     if c.at("cron.enabled", "true") != "false" { out.push("cron") }
-    if c.at("kanban.dispatch_in_gateway", "true") != "false" { out.push("kanban") }
+    if !guest && c.at("kanban.dispatch_in_gateway", "true") != "false" { out.push("kanban") }
+    if tp_on(c) { out.push("meetings") }
     if hook_enabled(c) { out.push("webhook") }
     out
 }

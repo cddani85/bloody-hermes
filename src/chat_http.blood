@@ -71,9 +71,9 @@ pub fn form_call(call: ApiCall, parts: Vec<FormPart>) -> ApiCall needs { std.sys
     c
 }
 
-/// Fetches an attachment a platform announced.
-pub fn chat_download(url: str, headers: Vec<(str, str)>, secrets: Vec<str>) -> ApiReply needs { Api } fails { ChatError } {
-    let c = ApiCall { url: url.clone(), headers: headers.clone(), timeout_ms: 120_000, max_bytes: 50_000_000 }
+/// Fetches an attachment of at most `most` bytes that a platform announced.
+pub fn chat_download(url: str, headers: Vec<(str, str)>, secrets: Vec<str>, most: u64) -> ApiReply needs { Api } fails { ChatError } {
+    let c = ApiCall { url: url.clone(), headers: headers.clone(), timeout_ms: 120_000, max_bytes: most }
     let r = match try Api.call(c) { .Ok(r) => r, .Err(e) => fail ChatError { why: scrub(e.why, secrets) } }
     if r.status != 200 { fail ChatError { why: "HTTP ${r.status}" } }
     r
@@ -96,7 +96,7 @@ pub fn url_on(url: str, base: str, hosts: Vec<str>) -> bool {
 /// Keeps an attachment from `url`, or says in the log why not.
 pub fn fetch_incoming(c: Config, url: str, headers: Vec<(str, str)>, secrets: Vec<str>, name: str, mime: str) -> Option<str>
     needs { Api, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
-    match try chat_download(url, headers, secrets) {
+    match try chat_download(url, headers, secrets, media_most(c)) {
         .Ok(r) => {
             let kept: Option<str> = try keep_incoming(c, name, if mime.is_empty() { r.header("content-type") } else { mime.clone() }, r.body)
             kept
@@ -148,7 +148,7 @@ pub fn gw_same_secret(a: str, b: str) -> bool {
 
 const HOOK_HEADERS: str = "authorization content-type x-telegram-bot-api-secret-token x-hub-signature-256 x-line-signature x-hub-signature x-password x-guid host origin sec-fetch-site a2a-version x-api-key x-github-event x-github-delivery x-gitlab-token x-webhook-signature x-request-id"
 
-layer HookApp(c: Config, spots: Vec<HookSpot>): http.App needs { GwHub, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+layer HookApp(c: Config, spots: Vec<HookSpot>): http.App needs { GwHub, GwHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let id: u32 = 0
         for s in spots {
@@ -156,29 +156,39 @@ layer HookApp(c: Config, spots: Vec<HookSpot>): http.App needs { GwHub, std.sys.
             b.add(.Post, s.path, id + 1)?
             id += 2
         }
+        b.add(.Get, "/p/{who}/*rest", id)?
+        b.add(.Post, "/p/{who}/*rest", id + 1)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.text.from_utf8_lossy(req.path())
         let call = HookCall { method: if req.method() is .Get { "GET" } else { "POST" }, path: path.clone(), query: std.text.from_utf8_lossy(req.query()), headers: [], body: req.body_bytes().to_vec() }
         for h in HOOK_HEADERS.split(" ") { if req.header(h) is .Some(v) { call.headers.push((h.clone(), v)) } }
-        for s in spots {
-            let open = (try std.text.find(s.path, "{")).ok() ?? 0
-            if s.path == path || open > 0 && path.starts_with(s.path[..open]) {
-                let r = chat_hook(c, s.platform, call)
-                if !r.bytes.is_empty() { return http.Response.bytes(r.status, r.bytes.clone()).with_content_type(r.kind) }
-                return http.Response.text(r.status, r.body.clone()).with_content_type(r.kind)
-            }
-        }
-        http.Response.status(404)
+        hook_response(hook_dispatch(c, spots, call))
     }
 }
 
+/// The answer of the platform that `call` is for.
+pub fn hook_dispatch(c: Config, spots: Vec<HookSpot>, call: HookCall) -> HookReply needs { GwHub, GwHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+    for s in spots {
+        if spot_takes(s, call.path) { return chat_hook(c, s.platform, call) }
+    }
+    // Another profile's bot. It checks the call with its own keys.
+    let .Some(to) = mounted_path(call.path) else { return HookReply { status: 404 } }
+    let inner = HookCall { method: call.method.clone(), path: to.1.clone(), query: call.query.clone(), headers: call.headers.clone(), body: call.body.clone() }
+    GwHost.ask(to.0, "chat", inner, 600_000) ?? HookReply { status: 404 }
+}
+
+fn hook_response(r: HookReply) -> http.Response {
+    if !r.bytes.is_empty() { return http.Response.bytes(r.status, r.bytes.clone()).with_content_type(r.kind) }
+    http.Response.text(r.status, r.body.clone()).with_content_type(r.kind)
+}
+
 /// Serves every webhook that shares one port. Ends with its task.
-pub fn serve_hooks(c: Config, spots: Vec<HookSpot>) needs { Chat, GwHub } {
+pub fn serve_hooks(c: Config, spots: Vec<HookSpot>) needs { Chat, GwHub, GwHost } {
     let port: u16 = std.num.clamp(spots[0].port, 1, 65_535).to_u16()
     let ip: std.sys.IpAddr = match spots[0].host { "0.0.0.0" | "::" | "*" => .V4(std.sys.Ipv4Addr.from_bits(http.ANY_ADDR)), _ => .V4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK)) }
     // A call to an agent lasts as long as the agent's turn, so such a port gets more hands.
-    let hands: u64 = if spots.any({ s => s.platform == "a2a" }) { 16 } else { 1 }
+    let hands: u64 = if asks_who(c, spots) { 8 } else if spots.any({ s => s.platform == "a2a" }) { 16 } else if GwHub.get("multiplex").is_empty() { 1 } else { 4 }
     let wait: u64 = 1000
     while !std.tasks.scope_cancelled() {
         match try std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, port), std.sys.ListenOptions {}) {
@@ -188,7 +198,7 @@ pub fn serve_hooks(c: Config, spots: Vec<HookSpot>) needs { Chat, GwHub } {
                 let _: Option<()> = try std.sys.Net.set_nonblocking(l, true)
                 scope {
                     let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                    for _i in 0..hands { all.push_linear(fork { serve_hooks_on(c, spots, l) }) }
+                    for _i in 0..hands { all.push_linear(fork { if asks_who(c, spots) { serve_known(c, spots, l) } else { serve_hooks_on(c, spots, l) } }) }
                     Vec.drain_with(move all) { move t => std.tasks.Task.join_ok(move t) }
                 }
             }
@@ -199,7 +209,7 @@ pub fn serve_hooks(c: Config, spots: Vec<HookSpot>) needs { Chat, GwHub } {
     }
 }
 
-fn serve_hooks_on(c: Config, spots: Vec<HookSpot>, l: std.os.Fd) needs { Chat, GwHub } {
+fn serve_hooks_on(c: Config, spots: Vec<HookSpot>, l: std.os.Fd) needs { Chat, GwHub, GwHost } {
     provide { HookApp(c, spots) } {
         let _: Option<()> = try {
             .Some(http.serve_on(l, http.ServeOptions { tick_ms: .Some(250) }, |_ms| if std.tasks.scope_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue })?)

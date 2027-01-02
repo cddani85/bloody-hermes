@@ -1,0 +1,116 @@
+/// Signing in to Microsoft as an app: with a secret, with a certificate, or as the managed identity of the
+/// machine in Azure this runs on. Setting names are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// What an app signs in with. The first of `secret`, `cert` and `identity` that is there counts.
+pub struct MsApp { pub tenant: str, pub client: str, pub secret: str = "", pub cert: str = "", pub cert_password: str = "", pub identity: str = "", pub url: str = "" }
+
+const MS_EXCHANGE: str = "api://AzureADTokenExchange"
+
+/// An access token for `scope` ("https://host/.default"), kept under `name` until shortly before it ends.
+pub fn ms_token(c: Config, name: str, a: MsApp, scope: str) -> str needs { Chat, Api, GwHub } fails { ChatError } {
+    let url = if a.url.is_empty() { "https://login.microsoftonline.com/${chat_url_part(a.tenant)}/oauth2/v2.0/token" } else { a.url.clone() }
+    let form: Vec<(str, str)> = [("grant_type", "client_credentials"), ("client_id", a.client.clone()), ("scope", scope.clone())]
+    if !a.secret.is_empty() {
+        form.push(("client_secret", a.secret.clone()))
+        return access_token(name, url, form)?
+    }
+    let kept = GwHub.get("token:$name").split(" ")
+    if kept.len() == 2 && now_ms() / 1000 < (parsed_i64(kept[0]) ?? 0) { return kept[1].clone() }
+    let proof = if !a.cert.is_empty() { cert_proof(c, a, url)? } else if a.identity.is_empty() { fail ChatError { why: "Microsoft: no secret, certificate or managed identity is set" } } else if a.identity == a.client {
+        // The bot is the identity itself.
+        return identity_token(c, name, if scope.ends_with("/.default") { scope[..scope.len() - 9].clone() } else { scope.clone() }, a.identity)?
+    } else { identity_token(c, "$name:proof", MS_EXCHANGE, a.identity)? }
+    form.push(("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"))
+    form.push(("client_assertion", proof))
+    access_token(name, url, form)?
+}
+
+/// A token from Azure itself, which knows the machine: no secret is stored here.
+priv fn identity_token(c: Config, name: str, resource: str, client: str) -> str needs { Chat, Api, GwHub } fails { ChatError } {
+    let now = now_ms() / 1000
+    let kept = GwHub.get("token:$name").split(" ")
+    if kept.len() == 2 && now < (parsed_i64(kept[0]) ?? 0) { return kept[1].clone() }
+    let at = c.secret("IDENTITY_ENDPOINT")
+    let key = c.secret("IDENTITY_HEADER")
+    let who = if client == "system" { "" } else { "&client_id=${chat_url_part(client)}" }
+    let call = if !at.is_empty() && !key.is_empty() {
+        ApiCall { url: "$at?api-version=2019-08-01&resource=${chat_url_part(resource)}$who", headers: [("X-IDENTITY-HEADER", key.clone())], timeout_ms: 10_000 }
+    } else { ApiCall { url: "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=${chat_url_part(resource)}$who", headers: [("Metadata", "true")], timeout_ms: 10_000 } }
+    let v = match try chat_call(call, [key.clone()]) { .Ok(r) => r.json(), .Err(e) => fail ChatError { why: "the managed identity gave no token (this works only on a machine in Azure): ${e.why}", retry: e.retry } }
+    let t = json_text(v, "access_token")
+    if t.is_empty() || t.contains(" ") { fail ChatError { why: "the managed identity gave no token" } }
+    let left = parsed_i64(json_text(v, "expires_in")) ?? 3600
+    GwHub.set("token:$name", "${now + left - 300} $t")
+    t
+}
+
+/// A short-lived statement signed with the certificate's key, in place of a secret.
+priv fn cert_proof(c: Config, a: MsApp, audience: str) -> str needs { Chat } fails { ChatError } {
+    let text = cert_text(c, a)?
+    let .Some(key) = pem_key(text) else { fail ChatError { why: "the certificate file holds no RSA private key" } }
+    let .Some(cert) = pem_part(text, "CERTIFICATE") else { fail ChatError { why: "the certificate file holds no certificate" } }
+    let now = now_ms() / 1000
+    let o = Obj.new()
+    o.text("aud", audience)
+    o.text("iss", a.client)
+    o.text("sub", a.client)
+    o.text("jti", new_id())
+    o.num("nbf", now - 60)
+    o.num("iat", now)
+    o.num("exp", now + 600)
+    let mark = std.crypto.sha1(cert.view_of())
+    let head = "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"x5t\":\"${std.enc.base64_str(mark, .UrlNoPad)}\"}"
+    match signed_jwt(head, o.done(), key) { .Some(t) => t, .None => fail ChatError { why: "the certificate's key cannot sign" } }
+}
+
+/// The certificate file as readable PEM. One with a password, or in the .pfx form, goes through openssl.
+priv fn cert_text(c: Config, a: MsApp) -> str needs { Chat } fails { ChatError } {
+    let raw = match try std.sys.Fs.read_regular_bounded(a.cert, 200_000) { .Ok(b) => b.view_of().to_vec(), .Err(_) => fail ChatError { why: "the certificate file cannot be read" } }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let pem = text.contains("-----BEGIN")
+    if pem && !text.contains("ENCRYPTED") { return text }
+    let cmd = std.sys.command("openssl")
+    let more: Vec<str> = if pem { ["pkey", "-in", a.cert.clone(), "-passin", "env:BHERMES_CERT_PASSWORD"] } else { ["pkcs12", "-in", a.cert.clone(), "-nodes", "-clcerts", "-passin", "env:BHERMES_CERT_PASSWORD"] }
+    cmd.args = more
+    let env: Vec<str> = ["BHERMES_CERT_PASSWORD=${a.cert_password}"]
+    for k in ["PATH", "SYSTEMROOT", "LD_LIBRARY_PATH"] { if !c.secret(k).is_empty() { env.push("$k=${c.secret(k)}") } }
+    cmd.env = .Some(env)
+    let r = match try run_bounded(cmd, 20_000_000_000) { .Ok(r) => r, .Err(_) => fail ChatError { why: "a certificate file with a password, or a .pfx file, needs the openssl program" } }
+    if r.code != 0 { fail ChatError { why: "openssl could not open the certificate file; is TEAMS_CLIENT_CERTIFICATE_PASSWORD right?" } }
+    if pem { "${r.out}\n$text" } else { r.out.clone() }
+}
+
+/// The bytes of the first block called `label`.
+priv fn pem_part(text: str, label: str) -> Option<Vec<u8>> {
+    let begin = "-----BEGIN $label-----"
+    let .Some(i) = (try std.text.find(text, begin)).ok() else { return .None }
+    let rest = text[i + begin.len()..]
+    let .Some(n) = (try std.text.find(rest, "-----END")).ok() else { return .None }
+    try std.enc.base64_decode_vec(std.bytes.of_str(std.text.join(std.text.split_whitespace(rest[..n].clone()), "")), .Standard)
+}
+
+/// The private key as PKCS#8. The older form gets the wrapping that says it is an RSA key.
+priv fn pem_key(text: str) -> Option<Vec<u8>> {
+    if pem_part(text, "PRIVATE KEY") is .Some(k) { return .Some(k) }
+    let .Some(k) = pem_part(text, "RSA PRIVATE KEY") else { return .None }
+    let inner: Vec<u8> = [2, 1, 0, 0x30, 13, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 13, 1, 1, 1, 5, 0]
+    for b in der_wrap(4, k) { inner.push(b) }
+    .Some(der_wrap(0x30, inner))
+}
+
+priv fn der_wrap(tag: u8, body: Vec<u8>) -> Vec<u8> {
+    let n = body.len()
+    let out: Vec<u8> = [tag]
+    if n < 128 { out.push(n.to_u8()) } else if n < 256 { out.push(0x81); out.push(n.to_u8()) } else { out.push(0x82); out.push((n >> 8).to_u8()); out.push((n & 255).to_u8()) }
+    for b in body { out.push(b) }
+    out
+}
+
+test "blocks of a PEM file" {
+    assert pem_part("x\n-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n", "CERTIFICATE") is .Some(c) && c == [1, 2, 3]
+    assert pem_part("-----BEGIN CERTIFICATE-----\nAQID", "CERTIFICATE") is .None && pem_key("-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----") is .None
+    let long: Vec<u8> = []
+    for _ in 0..300 { long.push(7) }
+    assert der_wrap(4, [9]) == [4, 1, 9] && der_wrap(4, long).slice(0, 4) == [4, 0x82, 1, 44]
+}

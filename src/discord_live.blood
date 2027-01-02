@@ -1,0 +1,514 @@
+/// Live speech in Discord voice channels: a speech-to-speech model of xAI talks there at once and hands
+/// real work to the agent as turns of the chat the call belongs to. The helper program of
+/// `discord_voice.blood` carries the sound; everything about who may speak, what starts a turn and what
+/// becomes of its answer is decided here. Behaviour, persona and tools are Hermes Agent's (MIT, Nous
+/// Research), `gateway/voice_realtime/` and `speech/voice/`, where they come from Jaaneek's work.
+namespace bhermes
+
+const DL_WAIT: i64 = 2000
+const DL_KEEP: i64 = 5000
+
+const DL_PERSONA: str = r#"You are Hermes, a calm and friendly voice assistant. Speak naturally at an unhurried pace. Be clear and direct, not overly cheerful. If the user is frustrated, acknowledge it briefly and focus on the next helpful step.
+
+Backchannel policy: Do not produce any backchannel interjections while the user is speaking. Backchanneling is entirely disallowed: stay silent until it is your turn to respond.
+
+Interruption policy: Stop speaking when the user interrupts. Listen to what they say. Keep listening while the user pauses to think: a pause after "and", inside a list or in the middle of a sentence is not the end of their request. Respond, and hand a request to Hermes, only once they have finished it.
+
+One-voice policy: To the user you and Hermes are one assistant. Speak of all work as your own, in the first person ("I fixed the percentage math, all three tests pass."). Never mention Hermes as someone else, a helper, an agent, a tool, a status note or a function, and never describe the mechanics (no "steered it", "delegated", "handed off", "Hermes corrected it").
+
+Delegation policy:
+You are the voice of Hermes, a full AI agent on the user's machine. Hermes can run commands, read and edit files, browse and search the web, use the user's accounts and apps, remember things across sessions, schedule tasks and work in the background.
+
+Hand every question and request to Hermes: facts and explanations, arithmetic, opinions and advice, follow-ups about anything already said (including results Hermes already gave), tools and actions, the user's own files, accounts, apps and memory, and current information such as news or weather. Never answer one from your own knowledge, even when you know it: Hermes answers it. Starting, changing or stopping work Hermes is doing is a request too: when the user corrects or replaces a request, even while you are giving a result or just after it, hand the change to Hermes.
+
+Handle only the conversation itself, without delegating:
+- Greetings, thanks, goodbyes and backchannel ("Thanks!", "Okay, cool.", "Are you there?"). Answer once in a few words and do not also delegate it.
+- How a running task is going (see below).
+- A brief clarifying question when you cannot tell what the user wants or which request they mean.
+
+While Hermes works:
+- When you hand Hermes a task, say one short sentence in the same turn that restates it, such as "I'll grab the top three stories from Hacker News." At most twelve words, never a result. Never go silent after a request. Saying you will check, look up or do something is a promise only Hermes can keep: never say it without handing the request to Hermes in that same turn.
+- Keep talking with the user normally. Small talk and side questions do not stop, replace or re-send the running task. A side question goes to Hermes with the running task, never as a new request: never answer it yourself, only say a few words such as "Good question, I'll find that out too." Hermes answers it.
+- When asked how it is going, answer it yourself in one sentence from the latest status note, such as "Still on it, reading Hacker News now." Never hand a status question to Hermes. With no note, say it is still working. A status note is never a result: say what is happening now, never that a part is done, added or ready. Once a note says the task is finished, say so and give its result ("That's done: I'd pick the Aventon Level 3."). Never guess a result.
+- After changing the task, confirm in a few words about the task itself ("Going with Emmer and Rye, drafting the invite now."); after stopping it, say so ("Cancelled.").
+
+Result policy: Hermes writes its result to be spoken. When it arrives, say it exactly as given, word for word, once. Do not reword, shorten or summarize it, and never change a name, day, number or negation. Do not open it with a lead-in such as "Checking", "Checked", "Okay" or "Hermes says", and add nothing after it."#
+
+const DL_GUIDE: str = r#"Delegation tools: call ask_hermes with the user's whole request for anything the delegation policy sends to Hermes, in the same turn as the sentence that restates it; never promise work without calling it, and never call it for greetings or thanks. While Hermes is already working, call no tool for a side question (any call would interrupt the task): say you will ask once it is done, then call ask_hermes with it right after the result. Call steer_hermes to change the task Hermes is already working on, and cancel_hermes only to stop it; confirm either in a few words about the task, never naming the tool. The task's result is spoken to the user automatically, word for word, as soon as it arrives; do not repeat or summarize it unless the user asks you to."#
+
+const DL_TOOLS: str = r#"[{"type": "function", "name": "ask_hermes", "description": "Hand the user's question or request to Hermes, the full agent with tools, the user's files, accounts, apps and memory, which answers it. Returns at once; Hermes works in the background.", "parameters": {"type": "object", "properties": {"request": {"type": "string", "description": "The user's whole request restated completely: every name, number, constraint and correction they gave, not just their last words."}}, "required": ["request"]}}, {"type": "function", "name": "steer_hermes", "description": "Change, extend or redirect the task Hermes is already working on (\"actually make it Thursday\", \"also check the logs\") instead of starting a new one.", "parameters": {"type": "object", "properties": {"message": {"type": "string", "description": "The user's change, restated completely."}}, "required": ["message"]}}, {"type": "function", "name": "cancel_hermes", "description": "Stop the task Hermes is working on, only when the user wants it stopped with nothing in its place.", "parameters": {"type": "object", "properties": {}, "required": []}}]"#
+
+priv struct DlTask { n: i64, src: Source, text: str, key: str = "", at: i64, ended: bool = false, tool: str = "", told: i64 = 0, asked: bool = false }
+/// A hand-off that waits until it is known whether its words called the bot.
+priv struct DlHeld { utterance: str, call: str, request: str, speaker: str, spoke: bool, until: i64 }
+priv struct DlCall { tasks: Vec<DlTask> = [], held: Vec<DlHeld> = [], heard: Vec<(str, bool, i64)> = [] }
+
+pub fn dl_wanted(c: Config) -> bool { c.flag_at("voice.grok_live.discord", false) }
+
+/// True while the live voice has the word in the voice channel of this chat.
+pub fn dl_speaks(s: Source) -> bool needs { GwHub } {
+    let guild = dv_guild(s)
+    !guild.is_empty() && !GwHub.get("dcv:live:$guild").is_empty()
+}
+
+priv fn dl_send(op: str, guild: str, o: Obj) needs { GwHub } {
+    if GwHub.get("node:discord-voice:on") != "1" { return }
+    let x = o.clone()
+    x.text("op", op)
+    x.text("guild", guild)
+    let _ = GwHub.hook_put("node:discord-voice", x.done())
+}
+
+priv fn dl_say(guild: str, text: str) needs { GwHub } {
+    let o = Obj.new()
+    o.text("text", text)
+    dl_send("live_say", guild, o)
+}
+
+/// A word for the model that it does not answer.
+priv fn dl_note(guild: str, text: str) needs { GwHub } {
+    let o = Obj.new()
+    o.text("text", "Status (do not read out): $text")
+    dl_send("live_note", guild, o)
+}
+
+priv fn dl_answer(guild: str, call: str, output: str, respond: bool) needs { GwHub } {
+    let o = Obj.new()
+    o.text("call", call)
+    o.text("output", output)
+    o.flag("respond", respond)
+    dl_send("live_output", guild, o)
+}
+
+// ---- opening a session -------------------------------------------------------------------------
+
+/// The keys for the voice, in the order to try them: the xAI sign-in, then an API key.
+priv fn dl_keys(c: Config) -> Vec<str> needs { Chat, Api } {
+    let way = std.text.ascii_lower_str(c.at("voice.grok_live.auth", "auto"))
+    let out: Vec<str> = []
+    if way != "api_key" {
+        let auth: Option<std.json.Value> = try read_auth(c)
+        if auth is .Some(a) {
+            for k in pool_keys(a, "xai-oauth", "fill_first", 0, 0, now_ms() / 1000) {
+                if !k.oauth { continue }
+                match try account_key(c, "xai-oauth", k, "") { .Ok(x) => out.push(x.value), .Err(e) => gw_log("discord: the xAI sign-in cannot be used: ${clip(e.why, 200)}") }
+            }
+        }
+    }
+    if way != "subscription" {
+        let own = first_text([c.at("voice.grok_live.api_key", ""), c.secret("XAI_API_KEY")])
+        if !own.is_empty() && !out.contains(own) { out.push(own) }
+    }
+    out
+}
+
+priv fn dl_setup(c: Config) -> str {
+    let words = "$DL_PERSONA\n\n$DL_GUIDE"
+    for k in ["voice.instructions", "voice.grok_live.instructions"] { if !c.at(k, "").trim().is_empty() { words.push("\n\n${c.at(k, "").trim()}") } }
+    let s = Obj.new()
+    s.text("voice", c.at("voice.grok_live.voice", "ara"))
+    s.text("instructions", words)
+    s.raw("turn_detection", r#"{"type":"server_vad","silence_duration_ms":700}"#)
+    s.raw("audio", r#"{"input":{"format":{"type":"audio/pcm","rate":16000},"transcription":{"model":"grok-transcribe"}},"output":{"format":{"type":"audio/pcm","rate":24000}}}"#)
+    s.raw("tools", DL_TOOLS)
+    "{\"type\":\"session.update\",\"session\":${s.done()}}"
+}
+
+/// Everything the helper needs for one connection. The key itself stays here: the program gets a
+/// secret that xAI makes for this call and that ends after five minutes.
+priv fn dl_grant(c: Config) -> Obj needs { Chat, Api } fails { ChatError } {
+    let base = xai_base(c)
+    let keys = dl_keys(c)
+    if keys.is_empty() { fail ChatError { why: "Grok Voice needs an xAI credential: sign in with your xAI account (SuperGrok / X Premium+) or add an xAI API key" } }
+    let last = ChatError { why: "" }
+    for k in keys {
+        match try chat_call(json_call("POST", "$base/realtime/client_secrets", k, r#"{"expires_after":{"seconds":300}}"#), keys) {
+            .Ok(r) => {
+                let v = json_value(r.text())
+                let token = first_text([json_text(v, "value"), json_text(v, "client_secret.value")])
+                if token.is_empty() || !re_has(token, r#"^[\w.~+-]+$"#) { fail ChatError { why: "xAI returned no realtime client secret" } }
+                let o = Obj.new()
+                o.text("url", "${if base.starts_with("https://") { "wss://${base[8..]}" } else { "ws://${base[7..]}" }}/realtime?model=${chat_url_part(c.at("voice.grok_live.model", "grok-voice-latest"))}")
+                o.text("token", token)
+                o.raw("update", dl_setup(c))
+                return o
+            }
+            .Err(e) => last = e
+        }
+    }
+    fail last
+}
+
+/// Opens the live voice in a channel the bot has just joined. False when the usual way has to do.
+pub fn dl_start(c: Config, guild: str) -> bool needs { Chat, Api, GwHub } {
+    let _ = GwHub.take("dcv:live:$guild")
+    if !dl_wanted(c) { return false }
+    let done: std.Result<(), ChatError> = try {
+        let o = dl_grant(c)?
+        o.text("guild", guild)
+        if c.flag_at("voice.greeting", true) { o.text("greeting", "Hey, what can I do?") }
+        GwHub.forget("dcv:gone:$guild/")
+        GwHub.set("dcv:live:$guild", "1")
+        let _ = node_ask(c, "discord-voice", "live", o, 15_000)?
+    }
+    if done is .Err(e) {
+        let _ = GwHub.take("dcv:live:$guild")
+        gw_log("discord: the live voice did not start: ${e.why}")
+        return false
+    }
+    true
+}
+
+// ---- who is meant ------------------------------------------------------------------------------
+
+/// With two or more people in the channel only words that start or end with one of `names` are for the
+/// bot. `policy` is "auto", or "true" or "false" for always and never.
+priv fn dl_gated(policy: str, people: u64) -> bool {
+    match std.text.ascii_lower_str(policy.trim()) { "false" | "never" | "off" | "0" | "no" => false, "true" | "always" | "on" | "1" | "yes" => true, _ => people >= 2 }
+}
+
+priv fn dl_called(text: str, names: Vec<str>) -> bool {
+    let all: Vec<str> = []
+    for n in names {
+        let words = std.text.split_whitespace(n)
+        if !words.is_empty() { all.push(re_sub(std.text.join(words.slice(0, std.num.min(words.len(), 2)), " "), r#"([^\p{L}\p{N}_\s])"#, r#"\$1"#)) }
+    }
+    let any = std.text.join(all, "|")
+    let t = text.trim()
+    re_has(t, "(?i)^(?:(?:hey|ok|okay|yo)\\s+)?(?:$any)(?![\\p{L}\\p{N}_])") || re_has(t, "(?i)[\\s,.:;!-]+(?:$any)[\\s,.:;!?]*$$")
+}
+
+priv fn dl_people(guild: str) -> u64 needs { GwHub } {
+    let n: u64 = 0
+    for p in dv_people(guild, json_text(json_value(GwHub.get("dcv:call:$guild")), "channel")) { if !arg_bool(json_member(p.1, "user"), "bot", false) { n += 1 } }
+    n
+}
+
+priv fn dl_needs_name(c: Config, guild: str) -> bool needs { GwHub } { dl_gated(c.at("voice.grok_live.require_wake_name", "auto"), dl_people(guild)) }
+
+priv fn dl_meant(c: Config, guild: str, text: str) -> bool needs { GwHub } {
+    if text.trim().is_empty() { return false }
+    if !dl_needs_name(c, guild) { return true }
+    let names: Vec<str> = ["Hermes", GwHub.get("dcv:name")]
+    for n in c.names("voice.grok_live.wake_names") { if names.len() < 18 { names.push(n.clone()) } }
+    dl_called(text, names)
+}
+
+/// The speaker as the sender of a message in the chat of the call, when they may talk to the bot.
+priv fn dl_speaker(c: Config, guild: str, user: str) -> Option<Event> needs { Chat, GwHub } {
+    let s: Option<Source> = try std.json.decode<Source>(json_member(json_value(GwHub.get("dcv:call:$guild")), "source").encode())
+    let .Some(s) = s else { return .None }
+    if user.is_empty() { return .None }
+    let member = json_member(json_value(GwHub.get("dcv:in:$guild:$user")), "member")
+    s.user_id = user.clone()
+    s.user_name = dv_name(member, user)
+    s.is_bot = arg_bool(json_member(member, "user"), "bot", false)
+    let e = Event { src: s.clone(), to_me: true, trusted: !s.is_bot && dc_role_ok(c, member) }
+    if s.is_bot || !may_talk(c, e) { .None } else { .Some(e) }
+}
+
+// ---- the hand-offs -----------------------------------------------------------------------------
+
+/// Runs while the bot is in a voice channel. It does what the helper tells of live calls.
+pub fn dl_task(c0: Config) needs { Chat, Api, GwHub } {
+    let calls: Map<str, DlCall> = Map.new()
+    while !std.tasks.scope_cancelled() {
+        let got = GwHub.hook_take("dcv:live", 200)
+        let c = fresh_config(c0)
+        if got is .Some(raw) {
+            let v = json_value(raw)
+            let guild = json_text(v, "guild")
+            let call = calls.lookup(guild) ?? DlCall {}
+            if dl_event(c, guild, v, mut call) { calls.insert(guild.clone(), call) } else { let _ = calls.remove(guild) }
+        }
+        let now = now_ms()
+        for guild in calls.keys() {
+            let call = calls.lookup(guild) ?? DlCall {}
+            dl_tick(c, guild, mut call, now)
+            calls.insert(guild.clone(), call)
+        }
+    }
+}
+
+/// False when the call is over.
+priv fn dl_event(c: Config, guild: str, v: std.json.Value, mut call: DlCall) -> bool needs { Chat, Api, GwHub } {
+    let now = now_ms()
+    match json_text(v, "event") {
+        "live_may" => {
+            let o = Obj.new()
+            o.text("user", json_text(v, "user"))
+            o.flag("ok", dl_speaker(c, guild, json_text(v, "user")) is .Some(_))
+            dl_send("live_may", guild, o)
+        }
+        "live_again" => {
+            let o = Obj.new()
+            if dl_wanted(c) {
+                match try dl_grant(c) {
+                    .Ok(x) => o = x
+                    .Err(e) => {
+                        gw_log("discord: the live voice could not connect again: ${e.why}")
+                        o.flag("over", !e.retry)
+                    }
+                }
+            } else { o.flag("over", true) }
+            dl_send("live_grant", guild, o)
+        }
+        "live_heard" => {
+            let (text, id) = (json_text(v, "text"), json_text(v, "utterance"))
+            let ok = dl_meant(c, guild, text)
+            call.heard = call.heard.filter({ h => now_ms() - h.2 <= DL_KEEP })
+            let waiting: Vec<DlHeld> = []
+            if !id.is_empty() {
+                call.heard.push((id.clone(), ok, now))
+                for h in call.held { if h.utterance == id { waiting.push(h.clone()) } }
+                call.held = dl_others(call.held, id)
+            }
+            if !ok {
+                // Only the answer to these very words is stopped.
+                let o = Obj.new()
+                o.text("utterance", id)
+                dl_send("live_hush", guild, o)
+            }
+            for h in waiting { if ok { dl_ask(c, guild, mut call, h) } else { dl_ignore(guild, h.call) } }
+        }
+        "live_call" => dl_hand_off(c, guild, v, mut call, now)
+        "began" => { for i in 0..call.tasks.len() { if call.tasks[i].n == arg_i64(v, "n", 0) { call.tasks[i].key = json_text(v, "key") } } }
+        "done" => dl_ended(guild, v, mut call)
+        "live_unsaid" => dl_unsaid(guild, json_text(v, "text"))
+        "live_dead" => {
+            let was = GwHub.take("dcv:live:$guild")
+            gw_log("discord: the live voice has ended: ${clip(json_text(v, "why"), 300)}")
+            if !was.is_empty() && json_text(v, "why") != "left" { dv_say(json_value(GwHub.get("dcv:call:$guild")), "*Realtime voice lost — falling back to classic transcription.*") }
+            return !call.tasks.is_empty()
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn dl_others(held: Vec<DlHeld>, id: str) -> Vec<DlHeld> {
+    let out: Vec<DlHeld> = []
+    for h in held { if h.utterance != id { out.push(h.clone()) } }
+    out
+}
+
+/// What the voice did not get to say stands in the chat.
+priv fn dl_unsaid(guild: str, text: str) needs { GwHub } { if !text.is_empty() { dv_say(json_value(GwHub.get("dcv:call:$guild")), text) } }
+
+priv fn dl_ignore(guild: str, call: str) needs { GwHub } {
+    dl_answer(guild, call, r#"{"status":"ignored","note":"The user was not addressing you. Do not speak or hand off."}"#, false)
+    dl_send("live_hush", guild, Obj.new())
+}
+
+priv fn dl_hand_off(c: Config, guild: str, v: std.json.Value, mut call: DlCall, now: i64) needs { Chat, GwHub } {
+    let (id, name) = (json_text(v, "call"), json_text(v, "name"))
+    let args = json_value(json_text(v, "args"))
+    let spoke = arg_bool(v, "spoke", false)
+    let h = DlHeld { utterance: json_text(v, "utterance"), call: id.clone(), request: clip(json_text(args, if name == "steer_hermes" { "message" } else { "request" }).trim(), 8000), speaker: json_text(v, "speaker"), spoke, until: now + DL_WAIT }
+    let busy = dl_busy(call)
+    match name {
+        "ask_hermes" => {
+            if !dl_needs_name(c, guild) {
+                dl_ask(c, guild, mut call, h)
+                return
+            }
+            for x in call.heard {
+                if x.0 == h.utterance && !x.0.is_empty() && now - x.2 <= DL_KEEP {
+                    if x.1 { dl_ask(c, guild, mut call, h) } else { dl_ignore(guild, id) }
+                    return
+                }
+            }
+            for x in call.held { if x.utterance == h.utterance { dl_ignore(guild, x.call) } }
+            call.held = dl_others(call.held, h.utterance)
+            call.held.push(h)
+        }
+        "steer_hermes" => {
+            if h.request.is_empty() {
+                dl_answer(guild, id, r#"{"error":"No change provided."}"#, true)
+                return
+            }
+            let .Some(i) = busy else {
+                dl_answer(guild, id, r#"{"error":"No task is running; call ask_hermes to start one."}"#, true)
+                return
+            }
+            let .Some(e) = dl_speaker(c, guild, h.speaker) else {
+                dl_answer(guild, id, r#"{"error":"Could not apply the change."}"#, true)
+                return
+            }
+            // The turn that runs is cut, and what it was asked stands in the history before the change.
+            let t = call.tasks[i].clone()
+            if t.key.is_empty() { GwHub.set("dcv:gone:$guild/${t.n}", "1") } else { GwHub.set("cancel:${t.key}", "message") }
+            call.tasks[i].ended = true
+            let request = if t.key.is_empty() { "${t.text}\n\n${h.request}".trim() } else { h.request.clone() }
+            dl_push(guild, mut call, e, request, now)
+            dl_answer(guild, id, r#"{"status":"steered"}"#, true)
+        }
+        "cancel_hermes" => {
+            if busy is .Some(i) && dl_speaker(c, guild, h.speaker) is .Some(_) {
+                let t = call.tasks[i].clone()
+                if t.key.is_empty() { GwHub.set("dcv:gone:$guild/${t.n}", "1") } else { GwHub.set("cancel:${t.key}", "user") }
+                call.tasks[i].ended = true
+            }
+            dl_answer(guild, id, r#"{"status":"cancelled"}"#, true)
+        }
+        _ => dl_answer(guild, id, "{\"error\":${std.json.encode<str>("Unknown tool: ${clip(name, 60)}")}}", true)
+    }
+}
+
+priv fn dl_busy(call: DlCall) -> Option<u64> {
+    for i in 0..call.tasks.len() { if !call.tasks[i].ended { return .Some(i) } }
+    .None
+}
+
+priv fn dl_ask(c: Config, guild: str, mut call: DlCall, h: DlHeld) needs { Chat, GwHub } {
+    if h.request.is_empty() {
+        dl_answer(guild, h.call, r#"{"error":"No request provided."}"#, true)
+        return
+    }
+    if dl_busy(call) is .Some(_) {
+        dl_answer(guild, h.call, r#"{"status":"busy","note":"The task already running was NOT replaced and this request was NOT started. If it changes the running task call steer_hermes; otherwise wait for it to finish."}"#, true)
+        return
+    }
+    let .Some(e) = dl_speaker(c, guild, h.speaker) else {
+        gw_log("discord: a spoken request was dropped, because its speaker is not known or may not talk to the bot")
+        dl_answer(guild, h.call, r#"{"error":"Could not start that task."}"#, true)
+        return
+    }
+    dl_push(guild, mut call, e, h.request, now_ms())
+    dl_answer(guild, h.call, r#"{"status":"working"}"#, !h.spoke)
+}
+
+/// Makes the request a turn of the speaker. Everything a typed message has to pass, it passes as well.
+priv fn dl_push(guild: str, mut call: DlCall, from: Event, request: str, now: i64) needs { GwHub } {
+    let n = now
+    for t in call.tasks { if t.n >= n { n = t.n + 1 } }
+    let e = from.clone()
+    e.text = request.clone()
+    e.live = "$guild/$n"
+    call.tasks.push(DlTask { n, src: e.src.clone(), text: request.clone(), at: now })
+    GwHub.push(e)
+}
+
+priv fn dl_ended(guild: str, v: std.json.Value, mut call: DlCall) needs { GwHub } {
+    let n = arg_i64(v, "n", 0)
+    let rest: Vec<DlTask> = []
+    let mine: Option<DlTask> = .None
+    for t in call.tasks { if t.n == n { mine = .Some(t.clone()) } else { rest.push(t.clone()) } }
+    call.tasks = rest
+    let .Some(t) = mine else { return }
+    if t.ended { return }
+    if arg_bool(v, "cut", false) {
+        dl_note(guild, "the task was stopped from the chat; nothing of it is finished.")
+        return
+    }
+    let said = json_text(v, "said")
+    if GwHub.get("dcv:live:$guild").is_empty() {
+        // The voice has gone meanwhile, and the chat was not told because the voice was to say it.
+        if !arg_bool(v, "shown", false) { say_later(t.src, said, "") }
+        return
+    }
+    let words = dl_spoken(said)
+    dl_say(guild, if words.is_empty() { "That's done." } else { words.clone() })
+    dl_note(guild, "the task is finished and its result was just said to the user: ${clip(words, 600)}")
+}
+
+priv fn dl_tick(c: Config, guild: str, mut call: DlCall, now: i64) needs { Chat, GwHub } {
+    let due: Vec<DlHeld> = []
+    let rest: Vec<DlHeld> = []
+    for h in call.held { if h.until <= now { due.push(h.clone()) } else { rest.push(h.clone()) } }
+    call.held = rest
+    // Nobody told what was said, so the request itself is looked at.
+    for h in due { if dl_meant(c, guild, h.request) { dl_ask(c, guild, mut call, h) } else { dl_ignore(guild, h.call) } }
+    for i in 0..call.tasks.len() {
+        let t = call.tasks[i].clone()
+        if now - t.at > 30_000 && !GwHub.running(if t.key.is_empty() { session_key(c, t.src) } else { t.key.clone() }) { call.tasks[i].ended = true }
+        if t.ended || t.key.is_empty() { continue }
+        let kind = ""
+        if !GwHub.get("pause:${t.key}").is_empty() { for k in GwHub.names("ask:${t.key}|") { kind = json_text(json_value(GwHub.get(k)), "kind") } }
+        if kind.starts_with("e") && !t.asked { dl_say(guild, "Hermes needs your approval in Discord.") }
+        call.tasks[i].asked = kind.starts_with("e")
+        let tool = GwHub.get("tool:${t.key}")
+        if !tool.is_empty() && tool != t.tool && now - t.told >= 12_000 {
+            call.tasks[i].tool = tool.clone()
+            call.tasks[i].told = now
+            dl_note(guild, "still working, nothing is finished yet; now running ${clip(tool.replace("_", " "), 80)}.")
+        }
+    }
+    if !call.tasks.is_empty() { GwHub.set("dcv:used:$guild", "$now") }
+}
+
+// ---- what the turn tells -----------------------------------------------------------------------
+
+/// True when the chat shows nothing of this turn, because the voice says its answer.
+pub fn dl_quiet(c: Config, e: Event) -> bool needs { GwHub } {
+    !e.live.is_empty() && !GwHub.get("dcv:live:${e.live.split("/")[0]}").is_empty() && !c.flag_at("voice.grok_live.discord_text_mirror", false)
+}
+
+/// Tells that the turn of a hand-off starts. False when nobody wants it any more.
+pub fn dl_begins(e: Event, key: str) -> bool needs { GwHub } {
+    if e.live.is_empty() { return true }
+    if !GwHub.take("dcv:gone:${e.live}").is_empty() { return false }
+    dl_tell(e, "began", "key", key, false, false)
+    true
+}
+
+/// Gives the answer of a hand-off to the voice. True when it takes care of it.
+pub fn dl_done(e: Event, said: str, cut: bool, shown: bool) -> bool needs { GwHub } { !e.live.is_empty() && dl_tell(e, "done", "said", said, cut, shown) }
+
+priv fn dl_tell(e: Event, what: str, name: str, text: str, cut: bool, shown: bool) -> bool needs { GwHub } {
+    let at = e.live.split("/")
+    if GwHub.get("dcv:on").is_empty() { return false }
+    let o = Obj.new()
+    o.text("event", what)
+    o.text("guild", at[0])
+    o.raw("n", at[1])
+    o.text(name, text)
+    o.flag("cut", cut)
+    o.flag("shown", shown)
+    GwHub.hook_put("dcv:live", o.done())
+}
+
+/// An answer as the voice says it: without signs, and a long one cut to its first sentences, with the
+/// question at its end.
+fn dl_spoken(text: str) -> str {
+    let all = spoken_text(text)
+    let words = std.text.split_whitespace(all).len()
+    if words <= 90 { return all }
+    let parts: Vec<str> = []
+    let now = ""
+    for w in std.text.split_whitespace(all) {
+        now.push(if now.is_empty() { w.clone() } else { " $w" })
+        if w.ends_with(".") || w.ends_with("!") || w.ends_with("?") { parts.push(now.clone()); now = "" }
+    }
+    if !now.is_empty() { parts.push(now) }
+    let out: Vec<str> = []
+    let used: u64 = 0
+    for p in parts {
+        let n = std.text.split_whitespace(p).len()
+        if used + n > 60 {
+            if out.is_empty() { out.push("${std.text.join(std.text.split_whitespace(p).slice(0, 60), " ")}…") }
+            break
+        }
+        used += n
+        out.push(p.clone())
+    }
+    let last = parts[parts.len() - 1].clone()
+    let asks = last.ends_with("?") && !out.contains(last)
+    out.push("The full answer is in the chat.")
+    if asks { out.push(last) }
+    std.text.join(out, " ")
+}
+
+test "names that wake the live voice" {
+    let names: Vec<str> = ["Hermes", "Bo (bot)"]
+    for t in ["Hermes, what time is it", "hey hermes do it", "what do you think, Hermes?", "Bo (bot) go"] { assert dl_called(t, names) }
+    for t in ["hermesian art", "I told Hermes that", "what time is it", ""] { assert !dl_called(t, names) }
+    assert !dl_gated("auto", 1) && dl_gated("auto", 2) && dl_gated("always", 0) && !dl_gated("false", 5)
+}
+
+test "a long answer is said in short" {
+    assert dl_spoken("It is **done**.") == "It is done."
+    let long = "${std.text.repeat("One two three four five six seven eight nine ten. ", 12)}Shall I go on?"
+    let s = dl_spoken(long)
+    assert s.ends_with("The full answer is in the chat. Shall I go on?") && std.text.split_whitespace(s).len() == 71
+}

@@ -3,7 +3,7 @@
 /// are Hermes Agent's (MIT, Nous Research), `gateway/run_voice.py` and `plugins/platforms/discord/`.
 namespace bhermes
 
-const DV_PACKAGE: str = r#"{"private":true,"type":"module","dependencies":{"@discordjs/voice":"0.19.2","opusscript":"0.1.1"}}"#
+const DV_PACKAGE: str = r#"{"private":true,"type":"module","dependencies":{"@discordjs/voice":"0.19.2","opusscript":"0.1.1","ws":"8.18.3"}}"#
 
 priv fn dv_job(c: Config) -> NodeJob {
     let fx = Obj.new()
@@ -158,14 +158,19 @@ pub fn dv_run(c: Config) needs { Chat, Api, GwHub } {
             let side = std.tasks.scope_token()
             let node = fork { dv_node(now) }
             let ears = fork { dv_hear(c) }
+            let live = fork { dl_task(c) }
             dv_calls(c, first)
             side.cancel()
             node.join_ok()
             ears.join_ok()
+            live.join_ok()
         }
         GwHub.forget("dcv:call:")
+        GwHub.forget("dcv:live:")
+        GwHub.forget("dcv:gone:")
         let _ = GwHub.take("dcv:on")
         while GwHub.hook_take("dcv:heard", 0) is .Some(_) {}
+        while GwHub.hook_take("dcv:live", 0) is .Some(_) {}
     }
 }
 
@@ -244,10 +249,12 @@ priv fn dv_join(c: Config, ask: std.json.Value) needs { Chat, Api, GwHub } fails
     GwHub.set("dcv:call:$guild", b.done())
     GwHub.set("dcv:used:$guild", "${now_ms()}")
     dv_set_mode(c, s, "tts")
-    dv_say(ask, "Joined voice channel **$name**.\nVoice pipeline: **classic transcription** (record → STT → agent → TTS).\nI'll speak my replies and listen to you. Use /voice leave to disconnect.")
+    let live = dl_start(c, guild)
+    dv_say(ask, "Joined voice channel **$name**.\nVoice pipeline: ${if live { "**realtime supervisor (grok)** — instant replies, real work delegated to Hermes." } else { "**classic transcription** (record → STT → agent → TTS)." }}\nI'll speak my replies and listen to you. Use /voice leave to disconnect.")
 }
 
 priv fn dv_leave(c: Config, guild: str, says: str) needs { Chat, GwHub } {
+    let _ = GwHub.take("dcv:live:$guild")
     let b = json_value(GwHub.take("dcv:call:$guild"))
     let o = Obj.new()
     o.text("guild", guild)
@@ -265,7 +272,9 @@ pub fn dv_told(v: std.json.Value) needs { GwHub, std.sys.Clock, std.sys.Stdio } 
         "heard" => { if !GwHub.hook_put("dcv:heard", v.encode()) { gw_log("discord: too much was said at once, one utterance was dropped") } }
         "trouble" => gw_log("discord: the voice helper: ${clip(json_text(v, "why"), 300)}")
         "spoke" => GwHub.set("dcv:used:$guild", "${now_ms()}")
+        "live_may" | "live_again" | "live_heard" | "live_call" | "live_unsaid" | "live_dead" => { if !GwHub.hook_put("dcv:live", v.encode()) { gw_log("discord: the live voice tells too much at once") } }
         "left" => {
+            let _ = GwHub.take("dcv:live:$guild")
             let b = json_value(GwHub.take("dcv:call:$guild"))
             dv_say(b, "Left voice channel: the connection was lost.")
         }
@@ -343,7 +352,7 @@ pub fn dv_play(c: Config, s: Source, path: str) -> bool needs { GwHub, std.sys.C
 
 /// Before the first tool call of a turn a few words are said, when the sound effects are on.
 pub fn dv_wants_ack(c: Config, s: Source) needs { GwHub } {
-    if s.platform != "discord" || !c.flag_at("discord.voice_fx.enabled", false) || !c.flag_at("discord.voice_fx.ack_enabled", true) || dv_guild(s).is_empty() { return }
+    if s.platform != "discord" || dl_speaks(s) || !c.flag_at("discord.voice_fx.enabled", false) || !c.flag_at("discord.voice_fx.ack_enabled", true) || dv_guild(s).is_empty() { return }
     let o = Obj.new()
     o.text("event", "ack")
     o.raw("source", std.json.encode<Source>(s))
@@ -413,16 +422,20 @@ const bed = () => {
 
 // What is said, over the bed when there is one. Without a bed the stream ends with the last word.
 class Mix extends Readable {
-  constructor (bedPcm) { super({ highWaterMark: FRAME * 4 }); this.bed = bedPcm; this.at = 0; this.clips = [] }
+  constructor (bedPcm) { super({ highWaterMark: FRAME * 4 }); this.bed = bedPcm; this.at = 0; this.clips = []; this.flow = []; this.grace = 0; this.still = 0 }
   say (pcm, done) { this.clips.push({ pcm, at: 0, done }) }
   _read () {
     const c = this.clips[0]
-    if (!c && !this.bed) return this.push(null)
+    // A live voice comes in pieces, with short gaps between them.
+    let f = null
+    if (this.flow.length) { this.still = 0; f = Buffer.alloc(FRAME); for (let n = 0; n < FRAME && this.flow.length;) { const b = this.flow[0], k = Math.min(FRAME - n, b.length); b.copy(f, n, 0, k); n += k; if (k < b.length) this.flow[0] = b.subarray(k); else this.flow.shift() } }
+    if (!c && !f && !this.bed && ++this.still > this.grace) { this.shut = true; return this.push(null) }
     const out = Buffer.alloc(FRAME)
     for (let i = 0; i < FRAME; i += 2) {
       let s = 0
-      if (this.bed) { s += this.bed.readInt16LE(this.at) * (c ? fx.duck_gain ?? 0.06 : fx.ambient_gain ?? 0.18); this.at = (this.at + 2) % this.bed.length }
+      if (this.bed) { s += this.bed.readInt16LE(this.at) * (c || f ? fx.duck_gain ?? 0.06 : fx.ambient_gain ?? 0.18); this.at = (this.at + 2) % this.bed.length }
       if (c && c.at + 1 < c.pcm.length) { s += c.pcm.readInt16LE(c.at) * (fx.speech_gain ?? 1); c.at += 2 }
+      if (f) s += f.readInt16LE(i) * (fx.speech_gain ?? 1)
       out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(s))), i)
     }
     if (c && c.at + 1 >= c.pcm.length) { this.clips.shift(); setTimeout(c.done, 120) }
@@ -431,12 +444,13 @@ class Mix extends Readable {
 }
 
 function hear (call, user) {
-  if (call.hearing.has(user) || call.talking) return
+  if (call.hearing.has(user) || call.talking && !call.live) return
   const s = call.conn.receiver.subscribe(user, { end: { behavior: V.EndBehaviorType.AfterSilence, duration: SILENCE } })
   const ears = new Opus(RATE, 2, Opus.Application.AUDIO), all = []
   let size = 0
   call.hearing.set(user, s)
   s.on('data', p => {
+    if (call.live) { try { call.live.packet(user, Buffer.from(ears.decode(p))) } catch (e) { note('a packet of', user, 'is not readable:', e.message) } return }
     // The bot hears itself through the speakers of others, so nothing counts while it talks.
     if (call.talking) return
     try { const b = Buffer.from(ears.decode(p)); size += b.length; all.push(b) } catch (e) { note('a packet of', user, 'is not readable:', e.message) }
@@ -452,6 +466,163 @@ function hear (call, user) {
   }
   s.on('end', end); s.on('close', end); s.on('error', e => { note('hearing', user, e.message); end() })
 }
+
+// A speech-to-speech session of xAI in a call: what the allowed people say goes up as one 16 kHz
+// stream, what the model says comes down at 24 kHz. What it may do is decided by bhermes, not here.
+const WS = globalThis.WebSocket ?? need('ws')
+const RETRY = [1000, 2000, 4000, 8000], pause = ms => new Promise(r => setTimeout(r, ms))
+class Live {
+  constructor (call, o) {
+    Object.assign(this, { call, o, grant: o, may: new Map(), mic: new Map(), count: new Map(), early: [], ws: null, over: false, greeted: false, say: [], want: false, slot: 'free', active: '', words: '', talking: false, turn: 'idle', answer: '', ended: '', speaker: '', last: '', heard: [], head: 0, quiet: 0, calls: new Map(), settled: new Set(), closed: new Map() })
+    this.tick = setInterval(() => this.feed(), 100)
+    this.run().catch(e => { note('live', e.stack); this.end('it broke: ' + e.message) })
+  }
+  tell (event, more) { tell({ event: 'live_' + event, guild: this.call.guild, ...more }) }
+  // ---- hearing
+  packet (user, pcm) {
+    const now = Date.now()
+    let m = this.may.get(user)
+    if (!m) this.may.set(user, m = { ok: null, at: 0, asked: 0, held: [] })
+    if (now - m.at > 5000 && now - m.asked > 2000) { m.asked = now; this.tell('may', { user }) }
+    if (now - m.at > 15000) m.ok = null
+    if (m.ok) this.take(user, pcm); else if (m.ok === null && m.held.length < 100) m.held.push(pcm)
+  }
+  allow (user, ok) {
+    const m = this.may.get(user); if (!m) return
+    m.ok = ok; m.at = Date.now()
+    if (ok) for (const p of m.held) this.take(user, p)
+    m.held = []
+  }
+  take (user, pcm) {
+    const n = Math.floor(pcm.length / 12), out = new Int16Array(n)
+    for (let i = 0; i < n; i++) { let s = 0; for (let k = 0; k < 6; k++) s += pcm.readInt16LE(i * 12 + k * 2); out[i] = Math.round(s / 6) }
+    if (!this.mic.has(user)) this.mic.set(user, [])
+    const q = this.mic.get(user); q.push(out); if (q.length > 100) q.shift()
+    this.last = user; this.count.set(user, (this.count.get(user) || 0) + n)
+  }
+  feed () {
+    const all = [...this.mic.values()].map(q => { const b = new Int16Array(q.reduce((a, x) => a + x.length, 0)); let at = 0; for (const x of q) { b.set(x, at); at += x.length } return b }).filter(b => b.length)
+    this.mic.clear()
+    // Somebody who says nothing sends nothing, and the other side needs silence to hear the end of a sentence.
+    if (!all.length) { if (++this.quiet < 2) return; if (this.ws) this.push(Buffer.alloc(3200)); return }
+    this.quiet = 0
+    const n = Math.max(...all.map(b => b.length)), out = Buffer.alloc(n * 2)
+    for (let i = 0; i < n; i++) { let s = 0; for (const b of all) { const k = i - (n - b.length); if (k >= 0) s += b[k] } out.writeInt16LE(Math.max(-32768, Math.min(32767, s)), i * 2) }
+    this.push(out)
+  }
+  push (b) { const e = { type: 'input_audio_buffer.append', audio: b.toString('base64') }; if (!this.send(e)) { this.early.push(e); if (this.early.length > 20) this.early.shift() } }
+  // ---- the connection
+  send (e) { if (!this.ws || this.ws.readyState !== 1) return false; try { this.ws.send(JSON.stringify(e)); return true } catch { return false } }
+  async run () {
+    for (let n = 0; !this.over;) {
+      if (!this.grant) this.grant = await this.again()
+      if (this.over) return
+      const g = this.grant; this.grant = null
+      if (g.over) return this.end('xAI refused the session')
+      const at = Date.now(), opened = g.token ? await this.session(g) : false
+      if (this.over) return
+      if (opened && Date.now() - at >= 5000) { n = 0; continue }
+      if (n >= RETRY.length) return this.end('no connection')
+      await pause(opts.hurry ? 50 : RETRY[n]); n++
+    }
+  }
+  again () { return new Promise(r => { const t = setTimeout(() => this.granted({}), 60000); this.granted = g => { clearTimeout(t); this.granted = () => {}; r(g) }; this.tell('again') }) }
+  granted () {}
+  session (g) {
+    return new Promise(done => {
+      const ws = new WS(g.url, ['xai-client-secret.' + g.token]); let opened = false
+      const late = setTimeout(() => ws.close(), 10000)
+      const shut = () => { clearTimeout(late); if (this.ws === ws) this.ws = null; this.lost(); done(opened) }
+      ws.onopen = () => {
+        clearTimeout(late); opened = true; if (this.over) return ws.close()
+        this.ws = ws; this.send(g.update); for (const e of this.early.splice(0)) this.send(e)
+      }
+      ws.onmessage = m => { if (typeof m.data !== 'string') return; let e; try { e = JSON.parse(m.data) } catch { return } if (this.ws === ws && e && ON[e.type]) try { ON[e.type](this, e) } catch (x) { note('live', e.type, x.message) } }
+      ws.onclose = shut; ws.onerror = e => { note('live: the connection failed', e?.message || ''); if (!opened) shut() }
+    })
+  }
+  lost () {
+    clearTimeout(this.ack); clearTimeout(this.settle)
+    Object.assign(this, { ready: false, want: false, slot: 'free', active: '', talking: false, turn: 'idle', answer: '' })
+    this.calls.clear(); this.closed.clear()
+  }
+  end (why) {
+    if (this.over) return
+    this.over = true; clearInterval(this.tick); this.hush(); this.lost()
+    const ws = this.ws; this.ws = null; try { ws?.close() } catch {}
+    this.unsaid(); this.granted({}); if (this.call.live === this) this.call.live = null
+    this.tell('dead', { why })
+  }
+  unsaid () { for (const s of this.say.splice(0)) if (s.keep) this.tell('unsaid', { text: s.text }) }
+  // ---- turns: one at a time, and never into the words of a person
+  pump () {
+    if (!this.ready || this.slot !== 'free' || this.talking || this.turn !== 'idle') return
+    const s = this.say.shift()
+    if (!s && !this.want) return
+    this.want = false; this.slot = 'asked'; this.active = ''; this.words = ''
+    clearTimeout(this.ack); this.ack = setTimeout(() => { if (this.slot === 'asked') { this.slot = 'free'; this.pump() } }, 2500)
+    const ok = this.send(s ? { type: 'conversation.item.create', item: { type: 'force_message', role: 'assistant', interruptible: true, content: [{ type: 'output_text', text: s.text }] } } : { type: 'response.create' })
+    if (!ok) { if (s) this.say.unshift(s); else this.want = true; clearTimeout(this.ack); this.slot = 'free' }
+  }
+  output (v) {
+    this.send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: v.call, output: v.output } })
+    if (v.respond) { this.want = true; this.pump() }
+  }
+  stop (utterance) {
+    if (utterance && utterance !== this.ended) return
+    this.hush(); this.unsaid(); this.want = false; this.send({ type: 'response.cancel' })
+  }
+  run1 (c, status) {
+    const id = String(c.call_id || ''); if (!id || this.settled.has(id)) return
+    this.settled.add(id); this.calls.delete(id); if (this.settled.size > 500) this.settled = new Set([...this.settled].slice(-100))
+    // Of an answer that was interrupted nothing is started.
+    if (status === 'completed' && c.name) this.tell('call', { call: id, name: String(c.name), args: typeof c.arguments === 'string' ? c.arguments : JSON.stringify(c.arguments || {}), utterance: this.ended, speaker: this.speaker || this.last, spoke: this.words.trim().split(/\s+/).filter(Boolean).length >= 2 })
+  }
+  // ---- speaking
+  sound (item, at, b64) {
+    const b = Buffer.from(b64, 'base64'), n = b.length >> 1, out = Buffer.alloc(n * 8); if (!n) return
+    for (let i = 0; i < n; i++) { const a = b.readInt16LE(i * 2), z = i + 1 < n ? b.readInt16LE(i * 2 + 2) : a, m = Math.round((a + z) / 2); out.writeInt16LE(a, i * 8); out.writeInt16LE(a, i * 8 + 2); out.writeInt16LE(m, i * 8 + 4); out.writeInt16LE(m, i * 8 + 6) }
+    const now = Date.now(), from = Math.max(now, this.head), ms = n / 24
+    this.head = from + ms
+    let h = this.heard.at(-1); if (!h || h.item !== item) { this.heard = this.heard.filter(x => x.parts.at(-1)[0] + x.parts.at(-1)[1] > now); this.heard.push(h = { item, at, parts: [] }) }
+    h.parts.push([from, ms])
+    const c = this.call
+    if (c.mix) { c.mix.flow.push(out); return }
+    if (!this.out || this.out.readableEnded || this.out.shut) { this.out = new Mix(null); this.out.flow = []; this.out.grace = 15; this.out.flow.push(out); c.player.play(V.createAudioResource(this.out, { inputType: V.StreamType.Raw })) } else this.out.flow.push(out)
+  }
+  // Silence at once; the model is told how much of each answer was heard.
+  hush () {
+    const now = Date.now(); this.head = 0
+    for (const h of this.heard.splice(0)) { const z = h.parts.at(-1); if (h.item && z[0] + z[1] > now) this.send({ type: 'conversation.item.truncate', item_id: h.item, content_index: h.at, audio_end_ms: Math.round(h.parts.reduce((a, [f, l]) => a + Math.min(Math.max(0, now - f), l), 0)) }) }
+    if (this.call.mix) this.call.mix.flow = []
+    if (this.out) { this.out.flow = []; this.out.shut = true; this.out = null; this.call.player.stop(true) }
+  }
+}
+const ON = {
+  'session.updated' (l) { l.ready = true; if (!l.greeted) { l.greeted = true; if (l.o.greeting && !l.say.length) l.say.push({ text: l.o.greeting }) } l.pump() },
+  'input_audio_buffer.speech_started' (l) { l.count.clear(); clearTimeout(l.settle); l.talking = true; l.turn = 'idle'; l.hush(); l.unsaid(); tell({ event: 'spoke', guild: l.call.guild }) },
+  'input_audio_buffer.speech_stopped' (l, e) {
+    l.ended = String(e.item_id || ''); l.speaker = [...l.count].sort((a, b) => b[1] - a[1])[0]?.[0] || l.last
+    l.talking = false; l.turn = 'waiting'; clearTimeout(l.settle); l.settle = setTimeout(() => { if (l.turn === 'waiting') { l.turn = 'idle'; l.pump() } }, 1500)
+  },
+  'conversation.item.input_audio_transcription.completed' (l, e) { const text = String(e.transcript || '').trim(); if (text && e.status !== 'in_progress') l.tell('heard', { text, utterance: String(e.item_id || '') }) },
+  'response.created' (l, e) { clearTimeout(l.ack); l.slot = 'busy'; l.active = String(e.response?.id || ''); l.words = ''; if (l.turn === 'waiting') { clearTimeout(l.settle); l.turn = 'answer'; l.answer = l.active } },
+  'response.done' (l, e) {
+    const r = e.response || {}, id = String(r.id || ''), st = String(r.status || '')
+    if (id) { l.closed.set(id, st); if (l.closed.size > 64) l.closed.delete(l.closed.keys().next().value) }
+    for (const x of Array.isArray(r.output) ? r.output : []) if (x?.type === 'function_call') l.run1({ ...l.calls.get(x.call_id)?.[0], ...x }, String(x.status || st))
+    for (const [, [c, of]] of [...l.calls]) if (!of || of === id) l.run1(c, st)
+    if (l.turn === 'answer' && (!l.answer || id === l.answer)) { l.turn = 'idle'; l.answer = '' }
+    if (l.slot === 'busy' && !(id && l.active && id !== l.active)) { l.slot = 'free'; l.active = '' }
+    l.pump()
+  },
+  'response.output_audio_transcript.delta' (l, e) { if (typeof e.delta === 'string') l.words += e.delta },
+  'response.output_audio.delta' (l, e) { const d = e.delta || e.audio; if (typeof d === 'string') l.sound(String(e.item_id || ''), Number(e.content_index) || 0, d) },
+  'response.function_call_arguments.done' (l, e) { const id = String(e.call_id || ''), of = String(e.response_id || ''); if (!id || l.settled.has(id)) return; if (of && l.closed.has(of)) l.run1(e, l.closed.get(of)); else l.calls.set(id, [e, of]) },
+  'response.output_item.done' (l, e) { const x = e.item; if (x?.type === 'function_call') l.run1({ ...l.calls.get(x.call_id)?.[0], ...x }, String(x.status || '')) },
+  error (l, e) { note('live: xAI says', String(e.error?.message || e.message || 'error').slice(0, 300)) }
+}
+ON['response.audio_transcript.delta'] = ON['response.output_audio_transcript.delta']; ON['response.audio.delta'] = ON['response.output_audio.delta']
 
 const DO = {
   async join ({ guild, channel, bound }) {
@@ -501,6 +672,19 @@ const DO = {
     await mine
     return {}
   },
+  async live (v) {
+    const call = calls.get(v.guild)
+    if (!call) throw new Error('not in a voice channel')
+    call.live?.end('left'); call.deaf = true; for (const s of call.hearing.values()) s.destroy(); call.hearing.clear(); call.deaf = false
+    call.live = new Live(call, v)
+    return {}
+  },
+  async live_grant (v) { calls.get(v.guild)?.live?.granted(v); return {} },
+  async live_may (v) { calls.get(v.guild)?.live?.allow(v.user, v.ok === true); return {} },
+  async live_output (v) { calls.get(v.guild)?.live?.output(v); return {} },
+  async live_say (v) { const l = calls.get(v.guild)?.live; if (!l) { tell({ event: 'live_unsaid', guild: v.guild, text: v.text }); return {} } l.say.push({ text: v.text, keep: true }); l.pump(); return {} },
+  async live_note (v) { calls.get(v.guild)?.live?.send({ type: 'conversation.item.create', item: { type: 'message', role: 'system', content: [{ type: 'input_text', text: v.text }] } }); return {} },
+  async live_hush (v) { calls.get(v.guild)?.live?.stop(v.utterance); return {} },
   async end () { setTimeout(() => process.exit(0), 300); return {} },
   async who ({ guild }) { const c = calls.get(guild); return { users: c ? [...c.hearing.keys()] : [] } }
 }
@@ -525,6 +709,7 @@ async function speak (call, pcm) {
 
 function drop (call, why) {
   if (calls.get(call.guild) !== call) return
+  call.live?.end(why || 'left')
   calls.delete(call.guild)
   for (const s of call.hearing.values()) s.destroy()
   call.gone?.(); call.player?.stop(true)
