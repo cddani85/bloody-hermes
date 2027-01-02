@@ -31,19 +31,25 @@ that only the original's contract has it. The status comes from calling each one
   takes one in from there (the original moves the file through the request): its hooks, allowed commands, plugins, MCP servers and routines come
   switched off, and the answer's `left_out` names them. `profiles.configure` also takes `display_name`, the rows of `plugins.manage` have `powers`
   and `requires_env`, and `/api/logs?file=mcp-stderr` is what the MCP servers wrote.
+- Ours, for the app in `desktop/`: `session.subagents {session_id, subagent_id?}` lists what ran under a stored chat, or gives the messages of one of them.
+  `GET /api/plugins/kanban/news?since=BOARD:N,…` tells what ended on the boards (cards done, blocked, given up, crashed, out of time) since those numbers, for notifications.
+  `session.interrupt {hold_queue: true}` stops the turn and leaves the waiting messages alone; `session.resume` then shows them in `queue` and `queue_held`.
+  `handoff.request` answers at once and says in `gateway_running` whether a gateway runs that will take the chat's next message.
+- Moving to another machine: `POST /api/ops/transfer/pack {profiles, keys, passphrase}` makes a file, `/api/ops/transfer/chunk` loads one up and
+  `/api/ops/transfer/restore` puts it in place. A file with keys is always encrypted, and only made when `keys` is true and a passphrase of 12 characters or more is given.
 - Events: `{"method":"event","params":{"type","session_id","payload","seq"}}`, numbered per session. `session.events.since` replays what a client missed.
 - Questions to the user are requests from the server with ids `srq-...`, sent to clients that called `client.capabilities {server_requests: true}`. The first answer
   counts, then `request.cancel` closes the question for the others.
 
 ## RPC methods
 
-142 yes, 7 fixed answers, 173 no. Of the 246 that the desktop app calls itself: 102 yes, 7 fixed, 137 no.
+200 yes, 8 fixed answers, 114 no. Of the 246 that the desktop app calls itself: 159 yes, 8 fixed, 79 no.
 
 | Method | Uses | Status |
 |---|---|---|
 | session.resume | 35 | yes |
 | prompt.submit | 25 | yes |
-| session.info | 22 | no (only with `session_authority`, which this server does not claim) |
+| session.info | 22 | no (`session.activate` and the event `session.info` give it) |
 | session.create | 19 | yes |
 | profiles.list | 17 | yes |
 | projects.tree | 17 | yes |
@@ -58,36 +64,36 @@ that only the original's contract has it. The status comes from calling each one
 | session.steer | 11 | yes |
 | config.get | 9 | yes |
 | session.redirect | 9 | yes |
-| groups.capabilities | 8 | no (group chats) |
+| groups.capabilities | 8 | yes |
 | model.options | 8 | yes |
 | slash.exec | 8 | yes |
 | clarify.lock | 7 | yes |
 | free_tier.status | 7 | no (the free tier) |
 | projects.list | 7 | yes |
 | session.compress | 7 | yes |
-| clarify.respond | 6 | no (only with `session_authority`, which this server does not claim) |
+| clarify.respond | 6 | yes |
 | complete.path | 6 | yes |
 | file.attach | 6 | yes |
 | ping | 6 | fixed answer |
 | process.list | 6 | yes |
-| prompt.receipt | 6 | no (only with `session_authority`, which this server does not claim) |
+| prompt.receipt | 6 | no (only for clients that take a server with `session_authority` up again after a break; this one replays with `session.events.since`) |
 | session.active_list | 6 | yes |
 | session.title | 6 | yes |
 | session.usage | 6 | yes |
 | cli.exec | 5 | yes |
-| groups.create | 5 | no (group chats) |
-| groups.disband | 5 | no (group chats) |
-| groups.peer.register | 5 | no (group chats) |
+| groups.create | 5 | yes |
+| groups.disband | 5 | yes |
+| groups.peer.register | 5 | yes |
 | i18n.languages | 5 | fixed answer |
 | image.attach_bytes | 5 | yes |
-| pet.info | 5 | no (pets) |
+| pet.info | 5 | yes |
 | profiles.create | 5 | yes |
 | profiles.set_asset | 5 | yes |
 | prompt.cancel | 5 | yes |
 | session.events.since | 5 | yes |
 | subagent.list | 5 | yes |
 | billing.state | 4 | no (billing) |
-| clarify.activity | 4 | no (only with `session_authority`, which this server does not claim) |
+| clarify.activity | 4 | yes |
 | client.capabilities | 4 | yes |
 | commands.catalog | 4 | yes |
 | complete.slash | 4 | yes |
@@ -95,15 +101,15 @@ that only the original's contract has it. The status comes from calling each one
 | connectors.connect | 4 | no (connectors) |
 | connectors.operation.wake | 4 | no (connectors) |
 | display.status | 4 | no (the remote display) |
-| groups.attachment.download | 4 | no (group chats) |
-| groups.state | 4 | no (group chats) |
+| groups.attachment.download | 4 | yes |
+| groups.state | 4 | yes |
 | i18n.catalog | 4 | fixed answer |
 | image.attach | 4 | yes |
 | onboarding.state | 4 | fixed answer |
-| pet.thumb | 4 | no (pets) |
+| pet.thumb | 4 | yes |
 | profiles.describe | 4 | yes |
 | projects.create | 4 | yes |
-| runtime.describe | 4 | no (only with `session_authority`, which this server does not claim) |
+| runtime.describe | 4 | no (only for clients that take a server with `session_authority` up again after a break; this one replays with `session.events.since`) |
 | session.list | 4 | yes |
 | session.workspace.move | 4 | yes |
 | subagent.roster | 4 | yes |
@@ -113,29 +119,29 @@ that only the original's contract has it. The status comes from calling each one
 | command.dispatch | 3 | yes |
 | connectors.operation.status | 3 | no (connectors) |
 | display.observe | 3 | no (the remote display) |
-| groups.approve | 3 | no (group chats) |
-| groups.attachment.upload | 3 | no (group chats) |
-| groups.discard | 3 | no (group chats) |
-| groups.list | 3 | no (group chats) |
-| groups.list_all | 3 | no (group chats) |
-| groups.retry | 3 | no (group chats) |
-| groups.send | 3 | no (group chats) |
+| groups.approve | 3 | yes |
+| groups.attachment.upload | 3 | yes |
+| groups.discard | 3 | yes |
+| groups.list | 3 | yes |
+| groups.list_all | 3 | yes |
+| groups.retry | 3 | yes |
+| groups.send | 3 | yes |
 | image.generate | 3 | yes |
-| media.attach | 3 | no |
-| onboarding.start | 3 | no |
-| pet.gallery | 3 | no (pets) |
-| pet.info.meta | 3 | no (pets) |
+| media.attach | 3 | yes |
+| onboarding.start | 3 | no (the tour of Nous Research; the app of this program has its own first start) |
+| pet.gallery | 3 | yes |
+| pet.info.meta | 3 | yes |
 | profiles.get_asset | 3 | yes |
 | projects.update | 3 | yes |
-| prompt.replace_queued | 3 | no |
-| prompt.resume_queue | 3 | no |
-| prompt.steer_queued | 3 | no |
+| prompt.replace_queued | 3 | yes |
+| prompt.resume_queue | 3 | yes |
+| prompt.steer_queued | 3 | yes |
 | reload.mcp | 3 | yes |
 | session.branch | 3 | yes |
 | session.branch_stored | 3 | yes |
 | session.branch_whole | 3 | yes |
 | session.cwd.set | 3 | yes |
-| session.worktrees | 3 | no (only with `session_authority`, which this server does not claim) |
+| session.worktrees | 3 | yes |
 | setup.runtime_check | 3 | yes |
 | subscription.resume | 3 | no (billing) |
 | subscription.state | 3 | no (billing) |
@@ -144,7 +150,7 @@ that only the original's contract has it. The status comes from calling each one
 | bot_relay.outbox.drain | 2 | no (the bot relay) |
 | bot_relay.reply | 2 | no (the bot relay) |
 | bot_relay.roster.sync | 2 | no (the bot relay) |
-| client.hello | 2 | no (only with `session_authority`, which this server does not claim) |
+| client.hello | 2 | no (only for clients that take a server with `session_authority` up again after a break; this one replays with `session.events.since`) |
 | connection.sign_in | 2 | no (connectors) |
 | cron.manage | 2 | yes |
 | display.start | 2 | no (the remote display) |
@@ -152,31 +158,31 @@ that only the original's contract has it. The status comes from calling each one
 | free_tier.ack_notice | 2 | no (the free tier) |
 | free_tier.challenge_result | 2 | no (the free tier) |
 | free_tier.provision | 2 | no (the free tier) |
-| groups.context | 2 | no (group chats) |
-| groups.log | 2 | no (group chats) |
-| groups.peer.invite | 2 | no (group chats) |
-| groups.peer.revoke | 2 | no (group chats) |
-| groups.rename | 2 | no (group chats) |
-| groups.stop | 2 | no (group chats) |
-| groups.workspace.set | 2 | no (group chats) |
+| groups.context | 2 | yes |
+| groups.log | 2 | yes |
+| groups.peer.invite | 2 | yes |
+| groups.peer.revoke | 2 | yes |
+| groups.rename | 2 | yes |
+| groups.stop | 2 | yes |
+| groups.workspace.set | 2 | yes |
 | hermes_mail.status | 2 | no (Hermes Mail) |
 | inbox.list | 2 | yes |
 | llm.oneshot | 2 | yes |
 | mcp.servers.status | 2 | yes |
-| pet.hatch | 2 | no (pets) |
-| pet.remove | 2 | no (pets) |
-| pet.rename | 2 | no (pets) |
-| pet.select | 2 | no (pets) |
+| pet.hatch | 2 | yes |
+| pet.remove | 2 | yes |
+| pet.rename | 2 | yes |
+| pet.select | 2 | yes |
 | preview.restart | 2 | no (the preview) |
 | process.stop | 2 | yes |
 | projects.add_folder | 2 | yes |
-| projects.delete | 2 | no (projects) |
+| projects.delete | 2 | yes |
 | projects.set_agents | 2 | yes |
 | prompt.background | 2 | yes |
 | prompt.btw | 2 | yes |
-| prompt.recheck_detached_hold | 2 | no (only with `session_authority`, which this server does not claim) |
-| prompt.resolve_unknown | 2 | no (only with `session_authority`, which this server does not claim) |
-| prompt.send_queued_next | 2 | no |
+| prompt.recheck_detached_hold | 2 | no (only for clients that take a server with `session_authority` up again after a break; this one replays with `session.events.since`) |
+| prompt.resolve_unknown | 2 | no (only for clients that take a server with `session_authority` up again after a break; this one replays with `session.events.since`) |
+| prompt.send_queued_next | 2 | yes |
 | provider.auth.status | 2 | yes |
 | reload.env | 2 | fixed answer |
 | rollback.list | 2 | yes |
@@ -218,17 +224,17 @@ that only the original's contract has it. The status comes from calling each one
 | display.switchSandboxImage | 1 | no (the remote display) |
 | free_tier.claim_nudge | 1 | no (the free tier) |
 | gateway.capabilities | 1 | fixed answer |
-| groups.continue | 1 | no (group chats) |
-| groups.demote | 1 | no (group chats) |
-| groups.members.update | 1 | no (group chats) |
-| groups.peer.reachable | 1 | no (group chats) |
-| groups.peer.seat | 1 | no (group chats) |
-| groups.promote | 1 | no (group chats) |
-| groups.replica_state | 1 | no (group chats) |
-| groups.replicate | 1 | no (group chats) |
-| handoff.fail | 1 | no (hand-off) |
-| handoff.request | 1 | no (hand-off) |
-| handoff.state | 1 | no (hand-off) |
+| groups.continue | 1 | yes |
+| groups.demote | 1 | yes |
+| groups.members.update | 1 | yes |
+| groups.peer.reachable | 1 | fixed answer (nobody: members on other machines are text, and nothing keeps their address) |
+| groups.peer.seat | 1 | no (no list of other machines is kept: a member from one joins with a code of its own machine) |
+| groups.promote | 1 | yes |
+| groups.replica_state | 1 | yes |
+| groups.replicate | 1 | yes |
+| handoff.fail | 1 | yes |
+| handoff.request | 1 | yes |
+| handoff.state | 1 | yes |
 | hermes_mail.control | 1 | no (Hermes Mail) |
 | image.detach | 1 | yes |
 | inbox.read | 1 | yes |
@@ -238,24 +244,24 @@ that only the original's contract has it. The status comes from calling each one
 | mcp.servers.oauth.start | 1 | yes |
 | mcp.servers.set_api_key | 1 | yes |
 | mcp.servers.test | 1 | yes |
-| media.attach_bytes | 1 | no |
+| media.attach_bytes | 1 | yes |
 | message.react | 1 | yes |
-| onboarding.set_run | 1 | no |
-| onboarding.skip | 1 | no |
-| pdf.attach | 1 | no |
-| pet.cancel | 1 | no (pets) |
-| pet.disable | 1 | no (pets) |
-| pet.export | 1 | no (pets) |
-| pet.generate | 1 | no (pets) |
-| pet.generate.status | 1 | no (pets) |
-| pet.scale | 1 | no (pets) |
+| onboarding.set_run | 1 | no (as above) |
+| onboarding.skip | 1 | no (as above) |
+| pdf.attach | 1 | no (turns pages into pictures; attach the PDF as a file, and its text is read) |
+| pet.cancel | 1 | yes |
+| pet.disable | 1 | yes |
+| pet.export | 1 | yes |
+| pet.generate | 1 | yes |
+| pet.generate.status | 1 | yes |
+| pet.scale | 1 | yes |
 | plugins.catalog.lookup | 1 | yes |
 | process.kill | 1 | yes |
 | projects.discover_repos | 1 | yes |
 | projects.record_repos | 1 | yes |
 | projects.set_active | 1 | yes |
-| prompt.history.add | 1 | no (only with `session_authority`, which this server does not claim) |
-| prompt.history.list | 1 | no (only with `session_authority`, which this server does not claim) |
+| prompt.history.add | 1 | yes |
+| prompt.history.list | 1 | yes |
 | provider.auth.refresh | 1 | yes |
 | rollback.diff | 1 | yes |
 | rollback.file_history | 1 | yes |
@@ -265,9 +271,9 @@ that only the original's contract has it. The status comes from calling each one
 | session.control | 1 | yes |
 | session.control.read | 1 | yes |
 | session.detach | 1 | yes |
-| session.export | 1 | no (only with `session_authority`, which this server does not claim) |
-| session.mutate | 1 | no (only with `session_authority`, which this server does not claim) |
-| session.stats | 1 | no (only with `session_authority`, which this server does not claim) |
+| session.export | 1 | yes |
+| session.mutate | 1 | no (the single calls do it: `session.title`, `session.archive`, `session.delete`) |
+| session.stats | 1 | no (`/api/sessions/stats` gives it) |
 | shared_metrics.desktop_connections | 1 | no (shared metrics) |
 | shared_metrics.desktop_dislike | 1 | no (shared metrics) |
 | shared_metrics.desktop_feature_use | 1 | no (shared metrics) |
@@ -287,25 +293,25 @@ that only the original's contract has it. The status comes from calling each one
 | vault.update | 1 | yes |
 | wake.pause | 1 | no (the wake word) |
 | wake.resume | 1 | no (the wake word) |
-| a2a.forward | 0 | no |
-| approval.save_rule | 0 | no |
+| a2a.forward | 0 | no (only in the original's contract) |
+| approval.save_rule | 0 | no (only in the original's contract) |
 | bot_relay.cancel | 0 | no (the bot relay) |
 | bot_relay.settle | 0 | no (the bot relay) |
-| clipboard.paste | 0 | no |
-| command.observe | 0 | no (only with `session_authority`, which this server does not claim) |
+| clipboard.paste | 0 | no (only in the original's contract) |
+| command.observe | 0 | no (between the parts of the original's own server, no app calls it) |
 | command.resolve | 0 | yes |
 | config.show | 0 | yes |
-| cron.cancel | 0 | no (only with `session_authority`, which this server does not claim) |
-| cron.recover | 0 | no (only with `session_authority`, which this server does not claim) |
-| cron.status | 0 | no (only with `session_authority`, which this server does not claim) |
-| cron.submit | 0 | no (only with `session_authority`, which this server does not claim) |
+| cron.cancel | 0 | no (between the parts of the original's own server, no app calls it) |
+| cron.recover | 0 | no (between the parts of the original's own server, no app calls it) |
+| cron.status | 0 | no (between the parts of the original's own server, no app calls it) |
+| cron.submit | 0 | no (between the parts of the original's own server, no app calls it) |
 | delegation.pause | 0 | yes |
 | delegation.status | 0 | yes |
 | display.stop | 0 | no (the remote display) |
-| image.render | 0 | no |
-| input.detect_drop | 0 | no |
+| image.render | 0 | no (only in the original's contract) |
+| input.detect_drop | 0 | no (only in the original's contract) |
 | insights.get | 0 | yes |
-| kanban.run | 0 | no (only with `session_authority`, which this server does not claim) |
+| kanban.run | 0 | no (between the parts of the original's own server, no app calls it) |
 | learning.delete | 0 | yes |
 | learning.detail | 0 | yes |
 | learning.edit | 0 | yes |
@@ -317,10 +323,10 @@ that only the original's contract has it. The status comes from calling each one
 | mcp.servers.remove | 0 | yes |
 | model.disconnect | 0 | yes |
 | model.save_key | 0 | yes |
-| paste.collapse | 0 | no |
-| pet.cells | 0 | no (pets) |
+| paste.collapse | 0 | no (only in the original's contract) |
+| pet.cells | 0 | yes |
 | plugins.list | 0 | yes |
-| project.facts | 0 | no |
+| project.facts | 0 | no (only in the original's contract) |
 | projects.archive | 0 | yes |
 | projects.for_cwd | 0 | yes |
 | projects.get | 0 | yes |
@@ -328,41 +334,41 @@ that only the original's contract has it. The status comes from calling each one
 | projects.set_primary | 0 | yes |
 | request.answer | 0 | yes |
 | rollback.session_diff | 0 | yes |
-| session.account_usage | 0 | no (only with `session_authority`, which this server does not claim) |
-| session.automation | 0 | no (only with `session_authority`, which this server does not claim) |
+| session.account_usage | 0 | no (between the parts of the original's own server, no app calls it) |
+| session.automation | 0 | no (between the parts of the original's own server, no app calls it) |
 | session.delete | 0 | yes |
-| session.events.stats | 0 | no |
+| session.events.stats | 0 | no (only in the original's contract) |
 | session.foreign.import | 0 | yes |
 | session.foreign.list | 0 | yes |
 | session.foreign.preview | 0 | yes |
 | session.most_recent | 0 | yes |
-| session.prune | 0 | no (only with `session_authority`, which this server does not claim) |
+| session.prune | 0 | no (between the parts of the original's own server, no app calls it) |
 | session.set_hidden | 0 | yes |
-| session.transcript | 0 | no |
+| session.transcript | 0 | no (`session.history` gives it) |
 | session.undo | 0 | yes |
-| shell.exec | 0 | no (only with `session_authority`, which this server does not claim) |
+| shell.exec | 0 | no (between the parts of the original's own server, no app calls it) |
 | skills.manage | 0 | yes |
 | skills.reload | 0 | yes |
-| spawn_tree.list | 0 | no |
-| spawn_tree.load | 0 | no |
-| spawn_tree.save | 0 | no |
+| spawn_tree.list | 0 | no (`session.subagents` gives it, from the stored chats) |
+| spawn_tree.load | 0 | no (`session.subagents`) |
+| spawn_tree.save | 0 | no (`session.subagents`) |
 | subagent.interrupt | 0 | yes |
 | subagent.steer | 0 | yes |
 | subscription.upgrade | 0 | no (billing) |
-| system.battery | 0 | no |
+| system.battery | 0 | no (only in the original's contract) |
 | terminal.resize | 0 | yes |
 | tools.configure | 0 | yes |
 | tools.list | 0 | yes |
 | tools.show | 0 | yes |
 | toolsets.list | 0 | yes |
 | usage.bars | 0 | yes |
-| verification.status | 0 | no |
+| verification.status | 0 | no (only in the original's contract) |
 | voice.record | 0 | no (the microphone of the server) |
 | voice.toggle | 0 | no (the microphone of the server) |
 | voice.tts | 0 | no (the microphone of the server) |
-| worker.adopt | 0 | no (only with `session_authority`, which this server does not claim) |
-| worker.persist | 0 | no (only with `session_authority`, which this server does not claim) |
-| worker.register | 0 | no (only with `session_authority`, which this server does not claim) |
+| worker.adopt | 0 | no (between the parts of the original's own server, no app calls it) |
+| worker.persist | 0 | no (between the parts of the original's own server, no app calls it) |
+| worker.register | 0 | no (between the parts of the original's own server, no app calls it) |
 
 ## Events
 
@@ -389,7 +395,7 @@ that only the original's contract has it. The status comes from calling each one
 | display.lease | 4 | no |
 | display.status | 4 | no |
 | message.delta | 4 | yes |
-| pet.changed | 4 | no |
+| pet.changed | 4 | yes |
 | skin.changed | 4 | yes |
 | subagent.complete | 4 | yes |
 | agent.terminal.output | 3 | no |
@@ -433,12 +439,12 @@ that only the original's contract has it. The status comes from calling each one
 | btw.complete | 1 | yes |
 | display.install.done | 1 | no |
 | display.install.log | 1 | no |
-| groups.changed | 1 | no |
+| groups.changed | 1 | yes |
 | model_catalog.changed | 1 | no |
 | pairing.changed | 1 | no |
 | pane.reveal | 1 | no |
-| pet.generate.progress | 1 | no |
-| pet.hatch.progress | 1 | no |
+| pet.generate.progress | 1 | yes |
+| pet.hatch.progress | 1 | yes |
 | platforms.changed | 1 | no |
 | preview.close | 1 | no |
 | preview.restart.complete | 1 | no |
@@ -487,7 +493,7 @@ that only the original's contract has it. The status comes from calling each one
 
 ## REST routes
 
-138 yes, 10 fixed answers, 96 no. Of the 244 that the desktop app calls itself: 138 yes, 10 fixed, 96 no.
+159 yes, 10 fixed answers, 75 no. Of the 244 that the desktop app calls itself: 159 yes, 10 fixed, 75 no.
 
 Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` in `/api/providers/oauth` has `cli_login` (the server can have Codex sign in), `cli_missing` (Codex is not installed), `sign_in_label` (the text of the button) and the state of Codex in `subtitle`. Its `start` answers `flow: "cli_login"` with `cli_message`, what the person is told, and runs `bhermes auth codex`. While that waits, `poll` names the sign-in page that Codex opened in `page_url`.
 
@@ -518,8 +524,8 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/fs/read-data-url | 4 | yes |
 | /api/gateway-connections | 4 | fixed answer |
 | /api/ops/backup | 4 | yes |
-| /api/ops/transfer/profiles | 4 | no (maintenance actions) |
-| /api/profiles/{}/export/download | 4 | no |
+| /api/ops/transfer/profiles | 4 | yes |
+| /api/profiles/{}/export/download | 4 | no (`/api/ops/transfer/pack` with one profile gives a file to load) |
 | /api/sessions/{} | 4 | yes |
 | /api/webapp/socket-ticket | 4 | no (the hosted web app) |
 | /auth/native/token | 4 | no (sign-in) |
@@ -532,10 +538,10 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/learning/node | 3 | yes |
 | /api/messaging/platforms | 3 | yes |
 | /api/model/options | 3 | yes |
-| /api/ops/backup/download | 3 | no (maintenance actions) |
+| /api/ops/backup/download | 3 | yes |
 | /api/ops/import | 3 | yes |
-| /api/ops/transfer/profiles/status | 3 | no (maintenance actions) |
-| /api/ops/transfer/restore | 3 | no (maintenance actions) |
+| /api/ops/transfer/profiles/status | 3 | yes |
+| /api/ops/transfer/restore | 3 | yes |
 | /api/profiles/active | 3 | yes |
 | /api/profiles/projects/tree | 3 | yes |
 | /api/relay/{} | 3 | no (the relay) |
@@ -562,11 +568,11 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/model/auxiliary | 2 | yes |
 | /api/model/moa | 2 | yes |
 | /api/model/set | 2 | yes |
-| /api/ops/backup/chunk | 2 | no (maintenance actions) |
-| /api/ops/transfer/chunk | 2 | no (maintenance actions) |
-| /api/ops/transfer/pack | 2 | no (maintenance actions) |
-| /api/ops/transfer/pack/discard | 2 | no (maintenance actions) |
-| /api/ops/transfer/profiles/undo | 2 | no (maintenance actions) |
+| /api/ops/backup/chunk | 2 | yes |
+| /api/ops/transfer/chunk | 2 | yes |
+| /api/ops/transfer/pack | 2 | yes |
+| /api/ops/transfer/pack/discard | 2 | yes |
+| /api/ops/transfer/profiles/undo | 2 | yes |
 | /api/profiles/import | 2 | yes |
 | /api/profiles/sessions/pull-requests | 2 | fixed answer |
 | /api/profiles/{}/soul | 2 | yes |
@@ -605,10 +611,10 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/curator | 1 | yes |
 | /api/curator/paused | 1 | yes |
 | /api/curator/run | 1 | yes |
-| /api/delegation/backend | 1 | no (delegation backends) |
-| /api/delegation/backends/model_map | 1 | no (delegation backends) |
-| /api/delegation/backends/profile_routes | 1 | no (delegation backends) |
-| /api/delegation/routing | 1 | no (delegation backends) |
+| /api/delegation/backend | 1 | yes |
+| /api/delegation/backends/model_map | 1 | yes |
+| /api/delegation/backends/profile_routes | 1 | yes |
+| /api/delegation/routing | 1 | yes |
 | /api/desktop-plugins/adopt | 1 | no (plugins) |
 | /api/desktop-plugins/reconcile | 1 | no (plugins) |
 | /api/desktop-plugins/root | 1 | no (plugins) |
@@ -623,9 +629,9 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/gateway/restart | 1 | yes |
 | /api/git/file-diff | 1 | yes |
 | /api/git/github-pr | 1 | no (git review) |
-| /api/hermes/update/active-work | 1 | no (updates from the app) |
-| /api/hermes/update/cancel | 1 | no (updates from the app) |
-| /api/hermes/update/channel | 1 | no (updates from the app) |
+| /api/hermes/update/active-work | 1 | yes |
+| /api/hermes/update/cancel | 1 | yes |
+| /api/hermes/update/channel | 1 | yes |
 | /api/learning/graph | 1 | yes |
 | /api/linear/issue | 1 | no (Linear) |
 | /api/local-models/activate | 1 | no (local models) |
@@ -671,7 +677,7 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/messaging/telegram/onboarding/{}/apply | 1 | yes (needs a server of one's own in TELEGRAM_ONBOARDING_URL) |
 | /api/model/info | 1 | yes |
 | /api/model/recommended-default | 1 | fixed answer |
-| /api/ops/debug-share | 1 | no (maintenance actions) |
+| /api/ops/debug-share | 1 | no (reports to Nous Research) |
 | /api/ops/doctor | 1 | yes |
 | /api/ops/security-audit | 1 | yes |
 | /api/pairing | 1 | yes |
