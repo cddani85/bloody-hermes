@@ -115,7 +115,7 @@ ok('it connects', await until(() => /mine: connected/.test(g.out + g.err), 30000
 say(plan({ final: 'pong' })); ok('an answer', await until(() => sent.some(x => x.text?.includes('pong') && x.to === '5')), [sent, g.out, g.err])
 ok('hint in the prompt', seen.some(x => JSON.stringify(x.body).includes('You are on My Chat.')))
 const n0 = seen.length; say('hello', { user: '666', chat: '6' }); await sleep(1500); ok('strangers stay out, whatever the plugin wants', seen.length === n0 && !sent.some(x => x.to === '6' && !/pairing code/.test(x.text)), sent)
-say(plan({ steps: [[['terminal', { command: 'rm -rf /tmp/bh-none-here' }]]], final: 'fin2' })); await until(() => sent.some(x => /\/approve/.test(x.text || '')), 8000)
+say(plan({ steps: [[['terminal', { command: 'chmod -R 777 ~/bh-none-here' }]]], final: 'fin2' })); await until(() => sent.some(x => /\/approve/.test(x.text || '')), 8000)
 ok('approval is asked in the chat', sent.some(x => /\/approve/.test(x.text || '')), sent.slice(-2)); say('/deny'); ok('and answered', await until(() => sent.some(x => /fin2/.test(x.text || ''))), sent.slice(-3))
 fs.writeFileSync(h.work + '/note.txt', 'inside'); say(plan({ final: `here MEDIA:${h.work}/note.txt` })); ok('files go out', await until(() => sent.some(x => x.file === 'inside')), [sent.slice(-2), g.out.slice(-500)])
 p = start(h, ['send', '--to', 'mine:9', 'from outside']); await p.gone; ok('no sender of its own says so', p.code === 1 && /gateway runs/.test(p.out + p.err), [p.code, p.out, p.err])

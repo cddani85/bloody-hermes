@@ -1,0 +1,373 @@
+/// The part of the Python helper with what remains of the plugin interface: a place for commands, a
+/// place for questions about risky ones, who decides the route of a subagent, the typed middleware and
+/// providers of `hermes_sdk`, and small questions a plugin may ask about its host. `pyhost_py.blood`
+/// runs it in its own namespace. Names, arguments and messages are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const PYSDK: str = r#"# Terminals, approvals, subagent routes and the typed interface. Names and contracts are Hermes Agent's
+# (MIT, Nous Research).
+import abc
+
+# ---- Where commands run ----
+
+@dataclasses.dataclass(frozen=True)
+class HostLaunch:
+    cwd: str; kind: str = "command"; secret_handoff: bool = False
+@dataclasses.dataclass(frozen=True)
+class ShellScript:
+    script: str; login: bool = False; timeout: int = 0; stdin: typing.Optional[str] = None
+class ShellPolicy:
+    def prepare(self, command, cwd): return command
+    def accept_cwd(self, cwd): return True
+    def close(self): pass
+class OpenPlace:
+    """What open() answers: bhermes itself runs the shell, and asks only for the words in front of it."""
+    def __init__(self, backend, cwd, scratch): self.backend, self.cwd, self.scratch = backend, cwd, scratch
+    def get_temp_dir(self): return self.scratch
+    def cleanup(self): self.backend.close()
+    def execute(self, *_a, **_k): raise RuntimeError("bhermes runs the commands of this environment itself")
+class HostSandbox(ShellPolicy, abc.ABC):
+    supports_background = True
+    background_refusal = "This sandbox ends with each command, so it cannot run background processes."
+    @abc.abstractmethod
+    def prefix(self, launch): ...
+    def open(self, *, cwd, timeout, scratch, persistent=True): return OpenPlace(self, cwd, scratch)
+class ShellBackend(ShellPolicy, abc.ABC):
+    passwordless_sudo_probe = False
+    @abc.abstractmethod
+    def exec_prefix(self, *, user=None, interactive=True): ...
+    def open(self, *, cwd, timeout, scratch, persistent=True): return OpenPlace(self, cwd, scratch)
+class ScriptBackend(ShellPolicy, abc.ABC):
+    @abc.abstractmethod
+    def start(self, request): ...
+    def open(self, **_k): raise RuntimeError("only HostSandbox.open and ShellBackend.open reach Hermes from a plugin process; a ScriptBackend cannot")
+class TerminalEnvironmentProvider(ProviderBase):
+    is_remote = is_container = True
+    session_isolated_when_nonpersistent = supports_streams = serves_hosted_scopes = False
+    description = property(lambda s: "Run commands in a %s environment." % s.display_name)
+    skip_container_guards = property(lambda s: s.is_container)
+    cache_path_base = default_cwd = property(lambda s: None)
+    strip_env_keys = property(lambda s: frozenset())
+    env_description = property(lambda s: "a %s environment (likely Linux)" % s.display_name)
+    def is_available(self): return False
+    def check_requirements(self, config): return self.is_available()
+    def probe(self): return ("ready", "") if self.is_available() else ("needs_setup", "%s is not configured." % self.display_name)
+    def setup_instructions(self): return []
+    def post_setup(self): pass
+    def doctor_checks(self): return [(bool(quietly(self.is_available, False)), "%s backend" % self.display_name, "")]
+    def create_environment(self, *, cwd, timeout, task_id="default", image=None, container_config=None, **_k): raise NotImplementedError
+module("agent.terminal_env_provider", HostLaunch=HostLaunch, ShellScript=ShellScript, ShellPolicy=ShellPolicy, HostSandbox=HostSandbox, ShellBackend=ShellBackend, ScriptBackend=ScriptBackend, TerminalEnvironmentProvider=TerminalEnvironmentProvider, TerminalEnvironment=OpenPlace, ProcessHandle=object)
+module("hermes_sdk.terminal", HostLaunch=HostLaunch, ShellScript=ShellScript, ShellPolicy=ShellPolicy, HostSandbox=HostSandbox, ShellBackend=ShellBackend, ScriptBackend=ScriptBackend, TerminalEnvironmentProvider=TerminalEnvironmentProvider, TerminalEnvironment=OpenPlace, ProcessHandle=object)
+PLACES = {}
+def do_terminal(op, name, key="default", cwd="", scratch="", timeout=180, config=None, **_k):
+    """Opens or ends the environment of a session: the words in front of `bash -c`."""
+    ctx, p = service("terminal", name)
+    with plugin_now(ctx.name):
+        if op == "close":
+            env = PLACES.pop((name, key), None) or settle(p.create_environment(cwd=cwd, timeout=timeout, task_id=key, container_config=config or {}), 120)
+            settle(env.cleanup(), 120); return True
+        if not settle(p.check_requirements(config or {}), 60): raise RuntimeError("; ".join(str(x) for x in quietly(p.setup_instructions, []) or []) or "%s is not ready: %s" % (name, (quietly(p.probe, None) or ("", "it is not configured"))[1]))
+        env = settle(p.create_environment(cwd=cwd, timeout=timeout, task_id=key, container_config=config or {}, scratch=scratch), 600)
+        if not isinstance(env, OpenPlace): raise RuntimeError("its environment is not from HostSandbox.open or ShellBackend.open, so Hermes cannot run the shell in it")
+        b = env.backend
+        if type(b).prepare is not ShellPolicy.prepare or type(b).accept_cwd is not ShellPolicy.accept_cwd: env.cleanup(); raise RuntimeError("it rewrites each command or limits folders (prepare, accept_cwd), which does not work here, so nothing runs in it")
+        PLACES[(name, key)] = env
+        if isinstance(b, HostSandbox): head = tail = b.prefix(HostLaunch(env.cwd))
+        else: head, tail = b.exec_prefix(interactive=False), b.exec_prefix(interactive=True)
+        if not head or not tail: raise RuntimeError("its sandbox is not running")
+        words = [[str(w) for w in x] for x in (head, tail)]
+        if any("\n" in w or "\0" in w for x in words for w in x): raise RuntimeError("its command line is not usable")
+        host = isinstance(b, HostSandbox)
+        return {"head": words[0], "head_in": words[1], "host": host, "cwd": env.cwd, "no_background": "" if not host or b.supports_background else str(b.background_refusal)}
+
+# ---- Who answers questions about risky commands ----
+
+@dataclasses.dataclass(frozen=True)
+class ApprovalDecision:
+    request_id: str; request_digest: str; choice: str
+@dataclasses.dataclass(frozen=True)
+class ApprovalRequest:
+    schema_version: int; request_id: str; digest: str; command: str; description: str; pattern_key: str; pattern_keys: tuple; surface: str; timeout_seconds: float; allowed_choices: tuple
+    def respond(self, choice): return ApprovalDecision(self.request_id, self.digest, choice)
+module("hermes_cli.approval_transport", ApprovalDecision=ApprovalDecision, ApprovalRequest=ApprovalRequest)
+class Transport:
+    def __init__(self, name, present): self.name, self.present = name, present
+def put_transport(self, name, present_fn):
+    clean = str(name).strip().lower()
+    if clean == "builtin": raise ValueError("approval transport name 'builtin' is reserved")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", clean): raise ValueError("approval transport name must match [a-z0-9][a-z0-9_-]{0,63}")
+    if not callable(present_fn): raise TypeError("approval transport present_fn must be callable")
+    put_kind(self, "approval", Transport(clean, present_fn))
+def put_presenter(self, name, callback):
+    def present(r):
+        async def read(v):
+            v = await v if inspect.isawaitable(v) else v
+            if isinstance(v, (list, tuple)) and len(v) == 3 and all(isinstance(x, str) for x in v): return ApprovalDecision(*v)
+            raise TypeError("Malformed approval reply")
+        return read(callback(dataclasses.asdict(r)))
+    put_transport(self, name, present)
+def do_approval(name, command, description, keys, surface, lasting, timeout=300, **_k):
+    """One question. Anything but a fitting answer to this very question is a no."""
+    ctx, t = service("approval", name)
+    allowed = ("once", "session", "always", "deny") if lasting else ("once", "deny")
+    body = {"schema_version": 1, "request_id": uuid.uuid4().hex, "command": command, "description": description, "pattern_key": keys[0] if keys else "", "pattern_keys": keys, "surface": surface, "timeout_seconds": timeout, "allowed_choices": allowed}
+    r = ApprovalRequest(**{**body, "pattern_keys": tuple(keys)}, digest=hashlib.sha256(json.dumps({**body, "session_key": NOW.get().get("session_id", "")}, sort_keys=True).encode()).hexdigest())
+    with plugin_now(ctx.name): d = settle(t.present(r), timeout)
+    if not isinstance(d, ApprovalDecision): raise RuntimeError("it gave no decision")
+    if (d.request_id, d.request_digest) != (r.request_id, r.digest): raise RuntimeError("it answered another question")
+    if d.choice not in allowed: raise RuntimeError("it gave an answer that was not offered")
+    return d.choice
+
+# ---- The route of a subagent ----
+
+RESERVED_TASK_PARAMETERS = frozenset(("goal", "context", "index", "output_schema", "images", "group", "role", "toolsets", "acp_command", "acp_args", "provider", "model", "base_url", "api_key", "api_mode"))
+ROUTE_KEYS = frozenset(("model", "provider", "base_url", "api_key", "api_mode", "request_overrides", "reasoning_effort", "service_tier", "fallback_providers", "profile", "label", "instructions", "toolsets"))
+class DelegationRouteError(ValueError): pass
+@dataclasses.dataclass(frozen=True)
+class RouteContext:
+    source: str; owner_chat: typing.Optional[bool] = None; cron: bool = False
+class DelegationProvider(ProviderBase):
+    summary = property(lambda s: ""); route_keys = property(lambda s: ())
+    def settings(self, config):
+        v = ((config or {}).get("backends") or {}).get(self.name)
+        return v if isinstance(v, dict) else {}
+    def is_available(self): return True
+    def task_parameters(self, config): return {}
+    def description(self, config): return ""
+    def route_task(self, task, config): raise NotImplementedError
+module("agent.delegation_provider", DelegationProvider=DelegationProvider, DelegationRouteError=DelegationRouteError, RouteContext=RouteContext, RESERVED_TASK_PARAMETERS=RESERVED_TASK_PARAMETERS, ROUTE_KEYS=ROUTE_KEYS)
+def route_config(): return copy.deepcopy(CONFIG.get("delegation") or {}) if isinstance(CONFIG.get("delegation"), dict) else {}
+def task_fields(p):
+    got = quietly(lambda: p.task_parameters(route_config()), {}) or {}
+    return {k: plain(v) for k, v in got.items() if isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", k) and k not in RESERVED_TASK_PARAMETERS and isinstance(v, dict)}
+def do_routes(name, tasks, source="cli", cron=False, **_k):
+    """A route for each task: {"route": …} or {"error": …}."""
+    ctx, p = service("delegation", name)
+    cfg, out = route_config(), []
+    with plugin_now(ctx.name):
+        if not p.is_available(): raise RuntimeError("it is not available here")
+        fields = task_fields(p)
+        for t in tasks:
+            i, bad = t.get("index", 0), ""
+            for k, v in t.items():
+                if k in ("goal", "context", "index"): continue
+                if k not in fields: bad = "Task %s: '%s' is not a parameter of the delegation backend '%s'." % (i, k, name)
+                elif isinstance(fields[k].get("enum"), list) and v not in fields[k]["enum"]: bad = "Task %s: '%s' must be one of %s (got %r)." % (i, k, ", ".join(map(str, fields[k]["enum"])), v)
+            if bad: out.append({"error": bad}); continue
+            try:
+                r = settle(p.route_task(t, copy.deepcopy(cfg), **fits(p.route_task, {"context": RouteContext(source, None, bool(cron))})), 60)
+                if not isinstance(r, dict): raise DelegationRouteError("delegation backend '%s' returned no route." % name)
+                out.append({"route": {k: plain(v) for k, v in r.items() if k in ROUTE_KEYS and v not in (None, "")}})
+            except DelegationRouteError as e: out.append({"error": str(e)})
+            except Exception as e: log.warning("delegation backend %s: %s", name, e); out.append({"error": "the delegation backend '%s' failed: %s" % (name, e)})
+    return out
+
+# ---- hermes_sdk: providers and middleware ----
+
+FAMILIES = ((ModelProvider, "register_model_provider"), (ProviderProfile, "register_model_provider"), (BrowserProvider, "register_browser_provider"), (ImageGenProvider, "register_image_gen_provider"), (VideoGenProvider, "register_video_gen_provider"),
+    (TTSProvider, "register_tts_provider"), (TranscriptionProvider, "register_transcription_provider"), (WebSearchProvider, "register_web_search_provider"), (ContextEngine, "register_context_engine"), (ContextReferenceProvider, "register_context_reference"),
+    (SecretSource, "register_secret_source"), (TerminalEnvironmentProvider, "register_terminal_environment_provider"), (DelegationProvider, "register_delegation_provider"))
+def family_of(x): return next((how for base, how in FAMILIES if isinstance(x, base)), None)
+def sdk_provider(self, instance=None, *, optional=False):
+    def put(ctx):
+        try:
+            x = instance if family_of(instance) else instance(*[Services(ctx)][:len(inspect.signature(instance).parameters)])
+            how = family_of(x)
+            if how is None: raise TypeError("Expected one provider instance. Use plugin.memory(factory) for memory.")
+        except Exception:
+            if not optional: raise
+            log.warning("optional provider of %s: %s", ctx.name, traceback.format_exc()[-400:]); return
+        getattr(ctx, how)(x)
+    self._later(put); return instance
+Plugin.provider = Plugin.model_provider = Plugin.speech = sdk_provider
+def act_as(n, *fields): return dataclasses.make_dataclass(n, [f if isinstance(f, tuple) else (f, typing.Any) for f in fields], frozen=True)
+TRACE = [(k, typing.Any, dataclasses.field(default=None)) for k in ("source", "reason", "name")]
+ReplaceArgs, ReplaceRequest = act_as("ReplaceArgs", "args", *TRACE), act_as("ReplaceRequest", "request", ("reasoning", typing.Any, dataclasses.field(default=None)), *TRACE)
+BlockRequest, Return = act_as("BlockRequest", "message"), act_as("Return", "value")
+EffortEdit = act_as("EffortEdit", "effort", ("carrier", typing.Any, dataclasses.field(default=None)), ("enabled", typing.Any, dataclasses.field(default=None)))
+Forward = act_as("Forward", "value", ("lossy", bool, dataclasses.field(default=False)))
+class Unavailable: pass
+class DownstreamFailed(Exception): pass
+@dataclasses.dataclass(frozen=True)
+class Middleware:
+    name: str; event: typing.Any = None; execution: bool = False
+class MiddlewareContext(types.SimpleNamespace): pass
+EVENTS_MW = {n: type(n, (Event,), {}) for n in ("ToolRequest", "ToolExecution", "ModelRequest", "ModelExecution")}
+TARGETS = {n: Middleware(n, EVENTS_MW[e], n.endswith("execution")) for n, e in (("tool_request", "ToolRequest"), ("llm_request", "ModelRequest"), ("tool_execution", "ToolExecution"), ("llm_execution", "ModelExecution"))}
+def set_effort(req, edit):
+    req = copy.deepcopy(req)
+    at = edit.carrier or next((c for c in ("reasoning_effort", "reasoning", "output_config") if c in req), "reasoning_effort")
+    *up, last = at.split(".")
+    d = req
+    for k in up: d = d.setdefault(k, {})
+    if last == "reasoning_effort":
+        d.pop(last, None) if edit.effort is None else d.__setitem__(last, edit.effort)
+        return req
+    d = d.setdefault(last, {})
+    d.pop("effort", None) if edit.effort is None else d.__setitem__("effort", edit.effort)
+    if edit.enabled is not None: d["enabled"] = edit.enabled
+    return req
+def sdk_middleware(self, target):
+    if not isinstance(target, Middleware) or TARGETS.get(target.name) is not target: raise TypeError("Select a middleware target, such as middleware.llm_request")
+    tool, key = target.name.startswith("tool"), "args" if target.name.startswith("tool") else "request"
+    def go(f):
+        def put(ctx):
+            facts = lambda kw: (MiddlewareContext(plugin_id=ctx.name, session=types.SimpleNamespace(session_id=kw.get("session_id", ""), platform=kw.get("platform", "")), services=Services(ctx)), target.event(**{k: v for k, v in kw.items() if k != "next_call"}))
+            def request(**kw):
+                r = f(*facts(kw))
+                if isinstance(r, ReplaceArgs): return {"args": plain(r.args)}
+                if isinstance(r, ReplaceRequest): return {"request": plain(r.request) if r.reasoning is None else set_effort(plain(r.request), r.reasoning)}
+                if isinstance(r, BlockRequest): raise Blocked(r.message)
+                return None
+            def around(**kw):
+                kept = {}
+                def go_on(replacement=None):
+                    if kept: raise RuntimeError("next_call runs once")
+                    kept["v"] = None
+                    kept["v"] = kw["next_call"](kw[key] if replacement is None else plain(replacement))
+                    v = kept["v"]
+                    if isinstance(v, str):
+                        try: v = json.loads(v)
+                        except ValueError: pass
+                    kept["f"] = Forward(plain(v) if not hasattr(v, "model_dump") else v.model_dump()); return kept["f"]
+                r = f(*facts(kw), go_on)
+                if r is kept.get("f") and kept: return kept["v"]
+                if isinstance(r, Return) and tool: return r.value
+                raise TypeError("the middleware must return what next_call gave%s" % (" or Return(value)" if tool else ""))
+            ctx.register_middleware(target.name, around if target.execution else request)
+        self._later(put); return f
+    return go
+Plugin.middleware = sdk_middleware
+class Blocked(RuntimeError): pass
+MW = module("hermes_sdk.middleware", ReplaceArgs=ReplaceArgs, ReplaceRequest=ReplaceRequest, BlockRequest=BlockRequest, Return=Return, EffortEdit=EffortEdit, Forward=Forward, Unavailable=Unavailable, DownstreamFailed=DownstreamFailed, Middleware=Middleware, MiddlewareContext=MiddlewareContext, Next=typing.Callable, **TARGETS, **EVENTS_MW)
+sys.modules["hermes_sdk"].middleware = sys.modules["hermes_sdk.middleware"]
+def from_modules(*names):
+    out = {}
+    for n in names:
+        for k, v in vars(sys.modules[n]).items():
+            if not k.startswith("_") and k not in out: out[k] = v
+    return out
+module("hermes_sdk.providers", **{k: v for k, v in from_modules("agent.image_gen_provider", "agent.terminal_env_provider", "agent.delegation_provider", "agent.browser_provider", "agent.context_engine", "agent.context_references", "agent.secret_sources.base", "agent.tts_provider", "agent.transcription_provider", "agent.web_search_provider", "providers.base", "providers.model").items()},
+    image_result=sys.modules["agent.image_gen_provider"].success_response, video_result=sys.modules["agent.video_gen_provider"].success_response, video_error=sys.modules["agent.video_gen_provider"].error_response, save_url_video=sys.modules["agent.video_gen_provider"].save_url_video,
+    VideoGenProvider=VideoGenProvider, MemoryProvider=MemoryProvider, interrupted=lambda: NOW.get().get("id") in STOPPED, is_provider=lambda x: family_of(x) is not None)
+def sdk_transport(self, name, present): self._later(lambda ctx: ctx.register_approval_presenter(name, present))
+Plugin.approval_transport = sdk_transport
+
+# ---- What a plugin may ask and change about its host ----
+
+def own_names(ctx, keys=("requires_env", "optional_env")):
+    out = []
+    for k in keys:
+        for v in getattr(ctx.manifest, k, None) or []: out.append(str(v.get("name") if isinstance(v, dict) else v))
+    return out
+def secret_get(self, name):
+    if name not in own_names(self): raise ValueError("%s: %r is not in requires_env or optional_env" % (self.name, name))
+    return get_secret(name)
+def may_write(self, name):
+    if name not in own_names(self): raise ValueError("%s: only names in requires_env or optional_env can be changed; %r is not one" % (self.name, name))
+    for c in LOADED.values():
+        if c is not self and name in own_names(c, ("requires_env",)): raise ValueError("%s: plugin %r requires %r; change it with `bhermes config set`" % (self.name, c.name, name))
+def secret_set(self, name, value):
+    if not isinstance(value, str): raise TypeError("A secret value must be a string")
+    may_write(self, name); save_env_value(name, value)
+def secret_delete(self, name): may_write(self, name); save_env_value(name, ""); os.environ.pop(name, None)
+@dataclasses.dataclass(frozen=True)
+class SubagentEvent:
+    phase: str; parent_session_id: typing.Optional[str]; parent_turn_id: str; child_session_id: typing.Optional[str]; child_role: typing.Optional[str]; status: typing.Optional[str] = None; duration_ms: typing.Optional[int] = None
+def watch_subagents(self, callback):
+    def told(phase): return lambda parent_session_id=None, parent_turn_id="", child_session_id=None, child_role=None, child_status=None, duration_ms=None, **_k: callback(SubagentEvent(phase, parent_session_id, parent_turn_id, child_session_id, child_role, child_status, duration_ms)) and None
+    self.register_hook("subagent_start", told("start")); self.register_hook("subagent_stop", told("stop"))
+def put_cli_action(self, name, actions):
+    """Commands below `bhermes NAME` from a list of descriptions. Only declared options reach a handler."""
+    kinds = {"str": str, "int": int, "float": float}
+    by = {tuple(a["path"]): a for a in actions}
+    if len(by) != len(actions): raise ValueError("Duplicate CLI command under %s" % name)
+    import argparse
+    def level(parser, path, above):
+        a, mine = by.get(path), list(above)
+        below = list(dict.fromkeys(p[len(path)] for p in by if len(p) > len(path) and p[:len(path)] == path))
+        for f in (a or {}).get("fields", ()):
+            n = f["name"]
+            if below and not n.startswith("-"): raise ValueError("a command with subcommands takes only options")
+            o = {"help": argparse.SUPPRESS if f.get("hidden") else f.get("help", "").replace("%", "%%")}
+            if n.startswith("-"): o["dest"] = n.lstrip("-").replace("-", "_")
+            if f.get("flag"): o["action"] = argparse.BooleanOptionalAction if f.get("negatable") else "store_true"
+            else:
+                o["type"] = kinds[f.get("kind", "str")]
+                if f.get("repeat"): o["action"] = "append"
+                if f.get("choices"): o["choices"] = f["choices"]
+                if f.get("default") is not None: o["default"] = list(f["default"]) if f.get("repeat") and isinstance(f["default"], (tuple, list)) else f["default"]
+                if f.get("optional"): o["nargs"] = "?"
+            dest = parser.add_argument(n, *f.get("aliases", ()), **o).dest
+            if dest in mine: raise ValueError("%s repeats an argument of a parent command" % n)
+            mine.append(dest)
+        if a: parser.set_defaults(_act=a["handler"], _words=tuple(mine))
+        if below:
+            subs = parser.add_subparsers(required=a is None)
+            for w in below:
+                c = by.get((*path, w)) or {}
+                level(subs.add_parser(w, aliases=c.get("aliases", ()), help=c.get("description", "").replace("%", "%%")), (*path, w), tuple(mine))
+    def setup(parser): level(parser, (), ())
+    setup(argparse.ArgumentParser(prog="bhermes " + name))
+    def run(ns):
+        v = {k: tuple(getattr(ns, k)) if isinstance(getattr(ns, k), list) else getattr(ns, k) for k in ns._words}
+        r = settle(ns._act(v, **fits(ns._act, {"interrupted": lambda: False})), 3600)
+        if r is None: return 0
+        text, status = r if isinstance(r, tuple) else (r, 0)
+        if text: print(text)
+        return int(status or 0)
+    root = by.get(()) or {}
+    self.register_cli_command(name, root.get("description", ""), setup, run, root.get("description", ""))
+def provider_setting(self, family, name, key, default=None):
+    if family not in ("image_gen", "video_gen", "tts", "transcription") or key not in ("api", "key_env", "model"): raise ValueError("Expected a public media setting: api, key_env or model")
+    if name not in self.kinds.get({"image_gen": "image", "video_gen": "video", "tts": "tts", "transcription": "stt"}[family], {}): raise ValueError("This plugin does not own the provider")
+    v = cfg_get(CONFIG, "stt" if family == "transcription" else family, name, key)
+    return v if isinstance(v, str) else default
+KIND_OF = {"image_gen": "image", "video_gen": "video", "transcription": "stt", "web_search": "web", "terminal_environment": "terminal", "model_provider": "model"}
+def host_role(self):
+    if os.environ.get("HERMES_KANBAN_TASK"): return "worker"
+    w = (START.get("argv") or [""])[0]
+    return {"gateway": "gateway", "serve": "serve", "dashboard": "serve"}.get(w, "tui" if NOW.get().get("platform") == "tui" else "cli")
+@dataclasses.dataclass(frozen=True)
+class CronExecution:
+    job_id: str; execution_id: str = ""; task_id: str = ""
+def cron_now(self):
+    s = NOW.get().get("session_id", "")
+    m = re.match(r"cron_([A-Za-z0-9-]+)", s)
+    return CronExecution(m[1], s) if m else None
+def cron_targets(self, job_id=None):
+    job_id = job_id or (cron_now(self).job_id if cron_now(self) else None)
+    if not job_id: return None
+    try: jobs = json.loads((HOME / "cron" / "jobs.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError): return None
+    job = next((j for j in (jobs.get("jobs", []) if isinstance(jobs, dict) else jobs) if j.get("id") == job_id), None)
+    if job is None: return None
+    d = job.get("deliver") or "local"
+    return tuple(dict.fromkeys(x.strip().split(":")[0].lower() for x in (d if isinstance(d, list) else str(d).split(",")) if x.strip() and x.strip().lower() != "local"))
+for n, f in {"register_approval_transport": put_transport, "register_approval_presenter": put_presenter, "register_terminal_environment_provider": offer("terminal", TerminalEnvironmentProvider), "register_sdk_terminal": offer("terminal", TerminalEnvironmentProvider),
+             "register_delegation_provider": offer("delegation", DelegationProvider), "register_subagent_observer": watch_subagents, "register_cli_action": put_cli_action, "declared_secret": secret_get, "set_declared_secret": secret_set, "delete_declared_secret": secret_delete,
+             "secret_location": lambda self: str(HOME / ".env").replace(str(Path.home()), "~", 1), "provider_setting": provider_setting, "process_role": host_role, "current_cron_execution": cron_now, "cron_delivery_platforms": cron_targets,
+             "cron_agent_scheduling_allowed": lambda self: cfg_get(CONFIG, "cron", "allow_agent_scheduling") is True,
+             "has_plugin": lambda self, n: n in LOADED, "has_provider": lambda self, family, n: any(n.lower() in map(str.lower, c.kinds.get(KIND_OF.get(family, family), {})) for c in LOADED.values()) or n.lower() in TAKEN.get(KIND_OF.get(family, family), ()),
+             "register_prompt_renderer": lambda self, id, content, *, max_chars=None: self.register_system_prompt_section(id, content, max_chars=max_chars), "session_viewers": lambda self: [], "active_clients": lambda self: [], "webhook_delivery_platforms": lambda self: None,
+             "sdk_profiles": lambda self: (sorted({"default", *(d.name for d in (hermes_root() / "profiles").glob("*") if d.is_dir())}), profile_name()),
+             "inventory": lambda self: types.SimpleNamespace(tools=tuple(t for c in LOADED.values() for t in c.tools), plugins=tuple(LOADED))}.items(): setattr(Ctx, n, f)
+Ctx.profile_name = property(lambda self: profile_name())
+async def post_later(self, text): return await asyncio.to_thread(self.post_message, text)
+Ctx.apost_message = post_later
+Services.secrets = property(lambda s: types.SimpleNamespace(get=s._ctx.declared_secret, location=s._ctx.secret_location(), set=s._ctx.set_declared_secret, delete=s._ctx.delete_declared_secret))
+Services.settings = property(lambda s: types.SimpleNamespace(get=lambda k, default=None: s._ctx.get_config(k, default), set=s._ctx.set_config, provider=s._ctx.provider_setting))
+Services.redaction = property(lambda s: types.SimpleNamespace(redact=redact, redact_registered=redact, redact_value=lambda v: json.loads(redact(json.dumps(plain(v)))), proxy_error=lambda e, *_u, **_k: redact(re.sub(r"//[^/@\s]+@", "//", str(e)))))
+Services.events = property(lambda s: types.SimpleNamespace(emit=lambda event, payload=None: bool(s._ctx.emit(event, payload)) or True))
+Services.data_dir = property(lambda s: mkdir_under(HOME / "plugin-data" / re.sub(r"[^A-Za-z0-9_.-]", "_", s._ctx.name)))
+Services.home = property(lambda s: HOME)
+Services.has_provider = lambda s, family, name: s._ctx.has_provider(family, name)
+Services.inventory = lambda s: s._ctx.inventory()
+Services.profile_name = property(lambda s: profile_name())
+def curated(s, target):
+    if target not in ("user", "memory"): raise ValueError("Unknown curated memory: %s" % target)
+    try: return (HOME / "memories" / ("USER.md" if target == "user" else "MEMORY.md")).read_text(encoding="utf-8")
+    except OSError: return ""
+Services.curated_memory = curated
+Services.media_dir = lambda s, kind: mkdir_under(HOME / "cache" / {"image": "images", "video": "videos", "audio": "audio", "document": "documents"}.get(kind, kind))
+"#

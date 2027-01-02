@@ -57,7 +57,7 @@ const put = (f, t) => { const p = path.join(h.dir, f); fs.mkdirSync(path.dirname
 put('plugins/mine/plugin.yaml', 'name: mine\nversion: 1.0.0\n'); put('plugins/mine/__init__.py', ENGINE)
 const skill = (n, about) => put(`skills/${n}/SKILL.md`, `---\nname: ${n}\ndescription: ${about}\n---\n\nDo it.\n`); skill('tea', 'Makes tea.'); skill('toast', 'Makes toast.')
 const plan = o => `{{${JSON.stringify(o).slice(1, -1)}}}`, notes = () => { try { return fs.readFileSync(h.dir + '/engine.txt', 'utf8') } catch { return '' } }
-const words = m => typeof m.content === 'string' ? m.content : (m.content || []).map(x => x.text || '').join(''), last = () => seen.at(-1).body.messages, said = () => last().map(words).join('\n')
+const words = m => typeof m.content === 'string' ? m.content : (m.content || []).map(x => x.text || '').join(''), last = () => seen.findLast(x => x.body.tools?.length).body.messages, said = () => last().map(words).join('\n')
 // What a plugin brings is known after its first start.
 let p = start(h, ['-z', 'hello', '--yolo']); await p.gone
 const d = start(h, ['serve', '--stdio']), c = new Rpc(s => d.stdin.write(s + '\n')); let rest = ''
@@ -84,7 +84,7 @@ p = start(h, ['-z', 'look at @issue:42 and @issue:none']); await p.gone; ok('a r
 r = JSON.stringify(await c.call('complete.path', { session_id: sid, word: '@iss' })); ok('its prefix is offered', r.includes('@issue:'), r); r = JSON.stringify(await c.call('complete.path', { session_id: sid, word: '@issue:4' })); ok('and its own list', r.includes('@issue:41'), r)
 
 // ── The browser ──
-p = start(h, ['-z', plan({ steps: [[['browser_navigate', { url: 'https://93.184.215.14/' }]]], final: 'ok' }), '--yolo']); await p.gone
+p = start(h, ['-z', plan({ steps: [[['browser_exec', { code: 'print(1)' }]]], final: 'ok' }), '--yolo']); await p.gone
 ok('a browser is rented', calls.some(x => x[1] === '/open'), [calls, said().slice(-300)]); ok('and given back', await until(() => calls.some(x => x[1] === '/close/b-1'), 15000), calls)
 
 // ── Skills ──
