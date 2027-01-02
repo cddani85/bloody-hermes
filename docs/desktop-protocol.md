@@ -24,6 +24,9 @@ that only the original's contract has it. The status comes from calling each one
   a body that is not JSON). It is ours, for the native desktop app in `desktop/`, which has no HTTP connection when it starts the server itself.
 - Ours too, for the same app: `agents.board` gives the subagents of every open chat with those they started, their times and last words, and the
   commands that still run. `GET /api/skills/archived` and `POST /api/skills/restore {name}` are for skills that were put away.
+- Skill changes that wait for a word: `GET /api/skills/pending` (each with its `diff`), `POST /api/skills/pending/ID/approve` and `/discard`, with `all` for every one.
+- Settings of a plugin: `plugins.manage {action: "settings", name, values}`; the rows of `plugins.manage` have `settings_schema`. Pages and themes of plugins:
+  `GET /api/dashboard/plugins`, `/themes`, `/dashboard-plugins/NAME/FILE`, and `/api/plugins/NAME/…` for the backend of a page.
   `POST /api/profiles/NAME/export {output}` writes an archive without keys on the server's machine, and `POST /api/profiles/import {archive, name}`
   takes one in from there (the original moves the file through the request): its hooks, allowed commands, plugins, MCP servers and routines come
   switched off, and the answer's `left_out` names them. `profiles.configure` also takes `display_name`, the rows of `plugins.manage` have `powers`
@@ -499,7 +502,7 @@ that only the original's contract has it. The status comes from calling each one
 | /api/profiles/sessions/sidebar | 11 | yes |
 | /api/audio/transcribe-stream | 9 | no (voice) |
 | /api/fs/stat | 7 | yes |
-| /api/plugins/{} | 7 | no (plugins) |
+| /api/plugins/{} | 7 | yes (the backend of the plugin) |
 | /api/fs/download | 6 | yes |
 | /auth/native/refresh | 6 | no (sign-in) |
 | /api/chat/image-upload | 5 | yes |
@@ -674,7 +677,7 @@ that only the original's contract has it. The status comes from calling each one
 | /api/pairing/revoke | 1 | yes |
 | /api/plugins/kanban | 1 | no (plugins) |
 | /api/plugins/kanban/board | 1 | yes |
-| /api/plugins/{}/status | 1 | no (plugins) |
+| /api/plugins/{}/status | 1 | yes (the backend of the plugin) |
 | /api/portal | 1 | no (the portal) |
 | /api/profiles/sessions/locate | 1 | yes |
 | /api/profiles/{}/setup-command | 1 | yes |
