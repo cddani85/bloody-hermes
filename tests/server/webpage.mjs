@@ -5,7 +5,7 @@ import http from 'node:http'; import fs from 'node:fs'; import path from 'node:p
 const MP = PORT + 3, WEB = PORT + 4, TOKEN = 'test-token-0123456789'
 const m = await model(MP), h = home('webpage', MP, 'tools:\n  tool_search: off\n')
 const page = `<!doctype html><title>Shop</title><style>body{margin:0;font:16px sans-serif}button,input,select{position:absolute;left:20px;width:200px;height:30px}</style>
-<button style="top:20px" onclick="document.title='clicked '+(++n);console.error('oh no')">Buy now</button><input style="top:70px" aria-label="Your name" oninput="document.title='typed '+this.value" onkeydown="if(event.key==='Enter')document.title='sent '+this.value">
+<button style="top:20px" onclick="document.title='clicked '+(++n);document.body.style.background='#def';console.error('oh no')">Buy now</button><input style="top:70px" aria-label="Your name" oninput="document.title='typed '+this.value" onkeydown="if(event.key==='Enter')document.title='sent '+this.value">
 <select style="top:120px" aria-label="Size" onchange="document.title='size '+this.value"><option>S<option>M<option>L</select><button style="top:170px" onclick="document.title='said '+confirm('Sure?')">Ask</button>
 <a style="position:absolute;top:220px;left:20px" href="/two">Second page</a><p style="position:absolute;top:1500px">The far end</p><script>n=0</script>`
 const web = http.createServer((q, r) => { r.setHeader('content-type', 'text/html'); r.end(q.url === '/two' ? '<title>Two</title><form><input name=user autocomplete=username><input type=password name=pw autocomplete=current-password></form>' : page) }).listen(WEB, '127.0.0.1')
