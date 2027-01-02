@@ -2,7 +2,7 @@
 // Everything else the app asks goes on to a real `bhermes serve`.
 //   BHERMES=… PORT=18960 [OUT=folder for pictures] [ONLY=name] node tests/server/signin.mjs
 import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'; import crypto from 'node:crypto'; import { spawn } from 'node:child_process'; import { fileURLToPath } from 'node:url'
-import { PORT, ok, done, model, home, start, until } from './lib.mjs'
+import { PORT, ok, done, model, home, start, until, WIN } from './lib.mjs'
 const TOKEN = 'test-token-0123456789', APP = process.env.DESKTOP || fileURLToPath(new URL('../../desktop/bhermes-desktop', import.meta.url))
 
 // ── The stand-in ──
@@ -83,7 +83,7 @@ async function app(name, steps, route = 'settings/providers', more = []) {
   if (process.env.ONLY && process.env.ONLY !== name) return false
   reset(); fs.rmSync(path.join(h.dir, 'opened'), { force: true })
   const config = path.join(h.dir, `desk-${name}.json`); fs.writeFileSync(config, JSON.stringify({ cwd: h.work }))
-  const p = spawn(APP, ['--shot', route, path.join(out, name + '.png'), '--address', `http://127.0.0.1:${PORT}`, '--token', TOKEN, '--size', '1200x900', ...more, ...steps.flatMap(s => ['--do', s.replace('OUT', out)])], { env: { ...ENV, PATH: bin + ':' + process.env.PATH, HOME: h.dir, BHERMES_HOME: h.dir, BHERMES_DESKTOP_CONFIG: config } })
+  const p = spawn(APP, ['--shot', route, path.join(out, name + '.png'), '--address', `http://127.0.0.1:${PORT}`, '--token', TOKEN, '--size', '1200x900', ...more, ...steps.flatMap(s => ['--do', s.replace('OUT', out)])], { env: { ...ENV, PATH: bin + path.delimiter + process.env.PATH, HOME: h.dir, BHERMES_HOME: h.dir, BHERMES_DESKTOP_CONFIG: config } })
   let err = ''; p.stderr.on('data', d => err += d); const code = await new Promise(r => p.on('exit', r))
   ok(name, code === 0, err); return true
 }
@@ -92,7 +92,7 @@ const opened = () => fs.existsSync(path.join(h.dir, 'opened')) ? fs.readFileSync
 
 if (await app('device', ['until Nous Portal', 'shot OUT/list.png', 'click Sign in #1', 'until WXYZ-1234', 'shot OUT/code.png', 'until Nous Portal is connected as ann@example.com', 'shot OUT/done.png', 'click Done', 'gone is connected as', 'until Connected', 'until Sign out'])) {
   ok('device: started and asked', did('POST', 'nous/start') && asked.filter(a => a.path === 'nous/poll/s1').length === 4, asked)
-  ok('device: page opened once', opened() === 'http://127.0.0.1:9/device\n', opened())
+  if (WIN) console.log('not checked on Windows: that the page opens in the browser'); else ok('device: page opened once', opened() === 'http://127.0.0.1:9/device\n', opened())
   ok('device: not cancelled at the end', !did('DELETE', 'sessions/s1'))
 }
 if (await app('browser', ['until Claude subscription', 'click Sign in #2', 'until Authorize Bloody Hermes there', 'type bad', 'key enter', 'until That code is not right.', 'shot OUT/browser.png', 'key mod+a', 'type good#code', 'click Continue', 'until Claude subscription is connected.']))

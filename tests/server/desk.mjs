@@ -1,5 +1,5 @@
 // The screens of Hermes Desktop: one call with a real effect for each group that the server connects.
-import { model, home, start, until, socket, ok, done, sleep, PORT, seen } from './lib.mjs'
+import { model, home, start, until, socket, ok, done, sleep, PORT, seen, plain } from './lib.mjs'
 import fs from 'node:fs'; import path from 'node:path'; import { execFileSync } from 'node:child_process'
 const MP = PORT + 3, TOKEN = 'test-token-0123456789'
 const m = await model(MP), h = home('desk', MP, 'checkpoints:\n  enabled: true\nproviders:\n  box:\n    base_url: http://127.0.0.1:' + MP + '/v1\n    model: mock-b\n    api_key: box-secret-key-1\n')
@@ -125,7 +125,7 @@ ok('memory: approved', yes.applied === 1 && yes.remaining === 0 && read('memorie
 ok('memory: reset', (await post('/api/memory/reset', { target: 'memory' })).deleted?.[0] === 'MEMORY.md' && !read('memories/MEMORY.md'))
 
 // Git
-const repo = path.join(h.dir, 'repo'), git = (...a) => execFileSync('git', ['-C', repo, '-c', 'user.name=T', '-c', 'user.email=t@x.org', ...a], { encoding: 'utf8' })
+const repo = plain(path.join(h.dir, 'repo')), git = (...a) => execFileSync('git', ['-C', repo, '-c', 'user.name=T', '-c', 'user.email=t@x.org', ...a], { encoding: 'utf8' })
 fs.mkdirSync(repo); git('init', '-q', '-b', 'main'); git('config', 'user.name', 'T'); git('config', 'user.email', 't@x.org')
 fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n'); git('add', '-A'); git('commit', '-qm', 'first')
 fs.writeFileSync(path.join(repo, 'a.txt'), 'two\n'); fs.writeFileSync(path.join(repo, 'n.txt'), 'new\n')

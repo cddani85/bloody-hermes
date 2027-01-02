@@ -32,6 +32,7 @@ const sh = async (command, more = {}) => (await tools(['terminal', { command, ..
 const same = (name, r, out) => ok(name, r.output === out, r)
 same('quotes, stars and backslashes', await sh(`printf '%s|' "a b" 'it'"'"'s' 'x\\\\y' "c\\\\d" 'q"q' '*' ~+/*.txt 100% é '\`' | sed "s#$PWD/##g"`), `a b|it's|x\\\\y|c\\d|q"q|*|a.txt|b.txt|100%|é|\`|`)
 same('a star', await sh('echo *.txt'), 'a.txt b.txt'); same('two lines', await sh('echo one\necho two'), 'one\ntwo')
+{ const t = Date.now(); for (let i = 0; i < 5; i++) await sh('echo ' + i); console.log('a turn with one short command takes', Math.round((Date.now() - t) / 5), 'ms') }
 let r = await sh('mkdir -p "sub dir" && cd "sub dir" && export KEPT=7 && exit 3'); ok('exit code and folder', r.exit_code === 3 && r.cwd === h.work + '/sub dir', r)
 same('the shell remembers', await sh('echo $KEPT; cd ..'), '7')
 r = await sh('cat <<\'E\' > long.txt\n' + 'x\\y "z" $HOME\n'.repeat(3000) + 'E\nwc -l < long.txt'); ok('a long command', r.output?.trim() === '3000' && read('long.txt').startsWith('x\\y "z" $HOME\n'), r)

@@ -13,7 +13,7 @@ const cfg = () => fs.readFileSync(path.join(h.dir, 'config.yaml'), 'utf8'), env 
 const ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/TOKEN|KEY|SECRET|PROXY|^GIT_/i.test(k)))
 async function app(name, route, steps, more = {}) {
   if (process.env.ONLY && !process.env.ONLY.split(',').includes(name)) return false
-  const p = spawn(APP, ['--shot', route, path.join(out, name + '.png'), '--size', more.size || '1200x900', ...steps.flatMap(s => ['--do', s.replace('OUT', out)])], { env: { ...ENV, PATH: bin + ':' + process.env.PATH, HOME: h.dir, BHERMES_HOME: more.home || h.dir, BHERMES_BIN: more.bin || BIN, OPENROUTER_BASE_URL: `http://127.0.0.1:${PORT}/v1`, BHERMES_DESKTOP_CONFIG: desk } })
+  const p = spawn(APP, ['--shot', route, path.join(out, name + '.png'), '--size', more.size || '1200x900', ...steps.flatMap(s => ['--do', s.replace('OUT', out)])], { env: { ...ENV, PATH: bin + path.delimiter + process.env.PATH, HOME: h.dir, BHERMES_HOME: more.home || h.dir, BHERMES_BIN: more.bin || BIN, OPENROUTER_BASE_URL: `http://127.0.0.1:${PORT}/v1`, BHERMES_DESKTOP_CONFIG: desk } })
   let err = ''; p.stderr.on('data', d => err += d); const code = await new Promise(r => p.on('exit', r))
   ok(name, code === 0, err); return true
 }

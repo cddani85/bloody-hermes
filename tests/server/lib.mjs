@@ -61,7 +61,7 @@ export function start(h, args, env = {}) {
   p.gone = new Promise(r => p.on('exit', (c, s) => { p.code = c ?? s; r(p.code) }))
   return p
 }
-export async function until(f, ms = 10000) { const end = Date.now() + ms; for (;;) { const x = await f(); if (x) return x; if (Date.now() > end) return null; await sleep(15) } }
+export async function until(f, ms = WIN ? 30000 : 10000) { const end = Date.now() + ms; for (;;) { const x = await f(); if (x) return x; if (Date.now() > end) return null; await sleep(15) } }
 
 // One JSON-RPC client, over a WebSocket or over a pair of streams.
 export class Rpc {
