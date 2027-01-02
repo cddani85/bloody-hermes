@@ -232,9 +232,9 @@ that only the original's contract has it. The status comes from calling each one
 | groups.promote | 1 | no (group chats) |
 | groups.replica_state | 1 | no (group chats) |
 | groups.replicate | 1 | no (group chats) |
-| handoff.fail | 1 | no (hand-off) |
-| handoff.request | 1 | no (hand-off) |
-| handoff.state | 1 | no (hand-off) |
+| handoff.fail | 1 | yes |
+| handoff.request | 1 | yes |
+| handoff.state | 1 | yes |
 | hermes_mail.control | 1 | no (Hermes Mail) |
 | image.detach | 1 | yes |
 | inbox.read | 1 | yes |
@@ -721,9 +721,9 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/skills/lock | 1 | yes |
 | /api/skills/toggle | 1 | yes |
 | /api/tools | 1 | no |
-| /api/tools/browser/real-profile | 1 | no (tool settings) |
-| /api/tools/computer-use/permissions/grant | 1 | no (tool settings) |
-| /api/tools/computer-use/status | 1 | no (tool settings) |
+| /api/tools/browser/real-profile | 1 | yes |
+| /api/tools/computer-use/permissions/grant | 1 | yes |
+| /api/tools/computer-use/status | 1 | yes |
 | /api/tools/terminal/backend | 1 | yes |
 | /api/tools/terminal/backends | 1 | yes |
 | /api/tools/toolsets | 1 | yes |
