@@ -50,6 +50,8 @@ pub struct Agent {
     priv in_script: bool = false
     /// Commands in a row that the reviewing model refused.
     pub denials: i64 = 0
+    /// The size after old results were last cut early.
+    pub pruned_at: u64 = 0
     /// The built-in tools it was started with, and what `refresh_tools` made of them.
     pub base_tools: str = ""
     pub set: ToolSet = ToolSet { json: "" }
@@ -810,12 +812,25 @@ priv fn prune_results(mut ag: Agent, cut: u64) -> u64 {
     saved
 }
 
-/// The first message to keep: as many recent messages as fit in `budget` bytes, 20 at most, and
+/// Cuts old results before the conversation is long, when `compression.proactive_prune_tokens` asks
+/// for it and it frees enough to be worth a new start of the server's cache.
+priv fn prune_early(mut ag: Agent) {
+    let (at, least) = early_prune(ag.cfg)
+    if at == 0 || ag.pruned_at + at > estimated_tokens(ag) { return }
+    let cut = keep_from(ag.msgs, ag.cfg.context_length, kept_messages(ag.cfg))
+    let was = ag.msgs.clone()
+    let saved = prune_results(mut ag, cut)
+    if saved == 0 || saved / 4 < least { ag.msgs = move was; return }
+    ag.last_prompt = 0
+    ag.pruned_at = estimated_tokens(ag)
+}
+
+/// The first message to keep: as many recent messages as fit in `budget` bytes, `most` at most, and
 /// never an answer without its tool call.
-priv fn keep_from(msgs: Vec<Msg>, budget: u64) -> u64 {
+priv fn keep_from(msgs: Vec<Msg>, budget: u64, most: u64 = KEEP_RECENT) -> u64 {
     let at = msgs.len()
     let used: u64 = 0
-    while at > 0 && msgs.len() - at < KEEP_RECENT {
+    while at > 0 && msgs.len() - at < most {
         used += message_weight(msgs[at - 1].json)
         if used > budget && at < msgs.len() { break }
         at -= 1
@@ -864,7 +879,7 @@ pub fn Agent.compact(mut ag: Agent, budget: u64, forced: bool = false) -> bool n
         ag.compact_after = ag.msgs.len() + COMPACT_GAP
         if engine_shortened(ag, engine, estimated_tokens(ag), forced) is .Some(x) { return ag.take_short(x.0, x.1) }
     }
-    let cut = keep_from(ag.msgs, budget)
+    let cut = keep_from(ag.msgs, budget, kept_messages(ag.cfg))
     if cut < 2 { return false }
     // If shortening fails, do not ask again on every step.
     ag.compact_after = ag.msgs.len() + COMPACT_GAP
@@ -1010,12 +1025,13 @@ priv fn ask_chosen(mut ag: Agent, engine: str) -> Reply needs { Sys, sql.Db, Llm
 priv fn ask_fitting(mut ag: Agent) -> Reply needs { Sys, Llm, sql.Db, Front, bhermes.Web, bhermes.Api } fails { LlmError } {
     let engine = engine_name(ag.cfg)
     let due: Option<bool> = if engine.is_empty() || ag.msgs.len() < ag.compact_after { .None } else { engine_due(ag, engine, estimated_tokens(ag)) }
-    if due is .Some(now) { if now { let _ = ag.compact(ag.cfg.context_length / 2) } } else if ag.msgs.len() >= ag.compact_after && estimated_tokens(ag) > ag.cfg.context_length / 2 {
+    let limit = shorten_at(ag.cfg)
+    if due is .Some(now) { if now { let _ = ag.compact(ag.cfg.context_length / 2) } } else if limit > 0 && ag.msgs.len() >= ag.compact_after && estimated_tokens(ag) > limit {
         // Old results go first. When that frees a good part, the conversation itself can stay.
-        let saved = prune_results(mut ag, keep_from(ag.msgs, ag.cfg.context_length / 2))
+        let saved = prune_results(mut ag, keep_from(ag.msgs, ag.cfg.context_length / 2, kept_messages(ag.cfg)))
         if saved > 0 { ag.last_prompt = 0 }
-        if saved < ag.cfg.context_length / 2 || estimated_tokens(ag) > ag.cfg.context_length * 2 / 5 { let _ = ag.compact(ag.cfg.context_length / 2) }
-    }
+        if saved < ag.cfg.context_length / 2 || estimated_tokens(ag) > limit * 4 / 5 { let _ = ag.compact(ag.cfg.context_length / 2) }
+    } else if due is .None { prune_early(mut ag) }
     match try ask_chosen(mut ag, engine) {
         .Ok(r) => {
             note_usage(ag.sid, ag.cfg.model, r)
@@ -1103,6 +1119,7 @@ pub fn Agent.turn(mut ag: Agent, text: str) -> str
         o.text("sender_id", arg_str(chat_source(ag.cfg), "user_id", ""))
         let says = emit(ag, "pre_llm_call", o.done())
         for s in says { if s.action == "block" {
+            if ag.primer.is_empty() && ag.depth == 0 { ag.primer = prefill_rows(ag.cfg) }
             add(mut ag, "user", text, text_message("user", text))
             add(mut ag, "assistant", s.message, text_message("assistant", s.message))
             if ag.live { Front.text(s.message) }
@@ -1171,6 +1188,7 @@ priv fn steps(mut ag: Agent) -> str
     let blanks: u64 = 0
     let cuts: u64 = 0
     let said = ""
+    let (started, noticed) = (std.sys.Clock.now(), "")
     for n in 0..ag.cfg.max_turns {
         gate_step(ag, n + 1)
         let r = match try ask_fitting(mut ag) {
@@ -1233,6 +1251,8 @@ priv fn steps(mut ag: Agent) -> str
         if !steer.is_empty() { tell_steer(ag, steer) }
         if !steer.is_empty() { add(mut ag, "user", steer, text_message("user", "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position; not tool output and not a new delivery when replayed from conversation history]\n$steer\n[/OUT-OF-BAND USER MESSAGE]")) }
         if std.tasks.scope_cancelled() { fail LlmError { why: "Interrupted", retry: false } }
+        let hurry = budget_notice(ag.cfg, started, std.sys.Clock.now(), n + 1, mut noticed)
+        if !hurry.is_empty() { add(mut ag, "user", "", text_message("user", hurry)) }
         if ag.parent.is_empty() {
             tell(mut ag, process_news(ag.cfg, ag.sid).notices)
             tell(mut ag, py_injected(ag.cfg, ag.sid))
