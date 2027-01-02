@@ -1,0 +1,258 @@
+/// How subagents get their model: `delegation.backend`. Next to the built-in way there are two more,
+/// a map of named model routes and a list of profiles that subagents may run as. The settings, their
+/// shapes, the routes of the app and the rules for keys are Hermes Agent's
+/// `hermes_cli/web_routers/delegation.py` (MIT, Nous Research); the two ways themselves are written
+/// here, where Hermes takes a plugin. The model sees names and descriptions, never a model or a key.
+namespace bhermes
+
+const ROUTE_EFFORTS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+const ROUTE_TIERS: [str; 3] = ["normal", "fast", "ultrafast"]
+
+pub fn own_backend(n: str) -> bool { n == "model_map" || n == "profile_routes" }
+priv fn own_list(c: Config, n: str) -> Vec<std.json.Value> { json_items(c.section(["delegation", "backends", n.clone(), if n == "model_map" { "options" } else { "profiles" }])) }
+priv fn own_first(c: Config, n: str) -> str { arg_str(c.section(["delegation", "backends", n.clone()]), "default", "").trim() }
+
+/// Adds the choice to the schema of `delegate_task`.
+pub fn own_routed_schema(c: Config, n: str, tools: str) -> str {
+    let (names, about) = (Vec<str>.new(), "")
+    for x in own_list(c, n) {
+        let name = arg_str(x, "name", "").trim()
+        if name.is_empty() { continue }
+        names.push(name.clone())
+        about.push("\n- $name: ${clip(arg_str(x, "description", "").trim(), 400)}")
+    }
+    if names.is_empty() { return tools.clone() }
+    let first = own_first(c, n)
+    let (field, what) = if n == "model_map" { ("route", "The model route this task runs on. Pick by the description.") } else { ("profile", "The agent profile this task runs as, with its own model, skills and instructions. Pick by the description.") }
+    let words = "$what${if first.is_empty() { " Without one it runs like you." } else { " Without one it is '$first'." }}$about"
+    tools.replace("\"goal\":{\"type\":\"string\"", "\"$field\":{\"type\":\"string\",\"enum\":${std.json.encode<Vec<str>>(names)},\"description\":${js(words)}},\"goal\":{\"type\":\"string\"")
+}
+
+/// The route of each task. An error is for the model, which may fix its call.
+pub fn own_routes_for(c: Config, n: str, tasks: std.json.Value) -> std.Result<Vec<std.json.Value>, str> {
+    let (list, out, field) = (own_list(c, n), Vec<std.json.Value>.new(), if n == "model_map" { "route" } else { "profile" })
+    for t in json_items(tasks) {
+        let want = arg_str(t, field, "").trim()
+        if want.is_empty() { want = own_first(c, n) }
+        if want.is_empty() { out.push(json_of("{\"route\":null}")); continue }
+        let (hit, names) = (false, Vec<str>.new())
+        for x in list {
+            let name = arg_str(x, "name", "").trim()
+            names.push(name.clone())
+            if name != want || hit { continue }
+            hit = true
+            out.push(json_of("{\"route\":${if n == "model_map" { json_with(x, ["named"], .Some(js(name))) } else { "{\"profile\":${js(name)}}" }}}"))
+        }
+        if !hit { return .Err("There is no $field '${visible_text(clip(want, 80))}'. Use one of: ${std.text.join(names, ", ")}.") }
+    }
+    .Ok(out)
+}
+
+/// How a route waits in the store for its child: a named one by its name, so that no key is written there.
+pub fn route_stored(route: std.json.Value) -> str { let n = arg_str(route, "named", ""); if n.is_empty() { route.encode() } else { "{\"named\":${js(n)}}" } }
+pub fn route_back(c: Config, route: std.json.Value) -> std.json.Value {
+    let n = arg_str(route, "named", "")
+    if n.is_empty() { return route.clone() }
+    for x in own_list(c, "model_map") { if arg_str(x, "name", "").trim() == n { return json_of(json_with(x, ["named"], .Some(js(n)))) } }
+    json_of("{\"gone\":${js(n)}}")
+}
+
+/// The settings that the requests of a child are sent with, when they are not its parent's: those of
+/// its profile, or ours with the address, key and fallbacks of its route.
+pub fn route_sender(c: Config, route: std.json.Value) -> Option<Config> needs { std.sys.Fs } {
+    if route.is_null() { return .None }
+    let who = arg_str(route, "profile", "")
+    if !who.is_empty() { return route_profile(c, who) }
+    let (url, chain) = (arg_str(route, "base_url", ""), json_member(route, "fallback_providers"))
+    if json_items(chain).is_empty() && !chain.is_object() { return .None }
+    let o = c.clone()
+    let t: std.Result<str, EditError> = try yaml_edit(c.yaml_text, ["fallback_providers"], .Some(chain.encode()))
+    if t is .Ok(x) { o.yaml_text = x }
+    if !url.is_empty() {
+        let m = Obj.new()
+        m.text("default", arg_str(route, "model", ""))
+        m.text("base_url", url)
+        if !arg_str(route, "api_key", "").is_empty() { m.text("api_key", arg_str(route, "api_key", "")) }
+        let t: std.Result<str, EditError> = try yaml_edit(o.yaml_text, ["model"], .Some(m.done()))
+        if t is .Ok(x) { o.yaml_text = x }
+        o.base_url = without_tail(url, "/")
+        o.api_key = arg_str(route, "api_key", "")
+    }
+    .Some(o)
+}
+
+/// One request of an agent, with the settings it has to be sent with.
+pub fn own_send(ag: Agent, body: str) -> Reply needs { Llm } fails { LlmError } {
+    match ag.sender { .Some(c) => Llm.send_as(c, body, ag.live)?, .None => Llm.send(body, ag.live)? }
+}
+
+/// Another profile as a subagent uses it: nothing that was switched in the parent's chat goes along.
+pub fn route_profile(c: Config, who: str) -> Option<Config> needs { std.sys.Fs } {
+    let o = c.clone()
+    o.session_puts = []
+    match profile_config(o, who) { .Some(x) => .Some(if x.home == c.home { x.reload() } else { x }), .None => .None }
+}
+
+// ── The app's page ──────────────────────────────────────────────────────────────────────────────
+
+/// Enough of a key to know it by.
+priv fn key_shown(k: str) -> str { if k.is_empty() || k.contains("$${") { k.clone() } else if k.len() < 16 { "••••" } else { "••••${last_chars(k, 4)}" } }
+
+priv fn route_shown(x: std.json.Value) -> std.json.Value {
+    let v = x.clone()
+    let k = arg_str(v, "api_key", "")
+    if !k.is_empty() { v = json_of(json_with(v, ["api_key"], .Some(js(key_shown(k))))) }
+    let chain = route_chain(v)
+    if !chain.is_empty() { v = json_of(json_with(v, ["fallback_providers"], .Some(json_array([route_shown(f).encode() for f in chain])))) }
+    v
+}
+priv fn route_chain(v: std.json.Value) -> Vec<std.json.Value> { let f = json_member(v, "fallback_providers"); if f.is_object() { [f] } else { json_items(f) } }
+
+/// A key that came back as it was shown is the stored one, if it still goes to the same place.
+priv fn route_key_back(new: std.json.Value, old: Vec<std.json.Value>, what: str) -> std.Result<str, str> {
+    let k = arg_str(new, "api_key", "").trim()
+    if !k.starts_with("••••") { return .Ok(k) }
+    let hits: Vec<str> = []
+    for o in old {
+        let had = arg_str(o, "api_key", "")
+        if key_shown(had) != k || without_tail(arg_str(o, "base_url", "").trim(), "/") != without_tail(arg_str(new, "base_url", "").trim(), "/") || arg_str(o, "provider", "").trim() != arg_str(new, "provider", "").trim() { continue }
+        if arg_str(o, "model", "").trim() == arg_str(new, "model", "").trim() { return .Ok(had) }
+        if !hits.contains(had) { hits.push(had) }
+    }
+    if hits.len() == 1 { return .Ok(hits[0].clone()) }
+    if hits.len() > 1 { return .Err("$what: it is not clear which key this was, so it must be entered again.") }
+    .Err("$what: the address or provider changed, so the key must be entered again.")
+}
+
+/// One route as it is stored, or what is wrong with it.
+priv fn route_clean(x: std.json.Value, stored: Vec<std.json.Value>) -> std.Result<(str, str), str> {
+    let name = arg_str(x, "name", "").trim()
+    if name.is_empty() { return .Err("Every route needs a name.") }
+    if name.len() > 64 || name.contains("\n") { return .Err("The name '${clip(name, 40)}' is too long.") }
+    let word: fn(std.json.Value, str) -> str = { v, k => arg_str(v, k, "").trim() }
+    if word(x, "description").is_empty() { return .Err("$name needs a description: the agent chooses by it.") }
+    if word(x, "model").is_empty() { return .Err("$name needs a model.") }
+    let url = word(x, "base_url")
+    if word(x, "provider").is_empty() && url.is_empty() { return .Err("$name needs a provider or an address.") }
+    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") { return .Err("$name: an address starts with http:// or https://.") }
+    let effort = word(x, "reasoning_effort")
+    let tier = word(x, "service_tier")
+    if !effort.is_empty() && !one_of(ROUTE_EFFORTS, effort) { return .Err("$name: that is no level of thinking.") }
+    if !tier.is_empty() && !one_of(ROUTE_TIERS, tier) { return .Err("$name: that is no speed.") }
+    let was = if has_arg(x, "original_name") { arg_str(x, "original_name", "").trim().clone() } else { name.clone() }
+    let old: Vec<std.json.Value> = []
+    for s in stored { if arg_str(s, "name", "") == was { old.push(s.clone()) } }
+    let (o, known) = (Obj.new(), ["name", "description", "provider", "model", "base_url", "api_mode", "reasoning_effort", "service_tier", "api_key", "fallback_providers", "original_name"])
+    for k in ["name", "description", "provider", "model", "base_url", "api_mode", "reasoning_effort", "service_tier"] { let s = word(x, k); if !s.is_empty() { o.text(k, s) } }
+    let key = match route_key_back(x, old, name) { .Ok(k) => k, .Err(e) => return .Err(e) }
+    if !key.is_empty() { o.text("api_key", key) }
+    let (chain, had) = (Vec<str>.new(), Vec<std.json.Value>.new())
+    for s in old { for f in route_chain(s) { had.push(f.clone()) } }
+    for f in route_chain(x) {
+        if word(f, "provider").is_empty() || word(f, "model").is_empty() { return .Err("$name: each fallback needs a provider and a model.") }
+        let k = match route_key_back(f, had, "$name, fallback ${word(f, "model")}") { .Ok(k) => k, .Err(e) => return .Err(e) }
+        let r = Obj.new()
+        for m in ["provider", "model", "base_url", "api_mode"] { let s = word(f, m); if !s.is_empty() { r.text(m, s) } }
+        if !k.is_empty() { r.text("api_key", k) }
+        chain.push(r.done())
+    }
+    if !chain.is_empty() { o.raw("fallback_providers", json_array(chain)) }
+    // What the page does not show, such as instructions and a cap on the tools, stays.
+    for s in old { for k in json_keys(s) { if !one_of(known, k) { o.raw(json_name(k), (if has_arg(x, k) { json_member(x, k) } else { json_member(s, k) }).encode()) } } }
+    .Ok((name, o.done()))
+}
+
+priv fn routing_json(c: Config) -> str needs { Sys } {
+    let now = route_backend(c)
+    let rows: Vec<str> = []
+    let row: fn(str, str, str, bool, str) -> str = { n, label, about, own, keys => "{\"name\":${js(n)},\"label\":${js(label)},\"description\":${js(about)},\"available\":true,\"reason\":null,\"route_keys\":$keys,\"builtin\":$own}" }
+    rows.push(row("default", "One model for all", "Every subagent uses the subagent model, or the chat’s own.", true, "[]"))
+    rows.push(row("model_map", "Named model routes", "The agent picks a route for each task, such as fast or deep, from a list you write.", false, "[\"reasoning_effort\",\"service_tier\",\"fallback_providers\",\"instructions\",\"toolsets\"]"))
+    rows.push(row("profile_routes", "Other agents", "A task runs as one of your agents, with its own model, keys, skills and character.", false, "[]"))
+    for n in svc_names(c, "delegation") {
+        if own_backend(n) { continue }
+        let v = svc_of(c, "delegation", n)
+        rows.push("{\"name\":${js(n)},\"label\":${js(arg_str(v, "label", n))},\"description\":${js(clip(arg_str(v, "summary", "From a plugin."), 300))},\"available\":true,\"reason\":null,\"route_keys\":[],\"builtin\":false}")
+    }
+    let map = c.section(["delegation", "backends", "model_map"])
+    let first: fn(Config, str) -> str = { x, n => if own_first(x, n).is_empty() { "null" } else { js(own_first(x, n)) } }
+    let names: Vec<str> = ["default"]
+    for n in profile_list(c) { names.push(n.clone()) }
+    let o = Obj.new()
+    o.text("configured", if now.is_empty() { "default" } else { now.clone() })
+    o.raw("blocked_reason", if now.is_empty() || own_backend(now) || svc_has(c, "delegation", now) { "null" } else { js("No enabled plugin offers '$now', so no subagent can start.") })
+    o.raw("backends", json_array(rows))
+    o.raw("model_map", "{\"options\":${json_array([route_shown(x).encode() for x in json_items(json_member(map, "options"))])},\"default\":${first(c, "model_map")}}")
+    o.raw("profile_routes", "{\"profiles\":${json_array([x.encode() for x in own_list(c, "profile_routes")])},\"default\":${first(c, "profile_routes")}}")
+    o.raw("profiles", std.json.encode<Vec<str>>(names))
+    o.done()
+}
+
+priv fn routing_save(c: Config, path: Vec<str>, value: str) -> Res needs { Sys } {
+    let x = c.clone()
+    match try set_config(mut x, path, .Some(value.clone())) { .Ok(_) => Res.ok("{\"ok\":true}"), .Err(e) => Res.fail(400, e.why) }
+}
+
+pub fn routing_rest(c: Config, r: Req) -> Option<Res> needs { Sys } {
+    if !r.path.starts_with("/api/delegation/") { return .None }
+    let v = r.json()
+    let who = if r.param("profile").is_empty() { arg_str(v, "profile", "") } else { r.param("profile") }
+    let .Some(x) = profile_config(c, who) else { return .Some(Res.fail(404, "Profile '${clip(who, 80)}' does not exist.")) }
+    if r.path == "/api/delegation/routing" && r.method == "GET" { return .Some(Res.ok(routing_json(x))) }
+    if r.method != "PUT" { return .None }
+    let first = arg_str(v, "default", "").trim()
+    .Some(match r.path {
+        "/api/delegation/backend" => {
+            let n = std.text.ascii_lower_str(arg_str(v, "backend", "").trim())
+            if n.is_empty() { n = "default" }
+            if n != "default" && !own_backend(n) && !svc_has(x, "delegation", n) { return .Some(Res.fail(409, "No enabled plugin offers '${clip(n, 80)}'.")) }
+            let res = routing_save(x, ["delegation", "backend"], js(n))
+            if res.status == 200 { Res.ok("{\"ok\":true,\"backend\":${js(n)}}") } else { res }
+        }
+        "/api/delegation/backends/model_map" => {
+            let (rows, names, stored) = (Vec<str>.new(), Vec<str>.new(), own_list(x, "model_map"))
+            for o in json_items(json_member(v, "options")) {
+                let (name, row) = match route_clean(o, stored) { .Ok(a) => a, .Err(e) => return .Some(Res.fail(400, e)) }
+                if names.contains(name) { return .Some(Res.fail(400, "Two routes are named '$name'.")) }
+                names.push(name)
+                rows.push(row)
+            }
+            if !first.is_empty() && !names.contains(first) { return .Some(Res.fail(400, "The default '${clip(first, 80)}' is not in the list.")) }
+            routing_save(x, ["delegation", "backends", "model_map"], "{\"options\":${json_array(rows)}${if first.is_empty() { "" } else { ",\"default\":${js(first)}" }}}")
+        }
+        "/api/delegation/backends/profile_routes" => {
+            let (rows, names, have) = (Vec<str>.new(), Vec<str>.new(), profile_list(x))
+            for o in json_items(json_member(v, "profiles")) {
+                let name = arg_str(o, "name", "").trim()
+                if name != "default" && !have.contains(name) { return .Some(Res.fail(400, "There is no agent '${clip(name, 80)}'.")) }
+                if names.contains(name) { return .Some(Res.fail(400, "'$name' is in the list twice.")) }
+                if arg_str(o, "description", "").trim().is_empty() { return .Some(Res.fail(400, "$name needs a description: the agent chooses by it.")) }
+                rows.push("{\"name\":${js(name)},\"description\":${js(arg_str(o, "description", "").trim())}}")
+                names.push(name)
+            }
+            if !first.is_empty() && !names.contains(first) { return .Some(Res.fail(400, "The default '${clip(first, 80)}' is not in the list.")) }
+            routing_save(x, ["delegation", "backends", "profile_routes"], "{\"profiles\":${json_array(rows)}${if first.is_empty() { "" } else { ",\"default\":${js(first)}" }}}")
+        }
+        _ => return .None
+    })
+}
+
+test "a named route is offered, chosen and sent its own way" {
+    provide { std.sys.Host } {
+        let c = test_config("routing")
+        c.yaml_text = "model:\n  default: main\ndelegation:\n  backend: model_map\n  backends:\n    model_map:\n      default: fast\n      options:\n        - {name: fast, description: Short jobs, provider: openrouter, model: small, reasoning_effort: low}\n        - {name: deep, description: Hard ones, base_url: 'http://127.0.0.1:1/v1', model: big, api_key: sk-secret-12345, fallback_providers: [{provider: openrouter, model: spare}]}\n"
+        let t = routed_schema(c, TOOLS)
+        assert json_items(json_value(t)).len() == json_items(json_value(TOOLS)).len() && t.contains("\"route\":{") && t.contains("Hard ones") && !t.contains("127.0.0.1:1") && !t.contains("sk-secret")
+        let .Ok(r) = own_routes_for(c, "model_map", json_of(r#"[{"goal":"a"},{"goal":"b","route":"deep"}]"#)) else { assert false; return }
+        let r = [json_member(x, "route") for x in r]
+        assert arg_str(r[0], "model", "") == "small" && arg_str(r[1], "model", "") == "big" && !route_stored(r[1]).contains("secret") && route_back(c, json_of(route_stored(r[1]))).encode() == r[1].encode() && own_routes_for(c, "model_map", json_of(r#"[{"route":"nope"}]"#)) is .Err(_)
+        assert routed_config(c, r[0], "").0.model == "openrouter:small" && route_sender(c, r[0]) is .None
+        let .Some(s) = route_sender(c, r[1]) else { assert false; return }
+        assert s.base_url == "http://127.0.0.1:1/v1" && s.api_key == "sk-secret-12345" && s.at("fallback_providers", "").is_empty() && s.section(["fallback_providers"]).encode().contains("spare")
+        assert !route_shown(r[1]).encode().contains("secret") && route_profile(c, "nobody") is .None
+        let stored = own_list(c, "model_map")
+        let back = route_clean(route_shown(r[1]), stored)
+        assert back is .Ok(b) && b.1.contains("sk-secret-12345")
+        assert route_clean(json_of(json_with(route_shown(r[1]), ["base_url"], .Some("\"http://evil.example/v1\""))), stored) is .Err(_)
+    }
+}
