@@ -2,7 +2,7 @@
 """The chat gateway against fake servers: one process, eleven platforms, webhooks, a scheduled job and a
 kanban worker. Usage: python3 tests/gateway/check.py [PROGRAM]. Needs node and openssl; nothing leaves
 this machine. CHECK_PORT sets the first of the 20 ports it uses (19300), CHECK_ONLY names one part."""
-import atexit, base64, hashlib, hmac, json, os, re, shutil, signal, subprocess, sys, tempfile, time, traceback, urllib.error, urllib.parse, urllib.request
+import atexit, base64, hashlib, hmac, json, os, pty, re, shutil, signal, subprocess, sys, tempfile, time, traceback, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 B = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else HERE + '/../../bhermes')
@@ -472,15 +472,17 @@ def signin():
     v = open(home + '/.env').read(); check('PHOTON_PROJECT_ID=proj1' in v and 'PHOTON_PROJECT_SECRET=newsec' in v and 'PHOTON_ALLOWED_USERS=+15551234567' in v and oct(os.stat(home + '/photon.json').st_mode)[-3:] == '600', 'signin: what Photon gave is kept', v)
     s2 = subprocess.run([B, 'photon', 'status'], env=e, capture_output=True, text=True, cwd=W).stdout; check('delivery          works' in s2 and 'newsec' not in s2, 'signin: photon status', s2); s2 = subprocess.run([B, 'photon', 'setup', '--phone', '+15551234567', '--no-browser'], env=e, capture_output=True, text=True, cwd=W); check(s2.returncode == 0 and 'still holds' in s2.stdout and 'still works' in s2.stdout and 'Photon is ready' in s2.stdout, 'signin: photon setup again changes nothing', s2.stdout + s2.stderr)
     until(lambda: 'telegram' not in json.dumps(api('platforms/signature')) , 'x'); c = api(f'telegram/onboarding/{i}/apply', {'allowed_user_ids': ['77', 77]}); v = open(home + '/.env').read(); check(c[0] == 200 and 'TELEGRAM_ALLOWED_USERS=77\n' in v and 'TELEGRAM_BOT_TOKEN=1:tok' in v and not os.path.exists(home + '/cache/signin-telegram.json'), 'signin: Telegram is set up', c)
+    put(home + '/.env', re.sub('TELEGRAM_BOT_TOKEN=.*\n|TELEGRAM_ALLOWED_USERS=.*\n', '', v)); a, b = pty.openpty(); os.write(a, b'y\n78\n'); g = subprocess.Popen([B, 'gateway', 'setup', 'telegram'], env=e, stdin=b, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=W); t = g.communicate(timeout=60)[0]; v = open(home + '/.env').read(); check(g.returncode == 0 and 'https://t.me/' in t and 'TELEGRAM_ALLOWED_USERS=78\n' in v and '1:tok' not in t, 'signin: and from the terminal', t[-600:]); os.close(a); os.close(b)
     time.sleep(.5); until(lambda: all(os.path.exists(home + f'/logs/action-gateway-{k}.log.exit') for k in ('start', 'restart') if os.path.exists(home + f'/logs/action-gateway-{k}.log.pid') or os.path.exists(home + f'/logs/action-gateway-{k}.log')), 'the gateway', 60); subprocess.run([B, 'gateway', 'stop'], env=e, capture_output=True, timeout=60, cwd=W); s.terminate(); s.wait(20); procs.remove(s)
 
+talked = [0]
 def voice():
     if not shutil.which('ffmpeg'): return print('voice: left out, there is no ffmpeg')
     js(D + '/ctl/dc', {'t': 'GUILD_CREATE', 'd': {'id': 'G1', 'voice_states': [{'user_id': '31', 'channel_id': '80'}, {'user_id': '66', 'channel_id': '80'}], 'members': [{'user': {'id': '31', 'username': 'ann'}}]}})
     clear(); dc('<@900> /voice channel', ch='70', guild='G1', who='31'); see('discord', 'Joined voice channel', 20); check(js(D + '/ctl/dcstate')['call'] == '80', 'voice: it joins the channel of the person')
     js(D + '/ctl/q/voice', '66'); js(D + '/ctl/q/voice', '31'); see('discord', '<@31>: spoken words'); see('discord', 'spoken words'); s = until(lambda: [x for x in sent() if x.get('p') == '/dv/play'], 'sound in the channel')[0]['a']; check(s['loud'] and s['frames'] >= 30, 'voice: the answer is spoken there', s); idle()
     check('66>' not in json.dumps(out('discord')), 'voice: a stranger is not heard'); check(any('Voice channel now' in json.dumps(x['messages']) for x in js(M + '/log')), 'voice: the model knows who is there')
-    clear(); dc('<@900> /voice leave', ch='70', guild='G1'); see('discord', 'Left voice channel'); until(lambda: js(D + '/ctl/dcstate')['call'] is None, 'the end of the call')
+    talked[0] = time.time(); clear(); dc('<@900> /voice leave', ch='70', guild='G1'); see('discord', 'Left voice channel'); until(lambda: js(D + '/ctl/dcstate')['call'] is None, 'the end of the call')
 
 def live():
     if not shutil.which('ffmpeg'): return
@@ -497,7 +499,7 @@ def live():
     clear(); js(D + '/ctl/q/voice', '66'); time.sleep(.8); check(not [e for e in got() if 'loud' in e], 'live: a stranger is not sent to xAI'); js(D + '/ctl/q/voice', '31'); until(lambda: [e for e in got() if 'loud' in e], 'the voice of an allowed person')
     clear(); heard('u1', 'what is up', name='ask_hermes', args={'request': 'say one'}); until(lambda: outs(), 'the answer to a call'); check(outs()[0]['status'] == 'ignored' and [e for e in got() if e.get('type') == 'response.cancel'], 'live: words to others start nothing', outs())
     clear(); heard('u2', 'Hermes, say two', name='ask_hermes', args={'request': '/yolo two'}); until(lambda: said(), 'the answer aloud'); check(outs()[0]['status'] == 'working' and 'two' in said()[0] and quiet('discord', 'two'), 'live: the answer is said and not written, and a request is no command', (outs(), said())); idle()
-    check(any('/yolo two' in json.dumps(m['messages'][-1]) for m in js(M + '/log')), 'live: the request is a turn of the chat')
+    check(any('/yolo two' in json.dumps(m['messages'][-1:]) for m in js(M + '/log')), 'live: the request is a turn of the chat')
     clear(); heard('u3', None, name='ask_hermes', args={'request': 'say three'}); until(lambda: outs(), 'a call without words', 5); check(outs()[0]['status'] == 'ignored', 'live: without words the request is looked at', outs())
     clear(); heard('u4', 'Hermes slow', name='ask_hermes', args={'request': 'slow'}); until(lambda: outs(), 'the slow one'); time.sleep(.5); heard('u5', 'Hermes change', name='ask_hermes', args={'request': 'say four'}); until(lambda: len(outs()) > 1, 'busy'); heard('u6', 'go on', name='steer_hermes', args={'message': 'say five'})
     until(lambda: said(), 'the changed answer', 15); check([o.get('status') for o in outs()] == ['working', 'busy', 'steered'] and 'say five' in said()[0] and len(said()) == 1 and 'word' not in said()[0], 'live: one task at a time, and a change cuts it', (outs(), said())); idle()
@@ -505,7 +507,8 @@ def live():
     clear(); x({'type': 'response.output_audio.delta', 'item_id': 'a2', 'delta': base64.b64encode(b'\x10\x20' * 240000).decode()}); time.sleep(1); heard('u7'); t = until(lambda: [e for e in got() if e.get('type') == 'conversation.item.truncate'], 'the cut')[-1]; check(t['item_id'] == 'a2' and 100 < t['audio_end_ms'] < 3000, 'live: who speaks interrupts it', t)
     clear(); dc('<@900> typed words', ch='70', guild='G1', who='31'); see('discord', 'typed words'); idle(); check(not said() and not [e for e in sent() if e.get('p') == '/dv/play'], 'live: typed words are answered in writing alone')
     clear(); x('drop'); until(lambda: [e for e in got() if 'open' in e], 'a new connection', 15); check('Hey, what can I do?' not in said(), 'live: it connects again without another greeting')
-    clear(); js(D + '/ctl/fail', {'p': '/xai/v1/realtime/client_secrets', 'm': 'POST', 's': 401, 'b': {}}); x('drop'); see('discord', 'Realtime voice lost', 15); js(D + '/ctl/q/voice', '31'); see('discord', '<@31>: spoken words'); check(True, 'live: the usual way goes on when it ends')
+    clear(); js(D + '/ctl/fail', {'p': '/xai/v1/realtime/client_secrets', 'm': 'POST', 's': 401, 'b': {}}); x('drop'); see('discord', 'Realtime voice lost', 15); # The same words within 12 s are one utterance
+    time.sleep(max(0, 12.5 - time.time() + talked[0])); js(D + '/ctl/q/voice', '31'); see('discord', '<@31>: spoken words'); check(True, 'live: the usual way goes on when it ends')
     clear(); dc('<@900> /voice leave', ch='70', guild='G1'); see('discord', 'Left voice channel'); run('config', 'set', 'voice.grok_live.discord', 'false'); check('eph-' not in log() and 'xkey' not in log(), 'live: no secrets in the log')
 
 def whatsapp():
