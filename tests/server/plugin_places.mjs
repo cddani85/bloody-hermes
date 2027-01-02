@@ -100,7 +100,7 @@ conf('terminal: {backend: gone}\n'); p = await run(['-z', act(['terminal', { com
 // ── Questions about risky commands ──
 const risky = act(['terminal', { command: 'chmod -R 777 ' + h.work + '/none' }])
 const ask = async (m, more = '') => { conf('security: {approval: {transport: phone' + more + '}}\n'); mode(m); fs.rmSync(h.dir + '/notes.txt', { force: true }); const d = start(h, ['serve', '--stdio']), c = new Rpc(s => d.stdin.write(s + '\n')); let rest = ''
-  d.stdout.on('data', x => { const l = (rest + x).split('\n'); rest = l.pop(); for (const s of l) if (s.trim()) c.take(s) }); await c.event('gateway.ready')
+  d.stdout.on('data', x => { const l = (rest + x).split('\n'); rest = l.pop(); for (const s of l) if (s.trim()) c.take(s) }); await c.event('gateway.ready'); await c.call('client.capabilities', { server_requests: true })
   const { session_id: sid } = await c.call('session.create', { cwd: h.work }); await c.call('prompt.submit', { session_id: sid, text: risky }); const end = await until(() => c.asks[0] || c.events.find(e => e.type === 'message.complete'), 20000)
   const r = { asked: !!end?.method, text: said().slice(-700) }; d.stdin.end(); await Promise.race([d.gone, sleep(3000)]); d.kill('SIGKILL'); return r }
 let r = await ask('once'); ok('the transport answers', /"asked", "chmod -R 777/.test(notes()) && !r.asked && !/NOT consented|BLOCKED/.test(r.text), [notes(), r]); r = await ask('deny'); ok('and says no', /"asked"/.test(notes()) && /BLOCKED|denied|NOT consented/i.test(r.text), r)
