@@ -14,7 +14,7 @@ const info = sid => c.events.filter(e => e.type === 'session.info' && e.session_
 const config = () => fs.readFileSync(path.join(h.dir, 'config.yaml'), 'utf8')
 
 const mo = await call('model.options'), row = mo.providers?.find(p => p.slug === 'openai-codex'), caps = row?.capabilities || {}
-ok('list: a model for new clients is there, hidden ones are not', row?.models.join() === 'gpt-6.2-sol,gpt-6-sol,gpt-5.3-codex', row)
+ok('list: a model for new clients is there, hidden ones are not', row?.models.join() === 'gpt-6.2-sol,gpt-6.2-sol-900k,gpt-6-sol,gpt-6-sol-900k,gpt-5.3-codex', row)
 ok('list: asked as a new client', to.lists[0] === '99.0.0', to.lists)
 ok('caps: gpt-6.2-sol has both speeds and low to max', caps['gpt-6.2-sol']?.fast && caps['gpt-6.2-sol'].ultrafast && caps['gpt-6.2-sol'].reasoning_efforts.join() === 'low,medium,high,xhigh,max' && !caps['gpt-6.2-sol'].can_disable_reasoning, caps)
 ok('caps: gpt-6-sol has Fast only', caps['gpt-6-sol']?.fast && !caps['gpt-6-sol'].ultrafast && caps['gpt-6-sol'].can_disable_reasoning, caps)
