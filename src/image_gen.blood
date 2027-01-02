@@ -4,7 +4,7 @@ namespace bhermes
 
 const IMAGE_CAP: u64 = 25_000_000
 const IMAGE_ASPECTS: str = r#"["landscape","square","portrait"]"#
-const IMAGE_PROVIDERS: str = "fal openai openrouter xai krea deepinfra meta-ai"
+const IMAGE_PROVIDERS: str = "fal openai openrouter xai krea deepinfra meta-ai openai-codex"
 
 /// One request, already trimmed.
 priv struct ImageAsk {
@@ -28,8 +28,12 @@ priv fn image_section(c: Config, provider: str, key: str) -> str { c.at("image_g
 pub fn image_provider(c: Config) -> str {
     let p = std.text.ascii_lower_str(c.at("image_gen.provider", "").trim())
     if p.is_empty() && c.secret("FAL_KEY").is_empty() && !svc_alone(c, "image", "").is_empty() { return svc_alone(c, "image", "") }
+    // Who chats on a ChatGPT plan draws on it too.
+    if p.is_empty() && c.secret("FAL_KEY").is_empty() && on_plan(c) { return "openai-codex" }
     if p.is_empty() || p == "nous" { "fal" } else { p }
 }
+
+priv fn on_plan(c: Config) -> bool { match find_provider(c.at("model.provider", "").trim()) { .Some(p) => p.id == "openai-codex", .None => false } }
 
 pub fn catalog_of(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
 
@@ -93,7 +97,7 @@ pub fn image_key(c: Config, provider: str) -> str {
     }
 }
 
-pub fn image_ready(c: Config) -> bool { arg_bool(svc_of(c, "image", image_provider(c)), "ready", false) || !c.secret("FAL_KEY").is_empty() || !image_key(c, image_provider(c)).is_empty() }
+pub fn image_ready(c: Config) -> bool { image_provider(c) == "openai-codex" || arg_bool(svc_of(c, "image", image_provider(c)), "ready", false) || !c.secret("FAL_KEY").is_empty() || !image_key(c, image_provider(c)).is_empty() }
 
 priv fn image_caps(c: Config) -> ImageCaps {
     let own = svc_of(c, "image", image_provider(c))
@@ -111,7 +115,7 @@ priv fn image_caps(c: Config) -> ImageCaps {
             let n = if has_arg(m, "edit_endpoint") { arg_i64(m, "max_reference_images", 1) } else { 0 }
             ImageCaps { max_refs: n, max_total: n, upscale: true }
         }
-        "openai" => ImageCaps { max_refs: 16 }
+        "openai" | "openai-codex" => ImageCaps { max_refs: 16 }
         "xai" => ImageCaps { max_refs: 4, max_total: 5 }
         "krea" => if krea_model(c) == "krea-3" {
             ImageCaps { max_refs: 4, upscale: true, controls: ["thinking", "resolution"] }
@@ -313,6 +317,82 @@ priv fn openai_image(q: ImageAsk) -> ImageDone needs { Sys, Api } fails { MediaE
     extra.set("quality", if quality.is_empty() { "null" } else { std.json.encode<str>(quality) })
     for i in 0..more.keys.len() { extra.set(more.keys[i], more.vals[i]) }
     ImageDone { image, model: tier, edit: !files.is_empty(), extra }
+}
+
+/// The sign-ins to a ChatGPT plan, in order.
+priv fn plan_keys(c: Config) -> Vec<Key> needs { std.sys.Fs, std.sys.Clock } {
+    let auth: Option<std.json.Value> = try read_auth(c)
+    let .Some(a) = auth else { return [] }
+    pool_keys(a, "openai-codex", "fill_first", 0, 0, unix_now()).filter({ k => k.oauth })
+}
+
+/// Pictures on a ChatGPT plan: the same calls as OpenAI's, at the address the sign-in belongs to,
+/// with the pictures to edit inside the JSON. Follows Hermes Agent's `openai-codex` (MIT, Nous Research).
+priv fn plan_image(q: ImageAsk) -> ImageDone needs { Sys, Api } fails { MediaError } {
+    let c = q.cfg
+    let tier = first_text([c.secret("OPENAI_IMAGE_MODEL"), image_section(c, "openai-codex", "model"), c.at("image_gen.model", ""), "gpt-image-2-medium"])
+    let (_, quality) = openai_tier(tier)
+    if !tier.starts_with("gpt-image-2-") || quality.is_empty() {
+        tier = "gpt-image-2-medium"
+        quality = "medium"
+    }
+    if q.sources.len() > 16 { fail MediaError { why: "OpenAI accepts at most 16 source images", kind: "too_many_references" } }
+    let size = image_size_media(q.aspect)
+    let o = Obj.new()
+    o.text("prompt", q.prompt)
+    o.text("model", "gpt-image-2")
+    o.num("n", 1)
+    o.text("quality", quality)
+    o.text("size", size)
+    o.text("background", "opaque")
+    let pics: Vec<str> = []
+    for s in q.sources {
+        // This server takes no web addresses.
+        let m = load_media(c, q.cwd, s, ["image"], IMAGE_CAP)?
+        pics.push("{\"image_url\":${quoted(data_url_media(m.mime, m.data.view_of()))}}")
+    }
+    if !pics.is_empty() { o.raw("images", json_array(pics)) }
+    let body = o.done()
+    let why = MediaError { why: "You are not signed in to a ChatGPT plan. Sign in with: bhermes auth login openai-codex", kind: "auth_required" }
+    for k in plan_keys(c) {
+        let refused = ""
+        for _ in 0..2 {
+            let x = match try account_key(c, "openai-codex", k, refused) {
+                .Ok(x) => x
+                .Err(e) => {
+                    why = MediaError { why: e.why, kind: "auth_required" }
+                    break
+                }
+            }
+            if x.value == refused { break }
+            let base = first_text([bare_url(x.base), account_home(c, "openai-codex")])
+            let call = json_call("POST", "$base/images/${if pics.is_empty() { "generations" } else { "edits" }}", x.value, body)
+            call.headers.push(("User-Agent", OUR_AGENT))
+            call.headers.append_cloned(codex_headers(x.value))
+            call.headers.push(("x-codex-image-turn-id", media_id()))
+            call.timeout_ms = 300_000
+            call.max_bytes = 140_000_000
+            match try media_call("ChatGPT image generation", call) {
+                .Ok(r) => {
+                    let v = r.json()
+                    let (image, more) = first_image(c, "ChatGPT", v, "openai_codex_${image_slug(tier)}")?
+                    let extra = FieldsMedia.new()
+                    extra.text("size", size)
+                    extra.text("quality", quality)
+                    extra.some("reported_size", arg_str(v, "size", ""))
+                    extra.some("reported_quality", arg_str(v, "quality", ""))
+                    for i in 0..more.keys.len() { extra.set(more.keys[i], more.vals[i]) }
+                    return ImageDone { image, model: tier, edit: !pics.is_empty(), extra }
+                }
+                .Err(e) => {
+                    why = e
+                    if !why.why.contains("(HTTP 401)") { break }
+                    refused = x.value.clone()
+                }
+            }
+        }
+    }
+    fail why
 }
 
 /// `gpt-image-2-high` means the model `gpt-image-2` at high quality. Other names go out as they are.
@@ -793,6 +873,7 @@ pub fn run_image_generate(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Api
         "openrouter" => try openrouter_image(q)
         "xai" => try xai_image(q)
         "krea" => try krea_image(q)
+        "openai-codex" => try plan_image(q)
         "deepinfra" | "meta-ai" => try plain_image(q, provider)
         _ => .Err(MediaError { why: "image_gen.provider='$provider' is set but there is no backend of that name. Use one of: ${IMAGE_PROVIDERS.replace(" ", ", ")}.", kind: "provider_not_registered" })
     }

@@ -127,7 +127,69 @@ Settings keep the names Hermes uses. Files on LINE need `LINE_PUBLIC_URL` (https
 - **Voice**: some settings of single services, listed in the table.
 - **Small things**: vim mode, `browser install`, filling vault logins in Camofox, the iron-proxy for sandboxes, export of monitoring data, hand-off to a gateway on another machine.
 
-## Benchmark
+## Compared with Hermes on GPT-6.2 Sol
+
+Both agents ran the same 14 tasks on the same Mac, on the same ChatGPT plan, with GPT-6.2 Sol in fast mode: 260 runs on
+2 January 2027. They took turns, got the same prompts and files, and a script they never saw checked each result.
+Hermes Agent 1.1.3 against bhermes 0.1.0 (the Mac app of that day). Times are medians, with the fastest and slowest run.
+
+**Small tasks**, low thinking, 20 runs each:
+
+| Task | bhermes right | Hermes right | bhermes | Hermes | bhermes faster | Model calls | Tokens read |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Say one word (`answer`) | 20/20 | 20/20 | 1.4 s (1.2 to 2.6) | 3.4 s (2.8 to 4.8) | 20 of 20 | 1 / 1 | 6k / 13k |
+| Add up three files (`read`) | 20/20 | 20/20 | 5.4 s (4.7 to 6.9) | 7.3 s (6.7 to 9.8) | 19 of 20 | 3 / 3 | 20k / 39k |
+| Fix a one-line bug (`fix`) | 20/20 | 20/20 | 7.4 s (6.7 to 10.1) | 10.8 s (8.9 to 15.9) | 19 of 20 | 4 / 4 | 27k / 53k |
+| Run five commands, one by one (`commands`) | 20/20 | 20/20 | 8.8 s (8.0 to 10.8) | 13.2 s (10.9 to 26.1) | 20 of 20 | 6 / 6 | 40k / 78k |
+
+**Real-world tasks**, medium thinking, 5 runs each:
+
+| Task | bhermes right | Hermes right | bhermes | Hermes | bhermes faster | Model calls | Tokens read |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Fix a past bug in humanize (`fix-humanize`) | 5/5 | 5/5 | 84.7 s (60.3 to 93.6) | 69.5 s (54.5 to 73.0) | 2 of 5 | 16 / 10 | 423k / 226k |
+| Fix a past bug in sqlparse (`fix-sqlparse`) | 5/5 | 5/5 | 41.5 s (37.3 to 47.0) | 42.5 s (37.9 to 54.0) | 4 of 5 | 11 / 9 | 198k / 218k |
+| Fix four past bugs in boltons (`fix-boltons`) | 5/5 | 5/5 | 53.2 s (40.3 to 56.4) | 40.2 s (38.7 to 63.7) | 2 of 5 | 10 / 10 | 183k / 233k |
+| Rename a method across a library and its docs (`rename`) | 0/5 | 0/5 | 34.3 s (30.6 to 47.1) | 45.7 s (10.4 to 54.7) | not comparable | 10 / 3 | 158k / 56k |
+| Find the commit that changed a price (`find-commit`) | 5/5 | 5/5 | 18.1 s (17.1 to 18.8) | 25.6 s (22.4 to 29.2) | 5 of 5 | 7 / 7 | 56k / 104k |
+| Repair a web service, try it and stop it again (`service`) | 5/5 | 5/5 | 20.3 s (18.1 to 32.0) | 24.8 s (22.7 to 32.5) | 4 of 5 | 5 / 5 | 37k / 70k |
+| Analyse a 6,000-line access log (`logs`) | 5/5 | 5/5 | 11.5 s (10.6 to 12.3) | 13.6 s (12.9 to 14.1) | 5 of 5 | 3 / 3 | 21k / 41k |
+| Turn messy order exports into monthly revenue (`orders`) | 5/5 | 5/5 | 14.8 s (12.4 to 16.4) | 15.8 s (15.2 to 18.8) | 4 of 5 | 5 / 3 | 36k / 42k |
+| Answer a question about a library's code (`question`) | 5/5 | 5/5 | 7.1 s (5.6 to 7.7) | 11.3 s (10.0 to 14.2) | 5 of 5 | 3 / 3 | 26k / 47k |
+| Remember a date format and use it in a new session (`remember`) | 5/5 | 5/5 | 8.9 s (8.8 to 9.8) | 14.5 s (12.4 to 16.7) | 5 of 5 | 5 / 5 | 33k / 65k |
+
+What this shows:
+
+- **Short jobs are quicker with bhermes.** It won 78 of the 80 pairs of small runs, by about 2 to 4 seconds each.
+- **Longer jobs are close.** Without the rename, bhermes took 1,267 seconds for 45 real-world runs and Hermes 1,327, which is 5% less.
+  bhermes was quicker at the median in seven of these nine tasks. **Hermes was quicker in two, the humanize and boltons fixes**,
+  by about 15 and 13 seconds.
+- **Both got the same things right:** everything except the rename. So this says nothing about which of them solves harder problems.
+- **Neither finished the rename.** Its last step is in `AGENTS.md`, which both agents only change when a person agrees, and nobody was
+  there. bhermes changed all the other files and said which line was left. Hermes stopped to ask and had changed nothing yet.
+  The check wants every mention gone, so both count as wrong, and their times cannot be compared.
+
+Where the difference comes from:
+
+- **The agent's own work.** With a stand-in model that answers at once, on the same Mac, bhermes needs 0.03 to 0.12 seconds for a small task
+  and Hermes 0.9 to 1.4.
+- **Waiting for the model.** In the small tasks Hermes sends the model about twice as many tokens with every call (13k against 6.5k).
+  In "Say one word" it waited 2.1 seconds for the model, while the whole run of bhermes took 1.4. The longer prompt is the likely
+  reason, but this test cannot prove it.
+- **Where bhermes loses time.** In the humanize fix it asked the model more often, 16 times against 10. Over the real-world tasks 26% of what the
+  model read for bhermes was not in the model server's cache, against 6% for Hermes, and that part is slower to read. That is where bhermes can still improve.
+
+Limits: one computer, one model, one evening, and only 5 runs of each real-world task, whose times overlap in the three library fixes. Both agents had
+internet access, so they could have looked up the libraries' own fixes. None of their 30 fixes is a copy of the original one.
+Before each real-world run, both agents answered one short prompt that is not counted, so that Hermes's background process was already running.
+
+**All the test material is in [`bench/dataset/`](bench/dataset/README.md)**: the prompts, files and checks of every task, and the time, tokens, answer and changes of
+every run. To repeat it on a Mac with both agents signed in:
+
+```
+curl -fsSL https://raw.githubusercontent.com/cddani85/bloody-hermes/76780466a708d317efa771e15e72d80301485298/bench/full.sh | bash -s 76780466a708d317efa771e15e72d80301485298
+```
+
+## Benchmark of the agent's own work
 
 Both agents got the same scripted model server, the same skills and the same tool calls. The server
 answers at once, so the times show what the agent itself adds. They say nothing about answer quality.
@@ -146,7 +208,7 @@ Hermes 2026.9.24, bhermes at commit a6f10cb, before the accounts, the newer chat
 
 How to read it:
 
-- **With a real model the gap is small**, as the real-world tests below show. If each model call takes 2
+- **With a real model the gap is small**, as the tests with GPT-6.2 Sol above show. If each model call takes 2
   seconds, the 20-command task takes about 44.8 s with Hermes and 42.3 s with bhermes. That is a
   calculation from the table, not a run.
 - In the subagent row 1,200 ms is the model's own time. The agents add 2,210 ms and 67 ms.
@@ -159,9 +221,9 @@ How to read it:
 
 To repeat it, see `bench/`. The paths at the top of `bench.py` are from the machine it ran on.
 
-To compare both with a real hosted model on your own plan, sign in with both, set `agent.service_tier` to `fast` in both, and run `python bench/live.py`.
+For a quick comparison on your own plan, sign in with both and run `python3 bench/live.py`. It also measures each agent's own share, with a stand-in model that answers at once.
 
-## Real-world tests
+## Real-world tests with a small local model
 
 Ten realistic tasks with a real model, [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) in a 2-bit version on
 llama.cpp, running on 4 CPU cores. Both agents got the same prompts, the same empty home folder and no internet.

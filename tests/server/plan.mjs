@@ -13,7 +13,7 @@ export const servers = P => http.createServer((q, r) => { const b = []; q.on('da
   if (p.startsWith('/models')) return say(200, { models: /client_version=99/.test(p) ? [{ slug: 'gpt-6.2-sol', context_window: 272000, visibility: 'list' }, { slug: 'gpt-6-sol', context_window: 272000, visibility: 'list' }] : [{ slug: 'gpt-old' }] })
   if (p.startsWith('/responses')) {
     const j = JSON.parse(Buffer.concat(b)); plan.asked.push({ key, model: j.model, h: q.headers }); if (key === plan.refused) return say(401, { error: { message: 'token_invalidated' } })
-    r.writeHead(200, { 'content-type': 'text/event-stream' }); const id = 'r1', item = { type: 'message', id: 'm1', role: 'assistant', content: [{ type: 'output_text', text: 'hello from the plan' }] }
+    r.writeHead(200); /* the real server names no content type */ const id = 'r1', item = { type: 'message', id: 'm1', role: 'assistant', content: [{ type: 'output_text', text: 'hello from the plan' }] }
     for (const e of [{ type: 'response.created', response: { id } }, { type: 'response.output_text.delta', delta: 'hello from the plan', item_id: 'm1', output_index: 0, content_index: 0 }, { type: 'response.output_item.done', output_index: 0, item }, { type: 'response.completed', response: { id, status: 'completed', output: [item], usage: { input_tokens: 5, output_tokens: 5, total_tokens: 10 } } }]) r.write(`data: ${JSON.stringify(e)}\n\n`)
     return r.end() }
   say(404, {})

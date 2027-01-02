@@ -44,4 +44,4 @@ await call('config.set', { session_id: d, key: 'fast', value: 'normal' }); j = a
 const e = (await c.call('session.create', { cwd: h.work, source: 'desktop', fast: true, service_tier: 'ultrafast' })).session_id
 j = await ask(e, 'nine'); ok('a chat can start with it', j?.service_tier === 'ultrafast', j?.service_tier)
 const sl = await call('slash.exec', { session_id: b, command: '/fast ultra' }); ok('/fast ultra', /Ultrafast mode is on/.test(JSON.stringify(sl)), sl)
-s.kill(); to.close(); fs.rmSync(h.dir, { recursive: true, force: true }); done()
+s.kill(); to.close(); fs.rmSync(h.dir, { recursive: true, force: true, maxRetries: 5 }); done()
