@@ -154,6 +154,8 @@ ok('kanban: done sets the next one free', (await rest('PATCH', `${kb}/tasks/${t1
 const bo = await get(kb + '/board?cards=compact')
 ok('kanban: the board', bo.columns?.find(x => x.name === 'done').tasks[0].id === t1.id && bo.columns.find(x => x.name === 'ready').tasks[0].link_counts.parents === 1, bo)
 ok('kanban: events arrive', await until(() => news.some(e => e.kind === 'completed' && e.task_id === t1.id)), news); kws.close()
+let nw = await get(`${kb}/news`); ok('kanban: news start from now', nw.events.length === 0 && /^default:\d+/.test(nw.cursor), nw)
+nw = await get(`${kb}/news?since=default:0`); ok('kanban: what ended is told', nw.events.length === 1 && nw.events[0].kind === 'completed' && nw.events[0].title === '--boil water' && nw.events[0].text === 'boiled' && (await get(`${kb}/news?since=${encodeURIComponent(nw.cursor)}`)).events.length === 0, nw)
 const bad = new WebSocket(`ws://127.0.0.1:${line[1]}${kb}/events?token=wrong`)
 ok('kanban: events need the token', (await new Promise(r => { bad.onclose = r })).code === 4401)
 const bulk = await post(kb + '/tasks/bulk', { ids: [t2.id, 't_nope'], priority: 5 })
