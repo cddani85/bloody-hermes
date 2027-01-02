@@ -83,9 +83,9 @@ line: {{slow_response_threshold: 1, base_url: {D}/line, port: {at(0)}, host: 127
 google_chat: {{base_url: {D}/gchat, pubsub_url: {D}/pubsub, keys_url: {D}/goog/certs}}
 teams: {{token_url: {D}/teams/token, keys_url: {D}/goog/certs, port: {at(1)}, host: 127.0.0.1}}
 whatsapp_cloud: {{base_url: {D}/graph, webhook_port: {at(2)}, webhook_host: 127.0.0.1}}
-whatsapp: {{dm_policy: pairing}}
-discord: {{base_url: {D}/dc, channel_prompts: {{"70": "Speak like a pirate."}}, missed_message_backfill: {{enabled: true, channels: "70"}}}}
-slack: {{base_url: {D}/sl/api, markdown_blocks: true}}
+whatsapp: {{dm_policy: pairing, forward_owner_messages: true}}
+discord: {{base_url: {D}/dc, allowed_roles: [R9], dm_role_auth_guild: 9, channel_prompts: {{"70": "Speak like a pirate."}}, missed_message_backfill: {{enabled: true, channels: "70"}}}}
+slack: {{base_url: {D}/sl/api, api_human_users: [U8], markdown_blocks: true}}
 stt: {{provider: openai, openai: {{base_url: {M}/v1}}}}
 tts: {{provider: openai, openai: {{base_url: {M}/v1, api_key: k}}}}
 buzz: {{poll_interval: 0.3, cli_path: {TMP}/bin/buzz}}
@@ -116,7 +116,7 @@ DISCORD_BOT_TOKEN=dtok
 DISCORD_ALLOWED_USERS=31
 SLACK_BOT_TOKEN=xoxb-1,xoxb-2
 SLACK_APP_TOKEN=xapp-1
-SLACK_ALLOWED_USERS=U7
+SLACK_ALLOWED_USERS=U7,U8,U9
 TELEGRAM_ALLOWED_USERS=7
 SIGNAL_ACCOUNT=+1000
 SIGNAL_ALLOWED_USERS=+7,+1000
@@ -184,7 +184,7 @@ line: {{base_url: {D}/line, port: {at(0)}, host: 127.0.0.1}}
 platforms: {{webhook: {{enabled: true, extra: {{host: 127.0.0.1, port: {at(3)}, routes: {{build: {{prompt: "pal {{n}}", secret: palsecret, deliver: telegram, deliver_extra: {{chat_id: "8"}}}}}}}}}}}}
 ''')
 put(H + '/profiles/pal/.env', 'OPENAI_API_KEY=pal-key\nTELEGRAM_BOT_TOKEN=2:tok\nTELEGRAM_ALLOWED_USERS=8,88\nLINE_CHANNEL_ACCESS_TOKEN=pltok\nLINE_CHANNEL_SECRET=plsec\nLINE_ALLOWED_USERS=U8\nMATTERMOST_TOKEN=mtok\nMATTERMOST_URL=' + D + '/mm\n')
-put(H + '/hooks/note/HOOK.yaml', 'name: note\nevents: ["agent:end", "command:*"]\n')
+put(H + '/skills/demo/SKILL.md', '---\nname: demo\ndescription: Shows something\n---\nDo it.\n'); put(H + '/hooks/note/HOOK.yaml', 'name: note\nevents: ["agent:end", "command:*"]\n')
 put(H + '/hooks/note/handler.py', f"async def handle(event, ctx):\n    open({TMP + '/hooked'!r}, 'a').write(event + ' ' + ctx.get('response', '') + '\\n')\n    if event == 'command:sethome': return {{'decision': 'deny', 'message': 'not today'}}\n")
 
 # ---- what each platform sends and gets --------------------------------------------------------
@@ -336,12 +336,14 @@ def discord_menu():
     clear()
     i = cmd('skill', [('name', '')], 4); a = said(i); check(a['type'] == 8 and a['data']['choices'], 'discord: skills are offered while typing', a); i = cmd('skill', [('name', '')], 4, who='66'); check(said(i)['data']['choices'] == [], 'discord: but not to strangers')
     clear(); cmd('skill', [('name', 'no-such-skill')]); until(lambda: 'Unknown skill' in json.dumps(sent()), 'word about the skill'); clear(); cmd('help'); see('discord', '/new')
-    clear(); cmd('thread', [('name', 'Plans'), ('message', 'begin here')], ch='70', guild='G1'); s = until(lambda: [x for x in sent() if x.get('p', '').endswith('/channels/70/threads')], 'the thread')[0]['a']; check(s['name'] == 'Plans' and s['type'] == 11, 'discord: /thread opens one', s); see('discord', 'begin here'); idle()
+    clear(); cmd('thread', [('name', 'Plans'), ('message', 'begin here')], ch='70', guild='G1'); s = until(lambda: [x for x in sent() if x.get('p', '').endswith('/channels/70/threads')], 'the thread')[0]['a']; check(s['name'] == 'Plans' and s['type'] == 11, 'discord: /thread opens one', s); until(lambda: [x for x in out('discord') if 'begin here' in json.dumps(x['a'])], lambda: f'the first answer; there is {[x for x in sent() if "/dc/" in x.get("p", "")]}'); idle()
+    clear(); dc('by my role', who='67'); see('discord', 'by my role'); dc('and me', who='68'); check(quiet('discord', 'and me'), 'discord: a role on the named server counts in private'); idle()
+    clear(); dc('big', attachments=[{'id': '1', 'filename': 'b.txt', 'content_type': 'text/plain', 'size': 40 << 20, 'url': D + '/dc/cdn/n.txt'}]); see('discord', 'too large to be fetched'); idle()
     clear(); cmd('thread', [('name', 'Mine')], ch='70', guild='G1', who='66'); time.sleep(.6); check(not [x for x in sent() if x.get('p', '').endswith('/threads')], 'discord: strangers open no threads')
 
 def rules():
     # A gateway of its own: who may answer, commands that ask, a turn that hangs, turns for another machine.
-    home, T3 = TMP + '/rules', f'http://127.0.0.1:{at(7)}'; node('telegram.mjs', at(7), TOKEN='3:tok'); time.sleep(.5)
+    home, T3 = TMP + '/rules', f'http://127.0.0.1:{at(10)}'; node('telegram.mjs', at(10), TOKEN='3:tok'); procs.insert(0, procs.pop()); time.sleep(.5)
     e = {k: v for k, v in env.items() if not k.endswith(('_TOKEN', '_SECRET')) and k.split('_')[0] not in ('TELEGRAM', 'DISCORD', 'SLACK')}; e['BHERMES_HOME'] = home
     put(home + '/.env', 'OPENAI_API_KEY=k\nTELEGRAM_BOT_TOKEN=3:tok\nTELEGRAM_ALLOWED_USERS=7,8,9\nGATEWAY_PROXY_KEY=pxkey\n'); told = lambda: open(TMP + '/rules.log').read()
     base = f'model: {{default: mock, base_url: {M}/v1}}\ntelegram: {{base_url: {T3}}}\ndisplay: {{ephemeral_system_ttl: 1}}\napprovals: {{approvers: ["8"]}}\n'
@@ -373,6 +375,8 @@ def slack():
     clear(); js(D + '/ctl/sl', {'type': 'slash_commands', 'payload': {'team_id': 'T1', 'channel_id': 'C1', 'user_id': 'U7', 'user_name': 'ann', 'command': '/hermes', 'text': 'help', 'trigger_id': 't1', 'response_url': D + '/sl/slback'}}); s = see('slack', 'response_type'); check(s['p'] == '/sl/slback', 'slack: a private answer to a command', s['p'])
     clear(); js(D + '/ctl/fail', {'p': 'chat.postMessage', 'm': 'POST', 's': 429, 'b': {'ok': False, 'error': 'ratelimited'}, 'h': {'retry-after': '1'}}); sl('again please'); see('slack', 'again please'); idle()
     clear(); js(D + '/ctl/sldrop', {}); time.sleep(.1); sl('while away'); see('slack', 'while away'); check(not js(D + '/ctl/slstate')['waiting'] and len([x for x in out('slack') if x['p'].endswith('postMessage') and 'while away' in json.dumps(x['a'])]) == 1, 'slack: reconnects without loss or repeats'); idle()
+
+    clear(); sl('by an app', who='U9', app_id='A1'); check(quiet('slack', 'by an app'), 'slack: what an app writes as a person starts no turn'); sl('by my front end', who='U8', app_id='A1'); see('slack', 'by my front end'); idle()
 
 def line():
     tap = lambda i, who='U7': http(f'http://127.0.0.1:{at(0)}/line/webhook', b := json.dumps({'events': [{'type': 'postback', 'replyToken': f'rt{fresh()}', 'source': {'type': 'user', 'userId': who}, 'postback': {'data': json.dumps({'action': 'show_response', 'request_id': i})}}]}).encode(), {'X-Line-Signature': base64.b64encode(hmac.new(b'lsec', b, hashlib.sha256).digest()).decode()})
@@ -498,7 +502,7 @@ def live():
     clear(); heard('u4', 'Hermes slow', name='ask_hermes', args={'request': 'slow'}); until(lambda: outs(), 'the slow one'); time.sleep(.5); heard('u5', 'Hermes change', name='ask_hermes', args={'request': 'say four'}); until(lambda: len(outs()) > 1, 'busy'); heard('u6', 'go on', name='steer_hermes', args={'message': 'say five'})
     until(lambda: said(), 'the changed answer', 15); check([o.get('status') for o in outs()] == ['working', 'busy', 'steered'] and 'say five' in said()[0] and len(said()) == 1 and 'word' not in said()[0], 'live: one task at a time, and a change cuts it', (outs(), said())); idle()
     clear(); x({'type': 'response.output_audio.delta', 'item_id': 'a1', 'delta': base64.b64encode(b'\x10\x20' * 12000).decode()}); s = until(lambda: [e for e in sent() if e.get('p') == '/dv/play'], 'sound'); check(s[0]['a']['loud'] and 24 <= s[0]['a']['frames'] <= 45, 'live: its voice is heard', s)
-    clear(); x({'type': 'response.output_audio.delta', 'item_id': 'a2', 'delta': base64.b64encode(b'\x10\x20' * 240000).decode()}); time.sleep(.3); heard('u7'); t = until(lambda: [e for e in got() if e.get('type') == 'conversation.item.truncate'], 'the cut')[-1]; check(t['item_id'] == 'a2' and 100 < t['audio_end_ms'] < 3000, 'live: who speaks interrupts it', t)
+    clear(); x({'type': 'response.output_audio.delta', 'item_id': 'a2', 'delta': base64.b64encode(b'\x10\x20' * 240000).decode()}); time.sleep(1); heard('u7'); t = until(lambda: [e for e in got() if e.get('type') == 'conversation.item.truncate'], 'the cut')[-1]; check(t['item_id'] == 'a2' and 100 < t['audio_end_ms'] < 3000, 'live: who speaks interrupts it', t)
     clear(); dc('<@900> typed words', ch='70', guild='G1', who='31'); see('discord', 'typed words'); idle(); check(not said() and not [e for e in sent() if e.get('p') == '/dv/play'], 'live: typed words are answered in writing alone')
     clear(); x('drop'); until(lambda: [e for e in got() if 'open' in e], 'a new connection', 15); check('Hey, what can I do?' not in said(), 'live: it connects again without another greeting')
     clear(); js(D + '/ctl/fail', {'p': '/xai/v1/realtime/client_secrets', 'm': 'POST', 's': 401, 'b': {}}); x('drop'); see('discord', 'Realtime voice lost', 15); js(D + '/ctl/q/voice', '31'); see('discord', '<@31>: spoken words'); check(True, 'live: the usual way goes on when it ends')
@@ -507,7 +511,7 @@ def live():
 def whatsapp():
     clear(); wp('hello'); s = see('whatsapp', 'echo 1: hello'); check(s['a']['chat'] == '491@s.whatsapp.net', 'whatsapp: the chat', s)
     wp('by hidden id', who='777', chat='777@lid'); see('whatsapp', 'echo 2: by hidden id'); idle()
-    clear(); wp('x', who='666'); see('whatsapp', 'pairing'); wp('own words', fromMe=True); check(quiet('whatsapp', 'echo'), 'whatsapp: neither strangers nor its own words start a turn')
+    clear(); wp('x', who='666'); see('whatsapp', 'pairing'); wp('own words', fromMe=True, who='666'); check(quiet('whatsapp', 'own words'), 'whatsapp: neither strangers nor what the owner tells them start a turn'); clear(); wp('I take over', fromMe=True); see('whatsapp', '[owner reply] I take over'); idle()
     clear(); wp('', msg={'documentMessage': {'fileName': 'n.txt', 'mimetype': 'text/plain', 'caption': 'read'}}); check('wa IN' in json.dumps(see('whatsapp', 'echo')), 'whatsapp: a file comes in'); idle()
     clear(); wp(f'file {W}/a.png'); until(lambda: [x for x in out('whatsapp') if 'image' in x['a'].get('body', {})], 'a picture on WhatsApp'); idle()
     clear(); wp('ask'); q = until(lambda: [x for x in out('whatsapp') if 'poll' in x['a'].get('body', {})], 'a poll')[0]['a']; check(q['body']['poll']['values'] == ['Red (Recommended)', 'Blue'], 'whatsapp: a question is a poll', q)
