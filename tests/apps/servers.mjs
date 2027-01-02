@@ -1,6 +1,6 @@
 // Runs the server checks one after the other, each with ports of its own. Used by the apps workflow.
 import { spawn } from 'node:child_process'; import { fileURLToPath } from 'node:url'
-const all = process.argv.length > 2 ? process.argv.slice(2) : ['ws', 'acp', 'openai', 'proxy', 'hostile', 'accounts', 'codex', 'settings', 'desk', 'inbox', 'panels', 'signin']
+const all = process.argv.length > 2 ? process.argv.slice(2) : ['ws', 'acp', 'openai', 'proxy', 'hostile', 'accounts', 'codex', 'settings', 'desk', 'inbox', 'panels', 'signin', 'speed', 'plan_image']
 console.log('Not run here: page (it needs a browser from Playwright; the page is the same everywhere)')
 let port = 24400, bad = []
 for (const name of all) {

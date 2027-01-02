@@ -9,10 +9,11 @@ export const MODELS = [
   { slug: 'gpt-6-sol', visibility: 'list', priority: 2, context_window: 272000, supported_reasoning_levels: levels('none low medium high xhigh max'), service_tiers: tiers('priority') },
   { slug: 'gpt-5.3-codex', visibility: 'list', priority: 3, context_window: 272000, supported_reasoning_levels: levels('low medium high xhigh'), service_tiers: [] },
   { slug: 'hidden-one', visibility: 'hide' }]
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
 const plain = c => typeof c === 'string' ? c : Array.isArray(c) ? c.map(x => x.text || '').join('') : ''
 
 export function plan(port, script = {}) {
-  const S = `http://127.0.0.1:${port}`, asked = [], lists = []
+  const S = `http://127.0.0.1:${port}`, asked = [], lists = [], drawn = []
   let n = 0, polls = 0
   const s = http.createServer((q, r) => {
     const b = []; q.on('data', d => b.push(d)); q.on('end', async () => {
@@ -22,6 +23,7 @@ export function plan(port, script = {}) {
       if (p === '/oai/api/accounts/deviceauth/token') return polls++ ? say(200, { authorization_code: 'ac-1', code_verifier: 'v'.repeat(50) }) : say(403, {})
       if (p === '/oai/oauth/token') return say(200, { access_token: `${b64({ alg: 'none' })}.${b64({ iat: now(), exp: now() + 36000, sub: 'ann', client_id: CID, email: 'ann@example.org', 'https://api.openai.com/auth': { chatgpt_account_id: 'ws-ann' } })}.sig`, refresh_token: 'rt-1', expires_in: 36000, token_type: 'Bearer' })
       if (p === '/backend/wham/usage') return say(200, { plan_type: 'plus', rate_limit: { primary_window: { used_percent: 12, limit_window_seconds: 18000, reset_at: now() + 7200 } } })
+      if (p.startsWith('/backend/codex/images/')) { drawn.push({ path: p, h: q.headers, body: j }); return say(200, { size: '1024x1024', quality: 'medium', data: [{ b64_json: PNG }] }) }
       if (q.method === 'GET') {
         const v = u.searchParams.get('client_version') || ''; lists.push(v)
         return say(200, { models: MODELS.filter(m => !m.minimal_client_version || +v.split('.')[0] >= +m.minimal_client_version.split('.')[0]) })
@@ -34,7 +36,7 @@ export function plan(port, script = {}) {
       let done = items.slice(at + 1).filter(m => m.type === 'function_call').length, step = 0
       while (todo.steps?.[step] && done >= todo.steps[step].length) done -= todo.steps[step++].length
       const calls = todo.steps?.[step]
-      r.writeHead(200, { 'content-type': 'text/event-stream' })
+      r.writeHead(200) // the real server names no content type
       const ev = o => r.write(`data: ${JSON.stringify(o)}\n\n`)
       if (step === 0 && todo.think) { ev({ type: 'response.reasoning_summary_text.delta', delta: todo.think }); await sleep(todo.pause || 0) }
       if (calls) for (const c of calls) ev({ type: 'response.output_item.done', item: { type: 'function_call', call_id: `c${++n}`, name: c[0], arguments: JSON.stringify(c[1]) } })
@@ -46,7 +48,7 @@ export function plan(port, script = {}) {
     })
   })
   const env = { BHERMES_OPENAI_CODEX_AUTH_URL: `${S}/oai`, BHERMES_CODEX_BASE_URL: `${S}/backend/codex` }
-  return new Promise(go => s.listen(port, '127.0.0.1', () => go({ asked, lists, env, close: () => s.close() })))
+  return new Promise(go => s.listen(port, '127.0.0.1', () => go({ asked, lists, drawn, env, close: () => s.close() })))
 }
 
 /// A home folder that is signed in to the plan.
