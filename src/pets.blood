@@ -1,0 +1,352 @@
+/// Pets: the small figure that shows in the desktop app what the agent is doing. They lie in
+/// `<home>/pets/<name>/` as `pet.json` and a sheet, in the layout that Codex and Petdex use. The
+/// calls, the limits and the order of the rows follow Hermes Agent's `agent/pet` (MIT, Nous
+/// Research); the pets that come with the program are drawn in `pets_art.blood`.
+namespace bhermes
+
+const PET_SHEET_MAX: u64 = 24_000_000
+const PET_LIST: str = "https://petdex.dev/api/manifest"
+/// The rows of the old sheets, which have 9 columns and 8 rows.
+const PET_ROWS_OLD: str = "idle wave run failed review jump extra1 extra2"
+/// A state of the agent and the rows that can show it.
+const PET_STATES: [(str, str); 7] = [("idle", "idle"), ("wave", "waving"), ("jump", "jumping"), ("run", "running"), ("failed", "failed"), ("review", "review"), ("waiting", "waiting")]
+
+struct Pet { slug: str, name: str, about: str, by: str, dir: str, sheet: str }
+
+/// The `pet.*` calls. `.None` for another one.
+pub fn pets_rpc(w: Caller, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys, Api } fails { RpcError } {
+    if !method.starts_with("pet.") { return .None }
+    let name = arg_str(p, "profile", "")
+    let c = if name.is_empty() { w.cfg.reload() } else { (profile_config(w.cfg, name) ?? fail rpc_err(4004, "no agent is called $name")).reload() }
+    if method == "pet.generate" || method == "pet.hatch" || method == "pet.cancel" || method == "pet.generate.status" { return .Some(pet_make_rpc(c, method, p)?) }
+    let slug = pet_slug(arg_str(p, "slug", ""))
+    if slug.is_empty() && text_in(method, ["pet.select", "pet.remove", "pet.export", "pet.rename", "pet.thumb"]) { fail rpc_err(4004, "missing slug") }
+    .Some(match method {
+        "pet.info" => pet_info(c, arg_str(p, "knownRevision", ""))
+        "pet.info.meta" => match shown_pet(c) { .None => "{\"enabled\":false}", .Some(x) => "{\"enabled\":true,\"slug\":${js(x.slug)},\"displayName\":${js(x.name)},\"scale\":${pet_scale(c)},\"spritesheetRevision\":${js(pet_revision(x))}}" }
+        "pet.gallery" => pet_gallery(c, arg_bool(p, "localOnly", false))
+        "pet.select" => {
+            let x = pet_get(c, slug)?
+            pet_set(c, [("enabled", "true"), ("slug", js(x.slug))])?
+            pet_told(c)
+            "{\"ok\":true,\"slug\":${js(x.slug)},\"displayName\":${js(x.name)}}"
+        }
+        "pet.remove" => {
+            let had = load_pet(c, slug) is .Some(_)
+            let gone: std.Result<(), std.sys.IoError> = if had { try std.sys.Fs.remove_tree("${pets_dir(c)}/$slug") } else { .Ok(()) }
+            if gone is .Err(e) { fail rpc_err(5031, "$e") }
+            if c.at("display.pet.slug", "") == slug { pet_set(c, [("enabled", "false"), ("slug", "\"\"")])? }
+            pet_told(c)
+            "{\"ok\":$had,\"slug\":${js(slug)}}"
+        }
+        "pet.export" => {
+            let x = load_pet(c, slug) ?? fail rpc_err(5031, "pet '$slug' is not installed")
+            let z = zip.Archive.new()
+            try {
+                zip.Archive.put(mut z, "$slug/pet.json", std.sys.Fs.read("${x.dir}/pet.json")?.view_of(), .Deflated)?
+                zip.Archive.put(mut z, "$slug/${base_name(x.sheet)}", std.sys.Fs.read_regular_bounded(x.sheet, PET_SHEET_MAX)?.view_of(), .Stored)?
+            } catch { _ => fail rpc_err(5031, "the files of '$slug' cannot be read") }
+            "{\"ok\":true,\"filename\":${js("$slug.zip")},\"zipBase64\":\"${std.enc.base64_str(zip.Archive.to_bytes(z).view_of(), .Standard)}\"}"
+        }
+        "pet.rename" => pet_rename(c, slug, arg_str(p, "name", "").trim())?
+        "pet.thumb" => pet_thumb(c, slug, arg_str(p, "url", ""))
+        "pet.disable" => { pet_set(c, [("enabled", "false")])?; pet_told(c); "{\"ok\":true}" }
+        "pet.scale" => {
+            let .Some(x) = p.get_view("scale") else { fail rpc_err(4004, "scale must be a number") }
+            let said: Option<f64> = try std.num.parse_f64(x.as_str() ?? x.encode())
+            let .Some(n) = said else { fail rpc_err(4004, "scale must be a number") }
+            if n.is_nan() { fail rpc_err(4004, "scale must be a number") }
+            let s = std.num.clamp(n, 0.1, 3.0)
+            pet_set(c, [("scale", "$s")])?
+            pet_told(c)
+            "{\"ok\":true,\"scale\":$s}"
+        }
+        "pet.cells" => pet_cells(c, arg_str(p, "state", "idle"), arg_i64(p, "cols", 0))
+        _ => return .None
+    })
+}
+
+fn pet_told(_c: Config) needs { Hub } { Hub.cast("pet.changed", "{}") }
+pub fn pets_dir(c: Config) -> str { "${c.home}/pets" }
+/// A name that is one part of a path, or "".
+pub fn pet_slug(s: str) -> str {
+    let x = s.trim()
+    if x.is_empty() || x.len() > 80 || x.starts_with(".") { return "" }
+    for ch in x.chars() { let k = std.text.from_scalar(ch); if !(k.len() == 1 && (k >= "a" && k <= "z" || k >= "A" && k <= "Z" || k >= "0" && k <= "9" || k == "-" || k == "_" || k == ".")) { return "" } }
+    x
+}
+/// A name for a folder out of what a person wrote.
+pub fn pet_slugify(name: str) -> str {
+    let s = ""
+    for ch in std.text.ascii_lower_str(name).chars() {
+        let k = std.text.from_scalar(ch)
+        if k.len() == 1 && (k >= "a" && k <= "z" || k >= "0" && k <= "9") { s.push(k) } else if !s.is_empty() && !s.ends_with("-") { s.push("-") }
+    }
+    if s.len() > 60 { s = s[..60].clone() }
+    while s.ends_with("-") { s = s[..s.len() - 1].clone() }
+    if s.is_empty() { "pet" } else { s }
+}
+pub fn free_slug(c: Config, name: str) -> str needs { std.sys.Fs } {
+    let s = pet_slugify(name)
+    let n: i64 = 1
+    loop {
+        let x = if n == 1 { s.clone() } else { "$s-$n" }
+        if !(std.sys.Fs.exists("${pets_dir(c)}/$x") ?? true) && own_pet(x) is .None || n > 500 { return x }
+        n += 1
+    }
+}
+
+pub fn load_pet(c: Config, slug: str) -> Option<Pet> needs { std.sys.Fs } {
+    let s = pet_slug(slug)
+    if s.is_empty() { return .None }
+    let dir = "${pets_dir(c)}/$s"
+    let text: Option<Vec<u8>> = try std.sys.Fs.read("$dir/pet.json")
+    let v = json_of((text ?? []).to_str() ?? "{}")
+    let said = arg_str(v, "spritesheetPath", "")
+    for n in [if pet_slug(said).is_empty() { "spritesheet.png" } else { said }, "spritesheet.webp", "spritesheet.png", "sprite.webp", "sprite.png"] {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat("$dir/$n")
+        if st is .Some(x) && x.kind is .File && x.len <= PET_SHEET_MAX { return .Some(Pet { slug: s, name: clip(first_text([arg_str(v, "displayName", ""), slug.clone()]), 80), about: clip(arg_str(v, "description", ""), 400), by: arg_str(v, "createdBy", ""), dir, sheet: "$dir/$n" }) }
+    }
+    .None
+}
+fn pets_here(c: Config) -> Vec<Pet> needs { std.sys.Fs } {
+    let out: Vec<Pet> = []
+    let names = [e.name.clone() for e in std.sys.Fs.list(pets_dir(c)) ?? []]
+    names.sort()
+    for n in names { if load_pet(c, n) is .Some(p) { out.push(p.clone()) } }
+    out
+}
+fn shown_pet(c: Config) -> Option<Pet> needs { std.sys.Fs } {
+    if c.at("display.pet.enabled", "false") != "true" { return .None }
+    if load_pet(c, c.at("display.pet.slug", "")) is .Some(p) { return .Some(p.clone()) }
+    for p in pets_here(c) { return .Some(p.clone()) }
+    .None
+}
+pub fn pet_scale(c: Config) -> f64 { let x: Option<f64> = try std.num.parse_f64(c.at("display.pet.scale", "0.33")); std.num.clamp(x ?? 0.33, 0.1, 3.0) }
+fn pet_revision(p: Pet) -> str needs { std.sys.Fs } { let s: Option<std.sys.Stat> = try std.sys.Fs.stat(p.sheet); match s { .Some(x) => "${x.modified.ns}:${x.len}", .None => "" } }
+fn pet_set(c: Config, all: Vec<(str, str)>) needs { std.sys.Fs } fails { RpcError } {
+    let d = c.clone()
+    for (k, v) in all { if (try set_config(mut d, ["display", "pet", k.clone()], .Some(v.clone()))) is .Err(e) { fail rpc_err(5031, e.why) } }
+}
+
+/// Writes a pet into the store.
+pub fn save_pet(c: Config, slug: str, name: str, about: str, by: str, file: str, sheet: [u8], more: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${pets_dir(c)}/$slug"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/$file", sheet.to_vec())?
+    let o = Obj.new()
+    o.text("id", slug)
+    o.text("displayName", name)
+    o.text("description", about)
+    o.text("spritesheetPath", file)
+    o.text("createdBy", by)
+    if !more.is_empty() { o.text("source", more) }
+    std.sys.Fs.write("$dir/pet.json", std.bytes.of_str(o.done()).view_of().to_vec())?
+}
+
+/// The pet of that name: installed, one of ours, or from Petdex.
+fn pet_get(c: Config, slug: str) -> Pet needs { Sys, Api } fails { RpcError } {
+    if load_pet(c, slug) is .Some(p) { return p.clone() }
+    try {
+        if own_pet(slug) is .Some(o) { save_pet(c, o.slug, o.name, o.about, "bhermes", "spritesheet.png", pet_sheet(o)?.view_of())? } else {
+            let found = ("", "")
+            for e in petdex(c)? { if std.text.ascii_lower_str(arg_str(e, "slug", "")) == std.text.ascii_lower_str(slug) { found = (arg_str(e, "spritesheetUrl", ""), arg_str(e, "displayName", slug)) } }
+            if found.0.is_empty() { fail rpc_err(5031, "could not adopt '$slug': it is not in the list of petdex.dev") }
+            if !petdex_host(found.0) { fail rpc_err(5031, "could not adopt '$slug': its picture is on another host") }
+            let r = public_get(found.0, [], PET_SHEET_MAX)?
+            if r.status != 200 { fail rpc_err(5031, "could not adopt '$slug': HTTP ${r.status}") }
+            let _ = sheet_size(r.body.view_of()) ?? fail rpc_err(5031, "could not adopt '$slug': what came is no sheet of a pet")
+            save_pet(c, slug, clip(found.1, 80), "", "", if sniff_mime(r.body.view_of()) == "image/png" { "spritesheet.png" } else { "spritesheet.webp" }, r.body.view_of(), "petdex.dev")?
+        }
+    } catch {
+        RpcError { code, why } => fail RpcError { code, why }
+        ApiError { why, .. } => fail rpc_err(5031, "could not adopt '$slug': $why")
+        _ => fail rpc_err(5031, "could not adopt '$slug': its files could not be written")
+    }
+    load_pet(c, slug) ?? fail rpc_err(5031, "could not adopt '$slug'")
+}
+
+fn petdex_host(url: str) -> bool { let h = std.text.ascii_lower_str(url_host(url)); url.starts_with("https://") && (h == "petdex.dev" || h.ends_with(".petdex.dev")) }
+/// The list of Petdex, kept for an hour. It is asked for only when a person opens it or adopts from it.
+fn petdex(c: Config) -> Vec<std.json.Value> needs { Sys, Api } fails { ApiError } {
+    let file = "${c.home}/cache/petdex.json"
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(file)
+    let now = std.sys.Clock.wall().ns
+    let text = if st is .Some(s) && now - s.modified.ns < 3_600_000_000_000 { let b: Option<Vec<u8>> = try std.sys.Fs.read(file); (b ?? []).to_str() ?? "" } else { "" }
+    if text.is_empty() {
+        let r = public_get(first_text([c.at("display.pet.manifest_url", ""), PET_LIST]), [], 40_000_000)?
+        if r.status != 200 { fail ApiError { why: "petdex.dev answered HTTP ${r.status}" } }
+        text = r.body.view_of().to_str() ?? ""
+        let _ = try std.sys.Fs.make_dir_all("${c.home}/cache")
+        let _ = try std.sys.Fs.write(file, std.bytes.of_str(text).view_of().to_vec())
+    }
+    let out: Vec<std.json.Value> = []
+    if json_of(text).get_view("pets") is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { if !pet_slug(arg_str(x, "slug", "")).is_empty() && !arg_str(x, "spritesheetUrl", "").is_empty() { out.push(json_of(x.encode())) } } } }
+    out
+}
+
+fn pet_entry(slug: str, name: str, url: str, here: bool, by: str, more: str) -> str { "{\"slug\":${js(slug)},\"displayName\":${js(name)},\"installed\":$here,\"spritesheetUrl\":${js(url)},\"generated\":${by == "generator"}$more}" }
+fn pet_gallery(c: Config, local: bool) -> str needs { Sys, Api } {
+    let here = pets_here(c)
+    let rows: Vec<str> = []
+    let seen: Vec<str> = []
+    for o in own_pets() { let in_ = false; for h in here { if h.slug == o.slug { in_ = true } }; seen.push(o.slug.clone()); rows.push(pet_entry(o.slug, o.name, "", in_, "", ",\"own\":true,\"about\":${js(o.about)}")) }
+    for h in here { if !text_in(h.slug, seen) { seen.push(h.slug.clone()); rows.push(pet_entry(h.slug, h.name, "", true, h.by, "")) } }
+    let bad = ""
+    if !local { match try petdex(c) {
+        .Ok(l) => for e in l { let s = arg_str(e, "slug", ""); if !text_in(s, seen) { rows.push(pet_entry(s, clip(arg_str(e, "displayName", s), 80), arg_str(e, "spritesheetUrl", ""), false, "", ",\"curated\":${arg_str(e, "spritesheetUrl", "").contains("/curated/")}")) } }
+        .Err(e) => bad = e.why.clone()
+    } }
+    "{\"enabled\":${c.at("display.pet.enabled", "false") == "true"},\"active\":${js(c.at("display.pet.slug", ""))},\"scale\":${pet_scale(c)},\"pets\":[${std.text.join(rows, ",")}]${if bad.is_empty() { "" } else { ",\"error\":${js(bad)}" }}}"
+}
+
+/// Columns and rows of a sheet, when it is one.
+fn sheet_size(b: [u8]) -> Option<(u32, u32)> {
+    let h = image.probe(b, image.Caps { max_pixels: 20_000_000 }) ?? return .None
+    let (x, y) = (h.w / PET_W, h.h / PET_H)
+    if x < 1u32 || y < 1u32 || x > 20u32 || y > 20u32 { .None } else { .Some((x, y)) }
+}
+fn pet_row_names(rows: u32) -> Vec<str> { if rows >= 9u32 { PET_ROWS.split(" ") } else { PET_ROWS_OLD.split(" ") } }
+
+/// How many pictures of a row hold something; those after the last one are padding.
+fn used_frames(p: image.Image, row: u32, cols: u32) -> u32 {
+    let n = 0u32
+    for i in 0u32..cols {
+        let some = false
+        for y in 0u64..(PET_H.to_u64() / 4) { for x in 0u64..(PET_W.to_u64() / 4) {
+            let at = ((row * PET_H).to_u64() + y * 4) * p.w.to_u64() + (i * PET_W).to_u64() + x * 4
+            if p.pixels[at * 4 + 3] > 16u8 { some = true }
+        } }
+        if some { n = i + 1u32 }
+    }
+    n
+}
+
+/// Everything an app needs to show a pet: the sheet, and which row is what.
+pub fn pet_payload(p: Pet, scale: f64, known: str) -> str needs { std.sys.Fs } {
+    let rev = pet_revision(p)
+    let head = "\"slug\":${js(p.slug)},\"displayName\":${js(p.name)},\"scale\":$scale,\"spritesheetRevision\":${js(rev)},\"frameW\":$PET_W,\"frameH\":$PET_H,\"framesPerState\":$PET_FRAMES,\"loopMs\":1100"
+    if !known.is_empty() && known == rev { return "$head,\"spritesheetUnchanged\":true" }
+    let b: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(p.sheet, PET_SHEET_MAX)
+    let .Some(raw) = b else { return "" }
+    let .Some((cols, rows)) = sheet_size(raw.view_of()) else { return "" }
+    let made: Option<image.Image> = try image.decode(raw.view_of(), image.Caps { max_pixels: 20_000_000 })
+    let .Some(pic) = made else { return "" }
+    let names = pet_row_names(rows)
+    let by_row: Vec<str> = []
+    let by_state: Vec<str> = []
+    for i in 0..std.num.min<u64>(names.len(), rows.to_u64()) {
+        let n = used_frames(pic, i.to_u32(), cols)
+        by_row.push("${js(names[i])}:$n")
+        for (state, alias) in PET_STATES { if names[i] == state || names[i] == alias { by_state.push("${js(state)}:${std.num.min<u32>(n, PET_FRAMES)}") } }
+    }
+    "$head,\"mime\":${js(sniff_mime(raw.view_of()))},\"columns\":$cols,\"stateRows\":${text_array(names)},\"framesByRow\":{${std.text.join(by_row, ",")}},\"framesByState\":{${std.text.join(by_state, ",")}},\"spritesheetBase64\":\"${std.enc.base64_str(raw.view_of(), .Standard)}\""
+}
+fn pet_info(c: Config, known: str) -> str needs { std.sys.Fs } {
+    let .Some(p) = shown_pet(c) else { return "{\"enabled\":false}" }
+    let x = pet_payload(p, pet_scale(c), known)
+    if x.is_empty() { "{\"enabled\":false}" } else { "{\"enabled\":true,$x}" }
+}
+
+/// A part of a picture in another size. Each new pixel is the middle of those it covers, weighed by
+/// how solid they are, so that nothing of the empty ground gets in.
+pub fn pic_part(p: image.Image, x0: u64, y0: u64, pw: u64, ph: u64, w: u64, h: u64) -> image.Image {
+    let out = blank_sheet(w.to_u32(), h.to_u32())
+    for y in 0..h { for x in 0..w {
+        let (xa, ya) = (x0 + x * pw / w, y0 + y * ph / h)
+        let (xb, yb) = (std.num.max<u64>(x0 + (x + 1) * pw / w, xa + 1), std.num.max<u64>(y0 + (y + 1) * ph / h, ya + 1))
+        let sum: [u64; 4] = [0, 0, 0, 0]
+        for yy in ya..yb { for xx in xa..xb {
+            if xx >= p.w.to_u64() || yy >= p.h.to_u64() { continue }
+            let at = (yy * p.w.to_u64() + xx) * 4
+            let solid = p.pixels[at + 3].to_u64()
+            for k in 0u64..3 { sum[k] += p.pixels[at + k].to_u64() * solid }
+            sum[3] += solid
+        } }
+        let to = (y * w + x) * 4
+        if sum[3] > 0 {
+            for k in 0u64..3 { out.pixels[to + k] = (sum[k] / sum[3]).to_u8() }
+            out.pixels[to + 3] = (sum[3] / ((xb - xa) * (yb - ya))).to_u8()
+        }
+    } }
+    out
+}
+
+/// The first picture of the first row, small.
+fn pet_thumb(c: Config, slug: str, url: str) -> str needs { Sys, Api } {
+    let no = "{\"ok\":false,\"slug\":${js(slug)}}"
+    let png: Vec<u8> = []
+    let p = load_pet(c, slug)
+    let keep = "${c.home}/cache/pets/thumb-$slug.png"
+    try {
+        if p is .None && own_pet(slug) is .Some(o) {
+            let f = svg.render(std.bytes.of_str(pet_svg(o, "idle", 0u32)).view_of(), 96, 104)?
+            png = image.png_encode(image.Image { w: 96u32, h: 104u32, pixels: f.pixels.clone() })?
+        } else {
+            let raw: Vec<u8> = []
+            if p is .Some(x) { raw = std.sys.Fs.read_regular_bounded(x.sheet, PET_SHEET_MAX)?.view_of().to_vec() } else {
+                let had: Option<Vec<u8>> = try std.sys.Fs.read(keep)
+                if had is .Some(b) { return "{\"ok\":true,\"slug\":${js(slug)},\"dataUri\":\"data:image/png;base64,${std.enc.base64_str(b.view_of(), .Standard)}\"}" }
+                if !petdex_host(url) { return no }
+                let r = public_get(url, [], PET_SHEET_MAX)?
+                if r.status != 200 { return no }
+                raw = r.body.clone()
+            }
+            if sheet_size(raw.view_of()) is .None { return no }
+            png = image.png_encode(pic_part(image.decode(raw.view_of(), image.Caps { max_pixels: 20_000_000 })?, 0, 0, PET_W.to_u64(), PET_H.to_u64(), 96, 104))?
+            if p is .None { std.sys.Fs.make_dir_all("${c.home}/cache/pets")?; std.sys.Fs.write(keep, png.clone())? }
+        }
+    } catch { _ => return no }
+    "{\"ok\":true,\"slug\":${js(slug)},\"dataUri\":\"data:image/png;base64,${std.enc.base64_str(png.view_of(), .Standard)}\"}"
+}
+
+fn pet_rename(c: Config, slug: str, name: str) -> str needs { Hub, std.sys.Fs } fails { RpcError } {
+    if name.is_empty() { fail rpc_err(4004, "missing name") }
+    let .Some(p) = load_pet(c, slug) else { fail rpc_err(5031, "pet.rename failed: '$slug' is not installed") }
+    let to = pet_slugify(name)
+    if to != slug && ((std.sys.Fs.exists("${pets_dir(c)}/$to") ?? true) || own_pet(to) is .Some(_)) { to = slug.clone() }
+    try {
+        if to != slug { std.sys.Fs.rename(p.dir, "${pets_dir(c)}/$to")? }
+        let b: Option<Vec<u8>> = try std.sys.Fs.read("${pets_dir(c)}/$to/pet.json")
+        let v = json_with(json_of(json_with(json_of((b ?? []).to_str() ?? "{}"), ["displayName"], .Some(js(clip(name, 80))))), ["id"], .Some(js(to)))
+        std.sys.Fs.write("${pets_dir(c)}/$to/pet.json", std.bytes.of_str(v).view_of().to_vec())?
+    } catch { _ => fail rpc_err(5031, "pet.rename failed: the files could not be changed") }
+    if to != slug && c.at("display.pet.slug", "") == slug { pet_set(c, [("slug", js(to))])? }
+    pet_told(c)
+    "{\"ok\":true,\"slug\":${js(to)},\"displayName\":${js(clip(name, 80))}}"
+}
+
+/// A row as coloured half blocks for a terminal: for each cell the upper and the lower colour.
+fn pet_cells(c: Config, state: str, cols: i64) -> str needs { std.sys.Fs } {
+    let off = "{\"enabled\":false}"
+    let .Some(p) = shown_pet(c) else { return off }
+    let b: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(p.sheet, PET_SHEET_MAX)
+    let .Some(raw) = b else { return off }
+    let .Some((all, rows)) = sheet_size(raw.view_of()) else { return off }
+    let made: Option<image.Image> = try image.decode(raw.view_of(), image.Caps { max_pixels: 20_000_000 })
+    let .Some(pic) = made else { return off }
+    let set = arg_i64(json_of("{\"n\":${first_text([c.at("display.pet.unicode_cols", ""), "0"])}}"), "n", 0)
+    let w = std.num.clamp(if cols > 0 { cols } else if set > 0 { set } else { std.num.max<i64>(16, (24.0 * pet_scale(c)).to_i64()) }, 4, 96).to_u64()
+    let h = std.num.max<u64>(2, w * PET_H.to_u64() / PET_W.to_u64() / 2 * 2)
+    let row = 0u32
+    for i in 0..std.num.min<u64>(pet_row_names(rows).len(), rows.to_u64()) { for (s, alias) in PET_STATES { if s == state && (pet_row_names(rows)[i] == s || pet_row_names(rows)[i] == alias) { row = i.to_u32() } } }
+    let n = std.num.clamp(used_frames(pic, row, all), 1u32, PET_FRAMES)
+    let frames: Vec<str> = []
+    for i in 0u32..n {
+        let f = pic_part(pic, (i * PET_W).to_u64(), (row * PET_H).to_u64(), PET_W.to_u64(), PET_H.to_u64(), w, h)
+        let lines: Vec<str> = []
+        for y in 0..h / 2 {
+            let cells: Vec<str> = []
+            for x in 0..w { let (a, d) = ((y * 2 * w + x) * 4, ((y * 2 + 1) * w + x) * 4); let px = f.pixels; cells.push("[${px[a]},${px[a + 1]},${px[a + 2]},${px[a + 3]},${px[d]},${px[d + 1]},${px[d + 2]},${px[d + 3]}]") }
+            lines.push("[${std.text.join(cells, ",")}]")
+        }
+        frames.push("[${std.text.join(lines, ",")}]")
+    }
+    "{\"enabled\":true,\"slug\":${js(p.slug)},\"displayName\":${js(p.name)},\"state\":${js(state)},\"cols\":$w,\"frameMs\":${1100 / n.to_i64()},\"frames\":[${std.text.join(frames, ",")}],\"scale\":${pet_scale(c)}}"
+}
+
+test "names of pets stay inside their folder" {
+    assert pet_slug("../x").is_empty() && pet_slug(".thumbs").is_empty() && pet_slug("a/b").is_empty() && pet_slug(" boba-2 ") == "boba-2"
+    assert pet_slugify("  Señor Blob!! ") == "se-or-blob" && pet_slugify("¿?") == "pet"
+    assert petdex_host("https://cdn.petdex.dev/x.webp") && !petdex_host("https://petdex.dev.evil.example/x") && !petdex_host("http://petdex.dev/x") && !petdex_host("https://evil.example/petdex.dev")
+}

@@ -1,0 +1,347 @@
+/// Work on a running chat from outside its turn: the queue of prompts that wait (change, send now,
+/// hold, go on), questions whose time starts again while somebody answers, handing a chat to a
+/// messaging platform, the prompt history that the terminal keeps too, a chat as a file, the
+/// checkouts it worked in, and what its subagents did. The calls and their answers are those of
+/// Hermes Agent's `tui_gateway` (MIT, Nous Research); `session.subagents` is ours.
+namespace bhermes
+
+priv const HAND_SCHEMA: str = "CREATE TABLE IF NOT EXISTS srv_handoff(session TEXT PRIMARY KEY, platform TEXT NOT NULL, state TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL)"
+/// A hand-off that says nothing for this long was cut off in the middle.
+priv const HAND_LATE: i64 = 300
+/// The longest prompt that the history takes, and how many it gives out.
+priv const HISTORY_TEXT: u64 = 16_384
+priv const HISTORY_MOST: u64 = 1000
+
+/// The waiting prompts of a live session, in their order.
+pub fn queue_json(l: Live) -> str {
+    let rows: Vec<str> = []
+    for q in l.queue { if !q.hidden { rows.push("{\"admission_id\":${js(q.id)},\"text\":${js(q.text)},\"images\":${q.images.len()}}") } }
+    json_array(rows)
+}
+
+// ── The queue ─────────────────────────────────────────────────────────────────
+
+/// Puts the prompt `id` at the front to run next, and lets the queue go on. `.None`: not there.
+priv fn queue_first(rid: str, id: str) -> Option<bool> needs { Hub } {
+    let out: Option<bool> = .None
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() {
+            let next: Vec<Prompt> = []
+            for q in h.live[i].queue { if q.id == id { next.push(Prompt { go: true, ..q.clone() }) } }
+            if !next.is_empty() {
+                for q in h.live[i].queue { if q.id != id { next.push(q.clone()) } }
+                h.live[i].queue = move next
+                h.live[i].held = false
+                out = .Some(h.live[i].running)
+            }
+        }
+    })
+    out
+}
+
+/// Lets an idle session work through its queue.
+priv fn queue_wake(rid: str) -> bool needs { Hub } {
+    let num: u64 = 0
+    let go = false
+    Hub.edit({ mut h =>
+        let i = h.at(rid)
+        if i < h.live.len() && !h.live[i].running && !h.live[i].queue.is_empty() {
+            num = h.live[i].num
+            h.live[i].stop = false
+            h.live[i].running = true
+            go = true
+        }
+    })
+    if go { Hub.job(num) }
+    go
+}
+
+priv fn queue_rpc(rid: str, method: str, p: std.json.Value) -> str needs { Hub, std.sys.Random } fails { RpcError } {
+    if method == "prompt.resume_queue" {
+        Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].held = false } })
+        return "{\"resumed\":${queue_wake(rid)}}"
+    }
+    let id = arg_str(p, "admission_id", "")
+    if id.is_empty() { fail rpc_err(4002, "admission_id required") }
+    let gone = rpc_err(4007, "This message does not wait any more.")
+    match method {
+        "prompt.send_queued_next" => {
+            let .Some(busy) = queue_first(rid, id) else { fail gone }
+            if busy { let _ = stop_turn(rid, false) } else { let _ = queue_wake(rid) }
+            "{\"admission_id\":${js(id)},\"status\":\"queued\"}"
+        }
+        "prompt.steer_queued" => {
+            // 0: not there, 1: given to the run, 2: nothing runs, 3: has pictures.
+            let how: i64 = 0
+            Hub.edit({ mut h =>
+                let i = h.at(rid)
+                if i < h.live.len() {
+                    let left: Vec<Prompt> = []
+                    for q in h.live[i].queue {
+                        if q.id != id { left.push(q.clone()); continue }
+                        how = if !h.live[i].running { 2 } else if !q.images.is_empty() { 3 } else { 1 }
+                        if how == 1 { h.live[i].nudges.push(q.text.clone()) } else { left.push(q.clone()) }
+                    }
+                    h.live[i].queue = move left
+                }
+            })
+            match how {
+                0 => fail gone
+                2 => fail rpc_err(4009, "No run takes this message: it stays in the queue.")
+                3 => fail rpc_err(4016, "Only words can go to a run: the message with its pictures stays in the queue.")
+                _ => "{\"admission_id\":${js(id)},\"status\":\"started\"}"
+            }
+        }
+        _ => {
+            let text = arg_str(p, "text", "")
+            if text.trim().is_empty() { fail rpc_err(4012, "text required") }
+            let next = arg_str(p, "submission_id", "")
+            if next.is_empty() { next = new_id() }
+            let (found, twice) = (false, false)
+            Hub.edit({ mut h =>
+                let i = h.at(rid)
+                if i < h.live.len() {
+                    let left: Vec<Prompt> = []
+                    let new: Option<Prompt> = .None
+                    for q in h.live[i].queue {
+                        if q.id == next && next != id { twice = true }
+                        if q.id == id { new = .Some(Prompt { id: next.clone(), text: text.clone(), ..q.clone() }) } else { left.push(q.clone()) }
+                    }
+                    if new is .Some(n) && !twice {
+                        left.push(n)
+                        h.live[i].queue = move left
+                        found = true
+                    }
+                }
+            })
+            if twice { fail rpc_err(4022, "submission_id is already in use") }
+            if !found { fail gone }
+            "{\"admission_id\":${js(next)},\"status\":\"queued\"}"
+        }
+    }
+}
+
+// ── Questions ─────────────────────────────────────────────────────────────────
+
+/// Somebody is answering: the question waits its whole time again.
+priv fn clarify_awake(p: std.json.Value) -> str needs { Hub, std.sys.Clock } {
+    let id = arg_str(p, "request_id", "")
+    let rid = arg_str(p, "session_id", "")
+    let now = std.sys.Clock.now()
+    let ok = false
+    Hub.edit({ mut h =>
+        for i in 0..h.open.len() {
+            if h.open[i].id == id && (rid.is_empty() || h.open[i].rid == rid) && h.open[i].answer is .None && h.open[i].wait > 0 {
+                h.open[i].until = now + h.open[i].wait
+                ok = true
+            }
+        }
+    })
+    "{\"status\":\"${if ok { "ok" } else { "expired" }}\"}"
+}
+
+/// One answer for a question that may have been asked with others.
+priv fn clarify_answer(w: Caller, p: std.json.Value) -> str needs { Hub } fails { RpcError } {
+    let id = arg_str(p, "prompt_id", arg_str(p, "request_id", ""))
+    if id.is_empty() { fail rpc_err(4002, "prompt_id required") }
+    let qids: Vec<str> = []
+    Hub.edit({ mut h => for o in h.open { if o.id == id && o.method == "clarify" { qids = o.qids.clone() } } })
+    let a = match p.get_view("answer") { .Some(x) => x.encode(), .None => "null" }
+    let x = Obj.new()
+    for q in qids { x.raw(json_name(q), a) }
+    let ok = !qids.is_empty() && settle_request(id, "{\"answers\":${x.done()}}", w.slot)
+    "{\"status\":\"${if ok { "resolved" } else { "already_resolved" }}\",\"prompt_id\":${js(id)}}"
+}
+
+// ── Handing a chat to a messaging platform ────────────────────────────────────
+
+@derive(sql.Row) priv struct HandRow { platform: str, state: str, error: str, at: i64 }
+
+priv fn hand_row(key: str) -> HandRow needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.exec_script(HAND_SCHEMA)?
+    let rows = sql"SELECT platform, state, error, at FROM srv_handoff WHERE session = ${key}".query_as<HandRow>()?
+    if rows.is_empty() { return HandRow { platform: "", state: "", error: "", at: 0 } }
+    let r = rows[0].clone()
+    if (r.state == "pending" || r.state == "running") && now_s() - r.at > HAND_LATE { return HandRow { state: "failed", error: "It was cut off.", ..r } }
+    r
+}
+priv fn hand_note(key: str, platform: str, state: str, error: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_s()
+    let _ = sql"INSERT INTO srv_handoff(session, platform, state, error, at) VALUES(${key}, ${platform}, ${state}, ${error}, ${now}) ON CONFLICT(session) DO UPDATE SET platform = excluded.platform, state = excluded.state, error = excluded.error, at = excluded.at".exec()?
+}
+
+/// The first message of the chat in its new place.
+priv fn hand_words(c: Config, key: str) -> str needs { sql.Db } fails { sql.Error } {
+    let title = sql"SELECT COALESCE((SELECT title FROM sessions WHERE id = ${key}), '')".scalar<str>()?
+    let last = sql"SELECT COALESCE((SELECT content FROM messages WHERE session = ${key} AND role = 'assistant' AND content <> '' ORDER BY id DESC LIMIT 1), '')".scalar<str>()?
+    let head = if title.is_empty() { "This chat goes on here." } else { "**${clip(title.replace("*", "").replace("\n", " "), 80)}** goes on here." }
+    redact(c, if last.is_empty() { "$head Write to continue." } else { "$head Write to continue. The last answer was:\n\n${clip(last, 1500)}" })
+}
+
+priv fn hand_chat(c: Config, rid: str, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let platform = std.text.ascii_lower_str(arg_str(p, "platform", "").trim())
+    if platform.is_empty() { fail rpc_err(4023, "platform required") }
+    let key = live_key(rid)
+    let busy = false
+    Hub.edit({ mut h => let i = h.at(rid); busy = i < h.live.len() && (h.live[i].running || !h.live[i].queue.is_empty()) })
+    if busy { fail rpc_err(4009, "The agent is working: stop it or wait for its answer, then hand the chat over.") }
+    if !chat_names(c).contains(platform) { fail rpc_err(4024, "Unknown platform: ${clip(platform, 40)}. Known: ${std.text.join(chat_names(c), ", ")}") }
+    if !chat_enabled(c, platform) { fail rpc_err(4025, "$platform is not set up: ${chat_problem(c, platform)}") }
+    let target = home_channel(c, platform)
+    if target.is_empty() { fail rpc_err(4026, "No home channel is set for $platform. Send /sethome in the chat that the agent should use.") }
+    let src = match parse_target(c, target) { .Ok(s) => s, .Err(why) => fail rpc_err(4026, why) }
+    if sql"SELECT count(*) FROM messages WHERE session = ${key}".scalar<i64>()? == 0 { fail rpc_err(4009, "There is nothing to hand over yet: write a first message.") }
+    let was = hand_row(key)?
+    if was.state == "pending" || was.state == "running" { fail rpc_err(4027, "This chat is being handed over to ${was.platform} already.") }
+    hand_note(key, platform, "running", "")?
+    gw_open()?
+    let lane = session_key(c, src)
+    let before = match gw_find(lane)? { .Some(g) => g.sid, .None => "" }
+    // The chat there is pointed at this session before it hears of it, so that an answer that comes at once lands here.
+    let _ = sql"UPDATE gw_sessions SET sid = ${new_session_id()}, prompt = '' WHERE sid = ${key} AND key <> ${lane}".exec()?
+    gw_point(c, lane, src, key)?
+    let words = hand_words(c, key)?
+    let bad = ""
+    provide { Deliver.Direct(c, "${c.home}/tmp") } { match try Deliver.deliver(target, words, []) { .Ok(_) => {}, .Err(e) => bad = e.why } }
+    if !bad.is_empty() {
+        // The chat there goes on as it was.
+        if before.is_empty() { let _ = sql"DELETE FROM gw_sessions WHERE key = ${lane} AND sid = ${key}".exec()? } else if before != key { gw_point(c, lane, src, before)? }
+        hand_note(key, platform, "failed", clip(redact(c, bad), 400))?
+    } else {
+        // What is said there is in the history only: the agent of this window reads it again before its next turn.
+        Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].agent = .None } })
+        hand_note(key, platform, "completed", "")?
+    }
+    let o = Obj.new()
+    o.flag("queued", true)
+    o.text("session_key", key)
+    o.text("platform", platform)
+    o.text("home_name", clip(src.chat_id, 80))
+    // Ours: without the messaging service the message arrives, but nobody reads the answers.
+    o.flag("gateway_running", !gateway_pid(c).is_empty())
+    o.done()
+}
+
+priv fn hand_rpc(c: Config, method: str, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let rid = live_id(p)?
+    if method == "handoff.request" { return hand_chat(c, rid, p)? }
+    let key = live_key(rid)
+    let r = hand_row(key)?
+    if method == "handoff.fail" {
+        let on = r.state == "pending"
+        if on { hand_note(key, r.platform, "failed", clip(arg_str(p, "error", ""), 400))? }
+        return "{\"failed\":$on,\"state\":${js(if on { "failed" } else { r.state })}}"
+    }
+    "{\"state\":${js(r.state)},\"platform\":${js(r.platform)},\"error\":${js(r.error)}}"
+}
+
+// ── History, export, checkouts ────────────────────────────────────────────────
+
+/// Adds a prompt to the history the terminal uses too. False when it looks like it holds a key.
+priv fn history_add(c: Config, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let t = text.trim()
+    if t.is_empty() || t.len() > HISTORY_TEXT || redact(Config { redact_secrets: true, ..c.clone() }, t) != t { return false }
+    let was = read_history(c)
+    if !was.is_empty() && was[was.len() - 1] == t { return true }
+    add_history(c, t)
+    true
+}
+
+/// The checkout a folder is in: its root, the main checkout it belongs to, and the branch. Read from
+/// git's own files.
+priv fn checkout_of(dir: str) -> Option<(str, str, str)> needs { std.sys.Fs } {
+    let at = dir.clone()
+    for _n in 0..40 {
+        let dot = "$at/.git"
+        let meta = ""
+        let main = at.clone()
+        if is_folder(dot) { meta = dot.clone() } else if (try std.sys.Fs.read_text(dot)).ok() is .Some(t) && t.starts_with("gitdir:") {
+            let g = t[7..].trim()
+            meta = if g.starts_with("/") { g.clone() } else { "$at/$g" }
+            let cut: Option<u64> = try meta.find("/.git/worktrees/")
+            if cut is .Some(i) { main = meta[..i].clone() }
+        }
+        if !meta.is_empty() {
+            let head = (std.sys.Fs.read_text("$meta/HEAD") ?? "").trim()
+            return .Some((at, main, if head.starts_with("ref: refs/heads/") { head[16..].clone() } else { "" }))
+        }
+        let .Some(i) = (try at.rfind("/")).ok() else { return .None }
+        if i == 0 { return .None }
+        at = at[..i].clone()
+    }
+    .None
+}
+
+@derive(sql.Row) priv struct CwdRow { cwd: str }
+
+priv fn worktrees_of(key: str) -> str needs { std.sys.Fs, std.sys.Process, sql.Db } fails { sql.Error } {
+    let who: Vec<(str, str)> = [(key.clone(), "")]
+    for r in subagent_tree(key, false) { let v = json_of(r); who.push((arg_str(v, "subagent_id", ""), arg_str(v, "goal", ""))) }
+    let rows: Vec<str> = []
+    for i in 0..who.len() {
+        for x in sql"SELECT cwd FROM sessions WHERE id = ${who[i].0}".query_as<CwdRow>()? {
+            let .Some(g) = checkout_of(x.cwd) else { continue }
+            let o = Obj.new()
+            o.text("path", g.0)
+            o.raw("branch", if g.2.is_empty() { "null" } else { js(g.2) })
+            o.text("repo", g.1)
+            o.raw("subagent_id", if i == 0 { "null" } else { js(who[i].0) })
+            o.raw("goal", if i == 0 { "null" } else { js(who[i].1) })
+            rows.push(o.done())
+        }
+    }
+    json_array(rows)
+}
+
+priv fn export_rpc(key: str, p: std.json.Value) -> str needs { sql.Db } fails { RpcError, sql.Error } {
+    let want = std.text.ascii_lower_str(arg_str(p, "format", "json").trim())
+    let (format, ext) = match want { "" | "json" | "snapshot" => ("json", "json"), "md" | "markdown" => ("md", "md"), "html" => ("html", "html"), "jsonl" => ("jsonl", "jsonl"), _ => fail rpc_err(4002, "The formats are json, jsonl, md and html.") }
+    let s = match session_named(key) { .Ok(s) => s, .Err(why) => fail rpc_err(4007, why) }
+    let text = export_session(s, format, arg_bool(p, "redact", false))?
+    let name = ""
+    let from = std.text.ascii_lower_str(if s.title.is_empty() { s.id.clone() } else { s.title.clone() })
+    for k in 0..from.len() {
+        if is_alnum_live(from.byte(k)) { name.push(from[k..k + 1]) } else if !name.ends_with("-") && !name.is_empty() { name.push("-") }
+        if name.len() >= 60 { break }
+    }
+    while name.ends_with("-") { name = name[..name.len() - 1].clone() }
+    "{\"format\":${js(format)},\"filename\":${js("${if name.is_empty() { "chat" } else { name }}.$ext")},\"content\":${js(text)}}"
+}
+priv fn is_alnum_live(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= '0' && b <= '9' }
+
+/// What the subagents of a stored chat did, whether or not the chat is open.
+priv fn subagents_rpc(key: str, p: std.json.Value) -> str needs { sql.Db, std.sys.Process } fails { RpcError, sql.Error } {
+    open_delegations()
+    let one = arg_str(p, "subagent_id", "")
+    if one.is_empty() { return "{\"session_key\":${js(key)},\"subagents\":${json_array(board_agents(key))}}" }
+    let mine = false
+    for r in subagent_tree(key, false) { if arg_str(json_of(r), "subagent_id", "") == one { mine = true } }
+    if !mine { fail rpc_err(4007, "This subagent does not belong to the chat.") }
+    let rows = raw_messages(timed_messages(one)?)
+    let from = if rows.len() > 400 { rows.len() - 400 } else { 0 }
+    "{\"subagent_id\":${js(one)},\"omitted\":$from,\"messages\":${json_array(rows[from..].to_vec())}}"
+}
+
+/// The calls of this file. `.None` for another one.
+pub fn live_rpc(w: Caller, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let c = w.cfg.reload()
+    .Some(match method {
+        "prompt.resume_queue" | "prompt.send_queued_next" | "prompt.steer_queued" | "prompt.replace_queued" => queue_rpc(live_id(p)?, method, p)?
+        "clarify.activity" => clarify_awake(p)
+        "clarify.respond" => clarify_answer(w, p)?
+        "handoff.request" | "handoff.state" | "handoff.fail" => hand_rpc(c, method, p)?
+        "prompt.history.list" => {
+            let all = read_history(c)
+            let out: Vec<str> = []
+            let i = all.len()
+            while i > 0 && out.len() < HISTORY_MOST { i -= 1; if !out.contains(all[i]) { out.push(all[i].clone()) } }
+            "{\"entries\":${std.json.encode<Vec<str>>(out)}}"
+        }
+        "prompt.history.add" => "{\"ok\":true,\"remembered\":${history_add(c, arg_str(p, "text", ""))}}"
+        "session.export" => export_rpc(any_key(p, "session_id")?, p)?
+        "session.worktrees" => "{\"worktrees\":${worktrees_of(any_key(p, "session_id")?)?}}"
+        "session.subagents" => subagents_rpc(any_key(p, "session_id")?, p)?
+        _ => return .None
+    })
+}

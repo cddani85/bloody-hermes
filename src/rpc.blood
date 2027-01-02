@@ -25,13 +25,13 @@ priv fn rpc_error_line(id: str, e: RpcError) -> str {
 priv fn is_slow(method: str) -> bool {
     match method {
         "session.compress" | "llm.oneshot" | "model.options" | "slash.exec" | "command.dispatch" | "shell.exec" | "cli.exec" | "complete.path" | "prompt.btw" | "prompt.background" | "wake.start" | "wake.status" | "rest.call" | "reload.mcp" | "session.branch" | "provider.auth.refresh" => true
-        _ => method.starts_with("mcp.") || method.starts_with("plugins.") || method.starts_with("skills.") || method.starts_with("cron.") || method.starts_with("rollback.") || method.starts_with("session.foreign.") || method == "image.generate" || method == "session.control" || method == "session.context_breakdown"
+        _ => method.starts_with("groups.peer.") || method.starts_with("groups.attachment.") || method.starts_with("pet.") && method != "pet.cancel" || method.starts_with("mcp.") || method.starts_with("plugins.") || method.starts_with("skills.") || method.starts_with("cron.") || method.starts_with("rollback.") || method.starts_with("session.foreign.") || method == "image.generate" || method == "handoff.request" || method == "session.control" || method == "session.context_breakdown"
     }
 }
 
 /// Handles one line from a client. A slow call goes to `later` instead of running here.
 /// True when it did: then the caller starts one `rpc_run_later` for it.
-pub fn rpc_take(w: Caller, line: str, later: std.sync.Channel<str>) -> bool needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+pub fn rpc_take(w: Caller, line: str, later: std.sync.Channel<str>) -> bool needs { Hub, Sys, sql.Db, Web, Api, http.Client, crypto.Crypto } {
     let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
     let .Some(v) = parsed else {
         Hub.tell(w.slot, rpc_error_line("null", rpc_err(-32700, "parse error")))
@@ -70,7 +70,7 @@ priv fn call_config(w: Caller, p: std.json.Value) -> Option<Config> needs { Hub,
 }
 
 /// Runs one call and sends its answer.
-pub fn rpc_run(w: Caller, v: std.json.Value) needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+pub fn rpc_run(w: Caller, v: std.json.Value) needs { Hub, Sys, sql.Db, Web, Api, http.Client, crypto.Crypto } {
     let id = rpc_id(v)
     let p = v.get("params") ?? std.json.Value.Null
     let method = arg_str(v, "method", "")
@@ -91,7 +91,7 @@ pub fn rpc_run(w: Caller, v: std.json.Value) needs { Hub, Sys, sql.Db, Web, Api,
 }
 
 /// The answer as a line, or "" when it has been sent.
-priv fn rpc_answer(w: Caller, method: str, id: str, p: std.json.Value) -> str needs { Hub, Sys, sql.Db, Web, Api, http.Client } {
+priv fn rpc_answer(w: Caller, method: str, id: str, p: std.json.Value) -> str needs { Hub, Sys, sql.Db, Web, Api, http.Client, crypto.Crypto } {
     try {
         let r = rpc_call(w, method, p)?
         let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$r}"
@@ -106,7 +106,7 @@ priv fn rpc_answer(w: Caller, method: str, id: str, p: std.json.Value) -> str ne
 }
 
 /// Runs a call that `rpc_take` put aside, with a database connection of its own.
-pub fn rpc_run_later(w: Caller, later: std.sync.Channel<str>) needs { Hub, Sys, Web, Api, http.Client } {
+pub fn rpc_run_later(w: Caller, later: std.sync.Channel<str>) needs { Hub, Sys, Web, Api, http.Client, crypto.Crypto } {
     let got: Option<str> = try later.recv()
     let .Some(line) = got else { return }
     let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
@@ -384,6 +384,8 @@ priv fn attach_result(rid: str, rows: Vec<str>, omit: bool) -> str needs { Hub }
                 x.flag("streaming", true)
                 o.raw("inflight", x.done())
             }
+            o.raw("queue", queue_json(h.live[i]))
+            o.flag("queue_held", h.live[i].held)
             if !h.live[i].queue.is_empty() && h.live[i].running { o.raw("queued", "{\"user\":${std.json.encode<str>(h.live[i].queue[0].text)}}") }
             if !h.live[i].todos.is_empty() { o.raw("todo_state", "{\"todos\":${h.live[i].todos},\"revision\":${h.live[i].revision}}") }
         }
@@ -664,7 +666,10 @@ priv fn rpc_submit(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db
         if have == 0 { fail rpc_err(4018, "the message to edit is no longer in the history") }
         let _ = cut_history(key, cut)?
     }
-    let next = Prompt { text, hidden: arg_str(p, "display_kind", "") == "hidden" }
+    let id = clip(arg_str(p, "submission_id", ""), 80)
+    if id.is_empty() { id = new_id() }
+    let ticket = "\"admission_id\":${js(id)}"
+    let next = Prompt { text, id, hidden: arg_str(p, "display_kind", "") == "hidden" }
     let model_sees = attached_images(w, mut next, images)
     if !model_sees.is_empty() { fail rpc_err(4016, model_sees) }
     Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { h.live[i].images = [] } })
@@ -673,17 +678,17 @@ priv fn rpc_submit(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db
         if mode == "steer" {
             let took = false
             Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() && h.live[i].running { h.live[i].nudges.push(next.text.clone()); took = true } })
-            if took { return "{\"status\":\"steered\"}" }
+            if took { return "{\"status\":\"steered\",$ticket}" }
         }
         if mode == "interrupt" {
             let how = submit_prompt(rid, next, true)
             if how == "queued" { let _ = stop_turn(rid, false) }
-            return "{\"status\":\"$how\"}"
+            return "{\"status\":\"$how\",$ticket}"
         }
     }
     let how = submit_prompt(rid, next, false)
     if how.is_empty() { fail rpc_err(4001, "session not found") }
-    "{\"status\":\"$how\"}"
+    "{\"status\":\"$how\",$ticket}"
 }
 
 priv fn rpc_approval_respond(w: Caller, p: std.json.Value) -> str needs { Hub } fails { RpcError } {
@@ -922,7 +927,9 @@ priv fn session_call(w: Caller, method: str, p: std.json.Value) -> Option<str>
         "session.status" => "{\"output\":${std.json.encode<str>(status_text(live_id(p)?))}}"
         "session.interrupt" => {
             let rid = live_id(p)?
-            if stop_turn(rid, true) { "{\"status\":\"interrupted\"}" } else { "{\"status\":\"not_interrupted\",\"interrupted\":false}" }
+            let hold = arg_bool(p, "hold_queue", false)
+            if hold { Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() && !h.live[i].queue.is_empty() { h.live[i].held = true } }) }
+            if stop_turn(rid, !hold) { "{\"status\":\"interrupted\"}" } else { "{\"status\":\"not_interrupted\",\"interrupted\":false}" }
         }
         "session.steer" => rpc_steer(p, false)?
         "session.redirect" => rpc_steer(p, true)?
@@ -952,8 +959,19 @@ priv fn session_call(w: Caller, method: str, p: std.json.Value) -> Option<str>
         "prompt.submit" => rpc_submit(w, p)?
         "prompt.cancel" => {
             let rid = live_id(p)?
+            // All of them, or the one that is named.
+            let one = arg_str(p, "admission_id", "")
             let n: u64 = 0
-            Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { n = h.live[i].queue.len(); h.live[i].queue = [] } })
+            Hub.edit({ mut h =>
+                let i = h.at(rid)
+                if i < h.live.len() {
+                    let left: Vec<Prompt> = []
+                    for q in h.live[i].queue { if !one.is_empty() && q.id != one { left.push(q.clone()) } }
+                    n = h.live[i].queue.len() - left.len()
+                    h.live[i].queue = move left
+                    if h.live[i].queue.is_empty() { h.live[i].held = false }
+                }
+            })
             "{\"cancelled\":$n}"
         }
         "approval.respond" => rpc_approval_respond(w, p)?
@@ -987,7 +1005,7 @@ priv fn status_text(rid: str) -> str needs { Hub } {
 
 /// One call, by any method this server has.
 pub fn rpc_call(w: Caller, method: str, p: std.json.Value) -> str
-    needs { Hub, Sys, sql.Db, Web, Api, http.Client } fails { RpcError } {
+    needs { Hub, Sys, sql.Db, Web, Api, http.Client, crypto.Crypto } fails { RpcError } {
     try {
         if method == "rest.call" { return rest_rpc(w, p) }
         if method.starts_with("terminal.") && terminal_rpc(w, method, p)? is .Some(r) { return r }

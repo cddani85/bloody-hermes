@@ -1,0 +1,466 @@
+/// Group chats: the calls of the app. Names, shapes and error codes are Hermes Agent's `groups.*`
+/// (MIT, Nous Research).
+namespace bhermes
+
+const ROOM_CALLS: [str; 28] = ["groups.capabilities", "groups.list", "groups.list_all", "groups.create", "groups.state", "groups.send", "groups.rename", "groups.members.update", "groups.context", "groups.log", "groups.disband", "groups.stop", "groups.continue", "groups.approve", "groups.retry", "groups.discard", "groups.workspace.set", "groups.attachment.upload", "groups.attachment.download", "groups.replicate", "groups.replica_state", "groups.promote", "groups.demote", "groups.peer.invite", "groups.peer.revoke", "groups.peer.register", "groups.peer.seat", "groups.peer.reachable"]
+
+/// The `groups.*` calls. `.None` for another one.
+pub fn groups_rpc(w: Caller, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys, Web, Api, http.Client } fails { RpcError } {
+    if !method.starts_with("groups.") { return .None }
+    let path = rooms_db(w.cfg)
+    try {
+        provide { sql.sqlite.Open(held_path(path), .{ trusted: true }), Brief(path) } {
+            rooms_open()?
+            room_call(w, method, p)?
+        }
+    } catch {
+        RpcError { code, why } => fail RpcError { code, why }
+        e => fail rpc_err(5111, "the store of the group chats: $e")
+    }
+}
+
+pub fn room_json(r: Room, latest: i64) -> str {
+    let o = Obj.new()
+    o.text("room_id", r.id)
+    o.text("name", r.name)
+    o.raw("members", seats_json(r.seats))
+    o.text("authority_gateway_id", r.gateway)
+    o.num("authority_epoch", r.epoch)
+    o.num("revision", r.revision)
+    o.raw("created_at", room_time(r.made))
+    o.raw("updated_at", room_time(r.changed))
+    if r.gone > 0 { o.raw("disbanded_at", room_time(r.gone)) }
+    o.num("latest_seq", latest)
+    o.done()
+}
+
+pub fn room_event_json(room: str, e: RoomEvent, again: bool) -> str {
+    let o = Obj.new()
+    o.text("room_id", room)
+    o.num("seq", e.seq)
+    o.text("event_id", e.id)
+    o.text("kind", e.kind)
+    o.raw("actor", e.actor.encode())
+    o.num("authority_epoch", e.epoch)
+    o.raw("payload", e.p.encode())
+    o.raw("created_at", room_time(e.at))
+    if again { o.flag("idempotent", true) }
+    o.done()
+}
+
+priv fn room_field(p: std.json.Value, k: str, code: i64) -> str fails { RpcError } {
+    let s = arg_str(p, k, "")
+    if !room_word(s) { fail rpc_err(code, "$k must be letters, digits and ._:-, at most 128") }
+    s
+}
+
+/// A room that this installation runs and that was not closed.
+priv fn own_room(p: std.json.Value, code: i64) -> Room needs { sql.Db } fails { RpcError, sql.Error } {
+    let id = room_field(p, "room_id", code)?
+    let .Some(r) = room_find(id)? else { fail rpc_err(code, "Group chat not found") }
+    if r.gone > 0 { fail rpc_err(code, "This group chat was disbanded") }
+    if r.gateway != rooms_gateway()? { fail rpc_err(code, "This group chat is managed by another gateway") }
+    r
+}
+
+priv fn local_names(c: Config) -> Vec<str> needs { std.sys.Fs } {
+    let v: Vec<str> = []
+    for x in profile_configs(c) { v.push(profile_name(x)) }
+    v
+}
+
+priv fn turn_busy(r: Room) -> bool needs { sql.Db } fails { sql.Error } {
+    !room_turns(r.id, "")?.is_empty() || room_open_talk(r.id)? is .Some(_)
+}
+
+/// A change that carries an id of its own: the event that was there already for the same change, or
+/// an error when the id was used for another one.
+priv fn said_before(r: Room, id: str, kind: str, payload: str, code: i64) -> Option<RoomEvent> needs { sql.Db } fails { RpcError, sql.Error } {
+    let .Some(e) = room_event(r.id, id)? else { return .None }
+    if e.kind != kind || e.p.encode() != json_of(payload).encode() { fail rpc_err(code, "Event ID already used for a different room change.") }
+    .Some(e)
+}
+
+priv fn room_status(c: Config, r: Room) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let rows = room_turns(r.id, "")?
+    let (acts, asks) = (Vec.new<str>(), Vec.new<str>())
+    let (running, lost) = (0i64, 0i64)
+    for t in rows {
+        let base = Obj.new()
+        base.text("member_id", t.member)
+        base.text("task_id", t.task)
+        base.num("execution_generation", t.gen)
+        if t.state == "lost" {
+            lost += 1
+            base.text("kind", "retry")
+            base.raw("actions", "[\"retry\",\"discard\"]")
+            asks.push(base.done())
+            continue
+        }
+        running += 1
+        if !t.ask.is_empty() {
+            let a = json_of(t.ask)
+            base.text("kind", "approval")
+            base.text("request_id", arg_str(a, "request_id", ""))
+            base.text("command", arg_str(a, "command", ""))
+            base.text("description", arg_str(a, "description", ""))
+            base.raw("choices", "[\"once\",\"deny\"]")
+            asks.push(base.done())
+        }
+        let o = Obj.new()
+        o.text("member_id", t.member)
+        o.text("status", if t.ask.is_empty() { "running" } else { "waiting" })
+        o.text("thread_id", t.thread)
+        o.num("round_index", t.round)
+        o.raw("started_at", room_time(t.began))
+        if !t.tool.is_empty() { o.text("tool", t.tool) }
+        o.raw("progress_at", room_time(t.moved))
+        acts.push(o.done())
+    }
+    let now = now_ms()
+    let on = sql"SELECT count(*) FROM rooms_self WHERE driver <> '' AND beat > ${now - 6000}".scalar<i64>()? > 0
+    let o = Obj.new()
+    o.flag("running", on)
+    o.flag("working", running > 0)
+    o.flag("blocked", lost > 0)
+    o.raw("counts", "{\"running\":$running,\"indeterminate\":$lost}")
+    o.raw("pending_actions", json_array(asks))
+    o.raw("member_activity", json_array(acts))
+    o.raw("last_error", if r.trouble.is_empty() { "null" } else { js(r.trouble) })
+    let (rounds, messages) = room_limits(c)
+    o.num("max_rounds", rounds)
+    o.num("max_messages", messages)
+    o.num("max_continues", ROOM_CONTINUES)
+    o.raw("routing_modes", "[\"everyone\",\"lead\",\"auto\"]")
+    o.raw("peer_routes", json_array(peer_routes(r)?))
+    o.done()
+}
+
+priv fn room_set_json(s: RoomSet) -> str {
+    let o = Obj.new()
+    o.text("purpose", s.purpose)
+    o.text("notes", s.notes)
+    o.text("routing", s.routing)
+    o.text("lead_member_id", s.lead)
+    o.done()
+}
+
+priv fn room_create(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let id = room_field(p, "room_id", 4110)?
+    let name = arg_str(p, "name", "").trim()
+    if name.is_empty() || name.len() > 800 { fail rpc_err(4110, "A group chat needs a name of at most 200 letters") }
+    let seats = match read_seats(json_member(p, "members"), local_names(w.cfg)) { .Ok(s) => s, .Err(e) => fail rpc_err(4110, e) }
+    if room_find(id)? is .Some(r) {
+        if r.gone > 0 { fail rpc_err(4110, "This group chat was disbanded") }
+        if r.name != name || seats_json(r.seats) != seats_json(seats) { fail rpc_err(4110, "room_id already used for a different group chat") }
+        return "{\"room\":${with_flag(room_json(r, room_latest(id)?), "idempotent")}}"
+    }
+    if sql"SELECT count(*) FROM rooms WHERE gone = 0".scalar<i64>()? >= 256 { fail rpc_err(4110, "There are 256 group chats already") }
+    let (now, gateway, members) = (now_ms(), rooms_gateway()?, seats_json(seats))
+    let _ = sql"INSERT INTO rooms(id, name, members, made, changed, gateway) VALUES(${id}, ${name}, ${members}, ${now}, ${now}, ${gateway})".exec()?
+    let .Some(r) = room_find(id)? else { fail rpc_err(5111, "The group chat could not be written") }
+    let (e, _) = room_add(r, "created:$id", "room.created", room_gate(r), "{\"name\":${js(name)},\"members\":$members}")?
+    let _ = sql"UPDATE rooms SET planned = ${e.seq} WHERE id = ${id}".exec()?
+    "{\"room\":${room_json(r, e.seq)}}"
+}
+
+priv fn with_flag(j: str, k: str) -> str { "${j[..j.len() - 1]},\"$k\":true}" }
+
+/// What the app may send with a message: files that were put into this room before.
+priv fn room_manifest(r: Room, v: std.json.Value, event: str) -> Vec<str> needs { sql.Db } fails { RpcError, sql.Error } {
+    let out: Vec<str> = []
+    let list = json_items(v)
+    if list.len() > 16 { fail rpc_err(4111, "At most 16 files go with a message") }
+    let size: i64 = 0
+    for x in list {
+        let id = arg_str(x, "attachment_id", x.as_str() ?? "")
+        let rows = sql"SELECT id, event, kind, name, mime, size, sha, at FROM room_files WHERE room = ${r.id} AND id = ${id}".query_as<RoomFile>()?
+        if rows.is_empty() || !rows[0].event.is_empty() && rows[0].event != event { fail rpc_err(4111, "The file $id was not uploaded for this message") }
+        size += rows[0].size
+        out.push(file_json(rows[0], false))
+    }
+    if size > 50_000_000 { fail rpc_err(4111, "The files of a message may hold 50 MB together") }
+    out
+}
+@derive(sql.Row) pub struct RoomFile { pub id: str, pub event: str, pub kind: str, pub name: str, pub mime: str, pub size: i64, pub sha: str, pub at: i64 }
+
+priv fn file_json(f: RoomFile, all: bool) -> str {
+    let o = Obj.new()
+    o.text("attachment_id", f.id)
+    o.text("kind", f.kind)
+    o.text("name", f.name)
+    o.num("size", f.size)
+    o.text("mime", f.mime)
+    o.text("sha256", f.sha)
+    if all {
+        o.text("state", if f.event.is_empty() { "uploaded" } else { "committed" })
+        o.raw("created_at", room_time(f.at))
+        o.raw("event_id", if f.event.is_empty() { "null" } else { js(f.event) })
+    }
+    o.done()
+}
+
+priv fn room_send(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let r = own_room(p, 4111)?
+    let body = json_member(p, "payload")
+    let text = arg_str(body, "text", "").trim()
+    if text.len() > ROOM_TEXT { fail rpc_err(4111, "A message may hold 64 KB") }
+    let mine = arg_str(p, "event_id", "")
+    if mine.is_empty() { mine = new_id() } else if mine.len() > 128 { fail rpc_err(4111, "event_id is too long") }
+    let id = "user:${std.text.to_hex(std.crypto.sha256(std.bytes.of_str(mine)).to_vec())}"
+    let thread = arg_str(body, "thread_id", "")
+    if thread.is_empty() { thread = "t-${id[5..37]}" }
+    if !room_word(thread) { fail rpc_err(4111, "thread_id must be letters, digits and ._:-") }
+    let files = room_manifest(r, json_member(body, "attachments"), id)?
+    if text.is_empty() && files.is_empty() { fail rpc_err(4111, "A message needs text or a file") }
+    let o = Obj.new()
+    o.text("text", text)
+    o.text("thread_id", thread)
+    if !files.is_empty() { o.raw("attachments", json_array(files)) }
+    let payload = o.done()
+    let was = said_before(r, id, "message.user", payload, 4111)?
+    if was is .None && room_latest(r.id)? >= ROOM_EVENTS { fail rpc_err(4111, "This group chat is full. Start a new one.") }
+    for f in json_items(json_member(body, "attachments")) {
+        let fid = arg_str(f, "attachment_id", f.as_str() ?? "")
+        let _ = sql"UPDATE room_files SET event = ${id} WHERE room = ${r.id} AND id = ${fid}".exec()?
+    }
+    let (e, new) = room_add(r, id, "message.user", room_actor("user", "desktop", ""), payload)?
+    Hub.cast("groups.changed", "{\"room_id\":${js(r.id)}}")
+    "{\"event\":${room_event_json(r.id, e, !new)},\"client_event_id\":${js(mine)},\"accepted\":true,\"driver_started\":true}"
+}
+
+priv fn room_log(p: std.json.Value) -> str needs { sql.Db } fails { RpcError, sql.Error } {
+    let id = room_field(p, "room_id", 4112)?
+    let .Some(r) = room_find(id)? else { fail rpc_err(4112, "Group chat not found") }
+    if r.gone > 0 && !arg_bool(p, "include_disbanded", false) { fail rpc_err(4112, "This group chat was disbanded") }
+    let from = std.num.max(arg_i64(p, "since_seq", 0), 0)
+    let limit = std.num.clamp(arg_i64(p, "limit", 200), 1, 500)
+    let latest = room_latest(id)?
+    // Not in the original: the newest page first, for a room that is opened with a long past.
+    if arg_bool(p, "tail", false) { from = std.num.max(from, latest - limit) }
+    let out: Vec<str> = []
+    let (at, size) = (from, 0u64)
+    for x in sql"SELECT seq, id, kind, actor, epoch, payload, at FROM room_events WHERE room = ${id} AND seq > ${from} ORDER BY seq LIMIT ${limit}".query_as<RoomEventDb>()? {
+        let line = room_event_json(id, room_event_of(x), false)
+        size += line.len()
+        if size > 2_000_000 && !out.is_empty() { break }
+        out.push(line)
+        at = x.seq
+    }
+    "{\"events\":${json_array(out)},\"cursor\":$at,\"latest_seq\":$latest,\"has_more\":${at < latest},\"authority\":{\"gateway_id\":${js(r.gateway)},\"epoch\":${r.epoch}}}"
+}
+
+/// The turn a call names, as it stands now.
+priv fn named_turn(r: Room, p: std.json.Value, code: i64) -> TurnDb needs { sql.Db } fails { RpcError, sql.Error } {
+    let task = arg_str(p, "task_id", "")
+    for t in room_turns(r.id, "")? {
+        if t.task == task && (!has_arg(p, "member_id") || arg_str(p, "member_id", "") == t.member) && (!has_arg(p, "execution_generation") || arg_i64(p, "execution_generation", 0) == t.gen) { return t.clone() }
+    }
+    fail rpc_err(code, "That turn is no longer waiting")
+}
+
+priv fn room_turn_json(t: TurnDb, state: str) -> str { "{\"room_id\":${js(t.room)},\"task_id\":${js(t.task)},\"thread_id\":${js(t.thread)},\"turn_id\":${js(t.task)},\"status\":\"$state\",\"execution_generation\":${t.gen},\"cancel_generation\":0}" }
+
+priv fn room_upload(w: Caller, p: std.json.Value) -> str needs { Hub, Sys, sql.Db } fails { RpcError, sql.Error } {
+    let r = own_room(p, 4119)?
+    let up = room_field(p, "upload_id", 4119)?
+    let data = decode_upload("data:x;base64,${arg_str(p, "data_base64", "")}") ?? []
+    if data.is_empty() || data.len() > 15_000_000 { fail rpc_err(4119, "A file must hold between 1 byte and 15 MB") }
+    let sha = std.text.to_hex(std.crypto.sha256(data).to_vec())
+    let had = sql"SELECT id, event, kind, name, mime, size, sha, at FROM room_files WHERE room = ${r.id} AND upload = ${up}".query_as<RoomFile>()?
+    if !had.is_empty() {
+        if had[0].sha != sha { fail rpc_err(4119, "upload_id already used for another file") }
+        return with_flag(file_json(had[0], true), "idempotent")
+    }
+    if sql"SELECT COALESCE(SUM(size), 0) FROM room_files WHERE room = ${r.id}".scalar<i64>()? > 1_000_000_000 { fail rpc_err(4119, "The files of this group chat take a gigabyte already") }
+    let name = clip(plain_name(arg_str(p, "name", "file")), 120)
+    let image = image_kind(data.view_of())
+    let kind = if image.is_empty() { let k = arg_str(p, "kind", "file"); if k == "image" { "file" } else { clip(k, 32) } } else { "image" }
+    let mime = if image.is_empty() { clip(arg_str(p, "mime", "application/octet-stream"), 120) } else { image }
+    let (id, now, size) = ("ga-${new_id()}", now_ms(), data.len().to_i64())
+    let path = room_file_path(w.cfg, r.id, id, name)
+    let wrote: std.Result<(), std.sys.IoError> = try {
+        make_private_dir(path_parent(path) ?? "")?
+        std.sys.Fs.write(path, data)?
+    }
+    if wrote is .Err(e) { fail rpc_err(5117, "The file could not be written: $e") }
+    let _ = sql"INSERT INTO room_files(id, room, upload, kind, name, mime, size, sha, at) VALUES(${id}, ${r.id}, ${up}, ${kind}, ${name}, ${mime}, ${size}, ${sha}, ${now})".exec()?
+    let f = file_json(RoomFile { id, event: "", kind, name, mime, size, sha, at: now }, true)
+    "${f[..f.len() - 1]},\"idempotent\":false}"
+}
+
+priv fn room_call(w: Caller, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys, Web, Api, http.Client, sql.Db } fails { RpcError, sql.Error } {
+    .Some(match method {
+        "groups.capabilities" => {
+            let names: Vec<str> = []
+            for m in ROOM_CALLS { names.push(m.clone()) }
+            let o = Obj.new()
+            o.num("protocol_version", 2)
+            o.flag("driver", true)
+            o.flag("persistent_process", true)
+            o.text("authority_gateway_id", rooms_gateway()?)
+            o.raw("room_link", peer_link(w.cfg))
+            o.raw("features", "[\"discussion\",\"attachments\",\"context\",\"routing\",\"continue\",\"workspace\",\"replication\",\"change_events\"]")
+            o.raw("methods", std.json.encode<Vec<str>>(names))
+            o.num("max_log_limit", 500)
+            o.raw("seatable_profiles", std.json.encode<Vec<str>>(local_names(w.cfg)))
+            o.done()
+        }
+        "groups.list" | "groups.list_all" => {
+            let limit = std.num.clamp(arg_i64(p, "limit", 200), 1, 500)
+            let from = std.num.max(arg_i64(p, "offset", 0), 0)
+            let rows = room_list(arg_bool(p, "include_disbanded", false), limit + 1, from)?
+            let out: Vec<str> = []
+            for i in 0..std.num.min(rows.len(), limit.to_u64()) {
+                let j = room_json(rows[i], room_latest(rows[i].id)?)
+                out.push(if method == "groups.list" { j } else { "${j[..j.len() - 1]},\"profile\":\"default\",\"working\":${!room_turns(rows[i].id, "running")?.is_empty()}}" })
+            }
+            "{\"rooms\":${json_array(out)},\"next_offset\":${if rows.len().to_i64() > limit { "${from + limit}" } else { "null" }}}"
+        }
+        "groups.create" => room_create(w, p)?
+        "groups.state" => {
+            let id = room_field(p, "room_id", 4114)?
+            let .Some(r) = room_find(id)? else { fail rpc_err(4114, "Group chat not found") }
+            if r.gone > 0 && !arg_bool(p, "include_disbanded", false) { fail rpc_err(4114, "This group chat was disbanded") }
+            let room = room_json(r, room_latest(id)?)
+            if r.gone > 0 { "{\"room\":$room,\"change_events\":true}" } else { "{\"room\":$room,\"change_events\":true,\"context\":${room_set_json(room_settings(id, 0)?)},\"workspace\":${js(room_folder(id)?)},\"driver_status\":${room_status(w.cfg, r)?}}" }
+        }
+        "groups.send" => room_send(w, p)?
+        "groups.log" => room_log(p)?
+        "groups.rename" => {
+            let r = own_room(p, 4117)?
+            let id = room_field(p, "event_id", 4117)?
+            let name = arg_str(p, "name", "").trim()
+            if name.is_empty() || name.len() > 800 { fail rpc_err(4117, "A group chat needs a name of at most 200 letters") }
+            let payload = "{\"name\":${js(name)}}"
+            if said_before(r, id, "room.renamed", payload, 4117)? is .None {
+                let _ = sql"UPDATE rooms SET name = ${name}, revision = revision + 1 WHERE id = ${r.id}".exec()?
+                let _ = room_add(r, id, "room.renamed", room_actor("user", "desktop", ""), payload)?
+            }
+            "{\"room\":${room_json(room_find(r.id)? ?? r, room_latest(r.id)?)}}"
+        }
+        "groups.members.update" => {
+            let r = own_room(p, 4129)?
+            let id = room_field(p, "event_id", 4129)?
+            let seats = match read_seats(json_member(p, "members"), local_names(w.cfg)) { .Ok(s) => s, .Err(e) => fail rpc_err(4129, e) }
+            let members = seats_json(seats)
+            let payload = "{\"members\":$members}"
+            if said_before(r, id, "room.members_changed", payload, 4129)? is .None {
+                if arg_i64(p, "expected_revision", r.revision) != r.revision { fail rpc_err(4129, "The members were changed meanwhile") }
+                if turn_busy(r)? { fail rpc_err(4129, "Wait until the group chat is idle, or stop it") }
+                let _ = sql"UPDATE rooms SET members = ${members}, revision = revision + 1 WHERE id = ${r.id}".exec()?
+                let _ = room_add(r, id, "room.members_changed", room_actor("user", "desktop", ""), payload)?
+            }
+            "{\"room\":${room_json(room_find(r.id)? ?? r, room_latest(r.id)?)}}"
+        }
+        "groups.context" => {
+            let r = own_room(p, 4125)?
+            let id = room_field(p, "event_id", 4125)?
+            let now = room_settings(r.id, 0)?
+            let s = RoomSet { purpose: arg_str(p, "purpose", "").trim(), notes: arg_str(p, "notes", "").trim(), routing: arg_str(p, "routing", now.routing), lead: arg_str(p, "lead_member_id", now.lead) }
+            if s.purpose.len() > 2000 || s.notes.len() > 4096 { fail rpc_err(4125, "The purpose may hold 500 letters and the notes 4 KB") }
+            if !["everyone", "lead", "auto"].to_vec().contains(s.routing) { fail rpc_err(4125, "routing must be everyone, lead or auto") }
+            if s.routing == "lead" && seat_place(r, s.lead) >= r.seats.len() { fail rpc_err(4125, "The lead must be a member") }
+            if s.routing != "lead" { s.lead = "" }
+            let payload = room_set_json(s)
+            let _ = said_before(r, id, "room.context_set", payload, 4125)?
+            let (e, new) = room_add(r, id, "room.context_set", room_actor("user", "desktop", ""), payload)?
+            "{\"context\":$payload,\"event\":${room_event_json(r.id, e, !new)}}"
+        }
+        "groups.workspace.set" => {
+            let r = own_room(p, 4126)?
+            let id = room_field(p, "event_id", 4126)?
+            let cwd = arg_str(p, "cwd", arg_str(p, "workspace", "")).trim()
+            if !cwd.is_empty() {
+                if !is_whole_path(cwd) || !is_folder(cwd) { fail rpc_err(4126, "That folder does not exist: ${clip(cwd, 400)}") }
+                cwd = resolved(cwd) ?? cwd
+            }
+            let payload = "{\"cwd\":${js(cwd)}}"
+            if said_before(r, id, "room.workspace_set", payload, 4126)? is .None {
+                if turn_busy(r)? { fail rpc_err(4009, "session busy") }
+                let _ = room_add(r, id, "room.workspace_set", room_actor("system", "room-control", ""), payload)?
+            }
+            "{\"workspace\":${js(cwd)}}"
+        }
+        "groups.stop" => {
+            let r = own_room(p, 4115)?
+            let id = arg_str(p, "cancel_id", "")
+            if !room_word(id) { id = "stop:${new_id()}" }
+            let rows = room_turns(r.id, "")?
+            let _ = room_add(r, id, "room.stop_requested", room_actor("user", "desktop", ""), "{\"cancel_id\":${js(id)}}")?
+            for t in rows { if t.state != "running" { turn_cancelled(r, t, "stopped")? } }
+            "{\"cancelled\":${rows.len()}}"
+        }
+        "groups.disband" => {
+            let id = room_field(p, "room_id", 4113)?
+            let .Some(r) = room_find(id)? else { fail rpc_err(4113, "Group chat not found") }
+            if r.gone > 0 { return .Some("{\"tombstone\":{\"room_id\":${js(id)},\"disbanded_at\":${room_time(r.gone)},\"idempotent\":true}}") }
+            let (e, _) = room_add(r, "disband:$id", "room.disbanded", room_gate(r), "{}")?
+            peer_part(r)?
+            let now = now_ms()
+            let _ = sql"UPDATE rooms SET gone = ${now}, stamp = stamp + 1 WHERE id = ${id}".exec()?
+            "{\"tombstone\":{\"room_id\":${js(id)},\"disbanded_at\":${room_time(now)},\"idempotent\":false,\"event\":${room_event_json(id, e, false)}}}"
+        }
+        "groups.continue" => {
+            let r = own_room(p, 4128)?
+            let about = arg_str(p, "discussion_event_id", "")
+            let .Some(d) = room_event(r.id, about)? else { fail rpc_err(4128, "That discussion is not in this group chat") }
+            let (grants, last, last_grant) = (0i64, "", 0i64)
+            let fence = false
+            for x in sql"SELECT seq, id, kind, actor, epoch, payload, at FROM room_events WHERE room = ${r.id} AND seq > ${d.seq} ORDER BY seq".query_as<RoomEventDb>()? {
+                let v = json_of(x.payload)
+                if arg_str(v, "discussion_event_id", "") == about {
+                    if x.kind == "room.continued" { grants += 1; last = ""; last_grant = x.seq }
+                    if x.kind == "room.activity" { last = arg_str(v, "status", "") }
+                }
+                if x.kind == "room.stop_requested" || x.kind == "room.members_changed" || x.kind == "message.user" && arg_str(v, "thread_id", "") == arg_str(d.p, "thread_id", "") { fence = true }
+            }
+            // A second press while the first one is at work.
+            if last.is_empty() && grants > 0 && !fence {
+                let e = room_event(r.id, "dcontinue:${d.seq}:$grants")? ?? d
+                return .Some("{\"continued\":true,\"event\":${room_event_json(r.id, e, true)}}")
+            }
+            if last != "bounded" || fence { fail rpc_err(4128, "That discussion is not paused") }
+            if grants >= ROOM_CONTINUES { fail rpc_err(4128, "A discussion can be continued $ROOM_CONTINUES times. Send a new message.") }
+            let (e, _) = room_add(r, "dcontinue:${d.seq}:${grants + 1}", "room.continued", room_actor("user", "desktop", ""), "{\"discussion_event_id\":${js(about)},\"thread_id\":${js(arg_str(d.p, "thread_id", ""))},\"grant\":${grants + 1}}")?
+            "{\"continued\":true,\"event\":${room_event_json(r.id, e, false)}}"
+        }
+        "groups.approve" => {
+            let r = own_room(p, 4127)?
+            let t = named_turn(r, p, 4127)?
+            let want = arg_str(p, "request_id", "")
+            if t.ask.is_empty() || want.is_empty() || arg_str(json_of(t.ask), "request_id", "") != want { fail rpc_err(4127, "room approval is no longer pending") }
+            let choice = arg_str(p, "choice", "")
+            // A lasting yes would hold for what other members write into this session, too.
+            if choice != "deny" && choice != "once" { fail rpc_err(4127, "choice must be once or deny") }
+            let a = "{\"request_id\":${js(want)},\"choice\":${js(choice)}}"
+            let _ = sql"UPDATE room_turns SET answer = ${a} WHERE task = ${t.task}".exec()?
+            "{\"approved\":${choice != "deny"},\"result\":{\"choice\":${js(choice)}}}"
+        }
+        "groups.retry" | "groups.discard" => {
+            let r = own_room(p, 4116)?
+            let t = named_turn(r, p, 4116)?
+            if t.state != "lost" { fail rpc_err(4116, "That turn is not uncertain") }
+            if method == "groups.discard" {
+                turn_cancelled(r, t, "discarded")?
+                "{\"discarded\":true,\"task\":${room_turn_json(t, "cancelled")}}"
+            } else {
+                let _ = sql"UPDATE room_turns SET state = 'again' WHERE task = ${t.task}".exec()?
+                room_touch(r.id)?
+                "{\"retried\":true,\"task\":${room_turn_json(t, "queued")}}"
+            }
+        }
+        "groups.attachment.upload" => room_upload(w, p)?
+        "groups.attachment.download" => {
+            let id = room_field(p, "room_id", 4119)?
+            let (fid, event) = (arg_str(p, "attachment_id", ""), arg_str(p, "event_id", ""))
+            let rows = sql"SELECT id, event, kind, name, mime, size, sha, at FROM room_files WHERE room = ${id} AND id = ${fid} AND event = ${event} AND event <> ''".query_as<RoomFile>()?
+            if rows.is_empty() { fail rpc_err(4119, "That file is not in this group chat") }
+            let got: Option<Vec<u8>> = try std.sys.Fs.read(room_file_path(w.cfg, id, rows[0].id, rows[0].name))
+            let .Some(b) = got else { fail rpc_err(5117, "The file is gone") }
+            let f = file_json(rows[0], true)
+            "${f[..f.len() - 1]},\"idempotent\":true,\"data_base64\":\"${std.enc.base64_str(b.view_of(), .Standard)}\"}"
+        }
+        _ => return peer_call(w, method, p)?
+    })
+}

@@ -8,6 +8,8 @@ A call marked with * has no answer from `bhermes serve` yet: see `docs/desktop-p
 | Original | File | What it does | Calls |
 |---|---|---|---|
 | Chat `/`, `/:session` | `chat/` | Transcript, streaming, thinking, tools, diffs, subagents, queue, steer, edit, retry, branch | `session.create` `.resume` `.interrupt` `.steer` `.redirect` `.branch_stored` `.events.since`, `prompt.submit`, `subagent.tail` `.interrupt` |
+| Waiting messages (the queue) | `chat/beside` | Put on hold with the stop of a turn; go on, send one now, steer with it, edit, remove. Arrow up brings back earlier messages | `prompt.resume_queue` `.send_queued_next` `.steer_queued` `.replace_queued` `.cancel` `.history.list` `.add` |
+| A chat to a messenger, to a file, and its subagents (dialogs) | `chat/beside` | Go on in Telegram and others (`/handoff`), save as Markdown, HTML or JSON (`/save`), what the subagents of a finished chat did, with their messages | `handoff.request` `.state`, `session.export`, `session.subagents` (our own) |
 | Composer menus | `chat/composer` `complete` `attach` | Model, effort, speed (Fast and Ultrafast, only where the model has them), approval mode, folder, `/` and `@` completion, pictures and files | `model.options`, `config.set` `.get`, `complete.slash` `.path`, `image.attach_bytes`, `file.attach`, `slash.exec` |
 | Approval, question, secret | `chat/asks` | Once, session, always, deny; choices and several answers; hidden text | requests `srq-…` of the server |
 | Sidebar | `shell/sidebar` | Sessions by date, project, profile or status; search, pin, archive, rename, delete | `/api/profiles/sessions`, `/api/sessions/search`, `/api/sessions/ID`, `sessions.changed` |
@@ -31,18 +33,22 @@ A call marked with * has no answer from `bhermes serve` yet: see `docs/desktop-p
 | Settings: accounts, API keys, own endpoints, keys for tools | `screens/settings_providers` | Sign-in with a code, in the browser, or by a command; several accounts | `/api/providers/…`, `/api/env…` |
 | Settings: appearance, notifications | `screens/settings_look` | Kept by the window itself | none |
 | Saved logins | `screens/settings_vault` | List, add, change, lock, remove | `vault.…` |
-| Settings: archived chats, backup, about, uninstall | `screens/settings_more` | Restore asks first. A backup is moved to another computer by copying its file | `/api/sessions…`, `/api/ops/backup` `import`, `/api/status` |
+| Settings: archived chats, backup, about, uninstall | `screens/settings_more` | Restore asks first | `/api/sessions…`, `/api/ops/backup` `import`, `/api/status` |
+| Move to another computer | `screens/transfer` | Pack agents into one file, load one, take the move back. Keys only when asked for, closed with a passphrase | `/api/ops/transfer/…`, `/api/ops/backup/download` |
+| Settings: subagents and their routes | `screens/settings_routing` | Which model, account or other program does which kind of work | `/api/delegation/…` |
 | First start | `screens/setup` | Account, key, own server or another computer, then the model | `setup.status`, `/api/providers/…`, `/api/model/…` |
-| Updates | `screens/updates` | New changes, install, restart. Only where the program runs from its source folder | `/api/hermes/update…` |
+| Updates | `screens/updates` | Main line, releases or previews; new changes, install, stop, restart; says when chats are still at work. Only where the program runs from its source folder | `/api/hermes/update…` |
 | Routines and Cron | `screens/routines*` `work_when` | List with next run, page of one with its runs, form, templates, run now, pause, delete | `/api/cron/jobs…` `blueprints…` `delivery-targets`, `cron.changed` |
 | Messaging | `screens/messaging` | Platforms, keys, test, switch, pairing requests, approved people, gateway, sign-in with a code for Telegram, WhatsApp and Photon | `/api/messaging/platforms…`, `/api/pairing…`, `/api/gateway/…` |
 | Webhooks | `screens/webhooks` | List, create with a secret shown once, switch, delete | `/api/webhooks…` |
 | Inbox | `screens/inbox` | Results of routines and chats, unread, mark as read | `inbox.list` `.read`, `inbox.changed` |
 | Command center | `screens/command` | Server and gateway state, logs; tokens and cost; doctor, security check, backup | `/api/status` `logs` `analytics/usage`, `/api/ops/…`, `/api/actions/ID/status` |
 | Voice (composer, strip, page, Settings: voice) | `voice` `sound_run` `sound/` | Dictation, live conversation with its strip over the field (level, words, mute, end), reading an answer or every answer aloud, the wake word, engine, microphone and loudspeaker, a sound test. Sound runs in a helper program of the system. A conversation asks for approvals in the window, never by voice | `voice.live.…`, `voice.live` event, `wake.…`, `wake.detected`, `/api/audio/…`, `/api/config` |
-| Board | `screens/board*` | Columns with cards to drag, page of a card, new task, several boards, who decides. It asks the server every few seconds | `/api/plugins/kanban/…` |
+| Board | `screens/board*` | Columns with cards to drag, page of a card, new task, several boards, who decides. It asks the server every few seconds. What ends is told as a toast and a system notification (`screens/board_news`) | `/api/plugins/kanban/…`, `…/news` (our own) |
+| Group chats | `screens/groups*` | Rooms of several agents and the person: who speaks when, limits, approvals, files, stop, retry, working folder, a member from another machine by code | `groups.…`, `groups.changed` |
+| Pets: overlay, gallery, making one | `screens/pets*` | Seven of our own, drawn by the program; adopt, rename, remove, save, size by steps, make one with a picture model. It sits over the message field | `pet.…` |
 
-Missing of these: downloading and running local models (`/api/local-models/…`), sending a backup to another machine through a service, update channels.
+Missing of these: downloading and running local models (`/api/local-models/…`); a pet in a window of its own; a move straight from machine to machine (it goes by file); a room whose members on other machines also get the files.
 
 ## Built, group 2: agents and what they can do
 
@@ -57,9 +63,9 @@ Missing of these: downloading and running local models (`/api/local-models/…`)
 | MCP servers `capabilities/mcp` | `capabilities_mcp` | List, add, test, sign in, tools of each, edit as JSON, log | `/api/mcp/…`, `reload.mcp` |
 | Plugins `capabilities/plugins` | `capabilities_plugins` `_waiting` | What one may run before it is switched on, its keys and its settings, install, update, remove | `/api/dashboard/agent-plugins…` |
 | Learning `learning` | `screens/learning` | Notes: change, forget; what waits: keep, drop; upkeep of skills: pause, run, take back | `/api/memory…`, `/api/curator…`, `/api/learning/node`, `/api/skills/archived` `restore` (our own) |
-| Star map `starmap` | `screens/starmap` | Skills and memories over time; zoom, play, read, change, forget, share as a code | `/api/learning/graph` `node` |
+| Star map `starmap` | `screens/starmap` | Skills and memories over time; zoom, play, read, change, forget, share as a code that the original reads too (`starmap_code`) | `/api/learning/graph` `node` |
 
-Missing: changes of skills that wait for approval; settings of a plugin beyond its keys; codes of the original's star map (ours are `BHMAP1.`); what a finished chat's subagents did.
+Missing: changes of skills that wait for approval; settings of a plugin beyond its keys.
 
 ## Quick entry and HUD
 
@@ -67,8 +73,7 @@ A small window opened by a global key, and a transcript that floats above other 
 
 ## Left out on purpose
 
-- Pets: overlay, settings, generation (`pet.*`).
 - What needs the hosted services of Nous Research: billing and plans (`billing.*`, `subscription.*`), the free tier (`free_tier.*`), the portal sign-in and portal pages, Hermes Cloud machines, Hermes Mail (`hermes_mail.*`), hosted connectors (`connectors.*`), the bot relay (`bot_relay.*`), shared metrics (`shared_metrics.*`), sending diagnostics to Nous, and the tips and offers that lead to them (`discovery`).
 - The retirement page of old builds.
-- Group chats between agents (`groups.*`), the remote display: this server has none of them.
+- The remote display, the wake word and live voice: this server has none of them.
 - Logos and artwork of Nous Research.

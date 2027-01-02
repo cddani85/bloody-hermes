@@ -58,6 +58,8 @@ export function start(h, args, env = {}) {
   const p = spawn(BIN, args, { cwd: h.work, env: { ...base(h.dir), BHERMES_HOME: h.dir, ...env } })
   p.out = ''; p.err = ''
   p.stdout.on('data', d => p.out += d); p.stderr.on('data', d => p.err += d)
+  // A check that ends early leaves no server behind.
+  process.on('exit', () => p.kill())
   p.gone = new Promise(r => p.on('exit', (c, s) => { p.code = c ?? s; r(p.code) }))
   return p
 }
