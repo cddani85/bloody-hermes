@@ -1,0 +1,117 @@
+/// How far a model is while the engine loads it. The engine tells it as a stream; `curl` writes the
+/// stream to a file and the keeper reads what is new. The shares of the steps are Hermes Agent's
+/// (MIT, Nous Research).
+namespace bhermes
+
+/// What was read of the stream so far, and the models that load now: percent, step, last word.
+pub struct LmEar { pub at: u64 = 0, pub rest: str = "", pub rows: Vec<LmLoad> = [], pub said: str = "" }
+pub struct LmLoad { pub id: str, pub stage: str = "", pub value: f64 = 0.0, pub percent: i64 = 0, pub at: i64 = 0 }
+
+priv const LM_TEXT_SHARE: f64 = 0.85
+
+/// Starts to listen. An engine that is too old for it answers with an error, and nothing shows.
+pub fn lm_listen(c: Config, p: LmPoint) -> LmEar needs { std.sys.Fs, std.sys.Process } {
+    let dir = lm_dir(c)
+    let _ = write_private_server("$dir/loading.json", "{}")
+    let _ = write_private_server("$dir/load.sse", "")
+    // The key stays off the command line, where every user of the machine could read it.
+    let _ = write_private_server("$dir/load.curl", "url = \"${p.base[..p.base.len() - 3]}/models/sse\"\nheader = \"Authorization: Bearer ${p.key}\"\nsilent\nno-buffer\nfail\nnoproxy = \"127.0.0.1\"\n")
+    let cmd = std.sys.argv_command([lm_curl(c, "").program, "-q", "-K", "$dir/load.curl"])
+    // It ends by itself: with the engine its connection ends.
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: "$dir/load.sse", append: true }, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) {
+        .Ok(child) => {
+            match child.detach() {
+                .Ok(_) => {}
+                .Err(e) => {
+                    let std.sys.IoDetachError { child, error: _ } = move e
+                    child.abort()
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    LmEar {}
+}
+
+/// Takes in what the engine told since the last look.
+pub fn lm_hear(c: Config, mut ear: LmEar) needs { std.sys.Fs, std.sys.Clock } {
+    let file = "${lm_dir(c)}/load.sse"
+    let size = lm_size(file).to_u64()
+    if size > ear.at {
+        let all = std.sys.Fs.read(file) ?? []
+        if all.len() > ear.at { ear.rest.push(std.text.from_utf8_lossy(all[ear.at..].to_vec())) }
+        ear.at = all.len()
+        // The writer only ever appends, so the file can be emptied under it.
+        if ear.at > 1_000_000 {
+            let _: Option<()> = try std.sys.Fs.write(file, [])
+            ear.at = 0
+        }
+        lm_hear_text(mut ear, now_s())
+    }
+    let now = now_s()
+    let left: Vec<LmLoad> = []
+    for r in ear.rows { if now - r.at < 120 { left.push(r.clone()) } }
+    ear.rows = left
+    let o = Obj.new()
+    for r in ear.rows { o.raw(r.id, "{\"stage\":${js(r.stage)},\"value\":${r.value},\"percent\":${r.percent}}") }
+    let said = o.done()
+    if said != ear.said {
+        let _ = write_private_server("${lm_dir(c)}/loading.json", said)
+        ear.said = said
+    }
+}
+
+priv fn lm_hear_text(mut ear: LmEar, now: i64) {
+    let lines = ear.rest.clone().split("\n")
+    // The last line may be half there.
+    ear.rest = lines[lines.len() - 1].clone()
+    for i in 0..lines.len() - 1 {
+        let l = lines[i].trim()
+        if !l.starts_with("data:") { continue }
+        let m = json_of(l[5..].trim())
+        let id = arg_str(m, "model", "")
+        let data = json_member(m, "data")
+        let what = arg_str(m, "event", "")
+        let status = arg_str(data, "status", "")
+        if id.is_empty() || !is_one(what, ["status_change", "model_status", "model_remove"]) { continue }
+        let old = [r.clone() for r in ear.rows.clone() if r.id == id]
+        ear.rows = [r.clone() for r in ear.rows.clone() if r.id != id]
+        if status != "loading" || what == "model_remove" { continue }
+        let row = if old.is_empty() { LmLoad { id, at: now } } else { old[0].clone() }
+        row.at = now
+        let pr = json_member(data, "progress")
+        let value = json_member(pr, "value").as_f64()
+        let stage = arg_str(pr, "current", "")
+        if !stage.is_empty() && value is .Some(v) {
+            row.stage = stage.clone()
+            row.value = v
+            row.percent = lm_share(arg_list(pr, "stages"), stage, v)
+        }
+        ear.rows.push(row)
+    }
+}
+
+/// One number for all steps: most of the time goes to the model itself.
+priv fn lm_share(stages: Vec<str>, now: str, value: f64) -> i64 {
+    let at = 0.0
+    if stages.len() > 1 && stages.contains(now) {
+        let extras = [true for s in stages if s != "text_model"].len()
+        let each = if extras == 0 { 0.0 } else { (1.0 - LM_TEXT_SHARE) / extras.to_f64() }
+        for s in stages {
+            let share = if s == "text_model" { LM_TEXT_SHARE } else { each }
+            if s == now { return std.num.clamp(((at + share * value) * 100.0 + 0.5).to_i64(), 0, 100) }
+            at += share
+        }
+    }
+    std.num.clamp((value * 100.0 + 0.5).to_i64(), 0, 100)
+}
+
+test "the engine's words become one percentage" {
+    let e = LmEar {}
+    e.rest = "data: {\"model\":\"a\",\"event\":\"model_status\",\"data\":{\"status\":\"loading\",\"progress\":{\"stages\":[\"text_model\",\"mmproj\"],\"current\":\"text_model\",\"value\":0.5}}}\n\ndata: {\"model\":\"b\",\"event\":\"mod"
+    lm_hear_text(mut e, 5)
+    assert e.rows.len() == 1 && e.rows[0].percent == 43 && e.rest.starts_with("data: {\"model\":\"b\"")
+    e.rest.push("el_status\",\"data\":{\"status\":\"loading\",\"progress\":{\"stages\":[\"text_model\",\"mmproj\"],\"current\":\"mmproj\",\"value\":1}}}\ndata: {\"model\":\"a\",\"event\":\"model_status\",\"data\":{\"status\":\"loaded\"}}\n")
+    lm_hear_text(mut e, 6)
+    assert e.rows.len() == 1 && e.rows[0].id == "b" && e.rows[0].percent == 100
+}

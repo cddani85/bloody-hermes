@@ -58,6 +58,8 @@ priv struct Cdp {
     held: Vec<HeldReply> = []
     hidden: Vec<str> = []
     hidden_at: u64 = 0
+    /// The live picture of a tab for a person: see `page_server.blood`.
+    shot: PageShot = PageShot {}
 }
 
 priv struct HeldReply { client: u64, rid: i64, session: str, json: str }
@@ -304,6 +306,10 @@ priv fn on_event(mut b: Cdp, method: str, session: str, p: std.json.Value) needs
             }
             b.dialogs.push(d)
         }
+        "Page.screencastFrame" => shot_frame(mut b.shot, session, p, now_ns())
+        // A page that replaces another brings a new renderer, which sends no pictures by itself.
+        "Page.domContentEventFired" | "Page.loadEventFired" => if session == b.shot.session { b.shot.on = "" }
+        "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => shot_console(mut b.shot, session, method, p)
         "Page.javascriptDialogClosed" => b.dialogs.retain({ d => d.session != session })
         "Page.frameNavigated" => {
             if !jtext(p, "frame.parentId").is_empty() { return }
@@ -677,6 +683,70 @@ priv fn serve_line(mut b: Cdp, client: u64, line: str) -> Asked needs { std.sys.
             }
             reply(mut b, client, rid, json_array(rows))
         }
+        "shot" => match need_tab(mut b) {
+            .Ok(s) => {
+                let (w, h, k) = (std.num.clamp(arg_i64(a, "w", 800), 100, 4000), std.num.clamp(arg_i64(a, "h", 600), 100, 4000), std.num.clamp(jget(a, "scale").as_f64() ?? 1.0, 0.5, 3.0))
+                let on = "$s|$w|$h|$k"
+                if b.shot.on != on {
+                    b.shot.session = s.clone()
+                    b.shot.on = on
+                    b.shot.data = ""
+                    b.shot.raw = ""
+                    b.shot.ack = 0
+                    let (pw, ph) = ((w.to_f64() * k).to_i64(), (h.to_f64() * k).to_i64())
+                    for x in [("Runtime.enable", "{}"), ("Page.stopScreencast", "{}"), ("Emulation.setDeviceMetricsOverride", "{\"width\":$w,\"height\":$h,\"deviceScaleFactor\":$k,\"mobile\":false}"), ("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":82,\"maxWidth\":$pw,\"maxHeight\":$ph}")] {
+                        cdp_send(mut b, Waiting { client: 0, rid: 0, session: s.clone(), method: x.0.clone(), until: now_ns() + CDP_WAIT }, x.1)
+                    }
+                }
+                // The pictures of a moving page have one pixel to a point. Once it stands still a sharper one follows.
+                let asks_now = [true for d in b.dialogs if d.session == s].contains(true)
+                if k > 1.0 && !b.shot.sharp && !b.shot.data.is_empty() && !asks_now && now_ns() - b.shot.at > 250_000_000 {
+                    b.shot.sharp = true
+                    if cdp_call(mut b, s, "Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":88}") is .Ok(v) && b.shot.sharp && !jtext(v, "data").is_empty() {
+                        b.shot.data = jtext(v, "data")
+                        b.shot.n += 1
+                    }
+                }
+                // Titles change without an event.
+                if now_ns() - b.shot.asked > 250_000_000 {
+                    b.shot.asked = now_ns()
+                    if cdp_call(mut b, "", "Target.getTargetInfo", "{\"targetId\":${std.json.encode<str>(b.current)}}") is .Ok(v) && tab_of(b, b.current) is .Some(i) {
+                        b.tabs[i].title = jtext(v, "targetInfo.title")
+                        b.tabs[i].url = jtext(v, "targetInfo.url")
+                    }
+                }
+                let o = Obj.new()
+                if tab_of(b, b.current) is .Some(i) {
+                    o.text("url", b.tabs[i].url)
+                    o.text("title", b.tabs[i].title)
+                }
+                let n: i64 = 0
+                for t in b.tabs { if t.parent.is_empty() { n += 1 } }
+                o.num("tabs", n)
+                o.flag("loading", b.running.len() > 0 && now_ns() - std.num.min(b.net_at, now_ns()) < 5_000_000_000)
+                o.text("blocked", b.blocked)
+                o.num("console", b.shot.lines.len().to_i64())
+                o.num("errors", b.shot.errors)
+                let asks = "null"
+                for d in b.dialogs { if d.session == s { asks = dialog_json(d) } }
+                o.raw("dialog", asks)
+                o.num("files", b.downloads.len().to_i64())
+                o.num("n", b.shot.n)
+                o.num("w", w)
+                o.num("h", h)
+                if b.shot.n > arg_i64(a, "after", 0) && !b.shot.data.is_empty() {
+                    o.text("data", b.shot.data)
+                    // The next picture comes when this one has been taken: a slow window slows the page's pictures.
+                    if b.shot.ack > 0 { cdp_send(mut b, Waiting { client: 0, rid: 0, session: s.clone(), method: "Page.screencastFrameAck", until: now_ns() + CDP_WAIT }, "{\"sessionId\":${b.shot.ack}}"); b.shot.ack = 0 }
+                }
+                reply(mut b, client, rid, o.done())
+            }
+            .Err(e) => reply_error(mut b, client, rid, e)
+        }
+        "console" => {
+            reply(mut b, client, rid, json_array(b.shot.lines))
+            if arg_bool(a, "clear", false) { b.shot.lines = []; b.shot.errors = 0 }
+        }
         "blocked" => reply(mut b, client, rid, std.json.encode<str>(b.blocked))
         "check_url" => match page_refusal(b, arg_str(a, "url", "")) {
             .Some(why) => reply_error(mut b, client, rid, why)
@@ -786,7 +856,7 @@ priv fn cookies_left(c: Config, url: str) -> i64 needs { Sys, std.sys.TlsRoots, 
     n
 }
 
-priv fn start_local(c: Config, key: str) -> std.Result<Started, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn start_local(c: Config, key: str, shown: bool) -> std.Result<Started, str> needs { Sys } {
     let .Some(exe) = find_browser(c) else { return .Err("No Chromium-based browser was found. Install Chrome or Chromium, or set browser.executable_path in config.yaml.") }
     let set = c.at("browser.user_data_dir", "")
     let profile = if set.is_empty() { "${browser_dir(c)}/$key.profile" } else { full_path(c, c.user_home, set) }
@@ -795,7 +865,7 @@ priv fn start_local(c: Config, key: str) -> std.Result<Started, str> needs { std
     let _: Option<()> = try std.sys.Fs.remove("$profile/DevToolsActivePort")
     let cmd = std.sys.command(exe)
     cmd.args = ["--remote-debugging-port=0", "--user-data-dir=$profile", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-sync", BASE_FEATURES, "--disable-component-extensions-with-background-pages", "--disable-domain-reliability", "--no-pings", "--password-store=basic"]
-    if !shows_window(c) {
+    if !shown {
         cmd.args.push("--headless=new")
         cmd.args.push("--mute-audio")
     }
@@ -805,7 +875,7 @@ priv fn start_local(c: Config, key: str) -> std.Result<Started, str> needs { std
     if !refused.is_empty() { return .Err(refused) }
     cmd.args = args
     cmd.args.push("about:blank")
-    cmd.env = .Some(plain_env(c))
+    cmd.env = .Some(if shown { bd_with(c, plain_env(c)) } else { plain_env(c) })
     let log = std.sys.Stream.File { path: "${browser_dir(c)}/$key.chrome.log" }
     let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: log, own_group: true, reset_sigpipe: true }) {
         .Ok(x) => x
@@ -866,12 +936,12 @@ pub fn run_browser_daemon(c: Config, sig: i32) -> u8
     let note = ""
     let began: std.Result<Started, str> = if job.backend == "cdp" {
         match cdp_ws_url(job.cdp) { .Ok(u) => .Ok(Started { child: .None, url: u }), .Err(e) => .Err(e) }
-    } else if job.backend == "local" { start_local(c, job.key) } else if job.backend == "lightpanda" { start_panda(c, job.key, true) } else if job.backend == "real" {
+    } else if job.backend == "local" { start_local(c, job.key, bd_headed(c) && job.sid != PAGE_SID) } else if job.backend == "lightpanda" { start_panda(c, job.key, true) } else if job.backend == "real" {
         match start_real(c, job.key, job.sid) {
             .Ok(x) => .Ok(move x)
             .Err(e) => {
                 note = "$REAL_MARK$e Using a fresh browser without the user's logins for this session instead; tell the user if the task needs their accounts."
-                start_local(c, job.key)
+                start_local(c, job.key, bd_headed(c) && job.sid != PAGE_SID)
             }
         }
     } else {
@@ -879,7 +949,7 @@ pub fn run_browser_daemon(c: Config, sig: i32) -> u8
             .Ok(x) => .Ok(Started { child: .None, url: x.1, cloud: job.backend.clone(), cloud_id: x.0 })
             .Err(e) => {
                 note = "The cloud browser (${job.backend}) could not be started, so this ran in a local browser on this machine's own network instead. Tell the user. Reason: ${mask_keys(e)}"
-                start_local(c, job.key)
+                start_local(c, job.key, bd_headed(c) && job.sid != PAGE_SID)
             }
         }
     }

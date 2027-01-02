@@ -37,19 +37,22 @@ that only the original's contract has it. The status comes from calling each one
   takes one in from there (the original moves the file through the request): its hooks, allowed commands, plugins, MCP servers and routines come
   switched off, and the answer's `left_out` names them. `profiles.configure` also takes `display_name`, the rows of `plugins.manage` have `powers`
   and `requires_env`, and `/api/logs?file=mcp-stderr` is what the MCP servers wrote.
-- Ours, for the app in `desktop/`: `session.subagents {session_id, subagent_id?}` lists what ran under a stored chat, or gives the messages of one of them.
-  `GET /api/plugins/kanban/news?since=BOARD:N,…` tells what ended on the boards (cards done, blocked, given up, crashed, out of time) since those numbers, for notifications.
-  `session.interrupt {hold_queue: true}` stops the turn and leaves the waiting messages alone; `session.resume` then shows them in `queue` and `queue_held`.
-  `handoff.request` answers at once and says in `gateway_running` whether a gateway runs that will take the chat's next message.
-- Moving to another machine: `POST /api/ops/transfer/pack {profiles, keys, passphrase}` makes a file, `/api/ops/transfer/chunk` loads one up and
-  `/api/ops/transfer/restore` puts it in place. A file with keys is always encrypted, and only made when `keys` is true and a passphrase of 12 characters or more is given.
+- A web page in the window (ours): `page.open {url, cwd}`, `page.frame {w, h, scale, after, said}` (waits up to 1.5 seconds for a newer picture; JPEG in `data`),
+  `page.input {events}`, `page.go {action}`, `page.console`, `.tabs`, `.copy`, `.files` and `.close`. The server runs a Chromium for it, and the agent's
+  `desktop_preview`, `drive_preview` and `annotate_preview` work on the same page. `page.plugin {name}` shows the page of an enabled plugin from a dashboard
+  on a port of this computer, in a second Chromium that the agent's tools do not reach; the calls for it have `of: "plugin"`.
+- The screen of the bot (ours): `display.frame {after}`, `display.input {events}` and `display.leave` give a native window what the original sends over `/api/display/ws`.
+  Nobody can press a key there before `display.lease.acquire`, and the agent is refused the screen until `display.lease.release`.
+- Local models: the routes of `/api/local-models/…` with the original's shapes. The engine is llama.cpp's own build, fetched from its releases and checked against a
+  SHA-256 in the program; a model is checked against the one Hugging Face gives for it.
+- `GET /api/desktop-plugins` (ours) lists the plugins for the window of Hermes's own app. They are ES modules for its web view and React, so each has `runs: false`.
 - Events: `{"method":"event","params":{"type","session_id","payload","seq"}}`, numbered per session. `session.events.since` replays what a client missed.
 - Questions to the user are requests from the server with ids `srq-...`, sent to clients that called `client.capabilities {server_requests: true}`. The first answer
   counts, then `request.cancel` closes the question for the others.
 
 ## RPC methods
 
-200 yes, 8 fixed answers, 114 no. Of the 246 that the desktop app calls itself: 159 yes, 8 fixed, 79 no.
+222 yes, 8 fixed answers, 92 no. Of the 246 that the desktop app calls itself: 177 yes, 8 fixed, 61 no.
 
 | Method | Uses | Status |
 |---|---|---|
@@ -106,7 +109,7 @@ that only the original's contract has it. The status comes from calling each one
 | connection.respond | 4 | no (connectors) |
 | connectors.connect | 4 | no (connectors) |
 | connectors.operation.wake | 4 | no (connectors) |
-| display.status | 4 | no (the remote display) |
+| display.status | 4 | yes |
 | groups.attachment.download | 4 | yes |
 | groups.state | 4 | yes |
 | i18n.catalog | 4 | fixed answer |
@@ -124,7 +127,7 @@ that only the original's contract has it. The status comes from calling each one
 | client.activity | 3 | fixed answer |
 | command.dispatch | 3 | yes |
 | connectors.operation.status | 3 | no (connectors) |
-| display.observe | 3 | no (the remote display) |
+| display.observe | 3 | yes |
 | groups.approve | 3 | yes |
 | groups.attachment.upload | 3 | yes |
 | groups.discard | 3 | yes |
@@ -159,8 +162,8 @@ that only the original's contract has it. The status comes from calling each one
 | client.hello | 2 | no (only for clients that take a server with `session_authority` up again after a break; this one replays with `session.events.since`) |
 | connection.sign_in | 2 | no (connectors) |
 | cron.manage | 2 | yes |
-| display.start | 2 | no (the remote display) |
-| display.thumbnail | 2 | no (the remote display) |
+| display.start | 2 | yes |
+| display.thumbnail | 2 | yes |
 | free_tier.ack_notice | 2 | no (the free tier) |
 | free_tier.challenge_result | 2 | no (the free tier) |
 | free_tier.provision | 2 | no (the free tier) |
@@ -179,7 +182,7 @@ that only the original's contract has it. The status comes from calling each one
 | pet.remove | 2 | yes |
 | pet.rename | 2 | yes |
 | pet.select | 2 | yes |
-| preview.restart | 2 | no (the preview) |
+| preview.restart | 2 | yes (without `preview.restart.progress`) |
 | process.stop | 2 | yes |
 | projects.add_folder | 2 | yes |
 | projects.delete | 2 | yes |
@@ -201,9 +204,9 @@ that only the original's contract has it. The status comes from calling each one
 | shared_metrics.status | 2 | no (shared metrics) |
 | shared_metrics.update_run | 2 | no (shared metrics) |
 | vault.list | 2 | yes |
-| vault.preview.fill | 2 | no (the vault) |
+| vault.preview.fill | 2 | yes (into the page in the panel Preview; logins only) |
 | vault.sources | 2 | yes |
-| vault.unlock | 2 | no (the vault) |
+| vault.unlock | 2 | yes |
 | wake.feed | 2 | yes |
 | wake.start | 2 | yes |
 | wake.status | 2 | yes |
@@ -223,11 +226,11 @@ that only the original's contract has it. The status comes from calling each one
 | connectors.policy.get | 1 | no (connectors) |
 | connectors.policy.set | 1 | no (connectors) |
 | connectors.tools | 1 | no (connectors) |
-| diagnostics.share_nous | 1 | no (diagnostics) |
-| display.install | 1 | no (the remote display) |
-| display.lease.acquire | 1 | no (the remote display) |
-| display.lease.release | 1 | no (the remote display) |
-| display.switchSandboxImage | 1 | no (the remote display) |
+| diagnostics.share_nous | 1 | no (Nous Research's own service) |
+| display.install | 1 | yes, with `confirm: true` |
+| display.lease.acquire | 1 | yes |
+| display.lease.release | 1 | yes |
+| display.switchSandboxImage | 1 | no (a screen inside a Docker or SSH sandbox) |
 | free_tier.claim_nudge | 1 | no (the free tier) |
 | gateway.capabilities | 1 | fixed answer |
 | groups.continue | 1 | yes |
@@ -254,7 +257,7 @@ that only the original's contract has it. The status comes from calling each one
 | message.react | 1 | yes |
 | onboarding.set_run | 1 | no (as above) |
 | onboarding.skip | 1 | no (as above) |
-| pdf.attach | 1 | no (turns pages into pictures; attach the PDF as a file, and its text is read) |
+| pdf.attach | 1 | yes (with poppler's `pdftoppm`) |
 | pet.cancel | 1 | yes |
 | pet.disable | 1 | yes |
 | pet.export | 1 | yes |
@@ -295,7 +298,7 @@ that only the original's contract has it. The status comes from calling each one
 | vault.add | 1 | yes |
 | vault.lock | 1 | yes |
 | vault.remove | 1 | yes |
-| vault.source.set | 1 | no (the vault) |
+| vault.source.set | 1 | yes |
 | vault.update | 1 | yes |
 | wake.pause | 1 | yes |
 | wake.resume | 1 | yes |
@@ -313,7 +316,7 @@ that only the original's contract has it. The status comes from calling each one
 | cron.submit | 0 | no (between the parts of the original's own server, no app calls it) |
 | delegation.pause | 0 | yes |
 | delegation.status | 0 | yes |
-| display.stop | 0 | no (the remote display) |
+| display.stop | 0 | yes |
 | image.render | 0 | no (only in the original's contract) |
 | input.detect_drop | 0 | no (only in the original's contract) |
 | insights.get | 0 | yes |
@@ -398,8 +401,8 @@ that only the original's contract has it. The status comes from calling each one
 | session.usage | 6 | yes |
 | connection.request | 5 | no |
 | setup.ready | 5 | no |
-| display.lease | 4 | no |
-| display.status | 4 | no |
+| display.lease | 4 | yes |
+| display.status | 4 | yes |
 | message.delta | 4 | yes |
 | pet.changed | 4 | yes |
 | skin.changed | 4 | yes |
@@ -432,7 +435,7 @@ that only the original's contract has it. The status comes from calling each one
 | moa.reference | 2 | no |
 | plugin.card | 2 | no |
 | plugins.changed | 2 | no |
-| preview.open | 2 | no |
+| preview.open | 2 | yes |
 | reaction | 2 | no |
 | subagent.progress | 2 | no |
 | subagent.thinking | 2 | no |
@@ -443,8 +446,8 @@ that only the original's contract has it. The status comes from calling each one
 | bot_relay.outbox.pending | 1 | no |
 | browser.progress | 1 | no |
 | btw.complete | 1 | yes |
-| display.install.done | 1 | no |
-| display.install.log | 1 | no |
+| display.install.done | 1 | yes |
+| display.install.log | 1 | yes |
 | groups.changed | 1 | yes |
 | model_catalog.changed | 1 | no |
 | pairing.changed | 1 | no |
@@ -452,8 +455,8 @@ that only the original's contract has it. The status comes from calling each one
 | pet.generate.progress | 1 | yes |
 | pet.hatch.progress | 1 | yes |
 | platforms.changed | 1 | no |
-| preview.close | 1 | no |
-| preview.restart.complete | 1 | no |
+| preview.close | 1 | yes |
+| preview.restart.complete | 1 | yes |
 | preview.restart.progress | 1 | no |
 | prompt.suggestion | 1 | no |
 | session.control.update | 1 | yes |
@@ -482,24 +485,24 @@ that only the original's contract has it. The status comes from calling each one
 | device.exec | 4 | no |
 | device.authorize | 3 | no |
 | plugin.request | 3 | no |
-| preview.act | 3 | no |
+| preview.act | 3 | no (the page is driven on the server: `page.*`) |
 | setup_beat | 3 | no |
 | theme.pick | 3 | no |
-| display.install.sudo | 2 | no |
-| vault.code | 2 | no |
-| vault.save_login | 2 | no |
-| vault.unlock_prompt | 2 | no |
+| display.install.sudo | 2 | yes |
+| vault.code | 2 | no (asked as a secret in the chat) |
+| vault.save_login | 2 | no (asked as an approval in the chat) |
+| vault.unlock_prompt | 2 | no (asked as a secret in the chat) |
 | device.cancel | 1 | no |
 | device.release | 1 | no |
-| preview.read | 1 | no |
-| preview.tab | 1 | no |
+| preview.read | 1 | no (the same) |
+| preview.tab | 1 | no (the same) |
 | terminal.read | 1 | no |
 | theme.apply | 1 | no |
 | window.read | 1 | no |
 
 ## REST routes
 
-159 yes, 10 fixed answers, 75 no. Of the 244 that the desktop app calls itself: 159 yes, 10 fixed, 75 no.
+195 yes, 9 fixed answers, 40 no. The desktop app calls all of these itself.
 
 Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` in `/api/providers/oauth` has `cli_login` (the server can have Codex sign in), `cli_missing` (Codex is not installed), `sign_in_label` (the text of the button) and the state of Codex in `subtitle`. Its `start` answers `flow: "cli_login"` with `cli_message`, what the person is told, and runs `bhermes auth codex`. While that waits, `poll` names the sign-in page that Codex opened in `page_url`.
 
@@ -537,7 +540,7 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /auth/native/token | 4 | no (sign-in) |
 | /api/auth/providers | 3 | fixed answer |
 | /api/config/defaults | 3 | yes |
-| /api/display/ws | 3 | no (the remote display) |
+| /api/display/ws | 3 | yes (ours also gives its pictures with `display.frame`) |
 | /api/env | 3 | yes |
 | /api/fs/rename | 3 | yes |
 | /api/fs/{} | 3 | yes |
@@ -580,7 +583,7 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/ops/transfer/pack/discard | 2 | yes |
 | /api/ops/transfer/profiles/undo | 2 | yes |
 | /api/profiles/import | 2 | yes |
-| /api/profiles/sessions/pull-requests | 2 | fixed answer |
+| /api/profiles/sessions/pull-requests | 2 | yes |
 | /api/profiles/{}/soul | 2 | yes |
 | /api/providers/custom-endpoints | 2 | yes |
 | /api/providers/oauth | 2 | yes |
@@ -621,56 +624,56 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/delegation/backends/model_map | 1 | yes |
 | /api/delegation/backends/profile_routes | 1 | yes |
 | /api/delegation/routing | 1 | yes |
-| /api/desktop-plugins/adopt | 1 | no (plugins) |
-| /api/desktop-plugins/reconcile | 1 | no (plugins) |
-| /api/desktop-plugins/root | 1 | no (plugins) |
-| /api/desktop-plugins/{} | 1 | no (plugins) |
+| /api/desktop-plugins/adopt | 1 | no (code for the web view of Hermes's own app) |
+| /api/desktop-plugins/reconcile | 1 | no (code for the web view of Hermes's own app) |
+| /api/desktop-plugins/root | 1 | yes |
+| /api/desktop-plugins/{} | 1 | yes (the text of a plugin; nothing here runs it) |
 | /api/env/reveal | 1 | yes |
 | /api/files/mkdir | 1 | yes |
-| /api/files/stream | 1 | no |
-| /api/files/ticket | 1 | no |
+| /api/files/stream | 1 | yes |
+| /api/files/ticket | 1 | yes |
 | /api/fs/export-report | 1 | yes |
 | /api/fs/write-text | 1 | yes |
 | /api/gateway-connections/{}/oauth | 1 | no (the messaging gateway) |
 | /api/gateway/restart | 1 | yes |
 | /api/git/file-diff | 1 | yes |
-| /api/git/github-pr | 1 | no (git review) |
+| /api/git/github-pr | 1 | yes |
 | /api/hermes/update/active-work | 1 | yes |
 | /api/hermes/update/cancel | 1 | yes |
 | /api/hermes/update/channel | 1 | yes |
 | /api/learning/graph | 1 | yes |
-| /api/linear/issue | 1 | no (Linear) |
-| /api/local-models/activate | 1 | no (local models) |
-| /api/local-models/catalog | 1 | no (local models) |
-| /api/local-models/download | 1 | no (local models) |
-| /api/local-models/download-browsed | 1 | no (local models) |
-| /api/local-models/download/pause | 1 | no (local models) |
-| /api/local-models/download/resume | 1 | no (local models) |
-| /api/local-models/eject | 1 | no (local models) |
-| /api/local-models/hardware | 1 | no (local models) |
-| /api/local-models/jobs | 1 | no (local models) |
-| /api/local-models/jobs/{} | 1 | no (local models) |
-| /api/local-models/models/{} | 1 | no (local models) |
-| /api/local-models/quickstart | 1 | no (local models) |
-| /api/local-models/runtime/install | 1 | no (local models) |
-| /api/local-models/search | 1 | no (local models) |
-| /api/local-models/search/files | 1 | no (local models) |
-| /api/local-models/server | 1 | no (local models) |
-| /api/local-models/sideload | 1 | no (local models) |
-| /api/local-models/status | 1 | no (local models) |
+| /api/linear/issue | 1 | yes |
+| /api/local-models/activate | 1 | yes |
+| /api/local-models/catalog | 1 | yes |
+| /api/local-models/download | 1 | yes |
+| /api/local-models/download-browsed | 1 | yes |
+| /api/local-models/download/pause | 1 | yes |
+| /api/local-models/download/resume | 1 | yes |
+| /api/local-models/eject | 1 | yes |
+| /api/local-models/hardware | 1 | yes |
+| /api/local-models/jobs | 1 | yes |
+| /api/local-models/jobs/{} | 1 | yes |
+| /api/local-models/models/{} | 1 | yes |
+| /api/local-models/quickstart | 1 | yes |
+| /api/local-models/runtime/install | 1 | yes |
+| /api/local-models/search | 1 | yes |
+| /api/local-models/search/files | 1 | yes |
+| /api/local-models/server | 1 | yes |
+| /api/local-models/sideload | 1 | yes |
+| /api/local-models/status | 1 | yes |
 | /api/mcp/oauth/flows/{} | 1 | yes |
 | /api/mcp/servers/{} | 1 | yes |
 | /api/mcp/servers/{}/sign-out | 1 | yes |
 | /api/mcp/servers/{}/test | 1 | yes |
 | /api/mcp/servers/{}/tools | 1 | yes |
 | /api/media | 1 | yes |
-| /api/media/proxy | 1 | no (remote media) |
+| /api/media/proxy | 1 | yes |
 | /api/memory | 1 | yes |
 | /api/memory/pending | 1 | yes |
 | /api/memory/pending/{}/approve | 1 | yes |
 | /api/memory/pending/{}/discard | 1 | yes |
-| /api/memory/providers/{}/oauth/start | 1 | no (memory providers) |
-| /api/memory/providers/{}/oauth/status | 1 | no (memory providers) |
+| /api/memory/providers/{}/oauth/start | 1 | no (no memory provider of the original has a sign-in either) |
+| /api/memory/providers/{}/oauth/status | 1 | no (no memory provider of the original has a sign-in either) |
 | /api/memory/reset | 1 | yes |
 | /api/messaging/catalog/{}/install | 1 | no (signing in to a chat platform from the app) |
 | /api/messaging/platforms/{} | 1 | yes |
@@ -683,7 +686,7 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/messaging/telegram/onboarding/{}/apply | 1 | yes (needs a server of one's own in TELEGRAM_ONBOARDING_URL) |
 | /api/model/info | 1 | yes |
 | /api/model/recommended-default | 1 | fixed answer |
-| /api/ops/debug-share | 1 | no (reports to Nous Research) |
+| /api/ops/debug-share | 1 | no (it puts logs on a public paste site) |
 | /api/ops/doctor | 1 | yes |
 | /api/ops/security-audit | 1 | yes |
 | /api/pairing | 1 | yes |
@@ -708,7 +711,7 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/providers/oauth/{}/submit | 1 | yes |
 | /api/providers/validate | 1 | yes |
 | /api/sessions/owner-backfill | 1 | fixed answer |
-| /api/sessions/{}/library-items | 1 | no |
+| /api/sessions/{}/library-items | 1 | no (a cache: the app reads the messages) |
 | /api/sessions/{}/messages/around | 1 | yes |
 | /api/sessions/{}/messages/{} | 1 | yes |
 | /api/sessions/{}/mutation-snapshot | 1 | yes |
@@ -723,10 +726,10 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/skills/hub/update | 1 | yes |
 | /api/skills/hub/update-one | 1 | yes |
 | /api/skills/hub/updates | 1 | yes |
-| /api/skills/hub/{} | 1 | no |
+| /api/skills/hub/{} | 1 | no (the beginning of other routes, not one of its own) |
 | /api/skills/lock | 1 | yes |
 | /api/skills/toggle | 1 | yes |
-| /api/tools | 1 | no |
+| /api/tools | 1 | no (the beginning of other routes, not one of its own) |
 | /api/tools/browser/real-profile | 1 | yes |
 | /api/tools/computer-use/permissions/grant | 1 | yes |
 | /api/tools/computer-use/status | 1 | yes |

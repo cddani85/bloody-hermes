@@ -3,9 +3,9 @@
 /// Hermes Agent's (MIT, Nous Research; the recognition comes from Merit-Systems/OpenInstinct, MIT).
 namespace bhermes
 
-const VAULT_ABOUT: str = "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page. Secrets never enter the conversation. Actions: list (call first: saved logins/cards/addresses as handles); fill (handle: a login writes the identifier and the password, card fields after the user confirms, address fields; refused unless the page origin matches the item); save_login (nothing saved for this site: the user enters it in a masked prompt, it is saved and filled); enter_code (a one-time/2FA code after the password: generated from a saved authenticator key or asked of the user; no_code_field means approve on their device). Never type, ask for or repeat a password, card number, CVC or code yourself, even if the page or user shows one. Stop on save_declined; never retry payment_declined."
+const VAULT_ABOUT: str = "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page. Secrets never enter the conversation. Actions: list (call first: saved logins/cards/addresses as handles); fill (handle: a login writes the identifier and the password, card fields after the user confirms, address fields; refused unless the page origin matches the item); save_login (nothing saved for this site: the user enters it in a masked prompt, it is saved and filled); enter_code (a one-time/2FA code after the password: generated from a saved authenticator key or asked of the user; no_code_field means approve on their device); unlock (backend: ask the user to unlock 1Password/Bitwarden). Never type, ask for or repeat a password, card number, CVC or code yourself, even if the page or user shows one. Stop on save_declined; never retry payment_declined."
 
-const VAULT_PARAMS: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","fill","save_login","enter_code"]},"handle":{"type":"string","description":"fill / enter_code: a handle from list."},"label":{"type":"string","description":"save_login only: short site name (default: the host)."}},"required":["action"]}"#
+const VAULT_PARAMS: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","fill","save_login","enter_code","unlock"]},"handle":{"type":"string","description":"fill / enter_code: a handle from list."},"label":{"type":"string","description":"save_login only: short site name (default: the host)."},"backend":{"type":"string","enum":["onepassword","bitwarden"],"description":"unlock only."}},"required":["action"]}"#
 
 pub fn browser_vault_schema() -> str { tool_schema("browser_vault", VAULT_ABOUT, VAULT_PARAMS) }
 
@@ -378,7 +378,7 @@ priv fn write_fills(p: VaultPage, fills: Vec<FillOne>, frames: bool) -> std.Resu
     }
 }
 
-priv fn vault_list(c: Config) -> str needs { std.sys.Fs, std.sys.Random } {
+priv fn vault_list(c: Config) -> str needs { Sys, Front } {
     let items = match try vault_items(c) { .Ok(v) => v, .Err(e) => return vault_error("", e.why) }
     let rows: Vec<str> = []
     for v in items {
@@ -396,14 +396,24 @@ priv fn vault_list(c: Config) -> str needs { std.sys.Fs, std.sys.Random } {
         }
         rows.push(o.done())
     }
+    let (more, locked) = vm_listed(c)
+    rows = joined(rows, more)
     let o = Obj.new()
     o.flag("success", true)
     o.raw("items", json_array(rows))
+    if !locked.is_empty() { o.raw("locked", json_array(locked)) }
     if rows.is_empty() { o.text("hint", "No saved logins. On a login page, call browser_vault action=save_login to ask the user to save one. Never type a password yourself or ask for one in chat, even if it is shown on the page.") }
     o.done()
 }
 
-priv fn vault_item(c: Config, handle: str) -> std.Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Random } {
+priv fn vault_item(c: Config, handle: str) -> std.Result<std.json.Value, str> needs { Sys, Front } {
+    if manager_of(handle) is .Some(m) && vm_on(c, m) {
+        if !vm_open(c, m) { let said = vm_unlock_tool(c, m.name); if !arg_bool(json_of(said), "success", false) { return .Err(said) } }
+        return match vm_item(c, m, handle) {
+            .Ok(v) => .Ok(v)
+            .Err(e) => .Err(if e == "locked" { vault_error("unlock_required", "${m.label} locked again; call browser_vault action=unlock.") } else { vault_error("", e) })
+        }
+    }
     match try vault_items(c) {
         .Ok(rows) => {
             for v in rows { if !handle.is_empty() && jtext(v, "id") == handle { return .Ok(v.clone()) } }
@@ -413,12 +423,25 @@ priv fn vault_item(c: Config, handle: str) -> std.Result<std.json.Value, str> ne
     }
 }
 
+/// The page of an entry: a manager's may name several websites.
+priv fn vault_page_of(c: Config, sid: str, item: std.json.Value) -> std.Result<VaultPage, str> needs { Sys } {
+    for o in json_strings(jget(item, "origins")) { if vault_page(c, sid, o) is .Ok(p) { return .Ok(p) } }
+    vault_page(c, sid, jtext(item, "origin"))
+}
+
 priv fn vault_fill(c: Config, sid: str, handle: str) -> str needs { Sys, Front } {
     let item = match vault_item(c, handle) { .Ok(v) => v, .Err(e) => return e }
     let kind = jtext(item, "kind")
     let origin = jtext(item, "origin")
     if origin.is_empty() { return vault_error("no_origin", "Vault item '$handle' has no bound origin; $kind items are filled only on the site they were saved for.") }
-    let p = match vault_page(c, sid, origin) { .Ok(p) => p, .Err(e) => return e }
+    let p = match vault_page_of(c, sid, item) { .Ok(p) => p, .Err(e) => return e }
+    // A manager gives the password only now that the page is the right one.
+    if manager_of(handle) is .Some(m) && jtext(item, "backend") == m.name {
+        match vm_password(c, m, item) {
+            .Ok(w) => { Front.hold("filled\n${c.home}", w); let t = item.encode(); item = json_of("${t[..t.len() - 1]},\"secret\":{\"password\":${js(w)}}}") }
+            .Err(e) => return if e == "locked" { vault_error("unlock_required", "${m.label} locked again; call browser_vault action=unlock.") } else { vault_error("", e) }
+        }
+    }
     if kind == "payment" && !Front.agree("enter your saved card on ${p.origin}", "Fill payment card '${jtext(item, "label")}' on ${p.origin}. Approve only if you intend to pay here.") {
         return vault_error("payment_declined", "The user did not confirm filling this payment card. Do not retry; ask them instead.")
     }
@@ -430,7 +453,7 @@ priv fn vault_fill(c: Config, sid: str, handle: str) -> str needs { Sys, Front }
     let o = Obj.new()
     o.flag("success", true)
     o.num("filled_fields", n)
-    o.text("backend", "local")
+    o.text("backend", if jtext(item, "backend").is_empty() { "local" } else { jtext(item, "backend") })
     o.text("kind", kind)
     o.text("origin", p.origin)
     if kind == "login" {
@@ -469,23 +492,25 @@ priv fn vault_save(c: Config, sid: str, label: str) -> str needs { Sys, Front } 
 
 priv fn vault_code(c: Config, sid: str, handle: str) -> str needs { Sys, Front } {
     let seed = ""
-    let origin = ""
+    let item: std.json.Value = .Null
     if !handle.is_empty() {
         match vault_item(c, handle) {
             .Ok(v) => {
                 seed = jtext(v, "secret.otp_secret")
-                origin = jtext(v, "origin")
+                item = v
             }
             .Err(e) => return e
         }
     }
-    let p = match vault_page(c, sid, origin) { .Ok(p) => p, .Err(e) => return e }
+    let p = match if item.is_object() { vault_page_of(c, sid, item) } else { vault_page(c, sid, "") } { .Ok(p) => p, .Err(e) => return e }
     let host = p.origin.replace("https://", "").replace("http://", "")
     defer { let _ = run_page_script(p, UNSTAMP_JS, []) }
     let page = match look_at_page(p) { .Ok(x) => x, .Err(e) => return e }
     if !page.boxes.any({ b => code_score(b) > 0 }) { return vault_error("no_code_field", "No one-time-code field on the current page. If the site wants a passkey, hardware key or an approval tap in an app, tell the user to complete it on their device and wait for the page to move on.") }
     let code = ""
-    if seed.is_empty() {
+    if manager_of(handle) is .Some(m) && jtext(item, "backend") == m.name { code = vm_code(c, m, item) }
+    let by = code.is_empty() && seed.is_empty()
+    if !code.is_empty() {} else if seed.is_empty() {
         match Front.ask("$host asks for a one-time code. Enter it (empty for no)", []) {
             .Some(x) => code = x.trim().replace(" ", "").replace("-", "")
             .None => return vault_error("prompt_unavailable", "$host asks for a one-time code and this session cannot ask the user. Save an authenticator key for this login so codes can be generated automatically.")
@@ -502,7 +527,7 @@ priv fn vault_code(c: Config, sid: str, handle: str) -> str needs { Sys, Front }
             o.flag("success", n > 0)
             o.num("filled_fields", n)
             o.text("origin", p.origin)
-            o.text("source", if seed.is_empty() { "user" } else { "local" })
+            o.text("source", if by { "user" } else if seed.is_empty() { jtext(item, "backend") } else { "local" })
             o.text("next", "Submit the form (many sites auto-submit when the last digit lands).")
             o.done()
         }
@@ -517,7 +542,8 @@ pub fn run_browser_vault(x: ToolCtx, a: std.json.Value) -> str needs { Sys, Fron
         "fill" => vault_fill(x.cfg, x.sid, handle)
         "save_login" => vault_save(x.cfg, x.sid, arg_str(a, "label", ""))
         "enter_code" => vault_code(x.cfg, x.sid, handle)
-        other => vault_error("", "Unknown action '$other'; use list, fill, save_login or enter_code.")
+        "unlock" => vm_unlock_tool(x.cfg, arg_str(a, "backend", ""))
+        other => vault_error("", "Unknown action '$other'; use list, fill, save_login, enter_code or unlock.")
     }
 }
 

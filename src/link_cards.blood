@@ -1,0 +1,204 @@
+/// What a link in a chat leads to: a pull request on GitHub, or an issue in Linear. Routes, shapes and
+/// rules are Hermes Agent's (MIT, Nous Research). Only these two sites are asked, and only for a link
+/// that somebody wrote; a key goes to its own site alone.
+namespace bhermes
+
+priv struct CardFail { status: u16, why: str }
+
+priv fn card_url(c: Config, env: str, usual: str) -> str {
+    // Another address is for a server of one's own and for tests.
+    let own = c.secret(env)
+    if own.starts_with("https://") || own.starts_with("http://127.0.0.1:") { no_slash(own) } else { usual.clone() }
+}
+priv fn card_call(a: ApiCall) -> std.Result<(u16, std.json.Value), str> needs { Api } {
+    let q = a.clone()
+    q.timeout_ms = 15_000
+    q.max_bytes = 2_000_000
+    q.headers.push(("User-Agent", "bloody-hermes"))
+    match try Api.call(q) { .Ok(r) => .Ok((r.status, json_of(std.text.from_utf8_lossy(r.body)))), .Err(e) => .Err(e.why) }
+}
+
+/// A description in a few plain words.
+fn card_words(text: str) -> str {
+    let s = clip(text, 20_000)
+    while find_first(s, "<!--") is .Some(i) { let rest = s[i..].clone(); s = match find_first(rest, "-->") { .Some(k) => "${s[..i]} ${rest[k + 3..]}", .None => s[..i].clone() } }
+    s = rx_replace("!\\[[^\\]\\n]{0,256}\\]\\([^)\\s]{0,512}\\)", s, " ")
+    // A link keeps its words.
+    s = rx_replace("\\]\\([^)\\s]{0,512}\\)", s, "\u{1}")
+    while find_first(s, "\u{1}") is .Some(i) {
+        let head: str = s[..i].clone()
+        let open: Option<u64> = try head.rfind("[")
+        s = match open { .Some(k) => "${head[..k]}${head[k + 1..]}${s[i + 1..]}", .None => "$head${s[i + 1..]}" }
+    }
+    s = rx_replace("</?[A-Za-z][^>]{0,256}>", s, " ")
+    let out: Vec<str> = []
+    for l in std.text.lines(s) { if !l.trim_start().starts_with("#") { for w in std.text.split_whitespace(l.replace("**", "").replace("__", "").replace("`", "")) { out.push(w.clone()) } } }
+    let all = std.text.join(out, " ")
+    if all.len() <= 280 { return all }
+    let cut = clip(all, 280)
+    let at: Option<u64> = try cut.rfind(" ")
+    "${cut[..at ?? cut.len()].trim_end()}…"
+}
+priv fn find_first(s: str, w: str) -> Option<u64> { let i: Option<u64> = try s.find(w); i }
+
+priv fn pr_card(c: Config, owner: str, repo: str, number: str) -> std.Result<str, CardFail> needs { Sys, Api } {
+    if !rx_hit("^[A-Za-z0-9][A-Za-z0-9-]{0,38}$", owner) || !rx_hit("^[A-Za-z0-9._-]{1,100}$", repo) || repo == "." || repo == ".." || !rx_hit("^[1-9][0-9]{0,9}$", number) { return .Err(CardFail { status: 400, why: "invalid pull request reference" }) }
+    let at = "${card_url(c, "GITHUB_API_URL", "https://api.github.com")}/repos/$owner/$repo/pulls/$number"
+    let key = first_text([c.secret("GITHUB_TOKEN"), c.secret("GH_TOKEN")])
+    let (code, v): (u16, std.json.Value) = (0, .Null)
+    let keys: Vec<str> = if key.is_empty() { [""] } else { [key.clone(), ""] }
+    for k in keys {
+        let q = json_call("GET", at, k, "")
+        q.headers.push(("Accept", "application/vnd.github+json"))
+        q.headers.push(("X-GitHub-Api-Version", "2022-11-28"))
+        match card_call(q) { .Ok(r) => { code = r.0; v = r.1 }, .Err(_) => return .Err(CardFail { status: 502, why: "GitHub is unavailable" }) }
+        // A key that is refused or may not look: the public answer may still come without it.
+        if code != 401 && code != 403 { break }
+    }
+    if (code == 404 || code == 403) && key.is_empty() && at.starts_with("https://api.github.com/") {
+        // The GitHub CLI has a sign-in of its own.
+        for d in path_dirs(c.secret("PATH")) { if program_in(d, "gh") is .Some(exe) {
+            let cmd = std.sys.command(exe)
+            cmd.args = ["api", "--hostname", "github.com", "repos/$owner/$repo/pulls/$number"]
+            let env = plain_env(c)
+            for n in ["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "APPDATA"] { if !c.secret(n).is_empty() { env.push("$n=${c.secret(n)}") } }
+            env.push("GH_PROMPT_DISABLED=1")
+            cmd.env = .Some(env)
+            let ran: Option<Ran> = try run_bounded(cmd, 15_000_000_000)
+            if ran is .Some(r) && r.code == 0 { code = 200; v = json_of(r.out) }
+            break
+        } }
+    }
+    if code == 429 || code == 403 && arg_str(v, "message", "").contains("rate limit") { return .Err(CardFail { status: 429, why: "GitHub rate limit reached" }) }
+    if code == 401 || code == 403 || code == 404 { return .Err(CardFail { status: 404, why: "pull request not found or not accessible" }) }
+    if code != 200 || jtext(v, "title").is_empty() { return .Err(CardFail { status: 502, why: "GitHub is unavailable" }) }
+    .Ok(pr_shape(owner, repo, number, v))
+}
+fn pr_shape(owner: str, repo: str, number: str, v: std.json.Value) -> str {
+    let state = if arg_bool(v, "merged", false) || !jtext(v, "merged_at").is_empty() { "merged" } else if std.text.ascii_lower_str(jtext(v, "state")) == "closed" { "closed" } else if arg_bool(v, "draft", false) { "draft" } else { "open" }
+    let full = jtext(v, "base.repo.full_name").split("/")
+    let o = Obj.new()
+    o.text("owner", if full.len() == 2 { full[0].clone() } else { owner })
+    o.text("repo", if full.len() == 2 { full[1].clone() } else { repo })
+    o.raw("number", number)
+    o.text("title", jtext(v, "title").trim())
+    o.text("state", state)
+    o.flag("draft", arg_bool(v, "draft", false))
+    o.flag("merged", state == "merged")
+    o.text("headRef", jtext(v, "head.ref"))
+    o.text("baseRef", jtext(v, "base.ref"))
+    o.text("author", jtext(v, "user.login"))
+    o.text("bodyExcerpt", card_words(jtext(v, "body")))
+    let url = jtext(v, "html_url")
+    o.text("url", if url.starts_with("https://github.com/") { url } else { "https://github.com/$owner/$repo/pull/$number" })
+    o.flag("isPrivate", arg_bool(jget(v, "base.repo"), "private", false))
+    for k in [("additions", "additions"), ("deletions", "deletions"), ("changedFiles", "changed_files")] { o.raw(k.0, match jget(v, k.1).as_f64() { .Some(n) => "${n.to_i64()}", .None => "null" }) }
+    o.text("updatedAt", jtext(v, "updated_at"))
+    o.done()
+}
+
+const LINEAR_ASK: str = "query IssuePreview($$id: String!) { organization { urlKey } issue(id: $$id) { identifier title description url priority priorityLabel updatedAt state { name type color } assignee { name displayName } team { key name } project { name } labels(first: 3) { nodes { name color } } } }"
+
+priv fn linear_card(c: Config, workspace: str, id: str) -> std.Result<str, CardFail> needs { Api } {
+    if !rx_hit("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", workspace) || !rx_hit("^[A-Za-z][A-Za-z0-9]{0,9}-[1-9][0-9]{0,9}$", id) { return .Err(CardFail { status: 400, why: "invalid Linear issue reference" }) }
+    let key = c.secret("LINEAR_API_KEY").trim()
+    if key.is_empty() { return .Err(CardFail { status: 404, why: "Linear is not connected" }) }
+    let q = json_call("POST", card_url(c, "LINEAR_API_URL", "https://api.linear.app/graphql"), "", "{\"query\":${js(LINEAR_ASK)},\"variables\":{\"id\":${js(id)}}}")
+    // Keys of one's own stand alone; a token of a sign-in has the usual word before it.
+    q.headers.push(("Authorization", if key.starts_with("lin_api_") || key.starts_with("Bearer ") { key } else { "Bearer $key" }))
+    let (code, v) = match card_call(q) { .Ok(r) => r, .Err(_) => return .Err(CardFail { status: 502, why: "Linear is unavailable" }) }
+    let bad = std.text.ascii_lower_str(json_member(v, "errors").encode())
+    if code == 429 || bad.contains("ratelimited") { return .Err(CardFail { status: 429, why: "Linear rate limit reached" }) }
+    if code == 401 || code == 403 || bad.contains("authentication") { return .Err(CardFail { status: 404, why: "Linear is not connected" }) }
+    let d = jget(v, "data")
+    if code == 404 || bad.contains("not found") || code == 200 && jtext(d, "organization.urlKey") != "" && std.text.ascii_lower_str(jtext(d, "organization.urlKey")) != std.text.ascii_lower_str(workspace) { return .Err(CardFail { status: 404, why: "issue not found or not accessible" }) }
+    if code != 200 || jtext(d, "issue.title").is_empty() { return .Err(CardFail { status: 502, why: "Linear is unavailable" }) }
+    .Ok(issue_shape(workspace, id, d))
+}
+fn hex_color(s: str) -> str { if rx_hit("^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$", s) { s.clone() } else { "" } }
+fn issue_shape(workspace: str, id: str, d: std.json.Value) -> str {
+    let i = jget(d, "issue")
+    let space = if jtext(d, "organization.urlKey").is_empty() { std.text.ascii_lower_str(workspace) } else { jtext(d, "organization.urlKey") }
+    let kind = std.text.ascii_lower_str(jtext(i, "state.type"))
+    let p = std.num.clamp((jget(i, "priority").as_f64() ?? 0.0).to_i64(), 0, 4)
+    let o = Obj.new()
+    o.text("workspace", space)
+    o.text("identifier", if jtext(i, "identifier").is_empty() { std.text.ascii_upper_str(id) } else { jtext(i, "identifier") })
+    o.text("title", jtext(i, "title").trim())
+    o.text("stateName", jtext(i, "state.name"))
+    o.text("stateType", match kind { "triage" | "backlog" | "started" | "completed" | "canceled" => kind, _ => "unstarted" })
+    o.text("stateColor", hex_color(jtext(i, "state.color")))
+    o.num("priority", p)
+    o.text("priorityLabel", if jtext(i, "priorityLabel").is_empty() { match p { 1 => "Urgent", 2 => "High", 3 => "Medium", 4 => "Low", _ => "No priority" } } else { jtext(i, "priorityLabel") })
+    o.text("assignee", first_text([jtext(i, "assignee.name"), jtext(i, "assignee.displayName")]))
+    o.text("teamKey", jtext(i, "team.key"))
+    o.text("teamName", jtext(i, "team.name"))
+    o.text("projectName", jtext(i, "project.name"))
+    o.raw("labels", json_array(["{\"name\":${js(jtext(l, "name"))},\"color\":${js(hex_color(jtext(l, "color")))}}" for l in jlist(i, "labels.nodes") if !jtext(l, "name").is_empty()]))
+    o.text("bodyExcerpt", card_words(jtext(i, "description")))
+    let url = jtext(i, "url")
+    o.text("url", if url.starts_with("https://linear.app/") { url } else { "https://linear.app/$space/issue/$id" })
+    o.text("updatedAt", jtext(i, "updatedAt"))
+    o.done()
+}
+
+/// `GET /api/git/github-pr` and `GET /api/linear/issue`. An answer is kept for five minutes, a no for one.
+pub fn cards_rest(c: Config, r: Req) -> Option<Res> needs { Hub, Sys, Api } {
+    let pr = r.path == "/api/git/github-pr"
+    if !pr && r.path != "/api/linear/issue" || r.method != "GET" { return .None }
+    let key = if pr { "${c.home}\n${r.param("owner")}/${r.param("repo")}#${r.param("number")}" } else { "${c.home}\n${r.param("workspace")} ${r.param("identifier")}" }
+    let now = now_s()
+    let (kept, asked): (Option<Res>, u64) = (.None, 0)
+    Hub.edit({ mut h =>
+        h.cards = [x.clone() for x in h.cards if x.until > now]
+        for x in h.cards { if x.key == key { kept = .Some(Res.json(x.status, x.text)) }; if x.at > now - 60 { asked += 1 } }
+    })
+    if kept is .Some(k) { return .Some(k) }
+    if asked >= 30 { return .Some(Res.fail(429, if pr { "GitHub rate limit reached" } else { "Linear rate limit reached" })) }
+    let got = if pr { pr_card(c, r.param("owner"), r.param("repo"), r.param("number")) } else { linear_card(c, r.param("workspace"), r.param("identifier")) }
+    let (res, wait): (Res, i64) = match got { .Ok(s) => (Res.ok(s), 300), .Err(e) => (Res.fail(e.status, e.why), 60) }
+    let (status, text) = (res.status, std.text.from_utf8_lossy(res.body))
+    Hub.edit({ mut h => if h.cards.len() > 255 { let _ = try h.cards.remove(0) }; h.cards.push(KeptCard { key: key.clone(), at: now, until: now + wait, status, text: text.clone() }) })
+    .Some(res)
+}
+pub struct KeptCard { pub key: str, pub at: i64, pub until: i64, pub status: u16, pub text: str }
+
+/// `POST /api/profiles/sessions/pull-requests`: the pull request that each chat opened, out of what its
+/// own `gh pr create` said.
+pub fn session_prs(c: Config, asked: Vec<str>) -> str needs { Sys } {
+    let ids: Vec<str> = []
+    for id in asked { if ids.len() < 2000 && !id.is_empty() { ids.push(id.clone()) } }
+    let rows: Vec<str> = []
+    for x in if ids.is_empty() { [] } else { profile_configs(c) } {
+        if !(std.sys.Fs.exists(db_path(x)) ?? false) { continue }
+        try { provide { sql.sqlite.Open(held_path(db_path(x)), .{ trusted: true }), Brief(db_path(x)) } {
+            for id in ids {
+                let said = sql"SELECT json FROM messages WHERE session = ${id} AND role = 'tool' AND instr(content, '/pull/') > 0 ORDER BY id DESC LIMIT 20".query_as<JsonRow>()?
+                for s in said { if pr_in(s.json) is .Some(p) { rows.push("${js(id)}:{\"number\":${p.0},\"url\":${js(p.1)}}"); break } }
+            }
+        } } catch { _ => {} }
+    }
+    "{\"pull_requests\":{${std.text.join(rows, ",")}},\"scanned\":${std.json.encode<Vec<str>>(ids)}}"
+}
+/// The link that stands alone on its line, as `gh pr create` prints it.
+fn pr_in(json: str) -> Option<(str, str)> {
+    let text = arg_str(json_of(arg_str(json_of(json), "content", "")), "output", "")
+    for l in std.text.lines(text) {
+        let s = l.trim()
+        let p = s.split("/")
+        if p.len() == 7 && s.starts_with("https://github.com/") && p[5] == "pull" && rx_hit("^[1-9][0-9]{0,9}$", p[6]) && rx_hit("^[A-Za-z0-9_.-]+$", p[3]) && rx_hit("^[A-Za-z0-9_.-]+$", p[4]) { return .Some((p[6].clone(), s)) }
+    }
+    .None
+}
+
+test "descriptions become a few plain words, and answers the original's shape" {
+    assert card_words("## Summary\n<!-- hidden -->Fixes **the** [bug](https://x.y) in `a.b` ![p](https://i.g)<br>now") == "Fixes the bug in a.b now"
+    assert card_words("word ".repeat(200)).ends_with("word…")
+    let p = json_of(pr_shape("a", "b", "7", json_of("{\"title\":\"T\",\"state\":\"closed\",\"merged_at\":\"2026\",\"html_url\":\"https://evil.example\",\"additions\":3,\"base\":{\"repo\":{\"full_name\":\"Acme/b\"}}}")))
+    assert jtext(p, "state") == "merged" && jtext(p, "owner") == "Acme" && jtext(p, "url") == "https://github.com/a/b/pull/7" && arg_i64(p, "additions", 0) == 3
+    let i = json_of(issue_shape("Acme", "ab-1", json_of("{\"issue\":{\"title\":\"X\",\"priority\":2,\"state\":{\"name\":\"Doing\",\"type\":\"started\",\"color\":\"#12x\"}}}")))
+    assert jtext(i, "stateType") == "started" && jtext(i, "stateColor") == "" && jtext(i, "priorityLabel") == "High" && jtext(i, "identifier") == "AB-1"
+    let said: fn(str) -> str = { t => "{\"content\":${js("{\"output\":${js(t)}}")}}" }
+    assert pr_in(said("Creating…\nhttps://github.com/o/r/pull/12\n")) is .Some(x) && x.0 == "12"
+    assert pr_in(said("see https://github.com/o/r/pull/12 there")) is .None
+}
