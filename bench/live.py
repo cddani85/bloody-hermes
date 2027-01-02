@@ -16,8 +16,17 @@ def find(name, *more):
         if p and os.path.isfile(p): return p
     return ''
 
+def find_bhermes():
+    got = find('bhermes', '/Applications/Bloody Hermes.app/Contents/MacOS/bhermes', '~/Applications/Bloody Hermes.app/Contents/MacOS/bhermes')
+    if got or sys.platform != 'darwin': return got
+    ps = subprocess.run(['ps', '-axwwo', 'comm='], capture_output=True, text=True).stdout.splitlines()
+    md = subprocess.run(['mdfind', 'kMDItemFSName == "Bloody Hermes.app"'], capture_output=True, text=True).stdout.splitlines()
+    for p in [x.split('.app/')[0] + '.app' for x in ps if 'Bloody Hermes.app/' in x] + md:
+        if os.path.isfile(p + '/Contents/MacOS/bhermes'): return p + '/Contents/MacOS/bhermes'
+    return ''
+
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-ap.add_argument('--bhermes', default=find('bhermes', '/Applications/Bloody Hermes.app/Contents/MacOS/bhermes', '~/Applications/Bloody Hermes.app/Contents/MacOS/bhermes'))
+ap.add_argument('--bhermes', default=find_bhermes())
 ap.add_argument('--hermes', default=find('hermes', '~/.local/bin/hermes'))
 ap.add_argument('--provider', default='openai-codex'); ap.add_argument('--model', default='gpt-6.2-sol')
 ap.add_argument('--reasoning', default='low'); ap.add_argument('--tier', default='fast', help='speed for both; "" leaves the settings alone')
