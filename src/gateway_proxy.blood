@@ -1,0 +1,94 @@
+/// Turns that another machine takes (`gateway.proxy_url` or `GATEWAY_PROXY_URL`, with
+/// `GATEWAY_PROXY_KEY`): this gateway only holds the chats, and the agent runs behind the API server of
+/// another gateway. The way and the texts are Hermes Agent's (MIT, Nous Research), `gateway/run_turn.py`.
+namespace bhermes
+
+/// The address of the other machine, "" when turns run here. Each profile has its own.
+pub fn proxy_url(c: Config) -> str {
+    let own = c.secret("GATEWAY_PROXY_URL").trim()
+    let u = if own.is_empty() { c.at("gateway.proxy_url", "").trim() } else { own }
+    while u.ends_with("/") { u = u[..u.len() - 1].clone() }
+    if u.starts_with("https://") || u.starts_with("http://") { u } else { "" }
+}
+
+/// What the other machine gets: who asks and where, what was said so far, and the new message. Calls
+/// of tools stay out, since they happened elsewhere.
+priv fn px_body(context: str, past: Vec<Msg>, text: str) -> str {
+    let all: Vec<str> = []
+    if !context.is_empty() { all.push("{\"role\":\"system\",\"content\":${js(context)}}") }
+    for m in past {
+        if m.role != "user" && m.role != "assistant" { continue }
+        let v = json_value(m.json)
+        let said = json_text(v, "content")
+        if said.is_empty() { for p in json_items(json_member(v, "content")) { if json_text(p, "type") == "text" { said.push(json_text(p, "text")) } } }
+        if !said.trim().is_empty() { all.push("{\"role\":${js(m.role)},\"content\":${js(said)}}") }
+    }
+    all.push("{\"role\":\"user\",\"content\":${js(text)}}")
+    "{\"model\":\"hermes-agent\",\"stream\":true,\"messages\":${json_array(all)}}"
+}
+
+priv fn px_keep(mut ag: Agent, role: str, text: str) needs { sql.Db, std.sys.Clock } {
+    let json = "{\"role\":${js(role)},\"content\":${js(text)}}"
+    ag.msgs.push(Msg { id: (try add_message(ag.sid, role, text, json)).ok() ?? 0, role: role.clone(), json })
+}
+
+/// Hands the message on and shows the answer as it comes. The other side knows the conversation by our
+/// session's id.
+pub fn proxied_turn(mut ag: Agent, context: str, text: str) -> str needs { http.Client, sql.Db, std.sys.Clock, std.sys.Stdio, Front } fails { LlmError } {
+    let key = ag.cfg.secret("GATEWAY_PROXY_KEY").trim()
+    let body = px_body(context, ag.msgs, text)
+    px_keep(mut ag, "user", text)
+    let req = http.ClientRequest.with_bytes_body(http.ClientRequest.post("${proxy_url(ag.cfg)}/v1/chat/completions"), std.bytes.of_str(body))
+    let head: Vec<(str, str)> = [("Content-Type", "application/json"), ("X-Hermes-Session-Id", ag.sid.clone())]
+    if !key.is_empty() { head.push(("Authorization", "Bearer $key")) }
+    for h in head { req = match try http.ClientRequest.with_header(move req, h.0, h.1) { .Ok(r) => r, .Err(_) => fail LlmError { why: "GATEWAY_PROXY_KEY has characters that cannot be sent", retry: false } } }
+    req = req.with_timeout(http.ClientTimeout { connect_ms: 30_000, headers_ms: 1_800_000, total_ms: 86_400_000, idle_ms: 1_800_000 })
+    let opened = match try http.Client.open(req) { .Ok(o) => o, .Err(e) => fail LlmError { why: "could not connect to the proxy: ${scrub("$e", [key.clone()])}", retry: false } }
+    let (status, _headers, stream) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move stream)
+    if status != 200 { fail LlmError { why: "the proxy answered HTTP $status", retry: false, status: status.to_i64() } }
+    ag.api_calls += 1
+    let said = ""
+    let whole = false
+    let p = http.SseParser.new()
+    while !whole {
+        let chunk = match try http.Client.read_body(mut stream, 65_536) { .Ok(c) => c, .Err(e) => {
+            gw_log("the proxy's answer broke off: ${scrub("$e", [key.clone()])}")
+            break
+        } }
+        let bytes = chunk.data.view_of()
+        let at: u64 = 0
+        while at < bytes.len() && !whole {
+            let got = match try p.step(bytes, mut at) { .Ok(x) => x, .Err(_) => fail LlmError { why: "the proxy sent a broken stream", retry: false } }
+            let .Some(ev) = got else { break }
+            if ev.data.trim() == "[DONE]" {
+                whole = true
+                break
+            }
+            let all = json_items(json_member(json_value(ev.data), "choices"))
+            if all.is_empty() { continue }
+            let more = json_text(json_member(all[0], "delta"), "content")
+            if more.is_empty() { continue }
+            said.push(more)
+            Front.text(more)
+            if said.len() > 2_000_000 { fail LlmError { why: "the proxy's answer has no end", retry: false } }
+        }
+        if chunk.done { break }
+    }
+    if said.trim().is_empty() && !whole { fail LlmError { why: "the proxy connection closed before the response completed", retry: false } }
+    px_keep(mut ag, "assistant", said)
+    if said.trim().is_empty() { return "(No response generated)" }
+    if whole { said } else { "$said\n\n⚠️ Proxy connection closed before the response completed" }
+}
+
+test "a turn for another machine" {
+    let c = test_config("proxy")
+    assert proxy_url(c).is_empty()
+    c.yaml_text = "gateway:\n  proxy_url: http://box:8642//\n"
+    assert proxy_url(c) == "http://box:8642"
+    c.yaml_text = "gateway:\n  proxy_url: file:///etc\n"
+    assert proxy_url(c).is_empty()
+    let past: Vec<Msg> = [Msg { id: 1, role: "user", json: "{\"content\":[{\"type\":\"text\",\"text\":\"a\"}]}" }, Msg { id: 2, role: "tool", json: "{\"content\":\"secret\"}" }]
+    let b = px_body("who", past, "b")
+    assert b.contains("\"content\":\"a\"") && !b.contains("secret") && b.ends_with("{\"role\":\"user\",\"content\":\"b\"}]}")
+}

@@ -35,7 +35,7 @@ def until(f, what, t=10):
         v = f()
         if v: return v
         time.sleep(.03)
-    raise Slow('nothing came: ' + what)
+    raise Slow('nothing came: ' + (what() if callable(what) else what))
 def check(ok, what, info=''):
     global good
     if ok: good += 1
@@ -329,6 +329,38 @@ def discord():
     clear(); js(D + '/ctl/dcdrop', {}); time.sleep(.1); dc('while away'); see('discord', 'while away'); time.sleep(.3); check(len([x for x in out('discord') if x['m'] == 'POST' and 'while away' in json.dumps(x['a'])]) == 1 and js(D + '/ctl/dcstate')['resumed'] == 1, 'discord: resumes without loss or repeats', js(D + '/ctl/dcstate')); idle()
     clear(); dc('long 120'); until(lambda: '**119**' in json.dumps(out('discord')), 'the end of a long answer'); check(all(len(x['a'].get('content', '')) <= 2000 for x in out('discord')), 'discord: pieces fit'); idle()
 
+def discord_menu():
+    def cmd(name, opts=(), type=2, ch='55', who='31', guild=None):
+        i, u = str(fresh()), {'id': who, 'username': 'ann'}; js(D + '/ctl/dc', {'t': 'INTERACTION_CREATE', 'd': {'id': i, 'token': 'tk', 'type': type, 'channel_id': ch, **({'guild_id': guild, 'member': {'roles': [], 'user': u}} if guild else {'user': u}), 'data': {'name': name, 'options': [{'name': k, 'value': v, **({'focused': True} if type == 4 else {})} for k, v in opts]}}}); return i
+    said = lambda i: until(lambda: [x['a'] for x in sent() if f'/interactions/{i}/' in x.get('p', '')], lambda: f'an answer to the call; there is {sent()[-4:]}')[0]
+    clear()
+    i = cmd('skill', [('name', '')], 4); a = said(i); check(a['type'] == 8 and a['data']['choices'], 'discord: skills are offered while typing', a); i = cmd('skill', [('name', '')], 4, who='66'); check(said(i)['data']['choices'] == [], 'discord: but not to strangers')
+    clear(); cmd('skill', [('name', 'no-such-skill')]); until(lambda: 'Unknown skill' in json.dumps(sent()), 'word about the skill'); clear(); cmd('help'); see('discord', '/new')
+    clear(); cmd('thread', [('name', 'Plans'), ('message', 'begin here')], ch='70', guild='G1'); s = until(lambda: [x for x in sent() if x.get('p', '').endswith('/channels/70/threads')], 'the thread')[0]['a']; check(s['name'] == 'Plans' and s['type'] == 11, 'discord: /thread opens one', s); see('discord', 'begin here'); idle()
+    clear(); cmd('thread', [('name', 'Mine')], ch='70', guild='G1', who='66'); time.sleep(.6); check(not [x for x in sent() if x.get('p', '').endswith('/threads')], 'discord: strangers open no threads')
+
+def rules():
+    # A gateway of its own: who may answer, commands that ask, a turn that hangs, turns for another machine.
+    home, T3 = TMP + '/rules', f'http://127.0.0.1:{at(7)}'; node('telegram.mjs', at(7), TOKEN='3:tok'); time.sleep(.5)
+    e = {k: v for k, v in env.items() if not k.endswith(('_TOKEN', '_SECRET')) and k.split('_')[0] not in ('TELEGRAM', 'DISCORD', 'SLACK')}; e['BHERMES_HOME'] = home
+    put(home + '/.env', 'OPENAI_API_KEY=k\nTELEGRAM_BOT_TOKEN=3:tok\nTELEGRAM_ALLOWED_USERS=7,8,9\nGATEWAY_PROXY_KEY=pxkey\n'); told = lambda: open(TMP + '/rules.log').read()
+    base = f'model: {{default: mock, base_url: {M}/v1}}\ntelegram: {{base_url: {T3}}}\ndisplay: {{ephemeral_system_ttl: 1}}\napprovals: {{approvers: ["8"]}}\n'
+    def start(more):
+        put(home + '/config.yaml', base + more); open(TMP + '/rules.log', 'w').close(); g = subprocess.Popen([B, 'gateway', 'run'], env=e, stderr=open(TMP + '/rules.log', 'a'), stdout=subprocess.DEVNULL, cwd=W); procs.insert(0, g); until(lambda: 'telegram: connected' in told(), lambda: 'the bot; ' + told(), 15); return g
+    def end(g): g.send_signal(signal.SIGTERM); g.wait(30); procs.remove(g)
+    sent3 = lambda: js(T3 + '/ctl/log'); texts = lambda: [x['a'].get('text', '') for x in sent3() if x['k'] in ('sendMessage', 'editMessageText')]
+    sees = lambda w, t=10: until(lambda: [x for x in texts() if w in x], lambda: f'{w!r}; there is {texts()[-3:]}', t)[-1]; wipe = lambda: js(T3 + '/ctl/clear')
+    def say(text, who=7, chat=None): js(T3 + '/ctl/up', {'message': {'message_id': fresh(), 'date': int(time.time()), 'chat': {'id': chat or who, 'type': 'supergroup' if chat else 'private', 'title': 'G'}, 'from': {'id': who, 'first_name': f'P{who}', 'is_bot': False}, 'text': text}})
+    def keys(): return until(lambda: [x['a']['reply_markup'] for x in sent3() if x['k'] == 'sendMessage' and 'reply_markup' in x['a']], lambda: f'buttons; there is {texts()[-3:]}')[-1]['inline_keyboard']
+    def press(label, who=7, chat=None): js(T3 + '/ctl/up', {'callback_query': {'id': f'cb{fresh()}', 'from': {'id': who, 'first_name': f'P{who}'}, 'message': {'message_id': 1, 'chat': {'id': chat or who, 'type': 'supergroup' if chat else 'private'}}, 'data': [b['callback_data'] for r in keys() for b in r if label in b['text']][0]}})
+    g = start('agent: {gateway_timeout_warning: 2, gateway_timeout: 5}\n')
+    say('hello'); sees('echo 1: hello'); time.sleep(.5); wipe(); say('/new'); sees('Confirm /new'); press('Cancel'); sees('cancelled'); wipe(); say('still here'); sees('echo 2: still here'); time.sleep(.5)
+    wipe(); say('/new'); press('Approve Once', 666); time.sleep(.5); check(not any('echo' in x or 'reset' in x.lower() for x in texts()), 'rules: a stranger confirms nothing', texts()); press('Approve Once'); until(lambda: [x for x in sent3() if x['k'] == 'deleteMessage'], lambda: f'the notice to go; there is {sent3()[-4:]}'); check(True, 'rules: /new asks first, and its notice goes by itself'); wipe(); say('afresh'); sees('echo 1: afresh'); time.sleep(.5)
+    wipe(); say('run rm -rf /nonexistent/a', 7, -5); keys(); press('Allow Once', 9, -5); time.sleep(.6); check(not any('result:' in x for x in texts()), 'rules: who is not listed cannot approve for another'); press('Allow Once', 8, -5); check('BLOCKED' not in sees('result:'), 'rules: a listed approver can'); time.sleep(.5)
+    wipe(); say('hang'); sees('I seem to be stuck'); s = sees('Agent inactive'); check('no tool calls' in s, 'rules: a turn that hangs is ended', s); wipe(); say('go on'); sees('go on'); time.sleep(.5); end(g)
+    g = start(f'gateway: {{proxy_url: {M}/far}}\nstreaming: {{enabled: true}}\n'); wipe(); say('for the other'); sees('for the other'); x = [x for x in js(M + '/log') if x['_path'].startswith('/far/')][-1]
+    check(x['_auth'] == 'Bearer pxkey' and x['model'] == 'hermes-agent' and x['_session'] and not x.get('tools') and 'afresh' in json.dumps(x['messages']), 'rules: another machine takes the turn', (x['_auth'], x['model'], x['_session'])); wipe(); say('fail 401'); sees('failed'); check('boom' not in str(texts()), 'rules: its errors stay out of the chat', texts()); check('pxkey' not in told(), 'rules: no key in the log'); end(g)
+
 def sl(text, ch='D1', who='U7', team='T1', root=None, type='message', **k): ts = f'1800.{fresh():06d}'; js(D + '/ctl/sl', {'type': 'events_api', 'payload': {'team_id': team, 'event': {'type': type, 'channel': ch, 'channel_type': 'im' if ch[0] == 'D' else 'channel', 'user': who, 'text': text, 'ts': ts, **({'thread_ts': root} if root else {}), **k}}}); return ts
 
 def slack():
@@ -355,7 +387,7 @@ def buzz():
     js(D + '/ctl/bzws', {'on': True}); put(TMP + '/more_channels', '1'); home = TMP + '/bz'; put(home + '/config.yaml', f'model: {{default: mock, base_url: {M}/v1}}\nbuzz: {{transport: websocket, poll_interval: 60, cli_path: {TMP}/bin/buzz}}\n'); put(home + '/.env', 'OPENAI_API_KEY=k\n')
     e = {k: v for k, v in env.items() if not k.endswith(('_TOKEN', '_SECRET')) and k.split('_')[0] not in ('TELEGRAM', 'DISCORD', 'SLACK')}; e['BHERMES_HOME'] = home
     put(home + '/.env', f"OPENAI_API_KEY=k\nBUZZ_RELAY_URL={D}\nBUZZ_PRIVATE_KEY=0000000000000000000000000000000000000000000000000000000000000003\nBUZZ_ALLOWED_USERS=aa11\n"); told = lambda: open(TMP + '/bz.log').read()
-    socks = lambda w: [x['bzws'] for x in js(D + '/log') if 'bzws' in x and w in json.dumps(x['bzws'])]
+    socks = lambda w: [x['bzws'] for x in sent() if 'bzws' in x and w in json.dumps(x['bzws'])]
     clear(); g = subprocess.Popen([B, 'gateway', 'run'], env=e, stderr=open(TMP + '/bz.log', 'a'), stdout=subprocess.DEVNULL, cwd=W); procs.insert(0, g); until(lambda: 'buzz: connected' in told(), lambda: 'Buzz on a socket; ' + told(), 15)
     until(lambda: 'does not let us into a channel' in told(), 'the closed channel'); check(socks('"AUTH"') and len(socks('"REQ"')) == 5 and 'so new messages' not in told(), 'buzz: signs in on the socket and follows each channel', socks(''))
     clear(); say('by socket', ch='D2'); see('buzz', 'by socket'); say('let me in', ch='D2', who='cc33'); check(quiet('buzz', 'let me in'), 'buzz: a stranger on the socket')
@@ -540,7 +572,7 @@ def restart():
 node('model.mjs', PORT); node('telegram.mjs', PORT + 1); node('telegram.mjs', at(6), TOKEN='2:tok'); node('platforms.mjs', PORT + 2, CERTS=CERTS); time.sleep(.5)
 began = time.time(); gateway()
 for p in ('telegram', 'discord', 'slack', 'signal', 'mattermost', 'matrix', 'ntfy', 'line', 'google_chat', 'teams', 'whatsapp_cloud', 'whatsapp', 'buzz', 'photon', 'msgraph_webhook'): until(lambda: p + ': connected' in log(), f'{p} to connect; the log says {log()}', 15)
-for f in (telegram, tgapp, picker, typed_answers, signal_, ntfy, files, discord, slack, matrix, whatsapp, line, buzz, photon, msgraph, meetings, signin, voice, live, extras, profiles, jobs, webhook, kanban, restart):
+for f in (telegram, tgapp, picker, typed_answers, signal_, ntfy, files, discord, discord_menu, rules, slack, matrix, whatsapp, line, buzz, photon, msgraph, meetings, signin, voice, live, extras, profiles, jobs, webhook, kanban, restart):
     if ONLY and f.__name__.strip('_') != ONLY: continue
     t = time.time()
     try: f()
