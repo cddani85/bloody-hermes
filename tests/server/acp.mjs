@@ -34,7 +34,9 @@ p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params:
 ok('cancel', (await long).result?.stopReason === 'cancelled' && Date.now() - t0 < 1500)
 // Attachments, slash, model
 fs.writeFileSync(h.work + '/note.txt', 'the secret word is plum')
-await prompt('see ' + plan({ final: 'k' }), { type: 'resource_link', name: 'note.txt', uri: pathToFileURL(h.work + '/note.txt').href }); ok('linked file', JSON.stringify(seen.at(-1).body.messages.at(-1)).includes('plum'))
+// The agent may ask about its memory in between, so the last request need not be this one.
+let sent = seen.length; const asked = w => seen.slice(sent).some(x => JSON.stringify(x.body.messages?.at(-1) ?? '').includes(w))
+await prompt('see ' + plan({ final: 'k' }), { type: 'resource_link', name: 'note.txt', uri: pathToFileURL(h.work + '/note.txt').href }); ok('linked file', asked('plum'))
 from = c.notes.length; await prompt('/status'); ok('slash', said(from).length > 10, said(from))
 await c.call('session/set_model', { sessionId: sid, modelId: 'mock-b' }); await prompt(plan({ final: 'k' })); ok('model', seen.at(-1).body.model === 'mock-b')
 const two = await c.call('session/new', { cwd: h.work, mcpServers: [] })
