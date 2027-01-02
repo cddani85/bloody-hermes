@@ -1,0 +1,673 @@
+/// Watching the agent's own desktop and driving it: `display.*`. The server itself is the viewer of the
+/// X server's RFB socket and hands pictures to the app's window, which has no web view for noVNC. A viewer
+/// that speaks RFB gets the raw stream at `/api/display/ws` instead. Keys and clicks pass only from the
+/// viewer that holds the lease. The calls, the ticket and the filter are Hermes Agent's (MIT, Nous
+/// Research); `display.frame`, `display.input` and `display.leave` are this program's own.
+namespace bhermes
+
+/// One who looks at a screen. Its id is made here and is good only on the connection that asked for it.
+pub struct BdView {
+    pub id: str
+    pub gen: u64
+    pub slot: u64
+    pub cfg: Config
+    /// The word for one RFB connection, and until when it is good.
+    pub ticket: str = ""
+    pub until: i64 = 0
+    /// The task that looks, while there is one.
+    pub num: u64 = 0
+    pub on: bool = false
+    pub leave: bool = false
+    pub why: str = ""
+    /// The newest picture, its number, and the number of the one the app has.
+    pub shot: str = ""
+    pub n: i64 = 0
+    pub has: i64 = 0
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub asked: i64 = 0
+    pub line: Vec<str> = []
+}
+
+// ── RFB, as RFC 6143 has it ───────────────────────────────────────────────�
+
+priv const RFB_MOST: u64 = 36_000_000
+
+/// What was read of the server's stream, and the picture so far.
+priv struct Rfb { rx: std.bytes.Bytes, step: u64 = 0, w: u64 = 0, h: u64 = 0, px: Vec<u8> = [], left: u64 = 0, fresh: bool = false, asks: bool = false, out: std.bytes.Bytes }
+
+fn be16(b: [u8], i: u64) -> u64 { b[i].to_u64() * 256 + b[i + 1].to_u64() }
+fn put16(mut b: std.bytes.Bytes, n: u64) { b.push_byte((n / 256 % 256).to_u8()); b.push_byte((n % 256).to_u8()) }
+fn put32(mut b: std.bytes.Bytes, n: u64) { put16(mut b, n / 65536); put16(mut b, n % 65536) }
+
+fn rfb_size(mut r: Rfb, w: u64, h: u64) -> bool {
+    if w == 0 || h == 0 || w * h * 4 > RFB_MOST { return false }
+    r.w = w
+    r.h = h
+    r.px = Vec.filled(w * h * 4, 255u8)
+    true
+}
+fn rfb_ask(mut r: Rfb, all: bool) {
+    r.out.push_byte(3)
+    r.out.push_byte(if all { 0 } else { 1 })
+    for n in [0u64, 0, r.w, r.h] { put16(mut r.out, n) }
+}
+
+/// Takes one piece of the stream. `.Ok(false)` when more has to come first.
+priv fn rfb_step(mut r: Rfb) -> std.Result<bool, str> {
+    let n = r.rx.len()
+    match r.step {
+        0 => {
+            if n < 12 { return .Ok(false) }
+            if !std.text.from_utf8_lossy(r.rx.view_of()[0..12]).starts_with("RFB 003.") { return .Err("this is no RFB server") }
+            r.rx.consume(12)
+            r.out.push_str("RFB 003.008\n")
+            r.step = 1
+        }
+        1 => {
+            if n < 1 { return .Ok(false) }
+            let k = r.rx.view_of()[0].to_u64()
+            if k == 0 { return .Err("the screen refused the connection") }
+            if n < k + 1 { return .Ok(false) }
+            if !r.rx.view_of()[1..k + 1].to_vec().contains(1u8) { return .Err("the screen wants a password") }
+            r.rx.consume(k + 1)
+            r.out.push_byte(1)
+            r.step = 2
+        }
+        2 => {
+            if n < 4 { return .Ok(false) }
+            if be32(r.rx.view_of(), 0) != 0 { return .Err("the screen refused the connection") }
+            r.rx.consume(4)
+            // Others may look too.
+            r.out.push_byte(1)
+            r.step = 3
+        }
+        3 => {
+            if n < 24 { return .Ok(false) }
+            let (w, h, name) = (be16(r.rx.view_of(), 0), be16(r.rx.view_of(), 2), be32(r.rx.view_of(), 20))
+            if name > 65536 { return .Err("the screen's name is too long") }
+            if n < 24 + name { return .Ok(false) }
+            r.rx.consume(24 + name)
+            if !rfb_size(mut r, w, h) { return .Err("the screen's size is out of range") }
+            // Red, green, blue and one unused byte: then a row can be taken as it is.
+            for b in [0u8, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0] { r.out.push_byte(b) }
+            // Plain pixels, moved areas, and a change of the size.
+            r.out.push_byte(2)
+            r.out.push_byte(0)
+            put16(mut r.out, 3)
+            for e in [1u64, 0, 4294967073] { put32(mut r.out, e) }
+            rfb_ask(mut r, true)
+            r.step = 4
+        }
+        4 => {
+            if n < 1 { return .Ok(false) }
+            match r.rx.view_of()[0] {
+                0 => {
+                    if n < 4 { return .Ok(false) }
+                    r.left = be16(r.rx.view_of(), 2)
+                    r.rx.consume(4)
+                    r.step = 5
+                }
+                1 => { if n < 6 { return .Ok(false) }; let k = be16(r.rx.view_of(), 4) * 6 + 6; if n < k { return .Ok(false) }; r.rx.consume(k) }
+                2 => r.rx.consume(1)
+                // What was copied on the screen stays there.
+                3 => { if n < 8 { return .Ok(false) }; let k = be32(r.rx.view_of(), 4); if k > 1_000_000 { return .Err("the screen's clipboard is too long") }; if n < k + 8 { return .Ok(false) }; r.rx.consume(k + 8) }
+                _ => return .Err("the screen sent something unknown")
+            }
+        }
+        _ => {
+            if r.left == 0 { r.step = 4; r.fresh = true; r.asks = true; return .Ok(true) }
+            if n < 12 { return .Ok(false) }
+            let (x, y, w, h, kind) = (be16(r.rx.view_of(), 0), be16(r.rx.view_of(), 2), be16(r.rx.view_of(), 4), be16(r.rx.view_of(), 6), be32(r.rx.view_of(), 8))
+            if kind == 4294967073 {
+                r.rx.consume(12)
+                if !rfb_size(mut r, w, h) { return .Err("the screen's size is out of range") }
+                r.left -= 1
+                return .Ok(true)
+            }
+            if x + w > r.w || y + h > r.h { return .Err("the screen sent a part outside of itself") }
+            if kind == 0 {
+                let size = w * h * 4
+                if n < 12 + size { return .Ok(false) }
+                {
+                    let b = r.rx.view_of()
+                    for row in 0..h {
+                        let (from, to) = (12 + row * w * 4, ((y + row) * r.w + x) * 4)
+                        for i in 0..w { let (s, d) = (from + i * 4, to + i * 4); r.px[d] = b[s]; r.px[d + 1] = b[s + 1]; r.px[d + 2] = b[s + 2] }
+                    }
+                }
+                r.rx.consume(12 + size)
+            } else if kind == 1 {
+                if n < 16 { return .Ok(false) }
+                let (sx, sy) = (be16(r.rx.view_of(), 12), be16(r.rx.view_of(), 14))
+                if sx + w > r.w || sy + h > r.h { return .Err("the screen sent a part outside of itself") }
+                r.rx.consume(16)
+                let part: Vec<u8> = []
+                for row in 0..h { let at = ((sy + row) * r.w + sx) * 4; part.append_copy(r.px[at..at + w * 4].to_vec()) }
+                for row in 0..h { let to = ((y + row) * r.w + x) * 4; for i in 0..w * 4 { r.px[to + i] = part[row * w * 4 + i] } }
+            } else { return .Err("the screen sent an unknown kind of picture") }
+            r.left -= 1
+        }
+    }
+    .Ok(true)
+}
+
+// ── Keys and clicks ───────────────────────────────────────────────────�
+
+fn rfb_key(mut b: std.bytes.Bytes, sym: u64, down: bool) { b.push_byte(4); b.push_byte(if down { 1 } else { 0 }); put16(mut b, 0); put32(mut b, sym) }
+fn rfb_mouse(mut b: std.bytes.Bytes, mask: u64, x: u64, y: u64) { b.push_byte(5); b.push_byte(mask.to_u8()); put16(mut b, x); put16(mut b, y) }
+/// The X name of a letter.
+fn keysym(ch: u32) -> u64 { if ch == 10u32 { 65293 } else if ch == 9u32 { 65289 } else if ch >= 32u32 && ch < 127u32 || ch >= 160u32 && ch < 256u32 { ch.to_u64() } else { 16777216 + ch.to_u64() } }
+fn named_keysym(name: str) -> u64 {
+    let keys: Vec<(str, u64)> = [("enter", 65293), ("tab", 65289), ("escape", 65307), ("backspace", 65288), ("delete", 65535), ("insert", 65379), ("home", 65360), ("end", 65367), ("left", 65361), ("up", 65362), ("right", 65363), ("down", 65364), ("pageup", 65365), ("pagedown", 65366), ("space", 32)]
+    let n = std.text.ascii_lower_str(name)
+    for k in keys { if k.0 == n { return k.1 } }
+    if n.len() > 1 && n.starts_with("f") && parsed_i64(n[1..].clone()) is .Some(f) && f >= 1 && f <= 12 { return 65469 + f.to_u64() }
+    if pg_one(name) { for c in name.chars() { return keysym(c) } }
+    0
+}
+/// One thing the person did, in the words of `Glass`, as bytes of RFB. `mask` are the buttons that are held.
+fn rfb_event(e: std.json.Value, w: u64, h: u64, mut mask: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let kind = arg_str(e, "t", "")
+    let x = std.num.clamp<f64>(jget(e, "x").as_f64() ?? 0.0, 0.0, std.num.max(w, 1).to_f64() - 1.0).to_u64()
+    let y = std.num.clamp<f64>(jget(e, "y").as_f64() ?? 0.0, 0.0, std.num.max(h, 1).to_f64() - 1.0).to_u64()
+    let mods = std.num.clamp(arg_i64(e, "m", 0), 0, 15)
+    let held: Vec<(i64, u64)> = [(1, 65513), (2, 65507), (4, 65515), (8, 65505)]
+    match kind {
+        "move" => rfb_mouse(mut out, mask, x, y)
+        "down" | "up" => {
+            let bit: u64 = match arg_str(e, "b", "left") { "right" => 4, "middle" => 2, _ => 1 }
+            let without = if mask / bit % 2 == 1 { mask - bit } else { mask }
+            // Shift and its like count for a click too.
+            if kind == "down" { for k in held { if mods / k.0 % 2 == 1 { rfb_key(mut out, k.1, true) } } }
+            mask = if kind == "down" { without + bit } else { without }
+            rfb_mouse(mut out, mask, x, y)
+            if kind == "up" || mods > 0 { for k in held { if mods / k.0 % 2 == 1 { rfb_key(mut out, k.1, false) } } }
+        }
+        "wheel" => for a in [("dy", 8u64, 16u64), ("dx", 32, 64)] {
+            let d = jget(e, a.0).as_f64() ?? 0.0
+            if d == 0.0 { continue }
+            let bit = if d < 0.0 { a.1 } else { a.2 }
+            for _ in 0..std.num.clamp<i64>((std.f64.abs(d) / 40.0).to_i64(), 1, 10) { rfb_mouse(mut out, mask + bit, x, y); rfb_mouse(mut out, mask, x, y) }
+        }
+        "key" => {
+            let k = named_keysym(arg_str(e, "k", ""))
+            if k == 0 { return out }
+            for m in held { if mods / m.0 % 2 == 1 { rfb_key(mut out, m.1, true) } }
+            rfb_key(mut out, k, true)
+            rfb_key(mut out, k, false)
+            for m in held { if mods / m.0 % 2 == 1 { rfb_key(mut out, m.1, false) } }
+        }
+        "text" => for c in clip(arg_str(e, "s", ""), 20_000).chars() { rfb_key(mut out, keysym(c), true); rfb_key(mut out, keysym(c), false) }
+        _ => {}
+    }
+    out
+}
+
+// ── The task that looks ─────────────────────────────────────────────────�
+
+priv fn bd_find(h: Hubs, id: str) -> u64 { for i in 0..h.views.len() { if h.views[i].id == id { return i } }; h.views.len() }
+
+/// Runs the view that job `num` stands for. False when `num` is none.
+pub fn bd_view_job(num: u64) -> bool needs { Hub, Sys } {
+    let pick: Option<(str, Config)> = .None
+    Hub.edit({ mut h => for x in h.views { if x.num == num { pick = .Some((x.id.clone(), x.cfg.clone())) } } })
+    let .Some(x) = pick else { return false }
+    let why = ""
+    provide { std.sys.Unix.Live } { why = bd_look(x.0, x.1) }
+    Hub.edit({ mut h => let i = bd_find(h, x.0); if i < h.views.len() && h.views[i].num == num { h.views[i].on = false; h.views[i].num = 0; h.views[i].why = why.clone() } })
+    true
+}
+
+priv fn bd_look(id: str, c: Config) -> str needs { Hub, Sys, std.sys.Unix } {
+    let fd = match try std.sys.Unix.connect("${bd_dir(c)}/rfb.sock") { .Ok(x) => x, .Err(_) => return "Bot Desktop is not running" }
+    let r = Rfb { rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+    let (mask, why, used, left): (u64, str, i64, bool) = (0, "", 0, false)
+    while !std.tasks.scope_cancelled() {
+        let (end, want, line, now): (bool, bool, Vec<str>, i64) = (false, false, [], now_ms())
+        Hub.edit({ mut h =>
+            let i = bd_find(h, id)
+            if i >= h.views.len() { end = true; return }
+            let s = h.views[i].slot
+            let here = s < h.clients.len() && h.clients[s].used && h.clients[s].gen == h.views[i].gen
+            left = h.views[i].leave
+            // A window that is hidden stops asking.
+            end = left || !here || now - h.views[i].asked > 20_000
+            want = h.views[i].has == h.views[i].n && now - h.views[i].asked < 3000
+            line = std.mem.replace(mut h.views[i].line, [])
+        })
+        if end { break }
+        if now - used > 60_000 { used = now; bd_used(c) }
+        if !line.is_empty() && r.step >= 4 {
+            let l = bd_lease(c)
+            if l.holder == "human" && l.viewer == id { for e in line { r.out.push_bytes(rfb_event(json_of(e), r.w, r.h, mut mask).view_of()) } }
+        }
+        // The next changes are asked for once these were taken, so that a slow window slows the screen.
+        if r.asks && want { r.asks = false; rfb_ask(mut r, false) }
+        if r.out.len() > 0 {
+            if (try std.sys.Net.send(fd, r.out.view_of())) is .Err(_) { why = "Screen stream ended"; break }
+            r.out.clear()
+        }
+        if r.fresh && want && r.step == 4 {
+            r.fresh = false
+            let shot: Option<Vec<u8>> = try image.jpeg_encode_420(image.Image { w: r.w.to_u32(), h: r.h.to_u32(), pixels: r.px.clone() }, 82u32)
+            if shot is .Some(b) {
+                let text = std.enc.base64_str(b.view_of(), .Standard)
+                Hub.edit({ mut h => let i = bd_find(h, id); if i < h.views.len() { h.views[i].shot = text.clone(); h.views[i].n += 1; h.views[i].w = r.w; h.views[i].h = r.h } })
+            }
+        }
+        if sock_ready(fd, 15) {
+            let n: Option<u64> = try std.sys.Net.recv_upto(fd, mut r.rx, 1_048_576)
+            if (n ?? 0) == 0 { why = "Screen stream ended"; break }
+            loop { match rfb_step(mut r) { .Ok(more) => if !more { break }, .Err(e) => { why = e; break } } }
+            if !why.is_empty() { break }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    // Who closes the panel gives control back. A lost connection keeps it: the person may be in the
+    // middle of a sign-in there.
+    if left && bd_give(c, id, false) is .Ok(x) && x.1 { bd_told(c, x.0) }
+    why
+}
+
+fn bd_told(c: Config, l: BdLease) needs { Hub } { Hub.cast("display.lease", "{\"profile_key\":${js(c.home)},\"lease\":${bd_lease_text(l, true)}}") }
+
+// ── The calls ─────────────────────────────────────────────────────────�
+
+/// `display.*`. `.None` for another name.
+pub fn display_rpc(w: Caller, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys } fails { RpcError } {
+    if !method.starts_with("display.") { return .None }
+    let .Some(c) = profile_config(w.cfg, arg_str(p, "profile", "")) else { fail rpc_err(4007, "No such profile") }
+    let viewer = arg_str(p, "viewer_id", "")
+    let mine = false
+    Hub.edit({ mut h => let i = bd_find(h, viewer); mine = i < h.views.len() && h.views[i].gen == w.gen && h.views[i].cfg.home == c.home })
+    let foreign = "viewer_id was not minted for this connection; call display.observe first"
+    .Some(match method {
+        "display.status" => bd_status(c)
+        "display.start" => {
+            let why = bd_start(c)
+            if !why.is_empty() { fail rpc_err(5300, why) }
+            bd_say(c)
+        }
+        "display.stop" => {
+            let force = arg_bool(p, "force", false)
+            match bd_give(c, "", force) {
+                .Ok(x) => { if x.0.holder == "human" { fail rpc_err(5300, "a human holds this screen; pass force: true to stop it anyway") }; if x.1 { bd_told(c, x.0) } }
+                .Err(e) => fail rpc_err(5300, e)
+            }
+            let did = bd_stop(c)
+            let s = bd_say(c)
+            "${s[..s.len() - 1]},\"stopped\":$did}"
+        }
+        "display.observe" => {
+            if bd_env(c).is_empty() { fail rpc_err(5300, "this profile's Bot Desktop is not running; call display.start first") }
+            let (id, word) = (if mine { viewer } else { random_secret() ?? "" }, random_secret() ?? "")
+            if id.is_empty() || word.is_empty() { fail rpc_err(5300, "No randomness") }
+            let now = now_s()
+            Hub.edit({ mut h =>
+                let keep: Vec<BdView> = []
+                for x in h.views { if x.on || x.id == id || x.slot < h.clients.len() && h.clients[x.slot].used && h.clients[x.slot].gen == x.gen { keep.push(x.clone()) } }
+                h.views = keep
+                let i = bd_find(h, id)
+                if i == h.views.len() { h.views.push(BdView { id: id.clone(), gen: w.gen, slot: w.slot, cfg: c.clone() }) }
+                h.views[i].ticket = word.clone()
+                h.views[i].until = now + 30
+            })
+            let s = bd_status(c)
+            "{\"ticket\":${js(word)},\"path\":\"/api/display/ws\",\"viewer_id\":${js(id)},${s[1..]}"
+        }
+        "display.frame" => { if !mine { fail rpc_err(5300, foreign) }; bd_frame(c, viewer, arg_i64(p, "after", 0)) }
+        "display.input" => {
+            if !mine { fail rpc_err(5300, foreign) }
+            let l = bd_lease(c)
+            if l.holder != "human" || l.viewer != viewer { return .Some("{\"ok\":false}") }
+            Hub.edit({ mut h => let i = bd_find(h, viewer); if i < h.views.len() { for e in json_items(json_member(p, "events")) { if h.views[i].line.len() < 2000 { h.views[i].line.push(e.encode()) } } } })
+            "{\"ok\":true}"
+        }
+        "display.leave" => {
+            if mine {
+                let on = false
+                Hub.edit({ mut h => let i = bd_find(h, viewer); if i < h.views.len() { h.views[i].leave = true; on = h.views[i].on } })
+                if !on { if bd_give(c, viewer, false) is .Ok(x) && x.1 { bd_told(c, x.0) } }
+            }
+            "{\"ok\":true}"
+        }
+        "display.thumbnail" => {
+            let before = bd_lease(c)
+            if before.holder == "human" { return .Some("{\"data_url\":null,\"suppressed\":\"human_has_control\"}") }
+            let shot = bd_thumbnail(c)
+            if bd_lease(c).epoch != before.epoch { return .Some("{\"data_url\":null,\"suppressed\":\"human_has_control\"}") }
+            "{\"data_url\":${if shot.is_empty() { "null" } else { js("data:image/jpeg;base64,$shot") }}}"
+        }
+        "display.lease.acquire" => {
+            if viewer.is_empty() { fail rpc_err(5300, "viewer_id required") }
+            if !mine { fail rpc_err(5300, foreign) }
+            bd_used(c)
+            match bd_take(c, viewer, clip(arg_str(p, "reason", ""), 500)) {
+                .Ok(x) => { if x.1 { bd_told(c, x.0) }; "{\"lease\":${bd_lease_text(x.0, true)}}" }
+                .Err(e) => fail rpc_err(5300, e)
+            }
+        }
+        "display.lease.release" => {
+            let force = arg_bool(p, "force", false)
+            if !viewer.is_empty() && !force && !mine { fail rpc_err(5300, foreign) }
+            match bd_give(c, viewer, force) {
+                .Ok(x) => {
+                    if viewer.is_empty() && x.0.holder == "human" { fail rpc_err(5300, "viewer_id required to release another viewer's lease (or pass force: true)") }
+                    if x.1 { bd_told(c, x.0) }
+                    "{\"lease\":${bd_lease_text(x.0, true)}}"
+                }
+                .Err(e) => fail rpc_err(5300, e)
+            }
+        }
+        "display.install" => bd_install(w, c)?
+        _ => return .None
+    })
+}
+/// The state, told to every window as well.
+fn bd_say(c: Config) -> str needs { Hub, Sys } { let s = bd_status(c); Hub.cast("display.status", s); s }
+
+/// The newest picture for one viewer, or the state when nothing moved for a moment.
+fn bd_frame(c: Config, id: str, seen: i64) -> str needs { Hub, Sys } {
+    let (num, after): (u64, i64) = (0, seen)
+    let now = now_ms()
+    Hub.edit({ mut h =>
+        let i = bd_find(h, id)
+        if i >= h.views.len() { return }
+        h.views[i].asked = now
+        h.views[i].leave = false
+        h.views[i].has = after
+        if !h.views[i].on {
+            h.opened += 1
+            num = h.opened
+            h.views[i].num = num
+            h.views[i].on = true
+            h.views[i].why = ""
+            h.views[i].n = 0
+            h.views[i].has = 0
+            h.views[i].shot = ""
+        }
+    })
+    if num > 0 { Hub.job(num); after = 0 }
+    let epoch = bd_lease(c).epoch
+    let end = now + 1500
+    loop {
+        let o = Obj.new()
+        let (news, over) = (false, "")
+        Hub.edit({ mut h =>
+            let i = bd_find(h, id)
+            if i >= h.views.len() { over = "Screen stream ended"; return }
+            if !h.views[i].on { over = if h.views[i].why.is_empty() { "Screen stream ended" } else { h.views[i].why.clone() }; return }
+            o.num("n", h.views[i].n)
+            o.num("w", h.views[i].w.to_i64())
+            o.num("h", h.views[i].h.to_i64())
+            if h.views[i].n > after { news = true; o.text("data", h.views[i].shot) }
+        })
+        if !over.is_empty() { return "{\"over\":${js(over)},\"running\":${!bd_env(c).is_empty()}}" }
+        let l = bd_lease(c)
+        if news || l.epoch != epoch || now_ms() >= end {
+            o.raw("lease", bd_lease_text(l, true))
+            o.flag("mine", l.holder == "human" && l.viewer == id)
+            return o.done()
+        }
+        if std.tasks.scope_cancelled() { return "{}" }
+        mcp_pause(20)
+    }
+    "{}"
+}
+
+/// One small picture of the screen, taken over a connection of its own.
+fn bd_thumbnail(c: Config) -> str needs { Sys } {
+    if bd_env(c).is_empty() { return "" }
+    let out = ""
+    provide { std.sys.Unix.Live } {
+        let fd = match try std.sys.Unix.connect("${bd_dir(c)}/rfb.sock") { .Ok(x) => x, .Err(_) => return "" }
+        let r = Rfb { rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+        let end = now_ms() + 5000
+        while now_ms() < end && !r.fresh {
+            if r.out.len() > 0 { if (try std.sys.Net.send(fd, r.out.view_of())) is .Err(_) { break }; r.out.clear() }
+            if !sock_ready(fd, 50) { continue }
+            let n: Option<u64> = try std.sys.Net.recv_upto(fd, mut r.rx, 1_048_576)
+            if (n ?? 0) == 0 { break }
+            let bad = false
+            loop { match rfb_step(mut r) { .Ok(more) => if !more || r.fresh { break }, .Err(_) => { bad = true; break } } }
+            if bad { break }
+        }
+        std.sys.Net.close_quiet(move fd)
+        if r.fresh {
+            let (w, h) = (r.w.to_u32(), r.h.to_u32())
+            let tall = std.num.max<u32>(1u32, 480u32 * h / w)
+            let all = image.Image { w, h, pixels: std.mem.replace(mut r.px, []) }
+            let small: Option<image.Image> = if w > 480u32 { try image.resize(all, 480u32, tall) } else { .Some(all) }
+            if small is .Some(s) { let b: Option<Vec<u8>> = try image.jpeg_encode_420(s, 72u32); if b is .Some(b) { out = std.enc.base64_str(b.view_of(), .Standard) } }
+        }
+    }
+    out
+}
+
+// ── Installing what it needs ──────────────────────────────────────────────�
+
+/// Runs the package manager. The password is asked of the window that pressed the button, goes to sudo's
+/// input and is kept nowhere.
+fn bd_install(w: Caller, c: Config) -> str needs { Hub, Sys } fails { RpcError } {
+    if !bd_linux() { fail rpc_err(5300, "Bot Desktop runs on Linux gateway hosts only") }
+    let line = bd_install_line(c)
+    if line.is_empty() { fail rpc_err(5300, "no supported package manager (apt-get, dnf, pacman) on this host") }
+    if (try make_private_dir(bd_dir(c))) is .Err(e) { fail rpc_err(5300, "$e") }
+    let lock = match try take_flock("${bd_dir(c)}/install.lock", 0) { .Ok(x) => x, .Err(_) => fail rpc_err(5300, "an install is already running for this profile") }
+    let code = bd_install_run(w, c, line)
+    let _: Option<()> = try std.sys.Fs.close(move lock)
+    let s = bd_status(c)
+    Hub.cast("display.install.done", "{\"profile_key\":${js(c.home)},\"code\":$code,\"status\":$s}")
+    "{\"started\":true,\"command\":${js(line)},\"profile_key\":${js(c.home)},\"code\":$code}"
+}
+fn bd_log(c: Config, line: str) needs { Hub } { Hub.cast("display.install.log", "{\"profile_key\":${js(c.home)},\"line\":${js(std.text.escape_term_hazards(line))}}") }
+fn bd_install_run(w: Caller, c: Config, line: str) -> i64 needs { Hub, Sys } {
+    let args = std.text.split_whitespace(line)
+    let input = std.bytes.Bytes.new()
+    if args[0] == "sudo" {
+        if !bd_on_path(c, "sudo") { bd_log(c, "install needs root and this host has no sudo; run on the host as root: ${line[5..]}"); return -2 }
+        if bd_shell("sudo -n true", []).code != 0 {
+            let word = bd_password(w, c)
+            if word.is_empty() { bd_log(c, "install cancelled: no sudo password provided"); return -1 }
+            input.push_str("$word\n")
+            args = joined(["sudo", "-S", "-p", ""], args[1..].to_vec())
+        }
+    }
+    bd_log(c, "$$ $line")
+    let cmd = std.sys.command(args[0])
+    cmd.args = args[1..].to_vec()
+    let env = [x.clone() for x in plain_env(c) if !x.starts_with("LC_ALL=")]
+    env.push("DEBIAN_FRONTEND=noninteractive")
+    env.push("LC_ALL=C.UTF-8")
+    cmd.env = .Some(env)
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }) { .Ok(x) => x, .Err(e) => { bd_log(c, "install failed: $e"); return 1 } }
+    let _: Option<()> = try child.write_all(input.view_of())
+    child.close_stdin()
+    let (b, end) = (std.bytes.Bytes.new(), now_ms() + 900_000)
+    loop {
+        if now_ms() > end || std.tasks.scope_cancelled() { child.abort(); bd_log(c, "install timed out after 900s; the package manager may still be running as root"); return -9 }
+        let over = match try child.read_stdout_within(mut b, 500_000_000) { .Ok(0) => true, .Ok(_) => false, .Err(e) => !(e.kind is .TimedOut) }
+        loop {
+            let at = std.bytes.find_byte(b.view_of(), 0, b.len(), '\n')
+            if at >= b.len() { break }
+            let text = std.text.from_utf8_lossy(b.view_of()[0..at]).trim_end()
+            b.consume(at + 1)
+            if !text.is_empty() { bd_log(c, clip(text, 500)) }
+        }
+        if over { break }
+    }
+    let code: i64 = match try child.wait_within(10_000_000_000) { .Ok(.Some(x)) => match x { .Code(n) => n.to_i64(), _ => -1 }, _ => -1 }
+    child.abort()
+    code
+}
+/// Asks the one client for the password. "" when it gives none within five minutes.
+fn bd_password(w: Caller, c: Config) -> str needs { Hub, Sys } {
+    let id = "srq-${new_id()}"
+    let params = "{\"request_id\":${js(id)},\"profile_key\":${js(c.home)}}"
+    Hub.edit({ mut h => h.open.push(Open { id: id.clone(), rid: "", method: "display.install.sudo", params: params.clone(), only: w.gen }) })
+    Hub.tell(w.slot, "{\"jsonrpc\":\"2.0\",\"id\":${js(id)},\"method\":\"display.install.sudo\",\"params\":$params}")
+    let (out, end, done) = ("", now_ms() + 300_000, false)
+    while !done && now_ms() < end && !std.tasks.scope_cancelled() {
+        Hub.edit({ mut h => for o in h.open { if o.id == id && o.answer is .Some(a) { done = true; out = a.clone() } } })
+        mcp_pause(50)
+    }
+    Hub.edit({ mut h => let left: Vec<Open> = []; for o in h.open { if o.id != id { left.push(o.clone()) } }; h.open = left })
+    let v = json_of(out)
+    let word = arg_str(v, "password", arg_str(v, "value", ""))
+    if word.contains("\n") { "" } else { word }
+}
+
+// ── The raw stream ─────────────────────────────────────────────────────�
+
+/// What a viewer may send: everything but keys, mouse, clipboard and a new size, unless it holds the lease.
+priv struct RfbGate { buf: std.bytes.Bytes, head: u64 = 14, read: bool = false }
+/// The bytes that may pass, or why the stream ends.
+fn gate_take(mut g: RfbGate, data: [u8], may: bool) -> std.Result<std.bytes.Bytes, str> {
+    g.buf.push_bytes(data)
+    let out = std.bytes.Bytes.new()
+    if g.head > 0 {
+        if !g.read {
+            if g.buf.len() < 12 { return .Ok(out) }
+            let v = std.text.from_utf8_lossy(g.buf.view_of()[0..12])
+            if !rx_hit("^RFB 003\\.[0-9]{3}\n$", v) { return .Err("malformed RFB version") }
+            g.head = if (parsed_i64(v[8..11].clone()) ?? 0) < 7 { 13 } else { 14 }
+            g.read = true
+        }
+        let n = std.num.min(g.head, g.buf.len())
+        let part = g.buf.view_of()[0..n].to_vec()
+        g.head -= n
+        // Others stay connected, whatever this one asks for.
+        if g.head == 0 { part[n - 1] = 1 }
+        out.push_bytes(part.view_of())
+        g.buf.consume(n)
+        if g.head > 0 { return .Ok(out) }
+    }
+    loop {
+        let n = g.buf.len()
+        if n == 0 { break }
+        let kind = g.buf.view_of()[0]
+        let size: u64 = match kind {
+            0 => 20, 3 => 10, 4 => 8, 5 => 6, 150 => 10
+            2 => if n < 4 { 0 } else { 4 + 4 * be16(g.buf.view_of(), 2) }
+            6 => if n < 8 { 0 } else {
+                let k = be32(g.buf.view_of(), 4)
+                // The long form counts below zero.
+                let k = if k >= 2147483648 { 4294967296 - k } else { k }
+                if k > 262144 { return .Err("clipboard message too large") }
+                8 + k
+            }
+            248 => if n < 9 { 0 } else { 9 + g.buf.view_of()[8].to_u64() }
+            251 => if n < 8 { 0 } else { 8 + 16 * g.buf.view_of()[6].to_u64() }
+            255 => if n < 2 { 0 } else { if g.buf.view_of()[1] != 0 { return .Err("unframeable QEMU client message") }; 12 }
+            _ => return .Err("unknown RFB client message type $kind")
+        }
+        if size == 0 || n < size { break }
+        if may || !(kind == 4 || kind == 5 || kind == 6 || kind == 251 || kind == 255) { out.push_bytes(g.buf.view_of()[0..size]) }
+        g.buf.consume(size)
+    }
+    .Ok(out)
+}
+
+/// `/api/display/ws?display_ticket=`: the RFB stream of the ticket's screen in binary frames.
+pub fn bd_bridge(fd: std.os.Fd, mut rx: std.bytes.Bytes, r: Req, fine: bool) needs { Hub, Sys } {
+    if !fine { let _ = send_res(fd, Res.fail(403, "Origin not allowed"), false); return }
+    if !ws_accept(fd, r) { return }
+    let word = r.param("display_ticket")
+    let pick: Option<(str, Config)> = .None
+    let now = now_s()
+    Hub.edit({ mut h => for i in 0..h.views.len() { if !word.is_empty() && !h.views[i].ticket.is_empty() && same_secret(word, h.views[i].ticket) && h.views[i].until > now { h.views[i].ticket = ""; pick = .Some((h.views[i].id.clone(), h.views[i].cfg.clone())) } } })
+    let .Some(x) = pick else { ws_close(fd, 4401, "display ticket missing, expired or used"); return }
+    let (id, c) = (x.0.clone(), x.1.clone())
+    provide { std.sys.Unix.Live } {
+        let up = match try std.sys.Unix.connect("${bd_dir(c)}/rfb.sock") { .Ok(u) => u, .Err(_) => { ws_close(fd, 4001, "Bot Desktop is not running"); return } }
+        let g = RfbGate { buf: std.bytes.Bytes.new() }
+        let (code, why, held, used, read): (u64, str, bool, i64, i64) = (1000, "", false, 0, 0)
+        let (may, clean) = (false, false)
+        loop {
+            if std.tasks.scope_cancelled() { code = 1001; break }
+            let now = now_ms()
+            if now - read > 200 {
+                read = now
+                let l = bd_lease(c)
+                may = l.holder == "human" && l.viewer == id
+                if l.holder != "human" { held = false } else if may { held = true } else if held { code = 4000; why = "control-taken"; break }
+            }
+            let ready = ready_fds([fd.borrow().raw_fd(), up.borrow().raw_fd()])
+            if ready.contains(1) {
+                let b = std.bytes.Bytes.new()
+                let n: Option<u64> = try std.sys.Net.recv_upto(up, mut b, 65536)
+                if (n ?? 0) == 0 { code = 4001; why = "Bot Desktop is not running"; break }
+                if now - used > 60_000 { used = now; bd_used(c) }
+                if (try std.sys.Net.send(fd, http.ws_encode_frame(true, 2, b.view_of(), .None).view_of())) is .Err(_) { break }
+            }
+            if ready.contains(0) {
+                let n: Option<u64> = try std.sys.Net.recv_upto(fd, mut rx, 262_144)
+                if (n ?? 0) == 0 { break }
+                let end = false
+                loop {
+                    match http.ws_decode_frame(rx.view_of(), 4_000_000) {
+                        .Incomplete => break
+                        .TooLarge { .. } | .Malformed => { code = 1002; end = true; break }
+                        .Frame { frame, consumed } => {
+                            rx.consume(consumed)
+                            if !frame.masked { code = 1002; end = true; break }
+                            match frame.opcode {
+                                // 1000 and 1001 are a window that was closed; anything else a lost link.
+                                8 => { let k = if frame.payload.len() >= 2 { be16(frame.payload.view_of(), 0) } else { 1000 }; clean = k == 1000 || k == 1001; end = true; break }
+                                9 => { let _: Option<()> = try std.sys.Net.send(fd, http.ws_encode_frame(true, 0xa, frame.payload.view_of(), .None).view_of()) }
+                                0 | 2 => match gate_take(mut g, frame.payload.view_of(), may) {
+                                    .Ok(b) => if b.len() > 0 && (try std.sys.Net.send(up, b.view_of())) is .Err(_) { code = 4001; end = true; break }
+                                    .Err(e) => { code = 1003; why = e; end = true; break }
+                                }
+                                1 => { code = 1003; why = "RFB is binary"; end = true; break }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if end { break }
+            }
+        }
+        std.sys.Net.close_quiet(move up)
+        ws_close(fd, code, why)
+        if clean && bd_give(c, id, false) is .Ok(x) && x.1 { bd_told(c, x.0) }
+    }
+}
+
+test "the picture is put together from the stream" {
+    let r = Rfb { rx: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+    let feed: fn(mut Rfb, [u8]) -> str = { mut r, b => r.rx.push_bytes(b); loop { match rfb_step(mut r) { .Ok(m) => if !m { break }, .Err(e) => return e } }; "" }
+    assert feed(mut r, b"RFB 003.008\n") == ""
+    assert feed(mut r, [1u8, 1, 0, 0, 0, 0]) == ""
+    // 2 by 2, and a name of one letter that comes later.
+    assert feed(mut r, [0u8, 2, 0, 2, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0, 0, 0, 0, 1]) == "" && r.step == 3
+    assert feed(mut r, b"x") == "" && r.step == 4 && r.w == 2
+    // One pixel at 1,0, then that area moved to 0,1.
+    assert feed(mut r, [0u8, 0, 0, 2, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 10, 20, 30, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0]) == ""
+    assert r.fresh && r.px[4..8].to_vec() == [10u8, 20, 30, 255] && r.px[8..12].to_vec() == [10u8, 20, 30, 255]
+    assert !feed(mut r, [0u8, 0, 0, 1, 0, 1, 0, 1, 0, 2, 0, 1, 0, 0, 0, 0]).is_empty()
+}
+
+test "only the holder's keys pass, and the rest stays in step" {
+    let g = RfbGate { buf: std.bytes.Bytes.new() }
+    let pass: fn(mut RfbGate, [u8], bool) -> Vec<u8> = { mut g, b, may => match gate_take(mut g, b, may) { .Ok(x) => x.view_of().to_vec(), .Err(_) => [99u8] } }
+    assert pass(mut g, b"RFB 003.008\n", false).len() == 12 && pass(mut g, [1u8, 0], false) == [1u8, 1]
+    let key = [4u8, 1, 0, 0, 0, 0, 0, 97]
+    assert pass(mut g, key, false).is_empty() && pass(mut g, key, true).len() == 8
+    // A question for a picture passes, cut in two and with a click behind it.
+    assert pass(mut g, [3u8, 1, 0, 0], false).is_empty() && pass(mut g, [0u8, 0, 0, 1, 0, 1, 5, 1, 0, 1, 0, 1], false).len() == 10
+    assert pass(mut g, [200u8], true) == [99u8]
+    let old = RfbGate { buf: std.bytes.Bytes.new() }
+    assert pass(mut old, b"RFB 003.003\n\0", false).len() == 13 && old.head == 0
+}
+
+test "keys and clicks become RFB" {
+    let (mask, e): (u64, fn(str, mut u64) -> Vec<u8>) = (0, { s, mut m => rfb_event(json_of(s), 100, 50, mut m).view_of().to_vec() })
+    assert e("{\"t\":\"down\",\"x\":500,\"y\":10}", mut mask) == [5u8, 1, 0, 99, 0, 10] && mask == 1
+    assert e("{\"t\":\"up\",\"x\":5,\"y\":10}", mut mask) == [5u8, 0, 0, 5, 0, 10] && mask == 0
+    assert e("{\"t\":\"key\",\"k\":\"c\",\"m\":2}", mut mask).len() == 32 && e("{\"t\":\"key\",\"k\":\"Nonsense\"}", mut mask).is_empty()
+    assert e("{\"t\":\"wheel\",\"dy\":-90}", mut mask).len() == 24
+    assert keysym(0x20acu32) == 0x10020ac && keysym(233u32) == 233 && named_keysym("F5") == 65474 && named_keysym("left") == 65361
+}

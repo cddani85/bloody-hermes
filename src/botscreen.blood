@@ -1,0 +1,364 @@
+/// The agent's own desktop on a Linux server: one headless Xfce per profile, which a person can watch
+/// and take over. Here: starting and stopping it, and who may drive it. `botscreen_view.blood` shows it.
+/// The launcher, the files under `<home>/bot-desktop`, the rules for control and idle stop, the package
+/// lists and the words are Hermes Agent's `bots/desktop` (MIT, Nous Research).
+namespace bhermes
+
+const BD_PROGRAMS: Vec<str> = ["Xvnc", "xfwm4", "xfce4-panel", "xfdesktop", "xfsettingsd", "dbus-run-session", "xauth", "xdpyinfo", "setxkbmap", "xprop"]
+
+priv fn bd_dir(c: Config) -> str { "${c.home}/bot-desktop" }
+fn bd_linux() -> bool { std.os.target_os() == 0u8 }
+fn bd_on_path(c: Config, name: str) -> bool needs { Sys } { for d in path_dirs(c.secret("PATH")) { if program_in(d, name) is .Some(_) { return true } }; false }
+priv fn bd_missing(c: Config) -> Vec<str> needs { Sys } { [p.clone() for p in BD_PROGRAMS if !bd_linux() || !bd_on_path(c, p)] }
+
+// ── Who drives it ──────────────────────────────────────────────────────────�
+
+/// `holder` is "agent" or "human". While a human holds it, the agent neither acts nor looks: the
+/// person may be typing a password.
+pub struct BdLease { pub holder: str = "agent", pub viewer: str = "", pub since: f64 = 0.0, pub reason: str = "", pub epoch: i64 = 0, pub screen: str = "" }
+
+/// No file: the agent has it. A file that cannot be read counts as a human, so that nothing acts on
+/// a screen somebody may be using.
+pub fn bd_lease(c: Config) -> BdLease needs { std.sys.Fs } {
+    let path = "${bd_dir(c)}/lease.json"
+    if !(std.sys.Fs.exists(path) ?? true) { return BdLease {} }
+    let v = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null
+    let h = jtext(v, "holder")
+    if h != "agent" && h != "human" { return BdLease { holder: "human", viewer: "unreadable-lease", reason: "lease file corrupt" } }
+    BdLease { holder: h, viewer: jtext(v, "viewer_id"), since: jget(v, "since").as_f64() ?? 0.0, reason: jtext(v, "reason"), epoch: arg_i64(v, "epoch", 0), screen: jtext(v, "screen") }
+}
+priv fn bd_lease_text(l: BdLease, open: bool) -> str {
+    let o = Obj.new()
+    o.text("holder", l.holder)
+    // The id is a key to the screen: outside this program only its mark is shown.
+    if open {
+        o.raw("viewer_id", "null")
+        if l.viewer.is_empty() { o.raw("viewer_hash", "null") } else { o.text("viewer_hash", bd_mark(l.viewer)) }
+    } else { o.raw("viewer_id", if l.viewer.is_empty() { "null" } else { js(l.viewer) }) }
+    o.raw("since", std.text.fmt_f64_fixed(l.since, 3))
+    o.text("reason", l.reason)
+    o.num("epoch", l.epoch)
+    if !open { o.raw("screen", if l.screen.is_empty() { "null" } else { js(l.screen) }) }
+    o.done()
+}
+pub fn bd_mark(viewer: str) -> str { sha256_hex(std.bytes.of_str(viewer))[0..12].clone() }
+
+/// Changes the lease under a lock that all processes of this home share. `f` says whether it did.
+priv fn bd_change(c: Config, f: |mut BdLease| -> bool) -> std.Result<(BdLease, bool), str> needs { Sys } {
+    if (try make_private_dir(bd_dir(c))) is .Err(e) { return .Err("$e") }
+    let lock = match try take_flock("${bd_dir(c)}/lease.lock", 10) { .Ok(x) => x, .Err(_) => return .Err("the screen's lease is locked by another program") }
+    let l = bd_lease(c)
+    let did = f(mut l)
+    let bad = ""
+    if did {
+        l.epoch += 1
+        l.since = now_ms().to_f64() / 1000.0
+        bad = write_private_server("${bd_dir(c)}/lease.json", bd_lease_text(l, false))
+    }
+    let _: Option<()> = try std.sys.Fs.close(move lock)
+    if bad.is_empty() { .Ok((l, did)) } else { .Err(bad) }
+}
+/// A person takes the screen; the one who had it loses it.
+pub fn bd_take(c: Config, viewer: str, reason: str) -> std.Result<(BdLease, bool), str> needs { Sys } {
+    let screen = bd_identity(c)
+    bd_change(c, { mut l =>
+        if l.holder == "human" && l.viewer == viewer && (screen.is_empty() || l.screen == screen) { false } else {
+            l.holder = "human"
+            l.viewer = viewer.clone()
+            l.reason = reason.clone()
+            l.screen = screen.clone()
+            true
+        }
+    })
+}
+/// Gives it back to the agent. With a viewer only that one may; without, nobody may take it from a
+/// human unless `force`.
+pub fn bd_give(c: Config, viewer: str, force: bool) -> std.Result<(BdLease, bool), str> needs { Sys } {
+    bd_change(c, { mut l =>
+        if l.holder != "human" || !force && l.viewer != viewer { false } else {
+            l.holder = "agent"
+            l.viewer = ""
+            l.reason = ""
+            l.screen = ""
+            true
+        }
+    })
+}
+pub const BD_HELD: str = "A human has taken over this desktop (they may be entering a credential). Screen actions and captures are refused until they hand control back. Tell the user what you need in your reply."
+/// Why the agent may not use its screen now, or "". Only a screen that runs can be held.
+pub fn bd_refusal(c: Config) -> str needs { Sys } { if bd_linux() && !bd_env(c).is_empty() && bd_lease(c).holder == "human" { BD_HELD } else { "" } }
+
+// ── Whether it runs ──────────────────────────────────────────────────────────�
+
+/// When a process was started, in the kernel's ticks: with its number it names one process for ever.
+priv fn bd_born(pid: str) -> str needs { std.sys.Fs } {
+    let s = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
+    let at = (try s.rfind(")")).ok() ?? return ""
+    let f = s[at + 1..].trim().split(" ")
+    if f.len() < 20 || f[0] == "Z" { "" } else { f[19].clone() }
+}
+/// The live launcher as "pid start", or "".
+priv fn bd_identity(c: Config) -> str needs { std.sys.Fs } {
+    let t = (std.sys.Fs.read_text("${bd_dir(c)}/launcher.pid") ?? "").trim()
+    let p = t.split(" ")
+    if p.len() == 2 && parsed_u64(p[0]) is .Some(n) && n > 1 && !p[1].is_empty() && bd_born(p[0]) == p[1] { t } else { "" }
+}
+/// What a program needs to appear on this screen; empty while it is off.
+pub fn bd_env(c: Config) -> Vec<(str, str)> needs { std.sys.Fs } {
+    if !bd_linux() || bd_identity(c).is_empty() { return [] }
+    let out: Vec<(str, str)> = []
+    for l in std.text.lines(std.sys.Fs.read_text("${bd_dir(c)}/env") ?? "") {
+        let at = (try l.find("=")).ok() ?? continue
+        out.push((l[..at].clone(), l[at + 1..].clone()))
+    }
+    if [true for x in out if x.0 == "DISPLAY" && !x.1.is_empty()].is_empty() { return [] }
+    out.push(("XDG_SESSION_TYPE", "x11"))
+    out
+}
+/// `env` with the screen in place of the server's own display.
+pub fn bd_with(c: Config, env: Vec<str>) -> Vec<str> needs { Sys } {
+    let set = bd_env(c)
+    if set.is_empty() { return env.clone() }
+    bd_used(c)
+    let names = [x.0.clone() for x in set]
+    let out = [x.clone() for x in env if !names.contains(x.split("=")[0]) && !x.starts_with("WAYLAND_DISPLAY=")]
+    for x in set { out.push("${x.0}=${x.1}") }
+    out
+}
+/// Somebody uses it: the idle stop counts from now.
+pub fn bd_used(c: Config) needs { Sys } { let _: Option<()> = try std.sys.Fs.write("${bd_dir(c)}/activity", b"") }
+
+priv fn bd_number(path: str) -> Option<i64> needs { std.sys.Fs } { parsed_i64((std.sys.Fs.read_text(path) ?? "").trim()) }
+priv fn bd_line(path: str, key: str) -> Option<i64> needs { std.sys.Fs } {
+    for l in std.text.lines(std.sys.Fs.read_text(path) ?? "") { let w = std.text.split_whitespace(l); if w.len() >= 2 && (w[0] == key || w[0] == "$key:") { return parsed_i64(w[1]) } }
+    .None
+}
+/// Megabytes that are free here, and how many there are: the tighter of the machine's and the container's.
+priv fn bd_memory() -> (Option<i64>, Option<i64>) needs { std.sys.Fs } {
+    let mb: i64 = 1_048_576
+    let free: Option<i64> = match bd_line("/proc/meminfo", "MemAvailable") { .Some(k) => .Some(k * 1024), .None => .None }
+    let all: Option<i64> = match bd_line("/proc/meminfo", "MemTotal") { .Some(k) => .Some(k * 1024), .None => .None }
+    let (limit, used, cache) = (bd_number("/sys/fs/cgroup/memory.max"), bd_number("/sys/fs/cgroup/memory.current"), bd_line("/sys/fs/cgroup/memory.stat", "inactive_file"))
+    if limit is .Some(m) {
+        all = .Some(m)
+        if used is .Some(u) { let left = m - std.num.max(u - (cache ?? 0), 0); free = .Some(std.num.min(free ?? left, left)) }
+    }
+    (match free { .Some(x) => .Some(std.num.max(x, 0) / mb), .None => .None }, match all { .Some(x) => .Some(x / mb), .None => .None })
+}
+/// Why it cannot be started now, or "".
+priv fn bd_blocker(c: Config) -> str needs { Sys } {
+    let place = backend(c)
+    if place != "local" && c.at("bot_desktop.placement", "auto") != "gateway" {
+        return "terminal.backend is $place, which cannot host a screen yet, and running the desktop on the gateway host would put the agent's screen, browser and computer_use outside the sandbox you chose for it. Set bot_desktop.placement: gateway to allow that explicitly."
+    }
+    let need = std.num.max(parsed_i64(c.at("bot_desktop.min_free_memory_mb", "1536")) ?? 1536, 0)
+    let (free, all) = bd_memory()
+    if free is .Some(f) && need > 0 && f < need { return "Not enough free memory for a desktop: $f MB available${if all is .Some(a) { " of $a MB" } else { "" }}, $need MB needed (bot_desktop.min_free_memory_mb)" }
+    ""
+}
+
+/// The command that installs what is missing, and "" where no known package manager is.
+priv fn bd_install_line(c: Config) -> str needs { Sys } {
+    let line = if bd_on_path(c, "apt-get") { "apt-get install -y --no-install-recommends tigervnc-standalone-server xfce4-panel xfwm4 xfdesktop4 xfce4-settings xfce4-terminal dbus-x11 x11-xserver-utils x11-utils x11-xkb-utils xauth fonts-dejavu-core" }
+        else if bd_on_path(c, "dnf") { "dnf install -y tigervnc-x11-server xfce4-panel xfwm4 xfdesktop xfce4-settings xfce4-terminal dbus-daemon xsetroot xset xdpyinfo xprop xorg-x11-xauth setxkbmap dejavu-sans-fonts" }
+        else if bd_on_path(c, "pacman") { "pacman -S --needed --noconfirm tigervnc xfce4-panel xfwm4 xfdesktop xfce4-settings xfce4-terminal dbus xorg-xsetroot xorg-xset xorg-xdpyinfo xorg-xprop xorg-xauth xorg-setxkbmap ttf-dejavu" } else { return "" }
+    if bd_root() { line } else { "sudo $line" }
+}
+fn bd_root() -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("/proc/self/status") ?? "").contains("\nUid:\t0\t") }
+
+/// The answer of `display.status`.
+pub fn bd_status(c: Config) -> str needs { Sys } {
+    let missing = bd_missing(c)
+    let env = bd_env(c)
+    let id = bd_identity(c)
+    let on = !env.is_empty()
+    let o = Obj.new()
+    o.text("profile", profile_name(c))
+    o.flag("supported", bd_linux())
+    o.flag("installed", missing.is_empty())
+    o.raw("missing", json_array([js(x) for x in missing]))
+    o.flag("running", on)
+    o.raw("pid", if id.is_empty() { "null" } else { id.split(" ")[0].clone() })
+    let display = ""
+    for x in env { if x.0 == "DISPLAY" { display = x.1.clone() } }
+    o.raw("display", if on { js(display) } else { "null" })
+    o.raw("socket", if on { js("${bd_dir(c)}/rfb.sock") } else { "null" })
+    o.text("geometry", bd_geometry(c))
+    let line = if missing.is_empty() || !bd_linux() { "" } else { bd_install_line(c) }
+    o.raw("install_command", if line.is_empty() { "null" } else { js(line) })
+    o.raw("browser", if find_browser(c) is .Some(p) { js(p) } else { "null" })
+    let why = if on || !missing.is_empty() || !bd_linux() { "" } else { bd_blocker(c) }
+    o.raw("blocker", if why.is_empty() { "null" } else { js(why) })
+    let (free, all) = if bd_linux() { bd_memory() } else { (Option<i64>.None, Option<i64>.None) }
+    o.raw("memory_available_mb", match free { .Some(n) => "$n", .None => "null" })
+    o.raw("memory_limit_mb", match all { .Some(n) => "$n", .None => "null" })
+    o.text("placement", "gateway")
+    o.raw("image_switch", "null")
+    o.raw("lease", bd_lease_text(bd_lease(c), true))
+    o.text("profile_key", c.home)
+    o.done()
+}
+priv fn bd_geometry(c: Config) -> str { let g = c.at("bot_desktop.geometry", "1440x900"); if rx_hit("^[0-9]{3,4}x[0-9]{3,4}$", g) { g } else { "1440x900" } }
+
+// ── Starting and stopping ──────────────────────────────────────────────────�
+
+priv fn bd_shell(script: str, args: Vec<str>) -> Ran needs { Sys } {
+    let cmd = std.sys.command("sh")
+    cmd.args = joined(["-c", script.clone(), "sh"], args)
+    (try run_bounded(cmd, 20_000_000_000)).ok() ?? Ran { code: -1, out: "", timed_out: false }
+}
+/// Ends a process group: first politely, and after two seconds for good.
+priv fn bd_end_group(pid: str) needs { Sys } {
+    let _ = bd_shell("kill -TERM -- \"-$$1\" 2>/dev/null; i=0; while kill -0 -- \"-$$1\" 2>/dev/null && [ $$i -lt 40 ]; do sleep 0.05; i=$$((i+1)); done; kill -KILL -- \"-$$1\" 2>/dev/null; true", [pid.clone()])
+}
+/// An X server on our socket whose launcher was killed. Others are never touched.
+priv fn bd_orphan(c: Config) needs { Sys } {
+    let sock = "${bd_dir(c)}/rfb.sock"
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        if parsed_u64(e.name) is .None { continue }
+        let args = (std.sys.Fs.read_text("/proc/${e.name}/cmdline") ?? "").split("\u{0}")
+        if base_name(args[0]) == "Xvnc" && args.contains(sock) { if parsed_u64(e.name) is .Some(pid) { let _: Option<()> = try std.sys.Process.kill(pid, 15) } }
+    }
+}
+priv fn bd_display_taken(n: i64) -> bool needs { Sys } {
+    let pid = (std.sys.Fs.read_text("/tmp/.X$n-lock") ?? "").trim()
+    if !pid.is_empty() && !bd_born(pid).is_empty() { return true }
+    for l in std.text.lines(std.sys.Fs.read_text("/proc/net/unix") ?? "") { if l.trim_end().ends_with("/tmp/.X11-unix/X$n") { return true } }
+    false
+}
+fn bd_quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// Starts it, or finds it running. "" or why not.
+pub fn bd_start(c: Config) -> str needs { Sys } {
+    if !bd_linux() { return "Bot Desktop runs on Linux gateway hosts only" }
+    let missing = bd_missing(c)
+    if !missing.is_empty() {
+        let line = bd_install_line(c)
+        return "Bot Desktop needs ${std.text.join(missing, ", ")} on the gateway host${if line.is_empty() { ", and no supported package manager (apt/dnf/pacman) is available to install them." } else { ". Install: $line" }}"
+    }
+    let dir = bd_dir(c)
+    if (try make_private_dir(dir)) is .Err(e) { return "$e" }
+    let lock = match try take_flock("$dir/start.lock", 30) { .Ok(x) => x, .Err(_) => return "The screen is being started or stopped by another program." }
+    let why = bd_start_locked(c, dir)
+    let _: Option<()> = try std.sys.Fs.close(move lock)
+    why
+}
+priv fn bd_start_locked(c: Config, dir: str) -> str needs { Sys } {
+    if !bd_env(c).is_empty() { return "" }
+    let why = bd_blocker(c)
+    if !why.is_empty() { return why }
+    let old = bd_identity(c)
+    if !old.is_empty() { bd_end_group(old.split(" ")[0]) } else { bd_orphan(c) }
+    for f in ["env", "launcher.pid", "rfb.sock", "launcher.log"] { let _: Option<()> = try std.sys.Fs.remove("$dir/$f") }
+    // Whoever held the screen that is gone holds nothing now.
+    let now = bd_lease(c)
+    if now.holder == "human" && !now.screen.is_empty() { let _ = bd_give(c, "", true) }
+    // One program at a time picks a number, on the whole machine.
+    let shared = c.secret("XDG_RUNTIME_DIR")
+    if shared.is_empty() { shared = "${c.user_home}/.cache" }
+    let _: Option<()> = try std.sys.Fs.make_dir_all(shared)
+    let pick = match try take_flock("$shared/hermes-bot-desktop-alloc.lock", 30) { .Ok(x) => x, .Err(_) => return "Another screen is being started. Try again." }
+    let num = bd_number("$dir/display") ?? -1
+    if num < 20 || num > 89 || bd_display_taken(num) { num = -1; for n in 20..90i64 { if !bd_display_taken(n) { num = n; break } } }
+    let bad = ""
+    if num < 0 { bad = "no free X display number in the Bot Desktop band" } else { bad = bd_launch(c, dir, num) }
+    // The number is ours once the X server has locked it.
+    if bad.is_empty() { for _ in 0..50u64 { if bd_display_taken(num) { break }; mcp_pause(50) } }
+    let _: Option<()> = try std.sys.Fs.close(move pick)
+    if !bad.is_empty() { return bad }
+    for _ in 0..150u64 {
+        if !bd_env(c).is_empty() { bd_used(c); return "" }
+        if bd_identity(c).is_empty() { break }
+        mcp_pause(100)
+    }
+    let id = bd_identity(c)
+    if !id.is_empty() { bd_end_group(id.split(" ")[0]) }
+    let _: Option<()> = try std.sys.Fs.remove("$dir/display")
+    let log = std.text.lines(std.sys.Fs.read_text("$dir/launcher.log") ?? "")
+    "The screen did not start. ${clip(std.text.join([log[i].clone() for i in std.num.max(log.len(), 4) - 4..log.len()], " "), 600)}"
+}
+priv fn bd_launch(c: Config, dir: str, num: i64) -> str needs { Sys } {
+    let script = "$dir/launcher.sh"
+    for f in [(script, BD_LAUNCHER.clone()), ("$dir/display", "$num")] { let bad = write_private_server(f.0, f.1); if !bad.is_empty() { return bad } }
+    let exe = std.sys.Process.self_path() ?? "bhermes"
+    let other: Vec<str> = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE"]
+    let env = [x.clone() for x in plain_env(c) if !other.contains(x.split("=")[0])]
+    let minutes = parsed_f64_bd(c.at("bot_desktop.idle_stop_minutes", "30"))
+    let set: Vec<(str, str)> = [
+        ("HERMES_BD_PROFILE", profile_name(c)), ("HERMES_BD_DISPLAY_NUM", "$num"), ("HERMES_BD_SOCKET", "$dir/rfb.sock"), ("HERMES_BD_XAUTH", "$dir/Xauthority")
+        ("HERMES_BD_ENV_FILE", "$dir/env"), ("HERMES_BD_CONFIG_HOME", "$dir/xdg"), ("HERMES_BD_GEOMETRY", bd_geometry(c)), ("HERMES_BD_WALLPAPER", "$dir/wallpaper.png")
+        ("HERMES_BD_IDLE_CMD", "${bd_quote(exe)} screen idle-check"), ("HERMES_BD_HOME", c.home.clone()), ("HERMES_BD_IDLE_FIRST_DELAY", "${bd_next(minutes * 60.0, 0.0)}")
+    ]
+    for x in set { env.push("${x.0}=${x.1}") }
+    if find_browser(c) is .Some(b) && !b.contains("\"") {
+        // A person who takes over gets a browser of their own on this screen, not that of a chat.
+        env.push("HERMES_BD_BROWSER_EXEC=$b")
+        env.push("HERMES_BD_BROWSER_EXEC_LINE=Exec=\"$b\" ${if bd_root() { "--no-sandbox " } else { "" }}--no-first-run \"--user-data-dir=$dir/browser\"")
+    }
+    let cmd = std.sys.command("bash")
+    cmd.args = ["-c", "echo \"$$$$ $$(sed 's/.*) //' /proc/$$$$/stat | cut -d' ' -f20)\" > \"$$1/launcher.pid\"; exec bash \"$$1/launcher.sh\" > \"$$1/launcher.log\" 2>&1", "bash", dir.clone()]
+    cmd.env = .Some(env)
+    cmd.cwd = c.user_home.clone()
+    if !gw_start_apart(cmd) { return "The screen's launcher could not be started." }
+    for _ in 0..40u64 { if !bd_identity(c).is_empty() { return "" }; mcp_pause(50) }
+    "The screen's launcher ended at once."
+}
+/// Stops it. True when it ran.
+pub fn bd_stop(c: Config) -> bool needs { Sys } {
+    let id = bd_identity(c)
+    if id.is_empty() { return false }
+    let dir = bd_dir(c)
+    let lock: Option<std.os.Fd> = try take_flock("$dir/start.lock", 30)
+    if bd_identity(c) == id { bd_end_group(id.split(" ")[0]); for f in ["env", "launcher.pid", "rfb.sock"] { let _: Option<()> = try std.sys.Fs.remove("$dir/$f") } }
+    match move lock { .Some(fd) => { let _: Option<()> = try std.sys.Fs.close(move fd) }, .None => {} }
+    true
+}
+
+fn parsed_f64_bd(s: str) -> f64 { let x: Option<f64> = try std.num.parse_f64(s.trim()); let n = x ?? 30.0; if n > 0.0 && n < 1e6 { n } else { 0.0 } }
+/// Seconds until it could next be due for the idle stop.
+fn bd_next(limit: f64, idle: f64) -> i64 {
+    if limit <= 0.0 { return 1800 }
+    std.f64.ceil(std.num.max<f64>(std.num.min<f64>(30.0, limit), if idle < limit { limit - idle } else { limit })).to_i64()
+}
+/// Whether a screen that was not used for `idle` seconds is stopped. A human's hold keeps it, unless
+/// nobody was there for four times as long and at least ten minutes.
+fn bd_due(limit: f64, idle: f64, human: bool) -> bool { limit > 0.0 && idle >= limit && (!human || idle >= std.num.max<f64>(limit * 4.0, 600.0)) }
+
+/// `bhermes screen idle-check PID`, run by the launcher's own loop: prints when to look again.
+priv fn bd_idle_check(c: Config, pid: str) -> u8 needs { Sys } {
+    let id = bd_identity(c)
+    if id.is_empty() || id.split(" ")[0] != pid { return 0 }
+    let limit = parsed_f64_bd(c.at("bot_desktop.idle_stop_minutes", "30")) * 60.0
+    let idle = 0.0
+    if (try std.sys.Fs.stat("${bd_dir(c)}/activity")).ok() is .Some(s) { idle = std.num.max<f64>((std.sys.Clock.wall().ns - s.modified.ns).to_f64() / 1e9, 0.0) }
+    let held = bd_lease(c)
+    if bd_due(limit, idle, held.holder == "human") {
+        if bd_stop(c) && held.holder == "human" && bd_lease(c).epoch == held.epoch { let _ = bd_give(c, held.viewer, false) }
+        return 0
+    }
+    say("${bd_next(limit, idle)}\n")
+    0
+}
+
+/// `bhermes screen status|start|stop`.
+pub fn screen_command(c: Config, args: Vec<str>) -> u8 needs { Sys } {
+    let what = if args.is_empty() { "status" } else { args[0].clone() }
+    match what {
+        "idle-check" => return bd_idle_check(c, if args.len() > 1 { args[1] } else { "" })
+        "status" => { say("${bd_status(c)}\n"); 0 }
+        "start" => { let why = bd_start(c); if why.is_empty() { say("The screen runs on ${jtext(json_of(bd_status(c)), "display")}.\n"); 0 } else { say("$why\n"); 1 } }
+        "stop" => {
+            if bd_lease(c).holder == "human" && !args.contains("--force") { say("A human holds this screen; pass --force to stop it anyway.\n"); return 1 }
+            let _ = bd_give(c, "", true)
+            say(if bd_stop(c) { "Stopped.\n" } else { "It was not running.\n" })
+            0
+        }
+        _ => { say("Usage: bhermes screen [status | start | stop [--force]]\n"); 2 }
+    }
+}
+
+test "an idle screen is stopped, one that a person holds much later" {
+    assert !bd_due(1800.0, 1799.0, false) && bd_due(1800.0, 1800.0, false) && !bd_due(0.0, 1e9, false)
+    assert !bd_due(1800.0, 7000.0, true) && bd_due(1800.0, 7200.0, true) && !bd_due(6.0, 599.0, true) && bd_due(6.0, 600.0, true)
+    assert bd_next(1800.0, 0.0) == 1800 && bd_next(1800.0, 1795.0) == 30 && bd_next(1800.0, 2000.0) == 1800 && bd_next(0.0, 5.0) == 1800 && bd_next(6.0, 0.0) == 6
+}
