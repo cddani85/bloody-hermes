@@ -72,15 +72,16 @@ class Model(http.server.BaseHTTPRequestHandler):
         at = max((i for i, m in enumerate(ms) if m.get('role') == 'user'), default=-1)
         if at >= 0 and j.get('tools'):
             said = words(ms[at].get('content')); step = sum(m.get('role') == 'assistant' for m in ms[at + 1:])
-            for t, (_, prompt, _) in TASKS.items():
-                if prompt in said:
-                    steps, final = STEPS[t]
+            got = Model.solve(said)
+            if got:
+                    steps, final = got
                     if step < len(steps): calls = [{'index': i, 'id': f'call_{step}_{i}', 'type': 'function', 'function': {'name': n, 'arguments': json.dumps(a_)}} for i, (n, a_) in enumerate(steps[step])]
         msg = {'role': 'assistant', 'content': None, 'tool_calls': calls} if calls else {'role': 'assistant', 'content': final}; why = 'tool_calls' if calls else 'stop'
         base = {'id': 'c1', 'created': 1, 'model': 'stand-in'}; use = {'prompt_tokens': 1000, 'completion_tokens': 20, 'total_tokens': 1020}
         if not j.get('stream'): return self.say(json.dumps({**base, 'object': 'chat.completion', 'choices': [{'index': 0, 'message': msg, 'finish_reason': why}], 'usage': use}))
         ev = [{'choices': [{'index': 0, 'delta': msg, 'finish_reason': None}]}, {'choices': [{'index': 0, 'delta': {}, 'finish_reason': why}]}, {'choices': [], 'usage': use}]
         self.say(''.join('data: ' + json.dumps({**base, 'object': 'chat.completion.chunk', **e}) + '\n\n' for e in ev) + 'data: [DONE]\n\n', 'text/event-stream')
+Model.solve = lambda said: next((STEPS[t] for t, (_, prompt, _) in TASKS.items() if prompt in said), None)
 
 def setting(exe, *what):
     p = subprocess.run([exe, 'config', *what], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
