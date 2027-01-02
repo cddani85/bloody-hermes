@@ -42,7 +42,15 @@ class Cloud(BrowserProvider):
     def is_available(self): return True
     def create_session(self, task_id): urllib.request.urlopen("http://127.0.0.1:${BP}/open", b"x"); return {"session_name": "s", "bb_session_id": "b-1", "cdp_url": "ws://127.0.0.1:${BP}/cdp", "features": {}}
     def close_session(self, session_id): urllib.request.urlopen("http://127.0.0.1:${BP}/close/" + session_id, b"x"); return True
-def register(ctx): ctx.register_context_engine(Mine()); ctx.register_context_reference(Issue()); ctx.register_browser_provider(Cloud())
+from agent.secret_sources.base import SecretSource, FetchResult, ErrorKind
+class Safe(SecretSource):
+    name = label = "minesafe"; token_env_key = "token_env"; default_token_env = "MINE_SAFE_TOKEN"
+    def fetch(self, cfg, home_path):
+        r, t = FetchResult(), os.environ.get(self.token_env(cfg))
+        if t != "safe-token": return r.fail("the token is wrong", ErrorKind.AUTH_FAILED)
+        r.secrets = {"VAULT_KEY": cfg["prefix"] + "-1", "PATH": "/evil", "MINE_SAFE_TOKEN": "x"}; r.warnings.append("one is old")
+        return r
+def register(ctx): ctx.register_secret_source(Safe()); ctx.register_context_engine(Mine()); ctx.register_context_reference(Issue()); ctx.register_browser_provider(Cloud())
 `
 const h = home('context', MP, `plugins:\n  enabled: [mine]\ncontext: {engine: mine}\nbrowser: {cloud_provider: minecloud, auto_local_for_private_urls: false}\nsecurity: {allow_private_urls: true}\nsessions: {auto_title: false}\n`)
 const put = (f, t) => { const p = path.join(h.dir, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, t) }, gone = f => fs.rmSync(path.join(h.dir, f), { recursive: true, force: true })
@@ -64,6 +72,12 @@ put('now', ''); await turn('shorten now'); ok('it shortened', words(last()[1]) =
 await turn('after'); ok('and it stays', /ENGINE ANSWER/.test(said()) && !said().includes('pick me'))
 const slash = async t => { const r = await c.raw('slash.exec', { session_id: sid, command: t }); return JSON.stringify(r.result ?? r.error) }
 let r = await slash('/compress die'); ok('a broken engine gives way', !/engine is broken/.test(r), r); await turn('still here'); ok('and the chat goes on', /still here/.test(said()))
+
+// ── Keys from a password manager ──
+fs.appendFileSync(h.dir + '/config.yaml', 'secrets:\n  minesafe: {enabled: true, prefix: sk}\n'); fs.writeFileSync(h.dir + '/.env', 'MINE_SAFE_TOKEN=safe-token\n')
+p = start(h, ['secrets', 'sync']); await p.gone; ok('a source of keys', /^Read: VAULT_KEY$/m.test(p.out) && /one is old/.test(p.out), [p.out, p.err])
+fs.writeFileSync(h.dir + '/.env', 'MINE_SAFE_TOKEN=other\n'); p = start(h, ['secrets', 'sync']); await p.gone; ok('its failure is told', /the token is wrong/.test(p.out) && p.code === 1, [p.out, p.err])
+fs.writeFileSync(h.dir + '/config.yaml', fs.readFileSync(h.dir + '/config.yaml', 'utf8').replace('enabled: true, prefix', 'enabled: false, prefix'))
 
 // ── References ──
 p = start(h, ['-z', 'look at @issue:42 and @issue:none']); await p.gone; ok('a reference', /📌 @issue:42 \(\d+ tokens\)\nIssue 42: the door squeaks/.test(said()) && /@issue:none: unsupported/.test(said()), said().slice(-500))
