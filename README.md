@@ -159,7 +159,7 @@ How to read it:
 
 To repeat it, see `bench/`. The paths at the top of `bench.py` are from the machine it ran on.
 
-To compare both with a real hosted model on your own plan, sign in with both, set `agent.service_tier` to `fast` in both, and run `python bench/live.py`.
+To compare both with a real hosted model on your own plan, sign in with both and run `python3 bench/live.py`. It also measures each agent's own share, with a stand-in model that answers at once.
 
 ## Real-world tests
 
