@@ -55,12 +55,18 @@ await sleep(300); const pid = (() => { try { return fs.readFileSync(path.join(bd
 // sudo, the package manager and "not root" are stand-ins.
 fs.writeFileSync(path.join(bin, 'sudo'), '#!/bin/sh\n[ "$1" = -n ] && exit 1\nread -r w; echo "$w" > "' + h.dir + '/sudo.word"; shift 3; exec "$@"\n', { mode: 0o755 })
 fs.writeFileSync(path.join(bin, 'apt-get'), '#!/bin/sh\necho "Setting up $# packages"\n', { mode: 0o755 })
+const YES = { confirm: true }, bare = await call('display.install'); ok('nothing is installed without the word', bare.code === 4004 && !c.events.some(e => e.type === 'display.install.log'), bare)
 if (process.getuid() !== 0) {
   for (const [word, code] of [['', -1], ['pw-77 x', 0]]) {
-    const n = c.asks.length, go = call('display.install'), q = await until(() => c.asks.slice(n).find(x => x.method === 'display.install.sudo')); ok('the password is asked', !!q)
+    const n = c.asks.length, go = call('display.install', YES), q = await until(() => c.asks.slice(n).find(x => x.method === 'display.install.sudo')); ok('the password is asked', !!q)
     c.ws.send(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { password: word } })); const g = await go; ok('an install with and without it', g.code === code, g)
   }
   ok('sudo has it', fs.readFileSync(path.join(h.dir, 'sudo.word'), 'utf8') === 'pw-77 x\n')
   ok('nobody else', !d.asks.some(x => x.method === 'display.install.sudo') && !JSON.stringify([c.events, d.events]).includes('pw-77') && !s.err.includes('pw-77'))
-} else { const g = await call('display.install'); ok('the package manager runs', g.code === 0 && c.events.some(e => e.type === 'display.install.log' && /Setting up \d+ packages/.test(e.payload.line)), g); ok('and the window is told the end', c.events.some(e => e.type === 'display.install.done' && e.payload.code === 0)) }
+} else { const g = await call('display.install', YES); ok('the package manager runs', g.code === 0 && c.events.some(e => e.type === 'display.install.log' && /Setting up \d+ packages/.test(e.payload.line)), g); ok('and the window is told the end', c.events.some(e => e.type === 'display.install.done' && e.payload.code === 0)) }
+// A server that ends in the middle does not cut the package manager off
+if (process.getuid() === 0) {
+  fs.writeFileSync(path.join(bin, 'apt-get'), `#!/bin/sh\necho begun\nsleep 2\necho more words\necho end > ${h.dir}/whole\n`, { mode: 0o755 }); call('display.install', YES)
+  await until(() => c.events.some(e => e.type === 'display.install.log' && e.payload.line === 'begun')); s.kill(); await s.gone; ok('the install was not over', !fs.existsSync(h.dir + '/whole')); await sleep(3000); ok('and goes on to its end', fs.existsSync(h.dir + '/whole'))
+}
 s.kill(); await s.gone; fs.rmSync(h.dir, { recursive: true, force: true }); done()

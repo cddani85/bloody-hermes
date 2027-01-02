@@ -221,7 +221,7 @@ that only the original's contract has it. The status comes from calling each one
 | connectors.policy.set | 1 | no (connectors) |
 | connectors.tools | 1 | no (connectors) |
 | diagnostics.share_nous | 1 | no (Nous Research's own service) |
-| display.install | 1 | yes |
+| display.install | 1 | yes, with `confirm: true` |
 | display.lease.acquire | 1 | yes |
 | display.lease.release | 1 | yes |
 | display.switchSandboxImage | 1 | no (a screen inside a Docker or SSH sandbox) |
