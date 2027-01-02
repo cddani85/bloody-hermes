@@ -12,13 +12,14 @@ ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDe
 ap.add_argument('--base', default=os.path.expanduser('~/bloody-hermes-test')); ap.add_argument('--bhermes', default=''); ap.add_argument('--hermes', default='')
 ap.add_argument('--model', default='gpt-6.2-sol'); ap.add_argument('--small', type=int, default=20); ap.add_argument('--real', type=int, default=5)
 ap.add_argument('--only', default='', help='names of tasks, with commas'); ap.add_argument('--limit', type=int, default=900, help='seconds for one prompt')
-ap.add_argument('--stand-in', action='store_true', help='rehearsal: a model on this computer that knows the answers'); ap.add_argument('--no-fence', action='store_true'); ap.add_argument('--plan-at', default='', help='rehearsal: the address of a stand-in for the plan')
+ap.add_argument('--stand-in', action='store_true', help='rehearsal: a model on this computer that knows the answers'); ap.add_argument('--before', action='store_true', help='also run the bhermes of the last comparison, to see what changed'); ap.add_argument('--name', default='', help='keeps these results apart from others')
+ap.add_argument('--no-fence', action='store_true'); ap.add_argument('--plan-at', default='', help='rehearsal: the address of a stand-in for the plan')
 a = ap.parse_args()
-BASE = os.path.realpath(a.base); HOME = os.path.realpath(os.path.expanduser('~')); RUN = BASE + '/run'; REHEARSAL = bool(a.stand_in or a.plan_at); OUT = BASE + ('/rehearsal.jsonl' if REHEARSAL else '/results.jsonl')
+TAG = '-' + a.name if a.name else ''; BASE = os.path.realpath(a.base); HOME = os.path.realpath(os.path.expanduser('~')); RUN = BASE + '/run'; REHEARSAL = bool(a.stand_in or a.plan_at); OUT = BASE + (f'/rehearsal{TAG}.jsonl' if REHEARSAL else f'/results{TAG}.jsonl')
 os.environ['OSS'] = BASE + '/oss'; os.environ['GIT_CONFIG_GLOBAL'] = '/dev/null'; os.environ['PATH'] = BASE + '/py/bin:' + os.environ['PATH']
 import tasks as real
 from standin import Model
-AGENTS = ('bhermes', 'hermes')
+AGENTS = ('bhermes', 'before', 'hermes') if a.before else ('bhermes', 'hermes'); LABEL = {'bhermes': 'bhermes', 'before': 'before', 'hermes': 'Hermes'}
 
 # ---- The small tasks: name -> files, prompt, check ----
 SALES = {f'sales/{m}.csv': 'item,amount\n' + ''.join(f'{i},{k * (i + 3)}\n' for i in range(20)) for k, m in enumerate(('jan', 'feb', 'mar'), 1)}
@@ -77,6 +78,13 @@ if not src: stop('Bloody Hermes was not found. Open the app and start this again
 if not hermes: stop('Hermes was not found. Install it, or say where it is with --hermes PATH.')
 for d in ('bin', 'run', 'details'): os.makedirs(f'{BASE}/{d}', exist_ok=True)
 BIN = {'bhermes': BASE + '/bin/bhermes', 'hermes': os.path.abspath(hermes)}
+def sha(p): return hashlib.sha256(open(p, 'rb').read()).hexdigest()
+if a.before:
+    BIN['before'] = BASE + '/bin/bhermes-before'
+    if not os.path.exists(BIN['before']):
+        if not os.path.exists(BIN['bhermes']): stop('There is no earlier bhermes to compare with. Leave out --before.')
+        shutil.copy2(BIN['bhermes'], BIN['before'])
+    if sha(src) == sha(BIN['before']): stop('The Bloody Hermes that was found is still the old one. Quit it, replace it with the new download, open that once, and start this again.')
 shutil.copyfile(src, BIN['bhermes'] + '.new'); os.chmod(BIN['bhermes'] + '.new', 0o755); os.replace(BIN['bhermes'] + '.new', BIN['bhermes'])
 
 # ---- The fence ----
@@ -175,22 +183,35 @@ def free_port():
 def usage(agent, h, since):
     """Calls and tokens from each agent's own books, and for Hermes the time it waited for the model."""
     t = {'calls': 0, 'in': 0, 'cached': 0, 'out': 0}
-    if agent == 'bhermes':
+    if agent != 'hermes':
         import sqlite3
         try:
             db = sqlite3.connect(h + '/bhermes.db', timeout=10); n, i, c, o = db.execute('SELECT count(*), sum(tokens_in), sum(cached), sum(tokens_out) FROM usage_log WHERE id > ?', (since,)).fetchone(); db.close()
+            t['steps'] = [list(x) for x in sqlite3.connect(h + '/bhermes.db', timeout=10).execute('SELECT tokens_in, coalesce(cached, 0), tokens_out FROM usage_log WHERE id > ? ORDER BY id', (since,))]
             t.update(calls=n, out=o or 0, cached=c or 0); t['in'] = i or 0
         except sqlite3.Error: pass
         return t
-    t['waited'] = 0.0
+    t['waited'] = 0.0; t['steps'] = []
     try: text = open(h + '/logs/agent.log', encoding='utf-8', errors='replace').read()[since:]
     except OSError: text = ''
     for m in re.finditer(r'API call #\d+: .*', text):
         g = lambda k: float((re.search(rf'\b{k}=([\d.]+)', m[0]) or [0, 0])[1]); t['calls'] += 1; t['in'] += int(g('in')); t['out'] += int(g('out')); t['waited'] = round(t['waited'] + g('latency'), 2)
-        t['cached'] += int((re.search(r'cache=(\d+)', m[0]) or [0, 0])[1])
+        c = int((re.search(r'cache=(\d+)', m[0]) or [0, 0])[1]); t['cached'] += c; t['steps'].append([int(g('in')), c, int(g('out')), g('latency')])
     return t
+def trace(agent, h):
+    """The tool calls of a bhermes run, shortened: where its steps went."""
+    if agent == 'hermes': return ''
+    import sqlite3
+    out = []
+    try:
+        for (j,) in sqlite3.connect(h + '/bhermes.db', timeout=10).execute("SELECT json FROM messages ORDER BY id"):
+            m = json.loads(j); calls = m.get('tool_calls') or []
+            if calls: out.append('step: ' + ' | '.join(f"{c['function']['name']} {c['function']['arguments'][:300]}" for c in calls))
+            elif m.get('role') == 'tool': out.append(f"   -> {len(str(m.get('content')))} characters: {str(m.get('content'))[:120]!r}")
+    except (sqlite3.Error, ValueError, KeyError, TypeError): pass
+    return '\n'.join(out)
 def mark(agent, h):
-    if agent == 'bhermes':
+    if agent != 'hermes':
         import sqlite3
         try: db = sqlite3.connect(h + '/bhermes.db', timeout=10); n = db.execute('SELECT coalesce(max(id), 0) FROM usage_log').fetchone()[0]; db.close(); return n
         except sqlite3.Error: return 0
@@ -228,6 +249,7 @@ def warm(agent, h, where, effort):
     stop(f'{agent} does not answer: ' + clean((r['err'] or r['out']).strip())[-1500:])
 
 rows = []
+def detail(name, n, agent): return f'{"rehearsal-" if REHEARSAL else ""}{a.name + "-" if a.name else ""}{name}-{n}-{agent}'
 def load():
     try: rows.extend(json.loads(x) for x in open(OUT, encoding='utf-8') if x.strip())
     except OSError: pass
@@ -249,15 +271,15 @@ def one(kind, name, t, n, agent, h, where, effort):
     if why and note and not a.stand_in and (LIMITED.search(told) or AWAY.search(told)):
         say(f'{agent} was held up from outside: {clean(told.strip())[-300:]}\n          Next try in 5 minutes. Ctrl+C stops; the same command goes on later.'); time.sleep(300); return None
     row = {'kind': kind, 'task': name, 'round': n, 'agent': agent, 'right': not why, 'secs': round(secs, 3), **usage(agent, h, since), 'why': clean(why)[:400], 'note': note, 'at': int(time.time())}
-    d = f'{BASE}/details/{"rehearsal-" if REHEARSAL else ""}{name}-{n}-{agent}'; put(d + '.txt', clean(f'{json.dumps(row)}\n\n== answer ==\n{answer}\n== messages ==\n{told[-6000:]}\n== changes ==\n{diff[:200000]}\n'))
+    d = f'{BASE}/details/' + detail(name, n, agent); put(d + '.txt', clean(f'{json.dumps(row)}\n\n== answer ==\n{answer}\n== messages ==\n{told[-6000:]}\n== steps ==\n{trace(agent, h) if kind == "real" else ""}\n== changes ==\n{diff[:200000]}\n'))
     rows.append(row)
     with open(OUT, 'a', encoding='utf-8') as f: f.write(json.dumps(row) + '\n'); f.flush(); os.fsync(f.fileno())
     return row
 
 only = [x for x in a.only.split(',') if x]; pick = lambda d: {k: v for k, v in d.items() if not only or k in only}
-small, hard = pick(SMALL), pick(real.TASKS); total = 2 * (len(small) * a.small + len(hard) * a.real)
+small, hard = pick(SMALL), pick(real.TASKS); total = len(AGENTS) * (len(small) * a.small + len(hard) * a.real)
 def has(name, n, agent): return any(r['task'] == name and r['round'] == n and r['agent'] == agent for r in rows)
-def turns(n, k): return AGENTS if (n + k) % 2 else AGENTS[::-1]
+def turns(n, k): i = (n + k) % len(AGENTS); return (AGENTS[i:] + AGENTS[:i]) if len(AGENTS) > 2 else AGENTS if i else AGENTS[::-1]
 def tell(r): say(f'{len(rows):4} of {total}   {r["task"]:13} round {r["round"]:<3} {r["agent"]:8} {r["secs"]:7.1f} s   {"right" if r["right"] else "out of time" if r["note"] == "out of time" else "WRONG"}')
 def small_rounds(first, last):
     todo = [(n, k, name, ag) for n in range(first, last + 1) for k, name in enumerate(small) for ag in turns(n, k) if not has(name, n, ag)]
@@ -286,22 +308,23 @@ def report():
     for kind, title in (('small', 'Small tasks, low thinking'), ('real', 'Real-world tasks, medium thinking')):
         mine = [r for r in rows if r['kind'] == kind]
         if not mine: continue
-        out += ['', title, f'{"task":14}{"bhermes: right":>15}{"seconds":>9}{"calls":>7}{"Hermes: right":>16}{"seconds":>9}{"calls":>7}']
+        out += ['', title, f'{"task":14}' + ''.join(f'{LABEL[g] + ": right":>16}{"seconds":>9}{"calls":>7}{"new text":>10}' for g in AGENTS)]
         for name in dict.fromkeys(r['task'] for r in mine):
             line = f'{name:14}'
-            for ag, w in zip(AGENTS, (15, 16)):
-                x = [r for r in mine if r['task'] == name and r['agent'] == ag]; line += f'{sum(r["right"] for r in x)}/{len(x)}'.rjust(w) + f'{med([r["secs"] for r in x]):9.1f}{med([r["calls"] for r in x]):7.0f}'
+            for ag in AGENTS:
+                x = [r for r in mine if r['task'] == name and r['agent'] == ag]; line += f'{sum(r["right"] for r in x)}/{len(x)}'.rjust(16) + f'{med([r["secs"] for r in x]):9.1f}{med([r["calls"] for r in x]):7.0f}{med([r["in"] - r["cached"] for r in x]):10.0f}'
             out.append(line)
-    return '\n'.join(out + ['', 'Seconds and calls to the model are medians.'])
+    return '\n'.join(out + ['', 'Medians. New text: tokens that the model read and did not have in its cache.'])
 def version(exe): p = subprocess.run([exe, '--version'], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120); return clean((p.stdout or p.stderr).strip().split('\n')[0])
 def pack():
     about = {'model': 'stand-in' if a.stand_in else a.model, 'provider': 'openai-codex', 'tier': 'fast', 'system': platform.platform(), 'machine': platform.machine(), 'python': platform.python_version(), 'versions': {n: version(p) for n, p in BIN.items()},
-             'bhermes_sha256': hashlib.sha256(open(BIN['bhermes'], 'rb').read()).hexdigest(), 'limit_s': a.limit, 'runs': len(rows), 'of': total}
-    z = BASE + ('/rehearsal.zip' if REHEARSAL else '/results.zip')
+             'bhermes_sha256': sha(BIN['bhermes']), 'limit_s': a.limit, 'runs': len(rows), 'of': total}
+    z = BASE + (f'/rehearsal{TAG}.zip' if REHEARSAL else f'/results{TAG}.zip')
     with zipfile.ZipFile(z + '.new', 'w', zipfile.ZIP_DEFLATED) as f:
         f.writestr('about.json', json.dumps(about, indent=1)); f.write(OUT, 'results.jsonl'); f.writestr('tables.txt', report())
-        for n in sorted(os.listdir(BASE + '/details')):
-            if n.startswith('rehearsal-') == REHEARSAL: f.write(f'{BASE}/details/{n}', 'details/' + n)
+        for r in rows:
+            n = detail(r['task'], r['round'], r['agent'])
+            if os.path.exists(f'{BASE}/details/{n}.txt'): f.write(f'{BASE}/details/{n}.txt', f'details/{r["task"]}-{r["round"]}-{r["agent"]}.txt')
     os.replace(z + '.new', z); return z
 
 def check_fence():
