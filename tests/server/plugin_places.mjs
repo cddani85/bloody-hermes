@@ -122,8 +122,8 @@ p = await run(['-z', 'be quick']); const quick = seen.findLast(x => x.body.tools
 p = await run(['-z', act(['todo_list', {}]), '--yolo']); ok('or stands in for a tool', /replaced[\\":{ ]+places/.test(said()), said().slice(-400))
 p = await run(['acts', 'add', '--n', '2', '--n', '5']); ok('commands from a list', /sum 7/.test(p.out) && p.code === 3, [p.code, p.out, p.err]); p = await run(['acts']); ok('and the root', /root/.test(p.out), [p.out, p.err])
 // ── A route on the API server ──
-const AP = PORT + 72, api = start(h, ['api-server', '--port', String(AP)], { API_SERVER_KEY: 'k'.repeat(40) }); await until(() => fetch(`http://127.0.0.1:${AP}/health`).then(x => x.ok, () => false), 20000)
-const hit = (m, u, key = 'k'.repeat(40)) => fetch(`http://127.0.0.1:${AP}${u}`, { method: m, body: m === 'POST' ? 'hey' : undefined, headers: { authorization: 'Bearer ' + key } }).then(async x => [x.status, await x.text()])
-r = await hit('POST', '/plugins/places/echo/a%20b?x=1'); ok('a route', r[0] === 201 && r[1] === '[{"who": "a b"}, {"x": "1"}, "hey", "/plugins/places/echo/a%20b"]', [r, api.err]); ok('with its key only', (await hit('POST', '/plugins/places/echo/a', 'no'))[0] === 401)
+const AP = PORT + 72, api = start(h, ['api-server', '--port', String(AP)], { API_SERVER_KEY: 'rk7Zt2mQ9xLw4bVn8sHd3' }); await until(() => fetch(`http://127.0.0.1:${AP}/health`).then(x => x.ok, () => false), 20000)
+const hit = (m, u, key = 'rk7Zt2mQ9xLw4bVn8sHd3') => fetch(`http://127.0.0.1:${AP}${u}`, { method: m, body: m === 'POST' ? 'hey' : undefined, headers: { authorization: 'Bearer ' + key } }).then(async x => [x.status, await x.text()])
+r = await hit('POST', '/plugins/places/echo/a%20b?x=1'); ok('a route', r[0] === 201 && r[1] === '[{"who": "a b"}, {"x": "1"}, "hey", "/plugins/places/echo/a b"]', [r, api.err]); ok('with its key only', (await hit('POST', '/plugins/places/echo/a', 'no'))[0] === 401)
 ok('no other one', (await hit('GET', '/plugins/places/echo/a'))[0] === 405 && (await hit('GET', '/plugins/places/none'))[0] === 404 && (await hit('GET', '/plugins/other/x'))[0] === 404); api.kill('SIGTERM'); await Promise.race([api.gone, sleep(4000)]); api.kill('SIGKILL')
 done()
