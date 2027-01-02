@@ -31,7 +31,7 @@ const ready = await c.event('gateway.ready')
 ok('ready', ready?.payload.replay_epoch && ready.payload.heartbeat && !('session_authority' in ready.payload), ready)
 await c.call('client.capabilities', { server_requests: true })
 ok('unknown method', (await c.raw('no.such', {})).error.code === -32601)
-ok('missing part says so', /not available/.test((await c.raw("voice.record", {})).error?.message))
+ok('missing part says so', /not available/.test((await c.raw("billing.state", {})).error?.message))
 ok('bad JSON', await (async () => { const p = new Promise(r => c.wait.set(null, r)); c.send('{nope'); return (await p).error.code === -32700 })())
 
 // A turn with text, reasoning and a tool
