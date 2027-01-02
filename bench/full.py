@@ -88,6 +88,7 @@ def profile():
     roots = [RUN, BASE + '/py', BASE + '/python', BASE + '/bin', *HERMES_DIRS, HOME + '/.local', os.path.dirname(os.path.realpath(hermes))]
     private = [f'{d}/{n}' for d in HERMES_DIRS for n in ('auth.json', '.env', 'config.yaml', 'state.db', 'state.db-wal', 'sessions', 'memories', 'logs', 'profiles')]
     return '\n'.join(['(version 1)', '(allow default)', '(deny file-write*)', f'(allow file-write* {sub([RUN, "/private/tmp", "/private/var/folders", "/dev"])})',
+        *(f'(allow file-write* (regex #"^{re.escape(d)}/(installs|tools)/(.*/)?(locks|leases|[.][a-z-]*[.]?lock)(/|$)"))' for d in HERMES_DIRS),  # Hermes marks what it uses, so an update cannot remove it
         f'(deny file-read-data {sub([HOME, "/Volumes"])})', f'(allow file-read-data {sub(roots)} (literal {sb(HOME)}))', f'(deny file-read-data {sub(private)})', '(deny appleevent-send)'])
 fenced = sys.platform == 'darwin' and not a.no_fence
 if not fenced and not a.no_fence: stop('The fence needs macOS. Elsewhere, run this in a throwaway machine with --no-fence.')
@@ -126,9 +127,17 @@ def put(p, text):
 port = 0
 def link_install(h):
     """Hermes looks for its Python packages and tools under its settings folder. Without these links it would prepare them again in every new one."""
-    for n in ('installs', 'tools'):
-        for d in HERMES_DIRS:
-            if os.path.isdir(f'{d}/{n}'): os.symlink(f'{d}/{n}', f'{h}/{n}'); break
+    for d in HERMES_DIRS:
+        if os.path.isdir(d + '/tools') and not os.path.lexists(h + '/tools'): os.symlink(d + '/tools', h + '/tools')
+        if not os.path.isdir(d + '/installs') or os.path.lexists(h + '/installs'): continue
+        for key in os.listdir(d + '/installs'):
+            old, new = f'{d}/installs/{key}', f'{h}/installs/{key}'
+            if not os.path.isdir(old): continue
+            os.makedirs(new)
+            for n in os.listdir(old):
+                if n in ('environments', 'pm-runtime'): os.symlink(f'{old}/{n}', f'{new}/{n}')
+                elif os.path.isfile(f'{old}/{n}'): shutil.copy(f'{old}/{n}', f'{new}/{n}')
+                elif n not in ('locks', 'leases') and os.path.isdir(f'{old}/{n}'): shutil.copytree(f'{old}/{n}', f'{new}/{n}', symlinks=True)
 def home_of(agent, where, effort):
     h = f'{where}/home-{agent}'; os.makedirs(h)
     if agent == 'hermes': link_install(h)
