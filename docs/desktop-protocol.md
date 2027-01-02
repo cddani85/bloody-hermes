@@ -25,6 +25,12 @@ that only the original's contract has it. The status comes from calling each one
 - Ours too, for the same app: `agents.board` gives the subagents of every open chat with those they started, their times and last words, and the
   commands that still run. `GET /api/skills/archived` and `POST /api/skills/restore {name}` are for skills that were put away.
 - Skill changes that wait for a word: `GET /api/skills/pending` (each with its `diff`), `POST /api/skills/pending/ID/approve` and `/discard`, with `all` for every one.
+- Voice, ours, for the same app, whose sound programs run beside the window: `voice.live.start {kind, session_id, engine}` with the kind `chat`, `live`,
+  `dictate` or `read` (with `text`) answers `{id, kind, engine, rate}`. The app then sends `voice.live.audio {id, audio, muted}` (base64 of 16-bit mono PCM) as a notification, and
+  `voice.live.end` or `.stop`. What happens comes as the event `voice.live`, among it the sound to play. Every provider's key stays with the server.
+  `GET /api/audio/devices` lists the devices of the server's computer, which the terminal uses.
+- Voice, where we differ from the original: `voice-config` always tells a client to go through the server (`client_direct` is ignored, no key leaves),
+  `speech-check` only knows plain quiet, and `voice-live/release` has nothing to give back.
 - Settings of a plugin: `plugins.manage {action: "settings", name, values}`; the rows of `plugins.manage` have `settings_schema`. Pages and themes of plugins:
   `GET /api/dashboard/plugins`, `/themes`, `/dashboard-plugins/NAME/FILE`, and `/api/plugins/NAME/…` for the backend of a page.
   `POST /api/profiles/NAME/export {output}` writes an archive without keys on the server's machine, and `POST /api/profiles/import {archive, name}`
@@ -37,7 +43,7 @@ that only the original's contract has it. The status comes from calling each one
 
 ## RPC methods
 
-142 yes, 7 fixed answers, 173 no. Of the 246 that the desktop app calls itself: 102 yes, 7 fixed, 137 no.
+152 yes, 7 fixed answers, 163 no. Of the 246 that the desktop app calls itself: 109 yes, 7 fixed, 130 no.
 
 | Method | Uses | Status |
 |---|---|---|
@@ -192,10 +198,10 @@ that only the original's contract has it. The status comes from calling each one
 | vault.preview.fill | 2 | no (the vault) |
 | vault.sources | 2 | yes |
 | vault.unlock | 2 | no (the vault) |
-| wake.feed | 2 | no (the wake word) |
-| wake.start | 2 | no (the wake word) |
-| wake.status | 2 | no (the wake word) |
-| wake.stop | 2 | no (the wake word) |
+| wake.feed | 2 | yes |
+| wake.start | 2 | yes |
+| wake.status | 2 | yes |
+| wake.stop | 2 | yes |
 | agents.list | 1 | yes |
 | billing.auto_reload | 1 | no (billing) |
 | billing.charge | 1 | no (billing) |
@@ -285,8 +291,8 @@ that only the original's contract has it. The status comes from calling each one
 | vault.remove | 1 | yes |
 | vault.source.set | 1 | no (the vault) |
 | vault.update | 1 | yes |
-| wake.pause | 1 | no (the wake word) |
-| wake.resume | 1 | no (the wake word) |
+| wake.pause | 1 | yes |
+| wake.resume | 1 | yes |
 | a2a.forward | 0 | no |
 | approval.save_rule | 0 | no |
 | bot_relay.cancel | 0 | no (the bot relay) |
@@ -357,9 +363,9 @@ that only the original's contract has it. The status comes from calling each one
 | toolsets.list | 0 | yes |
 | usage.bars | 0 | yes |
 | verification.status | 0 | no |
-| voice.record | 0 | no (the microphone of the server) |
-| voice.toggle | 0 | no (the microphone of the server) |
-| voice.tts | 0 | no (the microphone of the server) |
+| voice.record | 0 | yes |
+| voice.toggle | 0 | yes |
+| voice.tts | 0 | yes |
 | worker.adopt | 0 | no (only with `session_authority`, which this server does not claim) |
 | worker.persist | 0 | no (only with `session_authority`, which this server does not claim) |
 | worker.register | 0 | no (only with `session_authority`, which this server does not claim) |
@@ -448,15 +454,15 @@ that only the original's contract has it. The status comes from calling each one
 | subagent.tool | 1 | no |
 | tip.show | 1 | no |
 | todo.updated | 1 | yes |
-| wake.detected | 1 | no |
+| wake.detected | 1 | yes |
 | agent.print | 0 | no |
 | session.resume_progress | 0 | no |
 | skills.changed | 0 | no |
 | tool.output_risk | 0 | no |
 | voice.interrupted | 0 | no |
-| voice.partial | 0 | no |
-| voice.status | 0 | no |
-| voice.transcript | 0 | no |
+| voice.partial | 0 | yes |
+| voice.status | 0 | yes |
+| voice.transcript | 0 | yes |
 
 ## Requests from the server
 
@@ -487,7 +493,7 @@ that only the original's contract has it. The status comes from calling each one
 
 ## REST routes
 
-138 yes, 10 fixed answers, 96 no. Of the 244 that the desktop app calls itself: 138 yes, 10 fixed, 96 no.
+149 yes, 10 fixed answers, 85 no. The desktop app calls all of these itself.
 
 Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` in `/api/providers/oauth` has `cli_login` (the server can have Codex sign in), `cli_missing` (Codex is not installed), `sign_in_label` (the text of the button) and the state of Codex in `subtitle`. Its `start` answers `flow: "cli_login"` with `cli_message`, what the person is told, and runs `bhermes auth codex`. While that waits, `poll` names the sign-in page that Codex opened in `page_url`.
 
@@ -499,10 +505,10 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/profiles/sessions | 24 | yes |
 | /api/sessions | 14 | yes |
 | /api/config | 12 | yes |
-| /api/audio/speak-stream | 11 | no (voice) |
+| /api/audio/speak-stream | 11 | yes |
 | /api/cron/jobs | 11 | yes |
 | /api/profiles/sessions/sidebar | 11 | yes |
-| /api/audio/transcribe-stream | 9 | no (voice) |
+| /api/audio/transcribe-stream | 9 | yes |
 | /api/fs/stat | 7 | yes |
 | /api/plugins/{} | 7 | yes (the backend of the plugin) |
 | /api/fs/download | 6 | yes |
@@ -545,7 +551,7 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/actions/{}/status | 2 | yes |
 | /api/audio/transcribe | 2 | yes |
 | /api/audio/voice-config | 2 | yes |
-| /api/audio/voice-live/session | 2 | no (voice) |
+| /api/audio/voice-live/session | 2 | yes |
 | /api/chat/workspaces | 2 | no |
 | /api/cloud/machines/refresh | 2 | no (the cloud) |
 | /api/cron/delivery-targets | 2 | yes |
@@ -582,11 +588,11 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/analytics/usage | 1 | yes |
 | /api/audio/elevenlabs/voices | 1 | yes |
 | /api/audio/speak | 1 | yes |
-| /api/audio/speech-check | 1 | no (voice) |
+| /api/audio/speech-check | 1 | yes |
 | /api/audio/stt-lease | 1 | fixed answer |
 | /api/audio/tts-lease | 1 | fixed answer |
-| /api/audio/voice-live/release | 1 | no (voice) |
-| /api/audio/voice-live/status | 1 | no (voice) |
+| /api/audio/voice-live/release | 1 | yes |
+| /api/audio/voice-live/status | 1 | yes |
 | /api/auth/me | 1 | fixed answer |
 | /api/chat/file-upload | 1 | yes |
 | /api/cloud/agents | 1 | no (the cloud) |

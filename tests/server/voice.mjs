@@ -114,14 +114,12 @@ await c3.call('voice.live.start', { kind: 'live', engine: 'grok', session_id: s3
 ok('a client that is gone ends its call', await until(() => !sockets.find(x => x.url.startsWith('/xai/realtime') && x.open)))
 
 // ── ElevenLabs and Gemini
-if (!process.env.NOELEVEN) {
 t = await c.call('voice.live.start', { kind: 'live', engine: 'elevenlabs-live', session_id: sid })
 ok('ElevenLabs greets', await ev(t.id, 'voice', e => e.done && e.text === 'Hey, what can I do?'), c.events.slice(-4)); await hush(t.id, 1700)
 script.push('ask: say {{"final":"Eleven is done."}}'); await loud(t.id, 900); await hush(t.id, 700)
 ok('ElevenLabs speaks the result', await ev(t.id, 'voice', e => e.done && e.text === 'Eleven is done.'), c.events.slice(-6))
 ok('ElevenLabs gets its secret', logs.eleven?.headers.authorization === 'Bearer tok-eleven', logs.eleven?.headers)
 await c.call('voice.live.stop', { id: t.id }); await ev(t.id, 'over')
-}
 t = await c.call('voice.live.start', { kind: 'live', engine: 'gemini-live', session_id: sid })
 ok('Gemini greets', await ev(t.id, 'voice', e => e.done && e.text === 'Hey, what can I do?'), c.events.slice(-4)); await hush(t.id, 1700)
 geminiScript.push('say {{"final":"Gemini is done."}}'); await loud(t.id, 900); await hush(t.id, 900)
