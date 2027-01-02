@@ -1,0 +1,184 @@
+/// `bhermes peer`: messages to the agents of other gateways, Hermes Agent's or our own, over their API
+/// server. The commands, the exit codes and the shared "Bot Chat" are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+const PEER_CHAT: str = "Bot Chat"
+const PEER_USAGE: str = """
+Usage: bhermes peer ACTION
+  add NAME --url http://HOST:PORT [--key API_SERVER_KEY] [--note TEXT]
+  list, remove NAME
+  dm PEER[/PROFILE] [MESSAGE]                  send a message (or standard input) and print the answer
+  run PEER[/PROFILE] [MESSAGE] [--idempotency-key KEY]   start a long task and print its number
+  status PEER[/PROFILE] RUN, stop PEER[/PROFILE] RUN
+Every one but add and remove takes --json. Exit codes: 0 fine, 1 the peer failed, 2 wrong use.
+"""
+
+struct PeerAt { name: str, profile: str, base: str, key: str }
+struct PeerFail { why: str, late: bool }
+
+fn peer_key_name(name: str) -> str { "HERMES_PEER_${std.text.ascii_upper_str(name).replace("-", "_")}_KEY" }
+
+fn good_peer(name: str) -> bool {
+    !name.is_empty() && name.len() <= 64 && std.text.is_ascii_alnum(std.text.byte(name, 0)) && std.text.skip_bytes(name, 0, |b| b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '_') == name.len()
+}
+
+fn peer_ask(at: PeerAt, method: str, path: str, body: str, secs: u64, more: Vec<(str, str)>) -> std.json.Value needs { Api } fails { PeerFail } {
+    let call = json_call(method, "${at.base}$path", at.key, body)
+    call.timeout_ms = secs * 1000
+    for h in more { call.headers.push(h.clone()) }
+    let r = match try Api.call(call) {
+        .Ok(r) => r
+        .Err(e) => fail PeerFail { why: "Could not reach peer '${at.name}': ${e.why.replace(at.key, "***")}", late: std.text.ascii_lower_str(e.why).contains("time") }
+    }
+    let v = r.json()
+    if r.status < 200 || r.status > 299 {
+        let said = json_text(v, "error.message")
+        fail PeerFail { why: "Peer '${at.name}' rejected the request (HTTP ${r.status}): ${clip(if said.is_empty() { std.text.from_utf8_lossy(r.body) } else { said }, 300)}", late: false }
+    }
+    if !v.is_object() { fail PeerFail { why: "Peer '${at.name}' sent something that is not JSON", late: false } }
+    v
+}
+
+/// The session at the peer in which agents talk to it. It is made when there is none.
+fn peer_chat(at: PeerAt) -> str needs { Api } fails { PeerFail } {
+    let all = json_member(peer_ask(at, "GET", "/api/sessions?limit=200&title=Bot%20Chat&include_hidden=1", "", 30, [])?, "data")
+    for i in 0..all.len() {
+        let s = all.at_view(i) ?? std.json.Value.Null
+        if arg_str(s, "title", "").trim() == PEER_CHAT && !arg_str(s, "id", "").is_empty() { return arg_str(s, "id", "") }
+    }
+    let made = peer_ask(at, "POST", "/api/sessions", "{\"title\":${js(PEER_CHAT)},\"source\":\"bot_peer_dm\"}", 30, [])?
+    let s = if json_member(made, "session").is_object() { json_member(made, "session") } else { made }
+    let id = arg_str(s, "id", arg_str(s, "session_id", ""))
+    if id.is_empty() { fail PeerFail { why: "Peer '${at.name}' did not name its new session", late: false } }
+    id
+}
+
+fn peer_named(c: Config, target: str) -> std.Result<PeerAt, (str, u8)> {
+    let parts = std.text.ascii_lower_str(target.trim()).split("/")
+    let name = parts[0].clone()
+    let profile = if parts.len() > 1 { parts[1].clone() } else { "" }
+    if !good_peer(name) || parts.len() > 2 || parts.len() == 2 && !good_peer(profile) { return .Err((PEER_USAGE.trim(), 2u8)) }
+    let url = c.at("bot_peers.$name.url", "")
+    if url.is_empty() { return .Err(("No peer named '$name'. Run: bhermes peer list", 1u8)) }
+    let key = c.secret(peer_key_name(name))
+    if key.is_empty() { return .Err(("No API key for peer '$name'. Set it with: bhermes peer add $name --url $url --key KEY", 1u8)) }
+    .Ok(PeerAt { name, base: "$url${if profile.is_empty() { "" } else { "/p/$profile" }}", profile, key })
+}
+
+/// A message given as an argument, or what comes on standard input when that is not a terminal.
+fn peer_words(given: str) -> str needs { std.sys.Stdio } {
+    if !given.trim().is_empty() || std.sys.Stdio.is_tty(0) { return given.trim() }
+    let all = std.bytes.Bytes.new()
+    loop {
+        let got: Option<u64> = try std.sys.Stdio.read_in(mut all)
+        if (got ?? 0) == 0 || all.len() > 1_000_000 { break }
+    }
+    std.text.from_utf8_lossy(all.view_of()).trim()
+}
+
+pub fn peer_command(given: Config, args: Vec<str>) -> u8 needs { Sys, Api } {
+    let c = given.clone()
+    let a = CliArgs.read(args, "url key note idempotency-key", "json")
+    if !a.bad.is_empty() { return sc_wrong("${a.bad}\n${PEER_USAGE.trim()}") }
+    let what = if a.plain.is_empty() { "list" } else { a.plain[0].clone() }
+    let who = if a.plain.len() > 1 { a.plain[1].clone() } else { "" }
+    let name = std.text.ascii_lower_str(who.trim())
+    match what {
+        "list" | "ls" => {
+            let all = json_keys(c.section(["bot_peers"]))
+            let rows: Vec<str> = []
+            for n in all {
+                let o = Obj.new()
+                o.text("name", n)
+                o.text("url", c.at("bot_peers.$n.url", "?"))
+                o.text("note", c.at("bot_peers.$n.note", ""))
+                o.flag("key", !c.secret(peer_key_name(n)).is_empty())
+                rows.push(o.done())
+            }
+            if a.has("json") { say("${json_array(rows)}\n") } else {
+                if all.is_empty() { say("No peers registered. Add one: bhermes peer add NAME --url http://HOST:PORT --key API_SERVER_KEY\n") }
+                for n in all { sc_line("${pad_cell(n, 20)} ${c.at("bot_peers.$n.url", "?")}  [${if c.secret(peer_key_name(n)).is_empty() { "no key: ${peer_key_name(n)}" } else { "key set" }}]${if c.at("bot_peers.$n.note", "").is_empty() { "" } else { "  ${c.at("bot_peers.$n.note", "")}" }}") }
+            }
+            return 0
+        }
+        "add" | "set" => {
+            if !good_peer(name) { return sc_wrong("A peer's name has lower-case letters, digits, - and _, at most 64.") }
+            let url = a.get("url").trim().clone()
+            while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+            if !url.starts_with("http://") && !url.starts_with("https://") || url.contains("@") { return sc_wrong("--url must be the address of a gateway, such as http://spark.lan:8377") }
+            let o = Obj.new()
+            o.text("url", url)
+            if !a.get("note").is_empty() { o.text("note", a.get("note")) }
+            if (try set_config(mut c, ["bot_peers", name.clone()], .Some(o.done()))) is .Err(e) { return refused(e.why) }
+            if !a.get("key").trim().is_empty() {
+                let bad = save_env(c, peer_key_name(name), .Some(a.get("key").trim()))
+                if !bad.is_empty() { return refused(bad) }
+            }
+            sc_line("Peer '$name' saved ($url)${if a.get("key").trim().is_empty() { ". Its API_SERVER_KEY goes into ${peer_key_name(name)} in .env, or into --key" } else { ", its key as ${peer_key_name(name)} in .env" }}.")
+            return 0
+        }
+        "remove" | "rm" => {
+            if c.at("bot_peers.$name.url", "").is_empty() { return refused("No peer named '${clip(name, 64)}'.") }
+            if (try set_config(mut c, ["bot_peers", name.clone()], .None)) is .Err(e) { return refused(e.why) }
+            sc_line("Peer '$name' removed. Its key ${peer_key_name(name)} stays in .env.")
+            return 0
+        }
+        "dm" | "run" | "status" | "stop" => {}
+        _ => return sc_wrong(PEER_USAGE.trim())
+    }
+    let at = match peer_named(c, who) { .Ok(x) => x, .Err(e) => {
+        std.sys.Stdio.eprintln(e.0)
+        return e.1
+    } }
+    let text = if a.plain.len() > 2 { a.plain[2].clone() } else { "" }
+    let o = Obj.new()
+    o.text("peer", at.name)
+    o.text("profile", at.profile)
+    if what == "status" || what == "stop" {
+        if text.trim().is_empty() { return sc_wrong("The number of the run is missing.") }
+        let path = "/v1/runs/${url_part(text.trim())}"
+        let v = match try peer_ask(at, if what == "stop" { "POST" } else { "GET" }, if what == "stop" { "$path/stop" } else { path }, if what == "stop" { "{}" } else { "" }, 30, []) { .Ok(v) => v, .Err(e) => return refused(std.text.escape_term_hazards(e.why)) }
+        if a.has("json") { say("${v.encode()}\n") } else {
+            sc_line("${text.trim()}: ${arg_str(v, "status", "unknown")}")
+            if what == "status" { sc_line(first_text([arg_str(v, "output", ""), json_text(v, "error.message"), arg_str(v, "error", "")])) }
+        }
+        return 0
+    }
+    let words = peer_words(text)
+    if words.is_empty() { return sc_wrong("Message required (argument or standard input).") }
+    let chat = match try peer_chat(at) { .Ok(s) => s, .Err(e) => return refused(std.text.escape_term_hazards(e.why)) }
+    o.text("session_id", chat)
+    if what == "run" {
+        let key = if a.has("idempotency-key") { a.get("idempotency-key") } else { "peer-${new_id()}" }
+        if key.is_empty() || key.len() > 255 || visible_text(key) != key { return sc_wrong("An idempotency key has 1 to 255 characters in one line.") }
+        let v = match try peer_ask(at, "POST", "/v1/runs", "{\"input\":${js(words)},\"session_id\":${js(chat)}}", 30, [("Idempotency-Key", key.clone())]) { .Ok(v) => v, .Err(e) => return refused(std.text.escape_term_hazards(e.why)) }
+        let run = arg_str(v, "run_id", "")
+        if run.is_empty() { return refused("Peer '${at.name}' did not return the number of a run.") }
+        o.text("run_id", run)
+        o.text("status", arg_str(v, "status", "started"))
+        o.text("idempotency_key", key)
+        o.flag("replayed", arg_bool(v, "replayed", false))
+        if a.has("json") { say("${o.done()}\n") } else { sc_line("$run: ${arg_str(v, "status", "started")}\nsession_id: $chat\nidempotency_key: $key") }
+        return 0
+    }
+    match try peer_ask(at, "POST", "/api/sessions/${url_part(chat)}/chat", "{\"message\":${js(words)}}", 600, []) {
+        .Ok(v) => {
+            let reply = json_text(v, "message.content")
+            if says_silence(c, reply) { reply = "" }
+            o.text("reply", reply)
+            if a.has("json") { say("${o.done()}\n") } else { sc_line(if reply.is_empty() { "(no reply)" } else { reply }) }
+            0
+        }
+        .Err(e) => refused(std.text.escape_term_hazards(if e.late { "Peer '${at.name}' took the message into its session $chat, but did not answer in time. It goes on there: do not send it again." } else { e.why }))
+    }
+}
+
+test "a peer is named by its name and profile, and needs a key" {
+    let c = test_config("peer")
+    c.yaml_text = "bot_peers:\n  spark:\n    url: http://spark.lan:1\n"
+    assert peer_named(c, "spark") is .Err(e) && e.1 == 1 && e.0.contains("No API key")
+    assert peer_named(c, "other") is .Err(e) && e.1 == 1
+    assert peer_named(c, "a/b/c") is .Err(e) && e.1 == 2
+    assert peer_named(c, "spark/../x") is .Err(_)
+    assert peer_key_name("home-lab") == "HERMES_PEER_HOME_LAB_KEY"
+}
