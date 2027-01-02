@@ -1,0 +1,668 @@
+/// Getting the engine and the models: a job is a process of its own, so that a download of an hour
+/// goes on when the program is closed. Every file is fetched with `curl`, goes on where it stopped,
+/// and counts only once its checksum is right. The jobs' names, steps and shape are Hermes Agent's
+/// (MIT, Nous Research).
+namespace bhermes
+
+pub struct LmEngine { pub backend: str = "", pub tag: str = "", pub exe: str = "" }
+
+pub struct LmJob {
+    pub id: str
+    pub kind: str = ""
+    pub target: str = ""
+    pub model: str = ""
+    /// running, paused, done or error
+    pub status: str = "running"
+    pub phase: str = "starting"
+    pub detail: str = ""
+    pub total: i64 = 0
+    pub done: i64 = 0
+    pub started: i64 = 0
+    pub error: str = ""
+    pub rate: i64 = 0
+    priv at: Vec<(u64, i64)> = []
+}
+
+/// Why a job ends early.
+pub struct LmStop { pub why: str, pub paused: bool = false }
+impl std.Show for LmStop { fn show(x: Self, mut s: str) { s.push(x.why) } }
+
+pub struct LmGet { pub url: str, pub dest: str, pub size: i64 = 0, pub sha: str = "", pub optional: bool = false }
+
+// ── The engine ──────────────────────────────────────────────────────────────────────────────────
+
+/// The engine that is installed for the settings, or an empty one.
+pub fn lm_engine(c: Config) -> LmEngine needs { std.sys.Fs } {
+    let all = lm_state(c, "engine")
+    let asked = c.at("local_runtime.backend", "auto")
+    let name = if asked == "auto" || asked.is_empty() { arg_str(all, "current", "") } else { asked }
+    let v = json_member(all, name)
+    let e = LmEngine { backend: name, tag: arg_str(v, "tag", ""), exe: arg_str(v, "exe", "") }
+    if e.exe.is_empty() || !(std.sys.Fs.exists(e.exe) ?? false) { LmEngine {} } else { e }
+}
+
+/// This system as the list of engines names it.
+pub fn lm_system(c: Config) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let raw = if on_windows() { first_text([c.secret("PROCESSOR_ARCHITEW6432"), c.secret("PROCESSOR_ARCHITECTURE")]) } else { lm_out(std.sys.argv_command(["uname", "-m"]), 5).trim() }
+    let low = std.text.ascii_lower_str(raw)
+    let arm = low.contains("arm64") || low.contains("aarch64")
+    "${if on_windows() { "win32" } else if mac_host() { "darwin" } else { "linux" }}-${if arm { "arm64" } else { "x64" }}"
+}
+
+/// The files of a build: checksum and address. Empty when there is none for this system.
+priv fn lm_engine_files(c: Config, backend: str, system: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let own = c.secret("BHERMES_ENGINE_LIST")
+    let out: Vec<(str, str)> = []
+    for l in (if own.is_empty() { LM_ENGINES } else { std.sys.Fs.read_text(own) ?? "" }).lines() {
+        let f = l.trim().split("|")
+        if f.len() == 4 && f[0] == backend && f[1] == system { out.push((f[2].clone(), f[3].clone())) }
+    }
+    out
+}
+
+/// The build that would be installed for `asked`, with the files it needs.
+pub fn lm_choose(c: Config, m: LmMachine, asked: str) -> Vec<str> needs { Sys } {
+    let system = lm_system(c)
+    [b.clone() for b in lm_backends(m, asked) if !lm_engine_files(c, b, system).is_empty()]
+}
+
+// ── Jobs ────────────────────────────────────────────────────────────────────────────────────────
+
+priv fn lm_jobs_dir(c: Config) -> str { "${lm_dir(c)}/jobs" }
+
+pub fn lm_job_json(j: LmJob) -> str {
+    let o = Obj.new()
+    o.text("job_id", j.id)
+    o.text("kind", j.kind)
+    o.text("target", j.target)
+    o.raw("model_id", if j.model.is_empty() { "null" } else { js(j.model) })
+    o.text("status", j.status)
+    o.text("phase", j.phase)
+    o.text("detail", j.detail)
+    o.raw("total_bytes", if j.total > 0 { "${j.total}" } else { "null" })
+    o.num("done_bytes", j.done)
+    o.num("started_at", j.started)
+    o.raw("error", if j.error.is_empty() { "null" } else { js(j.error) })
+    if j.total > 0 { o.num("percent", std.num.min(j.done * 100 / j.total, 100)) }
+    if j.status == "running" && j.rate > 0 {
+        o.num("bytes_per_sec", j.rate)
+        if j.total > j.done { o.num("eta_seconds", (j.total - j.done) / j.rate) }
+    }
+    o.done()
+}
+
+priv fn lm_job_read(c: Config, id: str) -> Option<LmJob> needs { std.sys.Fs } {
+    let v = json_of(std.sys.Fs.read_text("${lm_jobs_dir(c)}/$id.json") ?? "")
+    if !(v is .Object { .. }) { return .None }
+    .Some(LmJob { id: id.clone(), kind: arg_str(v, "kind", ""), target: arg_str(v, "target", ""), model: arg_str(v, "model_id", ""), status: arg_str(v, "status", ""), phase: arg_str(v, "phase", ""), detail: arg_str(v, "detail", ""), total: arg_i64(v, "total_bytes", 0), done: arg_i64(v, "done_bytes", 0), started: arg_i64(v, "started_at", 0), error: arg_str(v, "error", ""), rate: arg_i64(v, "bytes_per_sec", 0) })
+}
+
+priv fn lm_job_save(c: Config, j: LmJob) needs { std.sys.Fs } { let _ = write_private_server("${lm_jobs_dir(c)}/${j.id}.json", lm_job_json(j)) }
+
+const LM_LOADING: str = " starting installing-runtime downloading-runtime downloading "
+
+/// A job as the app sees it. One whose process is gone stands still and can go on.
+pub fn lm_job_view(c: Config, id: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !lm_word(id) { return .None }
+    let .Some(j) = lm_job_read(c, id) else { return .None }
+    let dir = lm_jobs_dir(c)
+    let wants_pause = std.sys.Fs.exists("$dir/$id.pause") ?? false
+    if j.status == "running" {
+        let runs = action_state(c, "local-$id", 1) is .Some(s) && s.contains("\"running\":true")
+        // Its process writes the end before it goes, so what is there now is newer.
+        if !runs && now_s() - j.started > 5 { if lm_job_read(c, id) is .Some(k) {
+            j = k
+            if j.status == "running" {
+                j.status = "paused"
+                j.detail = "It was interrupted"
+            }
+        } }
+    }
+    let fetches = LM_LOADING.contains(" ${j.phase} ")
+    let text = lm_job_json(j)
+    .Some("${text[..text.len() - 1]},\"pause_requested\":${wants_pause && j.status == "running"},\"can_pause\":${j.status == "running" && fetches && !wants_pause && j.kind != "model-activate"},\"can_resume\":${j.status == "paused"}}")
+}
+
+/// Every job, those that run or wait first. Old ones are forgotten.
+pub fn lm_jobs(c: Config) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all: Vec<std.sys.DirEntry> = std.sys.Fs.list(lm_jobs_dir(c)) ?? []
+    let rows: Vec<(bool, i64, str)> = []
+    for e in all {
+        if !e.name.ends_with(".json") || e.name.ends_with(".spec.json") { continue }
+        let id = e.name[..e.name.len() - 5].clone()
+        let .Some(text) = lm_job_view(c, id) else { continue }
+        let v = json_of(text)
+        let busy = is_one(arg_str(v, "status", ""), ["running", "paused"])
+        let at = arg_i64(v, "started_at", 0)
+        if !busy && now_s() - at > 7 * 86_400 {
+            lm_job_forget(c, id)
+            continue
+        }
+        rows.push((busy, at, text))
+    }
+    rows.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.cmp(a.1) } }
+    [r.2.clone() for r in rows[..std.num.min(rows.len(), 40)]]
+}
+
+priv fn lm_job_forget(c: Config, id: str) needs { std.sys.Fs } {
+    for end in [".json", ".spec.json", ".pause", ".curl", ".head"] { let _: Option<()> = try std.sys.Fs.remove("${lm_jobs_dir(c)}/$id$end") }
+    for end in ["", ".exit", ".pid"] { let _: Option<()> = try std.sys.Fs.remove("${c.home}/logs/action-local-$id.log$end") }
+}
+
+priv fn lm_word(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for b in std.bytes.of_str(s) { if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9') { return false } }
+    true
+}
+
+/// Starts a job with what it is to do, as JSON. Its number, or why it did not start.
+pub fn lm_job_start(c: Config, kind: str, target: str, model: str, spec: str) -> std.Result<str, str> needs { Sys } {
+    let id = std.text.ascii_lower_str(new_id()).replace("-", "")
+    id = clip(id, 12)
+    let on: Option<()> = try make_private_dir(lm_jobs_dir(c))
+    if on is .None { return .Err("${lm_jobs_dir(c)} cannot be used") }
+    let _ = write_private_server("${lm_jobs_dir(c)}/$id.spec.json", spec)
+    lm_job_save(c, LmJob { id: id.clone(), kind: kind.clone(), target: target.clone(), model: model.clone(), started: now_s() })
+    let r = start_action(c, "local-$id", ["local", "run-job", id.clone()])
+    if r.status != 200 {
+        lm_job_forget(c, id)
+        return .Err("The job could not be started")
+    }
+    .Ok(id)
+}
+
+pub fn lm_job_pause(c: Config, id: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(v) = lm_job_view(c, id) else { return false }
+    if !arg_bool(json_of(v), "can_pause", false) { return false }
+    write_private_server("${lm_jobs_dir(c)}/$id.pause", "") == ""
+}
+
+pub fn lm_job_resume(c: Config, id: str) -> bool needs { Sys } {
+    let .Some(v) = lm_job_view(c, id) else { return false }
+    if !arg_bool(json_of(v), "can_resume", false) { return false }
+    let .Some(j) = lm_job_read(c, id) else { return false }
+    let _: Option<()> = try std.sys.Fs.remove("${lm_jobs_dir(c)}/$id.pause")
+    j.status = "running"
+    j.error = ""
+    j.rate = 0
+    lm_job_save(c, j)
+    start_action(c, "local-$id", ["local", "run-job", id.clone()]).status == 200
+}
+
+// ── Fetching ────────────────────────────────────────────────────────────────────────────────────
+
+/// Where models come from: Hugging Face, or the copy of it that `HF_ENDPOINT` names.
+pub fn lm_hub(c: Config) -> str { let own = c.secret("HF_ENDPOINT"); if own.starts_with("https://") || own.starts_with("http://") { no_slash(own) } else { "https://huggingface.co" } }
+
+priv fn lm_curl(c: Config, url: str) -> std.sys.Command needs { std.sys.Fs } {
+    let own = "C:/Windows/System32/curl.exe"
+    let exe = if on_windows() && (std.sys.Fs.exists(own) ?? false) { own } else { find_program_media(c, "curl") ?? "curl" }
+    // Only what was asked for without encryption may go on without it.
+    let kinds = if url.starts_with("http://") { "=http,https" } else { "=https" }
+    std.sys.argv_command([exe, "-q", "-sS", "-fL", "--proto", kinds.clone(), "--proto-redir", kinds.clone(), "--connect-timeout", "20", "-A", "bhermes-local-models"])
+}
+
+/// What curl's exit status means to a person.
+priv fn lm_curl_why(code: i64, said: str) -> str {
+    match code {
+        5 | 6 => "The address could not be found. Check the internet connection."
+        7 => "No connection could be made. Check the internet connection."
+        22 => "The server refused: ${clip(said.replace("curl: (22) ", "").trim(), 200)}"
+        23 => "The file could not be written. The disk may be full."
+        28 => "The server stopped answering."
+        35 | 51 | 58 | 60 | 77 => "No secure connection could be made: ${clip(said.trim(), 200)}"
+        127 => "The program curl is missing."
+        _ => "The connection broke (curl error $code)."
+    }
+}
+
+/// A small text from the net.
+pub fn lm_text(c: Config, url: str) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let cmd = lm_curl(c, url)
+    for a in ["--retry", "2", "--max-time", "40", "--max-filesize", "20000000", "--", url.clone()] { cmd.args.push(a.clone()) }
+    match try run_bounded(cmd, 60_000_000_000) {
+        .Ok(r) => if r.code == 0 && !r.timed_out { .Ok(r.out) } else { .Err(lm_curl_why(if r.timed_out { 28 } else { r.code }, r.out)) }
+        .Err(_) => .Err(lm_curl_why(127, ""))
+    }
+}
+
+priv fn lm_note(c: Config, mut j: LmJob, phase: str, detail: str) needs { std.sys.Fs } {
+    j.phase = phase.clone()
+    j.detail = detail.clone()
+    lm_job_save(c, j)
+}
+
+/// The speed over the last seconds, so that one burst does not look like the line.
+priv fn lm_progress(c: Config, mut j: LmJob, done: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000
+    j.done = done
+    j.at.push((now, done))
+    while j.at.len() > 2 && now - j.at[0].0 > 8000 { j.at = j.at[1..].to_vec() }
+    let ms = (now - j.at[0].0).to_i64()
+    j.rate = if ms < 500 || done <= j.at[0].1 { 0 } else { (done - j.at[0].1) * 1000 / ms }
+    lm_job_save(c, j)
+}
+
+priv fn lm_stopped(c: Config, j: LmJob) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${lm_jobs_dir(c)}/${j.id}.pause") ?? false }
+
+/// The checksum of a file, or "" when it cannot be read.
+pub fn lm_sha(path: str) -> str needs { std.sys.Fs } {
+    let got: Option<str> = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let h = std.crypto.Sha256.new()
+        let b = std.bytes.Bytes.with_capacity(8_388_608)
+        let at: u64 = 0
+        loop {
+            let n = std.sys.Fs.read_at(fd, at, 8_388_608, mut b)?
+            if n == 0 { break }
+            h.update(b.view_of())
+            b.consume(b.len())
+            at += n
+        }
+        std.text.to_hex(h.finish().to_vec())
+    }
+    got ?? ""
+}
+
+/// Fetches one file to `dest`. `before` is how much of the job is done already.
+priv fn lm_pull(c: Config, mut j: LmJob, g: LmGet, before: i64) needs { Sys } fails { LmStop } {
+    if std.sys.Fs.exists(g.dest) ?? false { return }
+    let on: Option<()> = try std.sys.Fs.make_dir_all(path_parent(g.dest) ?? "")
+    if on is .None { fail LmStop { why: "The folder ${path_parent(g.dest) ?? ""} cannot be made" } }
+    let part = "${g.dest}.part"
+    let heads = "${lm_jobs_dir(c)}/${j.id}.head"
+    let said = "${lm_jobs_dir(c)}/${j.id}.curl"
+    let tries: i64 = 0
+    loop {
+        if lm_stopped(c, j) { fail LmStop { why: "paused", paused: true } }
+        let have = lm_size(part)
+        if g.size > 0 && have == g.size { break }
+        if g.size > 0 && have > g.size { let _: Option<()> = try std.sys.Fs.remove(part) }
+        let _: Option<()> = try std.sys.Fs.remove(heads)
+        let cmd = lm_curl(c, g.url)
+        for a in ["-C", "-", "-D", heads.clone(), "-o", part.clone(), "--speed-limit", "500", "--speed-time", "60", "--", g.url.clone()] { cmd.args.push(a.clone()) }
+        let code: i64 = -1
+        match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: said.clone(), append: false }, own_group: false, reset_sigpipe: true }) {
+            .Err(_) => fail LmStop { why: lm_curl_why(127, "") }
+            .Ok(child) => {
+                loop {
+                let e: Option<Option<std.sys.Exit>> = try child.wait_within(400_000_000)
+                if e is .Some(.Some(x)) {
+                    code = match x { .Code(n) => n.to_i64(), _ => 56 }
+                    break
+                }
+                if e is .None {
+                    code = 56
+                    break
+                }
+                if j.total <= 0 || g.size <= 0 { if lm_length(std.sys.Fs.read_text(heads) ?? "") is .Some(n) { j.total = before + have + n } }
+                lm_progress(c, mut j, before + lm_size(part))
+                if lm_stopped(c, j) {
+                    child.abort()
+                    fail LmStop { why: "paused", paused: true }
+                }
+                }
+                child.abort()
+            }
+        }
+        if code == 0 { break }
+        // A server that cannot go on in the middle, or a whole file that was not known to be whole.
+        if code == 33 || code == 36 { let _: Option<()> = try std.sys.Fs.remove(part) }
+        if code == 22 && g.size <= 0 && have > 0 && (std.sys.Fs.read_text(said) ?? "").contains("416") { break }
+        if lm_size(part) > have { tries = 0 }
+        tries += 1
+        let passing: Vec<i64> = [5, 6, 7, 16, 18, 28, 33, 35, 36, 52, 55, 56, 92]
+        if !passing.contains(code) || tries > 5 { fail LmStop { why: lm_curl_why(code, std.sys.Fs.read_text(said) ?? "") } }
+        for _n in 0..tries * 4 { if !lm_stopped(c, j) { mcp_pause(if c.secret("BHERMES_TEST_FAST").is_empty() { 500 } else { 20 }) } }
+    }
+    let size = lm_size(part)
+    if g.size > 0 && size != g.size {
+        let _: Option<()> = try std.sys.Fs.remove(part)
+        fail LmStop { why: "${base_name_server(g.dest)} has another size than announced. It was deleted; try again." }
+    }
+    lm_progress(c, mut j, before + size)
+    if !g.sha.is_empty() {
+        let kept = (j.phase.clone(), j.detail.clone())
+        j.rate = 0
+        lm_note(c, mut j, if j.phase == "downloading-runtime" { "verifying-runtime" } else { "verifying" }, "Checking ${base_name_server(g.dest)}")
+        if lm_sha(part) != std.text.ascii_lower_str(g.sha) {
+            let _: Option<()> = try std.sys.Fs.remove(part)
+            fail LmStop { why: "${base_name_server(g.dest)} does not match its checksum. It was deleted; try again." }
+        }
+        j.at = []
+        lm_note(c, mut j, kept.0, kept.1)
+    }
+    let put: Option<()> = try std.sys.Fs.rename(part, g.dest)
+    if put is .None { fail LmStop { why: "${g.dest} could not be written" } }
+}
+
+/// The length that the last answer in curl's list of headers tells.
+priv fn lm_length(heads: str) -> Option<i64> {
+    let out: Option<i64> = .None
+    let fine = false
+    for l in heads.lines() {
+        let low = std.text.ascii_lower_str(l)
+        if low.starts_with("http/") {
+            out = .None
+            fine = low.contains(" 200") || low.contains(" 206")
+        } else if low.starts_with("content-length:") && fine { out = parsed_i64(low[15..].trim()) }
+    }
+    out
+}
+
+priv fn lm_pull_all(c: Config, mut j: LmJob, all: Vec<LmGet>) needs { Sys } fails { LmStop } {
+    let must = [g.clone() for g in all if !g.optional]
+    let known = true
+    let total: i64 = 0
+    for g in must {
+        if g.size <= 0 { known = false }
+        total += g.size
+    }
+    j.total = if known { total } else { 0 }
+    j.at = []
+    let before: i64 = 0
+    for g in must {
+        lm_pull(c, mut j, g, before)?
+        before += lm_size(g.dest)
+    }
+    for g in all {
+        if !g.optional || (std.sys.Fs.exists(g.dest) ?? false) { continue }
+        lm_note(c, mut j, "downloading", "Downloading a file that makes it faster")
+        j.total = g.size
+        j.done = 0
+        j.at = []
+        let r: std.Result<(), LmStop> = try lm_pull(c, mut j, g, 0)
+        if r is .Err(e) && e.paused { fail LmStop { why: "paused", paused: true } }
+    }
+}
+
+/// The files of a repository: path, size and checksum. "" for one that has none.
+pub fn lm_tree(c: Config, repo: str, rev: str) -> std.Result<Vec<(str, i64, str)>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let parts = [url_part(p) for p in repo.split("/")]
+    let text = match lm_text(c, "${lm_hub(c)}/api/models/${std.text.join(parts, "/")}/tree/${url_part(rev)}?recursive=true") { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let out: Vec<(str, i64, str)> = []
+    for f in json_items(json_of(text)) {
+        let path = arg_str(f, "path", "")
+        let l = json_member(f, "lfs")
+        let sha = arg_str(l, "oid", "")
+        if !path.is_empty() { out.push((path, arg_i64(l, "size", arg_i64(f, "size", 0)), if sha.len() == 64 { sha } else { "" })) }
+    }
+    .Ok(out)
+}
+
+/// A repository's name and a path in it, as they may stand in an address and become a file here.
+pub fn lm_repo_ok(repo: str) -> bool { repo.len() < 200 && !repo.contains("..") && rx_hit("^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$", repo) }
+pub fn lm_path_ok(path: str) -> bool {
+    let n = base_name_server(path)
+    path.len() < 400 && std.text.ascii_lower_str(path).ends_with(".gguf") && !path.contains("..") && !path.starts_with("/") && rx_hit("^[A-Za-z0-9][A-Za-z0-9._+ ()=-]*$", n)
+}
+
+priv fn lm_file_url(c: Config, repo: str, rev: str, path: str) -> str {
+    let segs = [url_part(p) for p in path.split("/")]
+    "${lm_hub(c)}/$repo/resolve/${url_part(rev)}/${std.text.join(segs, "/")}"
+}
+
+/// What a file is fetched from and checked against.
+priv fn lm_gets(c: Config, files: Vec<LmFile>, dir: str, optional: bool) -> Vec<LmGet> needs { Sys } fails { LmStop } {
+    let out: Vec<LmGet> = []
+    let seen: Vec<(str, Vec<(str, i64, str)>)> = []
+    for f in files {
+        let dest = "$dir/${f.local}"
+        if std.sys.Fs.exists(dest) ?? false { continue }
+        let key = "${f.repo}@${f.rev}"
+        if ![true for s in seen if s.0 == key].contains(true) {
+            let t = match lm_tree(c, f.repo, f.rev) {
+                .Ok(t) => t
+                .Err(e) => {
+                    if optional { continue }
+                    fail LmStop { why: "Could not list ${f.repo}: $e" }
+                }
+            }
+            seen.push((key.clone(), t))
+        }
+        let hit: Vec<(str, i64, str)> = []
+        for s in seen { if s.0 == key { for x in s.1 { if x.0 == f.path { hit.push((x.0.clone(), x.1, x.2.clone())) } } } }
+        if hit.is_empty() {
+            if optional { continue }
+            fail LmStop { why: "${f.repo} no longer has ${f.path}" }
+        }
+        // Nothing of these sizes is without a checksum there. Without one it could be anything.
+        if hit[0].2.is_empty() {
+            if optional { continue }
+            fail LmStop { why: "${f.repo} tells no checksum for ${f.path}" }
+        }
+        out.push(LmGet { url: lm_file_url(c, f.repo, f.rev, f.path), dest, size: hit[0].1, sha: hit[0].2.clone(), optional })
+    }
+    out
+}
+
+/// A model of the list with what belongs to it.
+priv fn lm_fetch_entry(c: Config, mut j: LmJob, e: LmEntry) needs { Sys } fails { LmStop } {
+    lm_note(c, mut j, "downloading", "Downloading ${e.name}")
+    let dir = lm_models_dir(c)
+    let need = [f.clone() for f in [e.sight.clone(), e.head.clone()]]
+    let all = lm_gets(c, e.files, dir, false)?
+    for f in need { if f is .Some(x) { for g in lm_gets(c, [x.clone()], "$dir/assets", false)? { all.push(g.clone()) } } }
+    if e.draft is .Some(x) { for g in lm_gets(c, [x.clone()], "$dir/assets", true)? { all.push(g.clone()) } }
+    lm_pull_all(c, mut j, all)?
+}
+
+/// A model that the person found, with the projector of its repository.
+priv fn lm_fetch_found(c: Config, mut j: LmJob, repo: str, paths: Vec<str>) needs { Sys } fails { LmStop } {
+    lm_note(c, mut j, "downloading", "Downloading ${j.model}")
+    let dir = lm_models_dir(c)
+    lm_pull_all(c, mut j, lm_gets(c, [LmFile { repo: repo.clone(), path: p.clone(), local: base_name_server(p) } for p in paths], dir, false)?)?
+    let .Ok(tree) = lm_tree(c, repo, "main") else { return }
+    let base = lm_base(base_name_server(paths[0]))
+    let models: Vec<str> = []
+    for f in tree {
+        let b = lm_base(base_name_server(f.0))
+        if std.text.ascii_lower_str(f.0).ends_with(".gguf") && lm_companion(base_name_server(f.0)).is_empty() && !models.contains(b) { models.push(b) }
+    }
+    for kind in ["mmproj", "mtp_head"] {
+        let best = ""
+        let rank: u64 = 99
+        for f in tree {
+            let n = base_name_server(f.0)
+            if lm_companion(n) != kind || !lm_path_ok(f.0) { continue }
+            let named = lm_base(n) == base
+            if !named && !(lm_base(n).is_empty() && models.len() == 1) { continue }
+            let low = std.text.ascii_lower_str(n)
+            let r: u64 = (if named { 0 } else { 20 }) + (if (path_parent(f.0) ?? "") == (path_parent(paths[0]) ?? "") { 0 } else { 10 }) + if low.contains("bf16") { 1 } else if low.contains("f16") { 0 } else if low.contains("f32") { 2 } else { 3 }
+            if r < rank {
+                best = f.0.clone()
+                rank = r
+            }
+        }
+        if best.is_empty() { continue }
+        let local = "${j.model}.${base_name_server(best)}"
+        lm_pull_all(c, mut j, lm_gets(c, [LmFile { repo: repo.clone(), path: best.clone(), local: local.clone() }], "$dir/assets", true)?)?
+        if (std.sys.Fs.exists("$dir/assets/$local") ?? false) && lm_find(c, j.model) is .Some(_) {
+            let old = json_field(lm_state(c, "sideload_assets"), j.model)
+            let o = Obj.new()
+            for k in json_keys_media(old) { if k != kind { o.text(k, arg_str(old, k, "")) } }
+            o.text(kind, local)
+            let _ = lm_state_put(c, "sideload_assets", j.model, .Some(o.done()))
+        }
+    }
+}
+
+// ── Installing the engine ───────────────────────────────────────────────────────────────────────
+
+priv fn lm_all_files(dir: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let all: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in all {
+        let p = "$dir/${e.name}"
+        if is_folder(p) { if depth < 12 { for x in lm_all_files(p, depth + 1) { out.push(x.clone()) } } } else { out.push(p) }
+    }
+    out
+}
+
+priv fn lm_unpack(c: Config, file: str, dir: str) -> bool needs { Sys } {
+    let on: Option<()> = try std.sys.Fs.make_dir_all(dir)
+    if on is .None { return false }
+    // Windows brings a tar that also reads zip files.
+    let cmd = if on_windows() { windows_tool("tar.exe", ["-xf", file.clone(), "-C", dir.clone()]) } else { std.sys.argv_command([find_program_media(c, "tar") ?? "tar", "-xf", file.clone(), "-C", dir.clone()]) }
+    match try run_bounded(cmd, 600_000_000_000) { .Ok(r) => r.code == 0 && !r.timed_out, .Err(_) => false }
+}
+
+/// The inner archive of a Debian package: `ar` is not on every system.
+pub fn lm_deb_data(b: [u8]) -> Option<(str, [u8])> {
+    let at: u64 = 8
+    while at + 60 <= b.len() {
+        let name = std.text.from_utf8_lossy(b[at..at + 16]).trim().replace("/", "")
+        let size = parsed_u64(std.text.from_utf8_lossy(b[at + 48..at + 58]).trim()) ?? return .None
+        if at + 60 + size > b.len() { return .None }
+        if name.starts_with("data.tar") { return .Some((name, b[at + 60..at + 60 + size])) }
+        at += 60 + size + size % 2
+    }
+    .None
+}
+
+priv fn lm_runs(exe: str) -> bool needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } { match try run_bounded(std.sys.argv_command([exe.clone(), "--version"]), 90_000_000_000) { .Ok(r) => r.code == 0 && !r.timed_out, .Err(_) => false } }
+
+/// Installs one build. Nothing counts until the engine has answered.
+priv fn lm_install(c: Config, mut j: LmJob, backend: str) needs { Sys } fails { LmStop } {
+    let home = "${lm_dir(c)}/$LM_TAG/$backend"
+    let end = if on_windows() { ".exe" } else { "" }
+    let have = json_member(lm_state(c, "engine"), backend)
+    if arg_str(have, "tag", "") != LM_TAG || !(std.sys.Fs.exists(arg_str(have, "exe", "-")) ?? false) {
+        let files = lm_engine_files(c, backend, lm_system(c))
+        if files.is_empty() { fail LmStop { why: "There is no $backend build of the engine for this system" } }
+        lm_note(c, mut j, "downloading-runtime", "Downloading the local engine")
+        let store = "${lm_dir(c)}/downloads"
+        let gets: Vec<LmGet> = []
+        let later: Vec<LmGet> = []
+        for f in files {
+            let g = LmGet { url: f.1.clone(), dest: "$store/${f.0[..8]}-${base_name_server(f.1)}", sha: f.0.clone() }
+            if f.1.ends_with(".deb") { later.push(g) } else { gets.push(g) }
+        }
+        lm_pull_all(c, mut j, gets)?
+        lm_note(c, mut j, "unpacking-runtime", "Unpacking the local engine")
+        let tmp = "${lm_dir(c)}/unpack-${j.id}"
+        let _: Option<()> = try std.sys.Fs.remove_tree(tmp)
+        defer { let _: Option<()> = try std.sys.Fs.remove_tree(tmp) }
+        for i in 0..gets.len() { if !lm_unpack(c, gets[i].dest, "$tmp/$i") { fail LmStop { why: "${base_name_server(gets[i].dest)} could not be unpacked" } } }
+        let all = lm_all_files(tmp, 0)
+        let exe = ""
+        for f in all { if base_name_server(f) == "llama-server$end" { exe = f.clone() } }
+        if exe.is_empty() { fail LmStop { why: "The download holds no llama-server" } }
+        let bin = path_parent(exe) ?? ""
+        for f in all {
+            let n = base_name_server(f)
+            if !f.starts_with("$bin/") && (n.ends_with(".dll") || n.contains(".so") || n.ends_with(".dylib")) { let _: Option<()> = try std.sys.Fs.rename(f, "$bin/$n") }
+        }
+        lm_note(c, mut j, "verifying-runtime", "Verifying the local engine")
+        if !lm_runs(exe) {
+            // Small systems lack one library of the compiler. It goes beside the engine, for it alone.
+            for g in later {
+                lm_pull_all(c, mut j, [g.clone()])?
+                let b: Vec<u8> = std.sys.Fs.read(g.dest) ?? []
+                if lm_deb_data(b.view_of()) is .Some(d) {
+                    let inner = "$tmp/${d.0}"
+                    let _: Option<()> = try std.sys.Fs.write(inner, d.1.to_vec())
+                    if lm_unpack(c, inner, "$tmp/deb") { for f in lm_all_files("$tmp/deb", 0) { if base_name_server(f).contains(".so") { let _: Option<()> = try std.sys.Fs.rename(f, "$bin/${base_name_server(f)}") } } }
+                }
+            }
+            if later.is_empty() || !lm_runs(exe) { fail LmStop { why: "The $backend build of the engine does not run on this machine" } }
+        }
+        let _: Option<()> = try std.sys.Fs.remove_tree(home)
+        let _: Option<()> = try std.sys.Fs.make_dir_all("${lm_dir(c)}/$LM_TAG")
+        let put: Option<()> = try std.sys.Fs.rename(bin, home)
+        if put is .None { fail LmStop { why: "The engine could not be put in $home. Turn it off and try again." } }
+        let _ = lm_state_put(c, "engine", backend, .Some("{\"tag\":${js(LM_TAG)},\"exe\":${js("$home/llama-server$end")}}"))
+        let _: Option<()> = try std.sys.Fs.remove_tree(store)
+    }
+    let why = lm_state_put(c, "engine", "current", .Some(js(backend)))
+    if !why.is_empty() { fail LmStop { why } }
+}
+
+/// The first build that works on this machine.
+priv fn lm_install_any(c: Config, mut j: LmJob, asked: str) needs { Sys } fails { LmStop } {
+    lm_note(c, mut j, "installing-runtime", "Preparing the local engine")
+    let names = lm_choose(c, lm_machine(c, true), asked)
+    if names.is_empty() { fail LmStop { why: "There is no $asked build of the engine for this system" } }
+    let last = ""
+    for n in names {
+        let r: std.Result<(), LmStop> = try lm_install(c, mut j, n)
+        match r {
+            .Ok(_) => return
+            .Err(e) if e.paused => fail LmStop { why: e.why, paused: true }
+            // Only a build that is not for this machine leads to the next one.
+            .Err(e) => {
+                last = e.why
+                if !last.contains("does not run on this machine") { fail LmStop { why: last } }
+            }
+        }
+    }
+    fail LmStop { why: last }
+}
+
+/// `bhermes local run-job ID`: the process behind a job.
+pub fn lm_run_job(c: Config, id: str) -> u8 needs { Sys, sql.Db, Web, Api, http.Client } {
+    if !lm_word(id) { return 2 }
+    let .Some(j) = lm_job_read(c, id) else { return 2 }
+    let spec = json_of(std.sys.Fs.read_text("${lm_jobs_dir(c)}/$id.spec.json") ?? "")
+    let done: std.Result<(), LmStop> = try {
+        let engine = arg_str(spec, "backend", "auto")
+        if j.kind == "runtime-install" || j.kind == "quickstart" && lm_engine(c).exe.is_empty() { lm_install_any(c, mut j, engine)? }
+        if !arg_str(spec, "repo", "").is_empty() { lm_fetch_found(c, mut j, arg_str(spec, "repo", ""), arg_list(spec, "paths"))? } else if j.kind != "runtime-install" && j.kind != "model-activate" { match lm_entry(arg_str(spec, "entry", "")) {
+            .Some(e) => lm_fetch_entry(c, mut j, e)?
+            .None => fail LmStop { why: "unknown model" }
+        } }
+        lm_rescan(c)
+        if j.kind == "quickstart" || j.kind == "model-activate" {
+            let model = arg_str(spec, "model_id", j.model)
+            lm_note(c, mut j, "starting-server", "Starting the local server")
+            let why = lm_switch(c, true)
+            if why.is_empty() { why = lm_ready(c, 120) }
+            if !why.is_empty() { fail LmStop { why } }
+            lm_note(c, mut j, "setting-default", "Making it your default")
+            why = save_model(c, model, "llamacpp")
+            if !why.is_empty() { fail LmStop { why } }
+        }
+    }
+    let _: Option<()> = try std.sys.Fs.remove("${lm_jobs_dir(c)}/$id.pause")
+    j.rate = 0
+    match done {
+        .Ok(_) => {
+            j.status = "done"
+            lm_note(c, mut j, "done", match j.kind { "runtime-install" => "llama.cpp $LM_TAG ready (${lm_engine(c).backend})", "model-download" => "${j.target} ready", _ => "${j.target} is the default for new chats" })
+            0
+        }
+        .Err(e) => {
+            j.status = if e.paused { "paused" } else { "error" }
+            j.error = if e.paused { "" } else { e.why }
+            lm_job_save(c, j)
+            if e.paused { 0 } else { 1 }
+        }
+    }
+}
+
+priv fn lm_ar_head(name: str, n: u64) -> str {
+    let out = name.clone()
+    while out.len() < 48 { out.push(" ") }
+    out.push("$n")
+    while out.len() < 58 { out.push(" ") }
+    out.push("`\n")
+    out
+}
+
+test "what a job says of itself" {
+    let j = LmJob { id: "a1", kind: "model-download", target: "T", total: 200, done: 50, rate: 10 }
+    let v = json_of(lm_job_json(j))
+    assert arg_i64(v, "percent", 0) == 25 && arg_i64(v, "eta_seconds", 0) == 15 && json_member(v, "error").is_null()
+    assert lm_length("HTTP/1.1 302 Found\r\nContent-Length: 9\r\n\r\nHTTP/2 206 \r\ncontent-length: 77\r\n") is .Some(n) && n == 77
+    assert lm_length("HTTP/1.1 302 Found\r\nContent-Length: 9\r\n") is .None
+    assert lm_repo_ok("unsloth/Qwen3.8-27B-GGUF") && !lm_repo_ok("a/../b") && !lm_repo_ok("a/b?x=1") && !lm_repo_ok("-o/b") && !lm_repo_ok("a")
+    assert lm_path_ok("Q4/a-Q4_K_M.gguf") && !lm_path_ok("../a.gguf") && !lm_path_ok("a.sh") && !lm_path_ok("x/-o.gguf") && !lm_path_ok("/a.gguf")
+    let deb: Vec<u8> = std.bytes.of_str("!<arch>\n")
+    for x in [("debian-binary", "2.0\n!"), ("data.tar.zst", "abc")] {
+        deb.push_bytes(std.bytes.of_str(lm_ar_head(x.0, x.1.len())).view_of())
+        deb.push_bytes(std.bytes.of_str(x.1).view_of())
+        if x.1.len() % 2 == 1 { deb.push(10) }
+    }
+    assert lm_deb_data(deb.view_of()) is .Some(d) && d.0 == "data.tar.zst" && d.1.len() == 3
+}
