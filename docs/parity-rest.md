@@ -2,8 +2,7 @@
 
 The original's tool registry, slash commands, command line, default settings, environment variables and web routes, compared with this
 port by script (names looked up in `src/`) and then by hand. "yes" works the same way, "different" does the job in another way or with
-fixed choices, "no" is missing, and "other" belongs to work that runs beside this one: voice; group chats, pets, transfer and
-delegation backends; local models, remote display, desktop plugins and the vault.
+fixed choices, and "no" is missing.
 
 What Nous Research hosts (Portal, tool gateway, connectors, catalog, mail, hosted rooms, cloud machines, relay, telemetry) is left out on purpose.
 
@@ -15,7 +14,8 @@ Every tool of the original's registry is here but these:
 
 | Tool | State | Reason |
 |---|---|---|
-| `annotate_preview`, `close_terminal`, `desktop_preview`, `desktop_project`, `drive_preview`, `focus_pane`, `gui_tour`, `read_terminal`, `set_theme`, `show_tip` | no | They press buttons inside the original's Electron window (its preview pane, its tabs, its tour). Our app has other panes; the agent drives a browser and a desktop with `browser_*` and `computer_use`. |
+| `annotate_preview`, `desktop_preview`, `drive_preview` | yes | On the web page that the app shows. |
+| `close_terminal`, `desktop_project`, `focus_pane`, `gui_tour`, `read_terminal`, `set_theme`, `show_tip` | no | They press buttons inside the original's Electron window. |
 | `read_window_below`, `setup_beat` | no | The same, for its floating window and its first start. |
 | `manage_catalog`, `manage_connections` | no | Hosted by Nous Research. |
 
@@ -25,7 +25,6 @@ Of the 92 commands these are missing:
 
 | Command | State | Reason |
 |---|---|---|
-| `/pet` | other | Another branch. |
 | `/mail` | no | Hosted by Nous Research. |
 | `/autoprune later` | different | `/autoprune on`, `off` and `status` are here. Ours does not ask by itself when the disk is nearly full. |
 | `/handoff` | yes | To the home channel of a chat on the same machine's gateway, as in the original. Between machines: `bhermes sessions export` and `sessions import`, or `bhermes peer`. |
@@ -50,7 +49,8 @@ Of the 92 commands these are missing:
 | `worktree restore` | different | Nothing with work in it is removed, so nothing has to come back. |
 | `browser export-signins` | no | It prints the values of cookies for the Electron window. Ours never lets them out of the browser. |
 | `browser` with `install` | no | Ours uses a Chrome, Edge, Brave, Chromium or Lightpanda that is installed. |
-| `machines`, `pets`, `computer-use screen`, `vault` | other | Other branches. |
+| `vault`, `screen` (the original: `computer-use screen`) | yes | |
+| `machines`, `pets` | no | In the app: **Group chats** and **Pets**. |
 
 ## Settings
 
@@ -104,10 +104,14 @@ The default settings of the original have 1030 keys. 381 are read under their fu
 | `network.*`: `force_ipv4` | no | The system chooses the address family. |
 | `proxy.*`: `enabled`, `tunnel_port`, `auto_install`, `credential_source`, `enforce_on_docker`, `allow_env_fallback`, `upstream_deny_cidrs`, `extra_allowed_hosts` | no | The iron-proxy egress proxy, a separate program that is downloaded. Sandboxes here get no keys at all, so there is nothing to swap in on the way out. |
 | `security.*`: `fake_ip_ranges`, `allow_data_training_tiers_noninteractive`, `acked_advisories`, `allow_lazy_installs`, `require_https_downloads` | no | `allow_lazy_installs` and the advisories belong to Python packages; ours installs none by itself. `fake_ip_ranges` is not read: `security.allow_private_urls` is the one way round the guard. |
-| `auxiliary.group_router.*`: `provider`, `model`, `base_url`, `api_key`, `timeout`, `extra_body`, `reasoning_effort`; `bot_desktop.*`: `geometry`, `auto_start`, `min_free_memory_mb`, `idle_stop_minutes`, `placement`; `bot_mode.*`: `envelope_ttl_seconds`, `turn_wait_seconds`; `display.pet.*`: `enabled`, `slug`, `render_mode`, `scale`, `unicode_cols`; `hosted_rooms.discussion.*`: `max_rounds`, `max_messages` | other | Group chats, pets, rooms and bot mode: another branch of this round. |
-| `delegation.*`: `backends`, `provider`, `fallback_providers`, `api_mode`, `request_overrides`, `compression_threshold_tokens`, `child_timeout_seconds`, `reasoning_effort`, `prefix_stagger_seconds`, `independent_completions`, `gateway_mode`, `oneshot_max_children`, `surface_child_process_notifications`, `resumable_ttl_hours`, `max_resumable`, `auto_resume`, `auto_resume_deadline_minutes` | other | Delegation backends: another branch of this round. |
-| `stt.*`: `streaming`; `stt.gemini.*`: `language`; `stt.groq.*`: `language`; `stt.local.*`: `initial_prompt`, `vad`, `vad_min_silence_ms`, `no_speech_prob_threshold`, `logprob_threshold`, `unload_after_idle_seconds`; `stt.mistral.*`: `language`; `stt.openai.*`: `streaming_model`, `language`, `timeout`, `max_retries`; `stt.xai.*`: `language`; `tts.*`: `keep_warm_seconds`; `tts.gemini.*`: `audio_tags`, `persona_prompt_file`, `style`; `tts.openai.*`: `instructions`, `consent_attestation`, `pcm_sample_rate`; `tts.streaming.*`: `min_len`; `voice.*`: `record_key`, `submit_mode`, `output_device`, `auto_tts_mode`, `client_direct`, `thinking_sound`, `streaming_stt`, `endpoint_ms`, `endpoint_max_ms`; `voice.elevenlabs_live.*`: `model`, `voice`, `instructions`; `voice.gemini_live.*`: `model`, `voice`, `instructions`, `google_search`, `turn_detection`; `voice.gpt_live.*`: `auth`, `model`, `voice`, `instructions`; `voice.grok_live.*`: `full_duplex`, `idle_pause_seconds`; `wake_word.*`: `enabled`, `surface`, `input_device`, `capture`, `provider`, `sensitivity`, `confirmation_frames`, `profile_routing`; `wake_word.openwakeword.*`: `model`; `wake_word.porcupine.*`: `keyword`; `wake_word.sherpa.*`: `model_dir` | other | The voice work of this round (another branch). |
-| `local_runtime.*`: `enabled`, `backend`, `models_max`, `port`, `detect_ports`; `vault.*`: `key_storage`; `vault.bitwarden.*`: `enabled`, `binary_path`; `vault.onepassword.*`: `enabled`, `account`, `binary_path`, `service_account_token_env` | other | Local models and the vault: another branch of this round. |
+| `auxiliary.group_router.*`: `provider`, `model`, `base_url`, `api_key`, `timeout`, `extra_body`, `reasoning_effort`; `bot_desktop.*`: `geometry`, `auto_start`, `min_free_memory_mb`, `idle_stop_minutes`, `placement`; `display.pet.*`: `enabled`, `slug`, `scale`, `unicode_cols`; `hosted_rooms.discussion.*`: `max_rounds`, `max_messages` | yes | Group chats, pets and the bot's screen. |
+| `bot_mode.*`: `envelope_ttl_seconds`, `turn_wait_seconds`; `display.pet.*`: `render_mode` | no | Group chats, pets and the bot's screen. |
+| `delegation.*`: `backends`, `provider`, `fallback_providers`, `api_mode`, `request_overrides`, `reasoning_effort` | yes | Subagent routes. |
+| `delegation.*`: `compression_threshold_tokens`, `child_timeout_seconds`, `prefix_stagger_seconds`, `independent_completions`, `gateway_mode`, `oneshot_max_children`, `surface_child_process_notifications`, `resumable_ttl_hours`, `max_resumable`, `auto_resume`, `auto_resume_deadline_minutes` | no | Subagent routes. |
+| `stt.*`: `streaming`; `stt.gemini.*`: `language`; `stt.groq.*`: `language`; `stt.mistral.*`: `language`; `stt.openai.*`: `streaming_model`, `language`, `timeout`, `max_retries`; `stt.xai.*`: `language`; `tts.gemini.*`: `persona_prompt_file`, `style`; `tts.openai.*`: `instructions`, `consent_attestation`, `pcm_sample_rate`; `tts.streaming.*`: `min_len`; `voice.*`: `record_key`, `submit_mode`, `output_device`, `auto_tts_mode`, `client_direct`, `thinking_sound`, `streaming_stt`, `endpoint_ms`, `endpoint_max_ms`; `voice.elevenlabs_live.*`: `model`, `voice`, `instructions`; `voice.gemini_live.*`: `model`, `voice`, `instructions`, `google_search`, `turn_detection`; `voice.gpt_live.*`: `auth`, `model`, `voice`, `instructions`; `voice.grok_live.*`: `full_duplex`, `idle_pause_seconds`; `wake_word.*`: `enabled`, `surface`, `input_device`, `capture`, `provider`, `sensitivity`, `confirmation_frames`, `profile_routing`; `wake_word.openwakeword.*`: `model`; `wake_word.porcupine.*`: `keyword`; `wake_word.sherpa.*`: `model_dir` | yes | Voice. |
+| `stt.local.*`: `initial_prompt`, `vad`, `vad_min_silence_ms`, `no_speech_prob_threshold`, `logprob_threshold`, `unload_after_idle_seconds`; `tts.*`: `keep_warm_seconds`; `tts.gemini.*`: `audio_tags` | no | Voice. |
+| `local_runtime.*`: `enabled`, `backend`, `models_max`, `port`; `vault.bitwarden.*`: `enabled`, `binary_path`; `vault.onepassword.*`: `enabled`, `account`, `binary_path`, `service_account_token_env` | yes | Local models and password managers. |
+| `local_runtime.*`: `detect_ports`; `vault.*`: `key_storage` | no | Local models and password managers. |
 
 ## Environment variables
 
@@ -123,7 +127,7 @@ The code of the original names 862 variables outside its tests. Most are names o
 | `HERMES_API_TIMEOUT`, `HERMES_STREAM_*`, `HERMES_CODEX_*TIMEOUT*`, `HERMES_TELEGRAM_HTTP_*`, `HERMES_GATEWAY_*` limits | different | Fixed limits. |
 | `HERMES_DASHBOARD_BASIC_AUTH_*`, `HERMES_DASHBOARD_OAUTH_*` | different | One token, see `dashboard.*` above. |
 | `HERMES_MANAGED*`, `GATEWAY_RELAY_*`, `HERMES_NOUS_*`, `TOOL_GATEWAY_*` | no | For machines and services that Nous Research hosts. |
-| `HERMES_VOICE*`, `HERMES_PET_*`, `HERMES_ROOM_*` | other | Other branches. |
+| `HERMES_VOICE*`, `HERMES_PET_*`, `HERMES_ROOM_*` | no | Use the settings of the same name in `config.yaml`. |
 | `HERMES_DUMP_REQUESTS` | no | It writes whole requests to disk. `bhermes logs` and hooks (`pre_api_request`) show what is sent. |
 
 ## Pages and routes of the dashboard
