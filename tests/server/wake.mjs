@@ -53,7 +53,7 @@ r = await c.call('wake.status'); ok('it rests', !r.listening && r.owned_by_calle
 r = await c.call('wake.resume'); ok('it goes on when told', r.resumed && await until(() => open()) && (await sleep(200), (await c.call('wake.status')).listening), r)
 await sleep(2000); fs.writeFileSync(LOUD, ''); ok('and hears again', await until(() => wakes(c).length === 2)); fs.unlinkSync(LOUD)
 r = await c.call('wake.feed', { pcm: loud.toString('base64') }); ok('sound of a client is not taken unasked', r.fed === false, r)
-r = await c.call('wake.stop', { persist: true }); ok('it stops', r.stopped && r.disabled_persisted && /enabled: false/.test(yaml()) && !open(), r)
+r = await c.call('wake.stop', { persist: true }); ok('it stops', r.stopped && r.disabled_persisted && /enabled: false/.test(yaml()) && await until(() => !open()), r)
 
 cfg(SPEECH + 'wake_word:\n  enabled: true\n  capture: client\n  start_new_session: false\n')
 r = await d.call('wake.start', { surface: 'gui' }); ok('the client can have the microphone', r.started && r.capture === 'client' && r.enabled_persisted === false, r)
