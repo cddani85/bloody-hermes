@@ -109,4 +109,13 @@ out = await tool('mcp__new__unsubscribe_event', { name: 'mail.new', arguments: {
 out = await tool('mcp__new__subscribe_event', { name: 'mail.new', arguments: {} })
 ok('ended by the server', subs.size === 1); const last = [...subs][0]
 for (const x of [hooks, sv]) { x.kill('SIGINT'); await x.gone }
+// The servers of a plugin, and what the settings say about them
+const k = home('mcpplug', MP), base = fs.readFileSync(k.dir + '/config.yaml', 'utf8'), pd = k.dir + '/plugins/rooms'; fs.mkdirSync(pd, { recursive: true })
+fs.writeFileSync(pd + '/plugin.json', JSON.stringify({ $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json', name: 'rooms', version: '1.0.0', description: 'Rooms' })); fs.writeFileSync(pd + '/mcp.json', JSON.stringify({ $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json', mcpServers: { rooms: { type: 'streamable-http', url: BASE + '/mcp' } } }))
+const offered = async conf => { fs.writeFileSync(k.dir + '/config.yaml', base + 'tools: {tool_search: {enabled: "off"}}\n' + conf); const n = seen.length, p = start(k, ['-z', 'hi']); p.stdin.end(); await p.gone; return JSON.stringify(seen.slice(n).map(x => x.body.tools)) }
+ok('a plugin that is not enabled brings no server', !(await offered('')).includes('mcp__rooms__')); out = await offered('plugins: {enabled: [rooms]}\n'); ok('an enabled one does', out.includes('mcp__rooms__book'), out.slice(-600))
+ok('plugins.mcp_tools leaves a tool out', !(await offered('plugins: {enabled: [rooms], mcp_tools: {rooms: {exclude: [book]}}}\n')).includes('mcp__rooms__book')); ok('or the whole server', !(await offered('plugins: {enabled: [rooms], mcp_tools: {rooms: {enabled: false}}}\n')).includes('mcp__rooms__'))
+// Settings of a plugin, without a terminal
+fs.mkdirSync(k.dir + '/plugins/pc'); fs.writeFileSync(k.dir + '/plugins/pc/plugin.yaml', 'name: pc\nversion: 1.0.0\nconfig_schema:\n  mode: {choices: [fast, slow], default: fast}\n'); fs.writeFileSync(k.dir + '/plugins/pc/__init__.py', 'def register(ctx): pass\n')
+const pc = start(k, ['plugins', 'config', 'pc']); pc.stdin.end(); await pc.gone; ok('plugins config lists them', pc.code === 0 && /Mode: fast/.test(pc.out), [pc.code, pc.out, pc.err])
 m.close(); done()
