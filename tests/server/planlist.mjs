@@ -13,7 +13,7 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwA
 const plain = c => typeof c === 'string' ? c : Array.isArray(c) ? c.map(x => x.text || '').join('') : ''
 
 export function plan(port, script = {}) {
-  const S = `http://127.0.0.1:${port}`, asked = [], lists = [], drawn = []
+  const S = `http://127.0.0.1:${port}`, asked = [], heads = [], lists = [], drawn = []
   let n = 0, polls = 0
   const s = http.createServer((q, r) => {
     const b = []; q.on('data', d => b.push(d)); q.on('end', async () => {
@@ -30,7 +30,7 @@ export function plan(port, script = {}) {
         const v = u.searchParams.get('client_version') || ''; lists.push(v)
         return say(200, { models: MODELS.filter(m => !m.minimal_client_version || +v.split('.')[0] >= +m.minimal_client_version.split('.')[0]) })
       }
-      asked.push(j)
+      asked.push(j); heads.push(q.headers)
       const items = j.input || []; let at = -1
       for (let i = items.length - 1; i >= 0; i--) if (items[i].role === 'user') { at = i; break }
       const words = plain(items[at]?.content), key = Object.keys(script).find(k => words.includes(k)), todo = key ? script[key] : { final: 'plain answer' }
@@ -50,7 +50,7 @@ export function plan(port, script = {}) {
     })
   })
   const env = { BHERMES_OPENAI_CODEX_AUTH_URL: `${S}/oai`, BHERMES_CODEX_BASE_URL: `${S}/backend/codex` }
-  return new Promise(go => s.listen(port, '127.0.0.1', () => go({ asked, lists, drawn, env, close: () => s.close() })))
+  return new Promise(go => s.listen(port, '127.0.0.1', () => go({ asked, heads, lists, drawn, env, close: () => s.close() })))
 }
 
 /// A home folder that is signed in to the plan.
