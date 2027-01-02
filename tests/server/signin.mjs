@@ -6,7 +6,7 @@ import { PORT, ok, done, model, home, start, until, WIN } from './lib.mjs'
 const TOKEN = 'test-token-0123456789', APP = process.env.DESKTOP || fileURLToPath(new URL('../../desktop/bhermes-desktop', import.meta.url))
 
 // ── The stand-in ──
-let accounts, asked, polls
+let accounts, asked, polls, never = false
 const provider = (id, name, flow, more = {}) => ({ id, name, flow, cli_command: `bhermes auth login ${id}`, docs_url: 'https://example.com/docs', disconnectable: true, disconnect_hint: null, disconnect_command: null, status: { logged_in: false }, ...more })
 function reset() {
   asked = []; polls = 0
@@ -28,7 +28,7 @@ function answer(method, route, body) {
     polls++
     if (a.flow === 'pkce') return [200, { status: 'pending' }]
     if (a.id === 'slow') return [200, { status: 'denied', error_message: 'You said no on the page.' }]
-    if (polls < 4) return [200, { status: 'pending' }]
+    if (polls < 4 || never) return [200, { status: 'pending' }]
     a.status = { logged_in: true, account_email: 'ann@example.com' }; return [200, { status: 'approved', account_email: 'ann@example.com', model: 'hermes-4' }]
   }
   if (rest[1] === 'submit') { if (body.code !== 'good#code') return [200, { ok: false, status: 'pending', message: 'That code is not right.' }]; a.status = { logged_in: true, source_label: 'bhermes' }; return [200, { ok: true, status: 'approved' }] }
@@ -101,7 +101,9 @@ if (await app('external', ['until Qwen Code', 'click Sign in #4', 'until qwen lo
   ok('external: no start, list read again', !did('POST', 'qwen-oauth/start') && asked.filter(a => a.method === 'GET' && a.path === '').length >= 2, asked)
 await app('failed', ['until The sign-in was withdrawn. Sign in again.', 'click Sign in #6', 'until The provider did not answer.', 'shot OUT/failed.png', 'click Use an API key', 'until OpenRouter'])
 if (await app('denied', ['until Refusing Inc', 'click Sign in #7', 'until You said no on the page.', 'click Try again', 'until You said no on the page.'])) ok('denied: two starts', asked.filter(a => a.path === 'slow/start').length === 2)
+never = true // somebody who cancels has not signed in, however slow this machine is
 if (await app('cancel', ['until Nous Portal', 'click Sign in #1', 'until WXYZ-1234', 'click Cancel', 'gone WXYZ-1234', 'wait 1500'])) ok('cancel: session ended', did('DELETE', 'sessions/s1'), asked)
+never = false
 if (await app('people', ['until Nous Portal', 'click Sign in #1', 'until is connected as', 'click Done', 'until Connected', 'click More for Nous Portal', 'click Show the accounts', 'until bob@example.com', 'until Plan limit reached', 'shot OUT/people.png', 'click Remove bob@example.com', 'until is forgotten on the server', 'key enter', 'gone bob@example.com', 'click Sign out #1', 'until Sign out of Nous Portal?', 'key enter', 'until did not confirm it'])) {
   ok('people: one removed', did('DELETE', 'nous/accounts/e2')); ok('people: signed out', did('DELETE', 'nous'))
 }

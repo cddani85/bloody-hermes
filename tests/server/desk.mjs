@@ -1,5 +1,5 @@
 // The screens of Hermes Desktop: one call with a real effect for each group that the server connects.
-import { model, home, start, until, socket, ok, done, sleep, PORT, seen, plain } from './lib.mjs'
+import { model, home, start, until, socket, ok, done, sleep, PORT, seen, plain, WIN } from './lib.mjs'
 import fs from 'node:fs'; import path from 'node:path'; import { execFileSync } from 'node:child_process'
 const MP = PORT + 3, TOKEN = 'test-token-0123456789'
 const m = await model(MP), h = home('desk', MP, 'checkpoints:\n  enabled: true\nproviders:\n  box:\n    base_url: http://127.0.0.1:' + MP + '/v1\n    model: mock-b\n    api_key: box-secret-key-1\n')
@@ -30,7 +30,7 @@ ok('the server is still there', (await get('/api/status')).http === 200)
 
 // Slow calls in bursts: each gets its answer, also when a helper takes one while the next comes in
 const lost = []; let slowest = 0
-for (let i = 0; i < 60 && !lost.length; i++) await Promise.all(Array.from({ length: 5 }, async (_, k) => {
+for (let i = 0; i < (WIN ? 200 : 60) && !lost.length; i++) await Promise.all(Array.from({ length: 5 }, async (_, k) => {
   const t0 = Date.now(), r = await Promise.race([c.call('rest.call', { method: 'GET', path: '/api/curator' }).then(() => '', e => `${e.code} ${e.message}`), sleep(30000).then(() => 'no answer in 30 s')])
   slowest = Math.max(slowest, Date.now() - t0); if (r) lost.push(`${i}.${k}: ${r}`)
 }))

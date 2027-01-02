@@ -96,7 +96,7 @@ ok('jobs: made and listed', job?.name === 'hi' && (await (await call('/api/jobs'
 
 // Limits. What ran before may take a moment to end.
 await sleep(1500)
-const ten = await Promise.all(Array.from({ length: 14 }, () => call('/v1/runs', { input: plan({ final: 'w '.repeat(20), wait: 50 }) })))
+const ten = await Promise.all(Array.from({ length: 14 }, () => call('/v1/runs', { input: plan({ final: 'w '.repeat(160), wait: 50 }) })))
 ok('ten at most', ten.filter(x => x.status === 202).length === 10 && ten.filter(x => x.status === 429).length === 4, ten.map(x => x.status))
 if (s.err.trim()) console.log('stderr:', s.err.slice(0, 1000))
 s.kill('SIGTERM'); ok('ends', await Promise.race([s.gone.then(() => 1), sleep(5000)])); m.close(); m.closeAllConnections(); done()
