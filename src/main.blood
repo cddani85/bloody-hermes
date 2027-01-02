@@ -11,7 +11,9 @@ priv fn say(s: str) needs { std.sys.Stdio } {
 }
 
 /// The first of `fds` that can be read, or `.None` after `secs` seconds.
-priv fn ready_within(fds: Vec<i32>, secs: u64) -> Option<u64> needs { std.sys.Poll } {
+priv fn ready_within(fds: Vec<i32>, secs: u64) -> Option<u64> needs { std.sys.Poll } { ready_ms(fds, secs * 1000) }
+
+priv fn ready_ms(fds: Vec<i32>, ms: u64) -> Option<u64> needs { std.sys.Poll } {
     let p = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return .Some(0) }
     defer { let _: Option<()> = try std.sys.Poll.close(mut p) }
     for i in 0..fds.len() {
@@ -19,7 +21,7 @@ priv fn ready_within(fds: Vec<i32>, secs: u64) -> Option<u64> needs { std.sys.Po
         if on is .None { return .Some(0) }
     }
     let out: Vec<std.sys.PollEvent> = []
-    let n: Option<u64> = try std.sys.Poll.wait(mut p, mut out, .Some(secs * 1_000_000_000))
+    let n: Option<u64> = try std.sys.Poll.wait(mut p, mut out, .Some(ms * 1_000_000))
     match n { .None => .Some(0), .Some(0) => .None, .Some(_) => .Some(out[0].token.raw) }
 }
 
@@ -49,13 +51,16 @@ priv fn watch(fd: i32, turn: std.tasks.CancelToken) needs { std.sys.Poll, std.ta
 /// Runs one turn that Ctrl-C can stop. A cancelled scope takes the model call, the running
 /// command and every subagent down with it.
 priv fn stoppable_turn(mut ag: Agent, text: str, sig: i32) -> std.Result<str, LlmError>
-    needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    needs { Sys, sql.Db, Llm, Web, Api, Front, Hub } {
     let end: std.Result<str, LlmError> = .Err(LlmError { why: "Interrupted", retry: false })
+    let c = ag.cfg.clone()
     scope {
         let turn = std.tasks.scope_token()
         scope {
             let t = fork { watch(sig, turn) }
+            let v = fork { follow_voice(c, turn) }
             end = try ag.turn(text)
+            v.cancel()
             t.cancel()
         }
     }
@@ -105,6 +110,49 @@ priv fn line_or_due(mut left: std.bytes.Bytes, sig: i32, ag: Agent) -> Option<(s
     }
     let .Some(line) = read_line(mut left, sig) else { return .None }
     .Some((line, Due {}))
+}
+
+/// The next line that is typed, a reminder that is due, or a spoken message with what goes beside it.
+priv fn line_or_spoken(mut left: std.bytes.Bytes, sig: i32, mut ag: Agent) -> Option<(str, Due, Option<(str, str)>)> needs { Sys, sql.Db, Llm, Web, Api, Front, Hub } {
+    let draft = ag.cfg.at("voice.submit_mode", "direct") == "draft"
+    while voice_awake() || voice_waits() {
+        if voice_next() is .Some(x) { return .Some(("", Due {}, .Some(x))) }
+        for s in voice_look(ag.cfg) { match s {
+            .Ask { text, extra, .. } => if draft { voice_keep(text, extra, true); voice_shout("$text  [Enter sends it]") } else { return .Some(("", Due {}, .Some((text.clone(), extra.clone())))) }
+            .Woken { fresh } => {
+                if fresh && !ag.msgs.is_empty() { let next = next_session(ag); ag = move next }
+                voice_shout(voice_open(ag.cfg, ag.sid, true))
+            }
+            .Cancel => {}
+            _ => voice_print(s)
+        } }
+        if std.bytes.find_byte(left.view_of(), 0, left.len(), '\n') < left.len() || ready_ms([0, sig], 60) is .Some(_) { break }
+    }
+    let (raw, d) = line_or_due(mut left, sig, ag)?
+    .Some((raw, d, .None))
+}
+
+priv fn voice_shout(text: str) needs { std.sys.Stdio } { if !text.is_empty() { say("${std.text.escape_term_hazards(text)}\n") } }
+priv fn voice_print(s: Spoke) needs { std.sys.Stdio } {
+    match s {
+        .Note { s: t } => voice_shout(t)
+        .You { s: t } => voice_shout("You: $t")
+        .It { s: t } => voice_shout("Voice: $t")
+        _ => {}
+    }
+}
+
+/// What is said while a turn runs: new words for it stop it, as do words that take it back.
+priv fn follow_voice(c: Config, turn: std.tasks.CancelToken) needs { Sys, Hub } {
+    while !std.tasks.scope_cancelled() {
+        for s in voice_look(c) { match s {
+            .Ask { text, extra, instead } => { voice_keep(text, extra, false); if instead { turn.cancel() } }
+            .Cancel => turn.cancel()
+            .Woken { .. } => {}
+            _ => voice_print(s)
+        } }
+        gw_nap(60)
+    }
 }
 
 /// What a slash command in the plain interface leads to: nothing more, or a message for the model and
@@ -194,41 +242,31 @@ priv fn next_session(ag: Agent) -> Agent needs { Sys, sql.Db, Llm, Web, Api, Fro
 }
 
 priv fn repl(mut ag: Agent, w: std.sys.SignalWatcher, sig: i32)
-    needs { Sys, std.sys.Signals, sql.Db, Llm, Web, Api, Front } {
+    needs { Sys, std.sys.Signals, sql.Db, Llm, Web, Api, Front, Hub } {
     ag.live = true
     ag.allow_later()
     maybe_curate(ag.cfg)
     let left = std.bytes.Bytes.new()
     say("Hermes core on Blood. Model: ${ag.cfg.model}. Type /help for commands.\n")
-    let voice = Voice {}
+    voice_shout(hark_at_launch(ag.cfg, "cli"))
     loop {
         say("\n> ")
-        let line = ""
-        let spoken = false
-        let due = Due {}
-        match voice.listen(ag.cfg, sig, left.len() == 0) {
-            .Type => {
-                let .Some((raw, d)) = line_or_due(mut left, sig, ag) else { break }
-                line = raw.trim()
-                due = d.clone()
-                if due.text.is_empty() && due.show.is_empty() && voice.takes(ag.cfg, line) { continue }
-            }
-            .Text { text, fresh } => {
-                say("${std.text.escape_term_hazards(text)}\n")
-                if fresh && !ag.msgs.is_empty() { ag = next_session(ag) }
-                line = text.clone()
-                spoken = true
-            }
-            .Again => {}
-        }
+        let .Some((raw, due, heard0)) = line_or_spoken(mut left, sig, mut ag) else { break }
+        let (line, heard) = (raw.trim(), heard0.clone())
         if taken_signal(w) == 2 { break }
-        if !spoken && !line.is_empty() && voice.command(ag.cfg, line) { continue }
+        if voice_draft() is .Some(x) && heard is .None && line.is_empty() && due.text.is_empty() && due.show.is_empty() { heard = .Some(x) }
+        if heard is .None && due.text.is_empty() && due.show.is_empty() {
+            if voice_typed_stop(ag.cfg, line) { say("Stop phrase detected — ending voice chat.\n"); continue }
+            if voice_on() && (line.is_empty() || line == "\u{2}") { voice_shout(voice_key(ag.cfg, ag.sid)); continue }
+            if voice_line(ag.cfg, line, "Enter on an empty line", "cli") is .Some(said) { say("${std.text.escape_term_hazards(said)}\n"); continue }
+        }
         if line == "/quit" || line == "/exit" { break }
         if !due.show.is_empty() { say("${due.show}\n") }
         let (text, kind) = (due.text.clone(), due.kind.clone())
-        if spoken {
-            text = "${voice_prefix(ag.cfg)}$line"
+        if heard is .Some(x) {
+            text = x.0.clone()
             kind = "user"
+            say("${std.text.escape_term_hazards(text)}\n")
         } else if !line.is_empty() {
             let .Some(x) = plain_command(mut ag, line) else { continue }
             text = x.0.clone()
@@ -240,7 +278,14 @@ priv fn repl(mut ag: Agent, w: std.sys.SignalWatcher, sig: i32)
             ag.begin(text)
             let calls = ag.api_calls
             let new = ag.msgs.is_empty()
+            voice_turn(heard is .Some(_))
+            let plain = ag.system.clone()
+            if heard is .Some(x) { ag.system = "$plain\n\n${x.1}" }
             let end = stoppable_turn(mut ag, if kind == "user" { with_refs(ag, text) } else { text }, sig)
+            ag.system = plain
+            let why = match end { .Ok(_) => "", .Err(e) => e.why.clone() }
+            voice_turn_over(match end { .Ok(t) => t.clone(), .Err(_) => "" }, why.clone(), why == "Interrupted")
+            heard = .None
             let signal = taken_signal(w)
             match end {
                 .Ok(_) => say("\n")
@@ -282,7 +327,7 @@ priv fn preloaded(c: Config, names: Vec<str>) -> std.Result<str, str> needs { st
 }
 
 priv fn session(given: Config, a: Args, start: str, w: std.sys.SignalWatcher) -> u8
-    needs { Sys, std.sys.Env, std.sys.Signals, sql.Db, Llm, Web, Api, Front, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { sql.Error } {
+    needs { Sys, Hub, Chat, std.sys.Env, std.sys.Signals, sql.Db, Llm, Web, Api, Front, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { sql.Error } {
     let c = given.clone()
     let sig = match std.sys.Signals.poll_fd(w) { .Some(f) => f.raw_fd(), .None => -1 }
     open_store()?
@@ -367,9 +412,14 @@ priv fn session(given: Config, a: Args, start: str, w: std.sys.SignalWatcher) ->
         }
         .None => {
             let term = std.sys.Env.var("TERM") ?? ""
+            scope {
+            let beside = fork { voice_worker() }
             if tty && std.sys.Stdio.is_tty(1) && !a.plain && term != "dumb" && !term.is_empty() && c.at("display.interface", "tui") != "cli" {
                 code = full_screen(ag, w)
-            } else { repl(mut ag, w, sig) }
+            } else { provide { Front.Aloud } { repl(mut ag, w, sig) } }
+            Hub.stop()
+            beside.join_ok()
+            }
         }
     }
     leave_session(ag)
@@ -393,7 +443,7 @@ priv fn tighten_home(home: str) needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// The full-screen interface around a session.
-priv fn full_screen(ag: Agent, w: std.sys.SignalWatcher) -> u8 needs { Sys, std.sys.Env, std.sys.Signals, sql.Db, Web, Api, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn full_screen(ag: Agent, w: std.sys.SignalWatcher) -> u8 needs { Sys, Hub, std.sys.Env, std.sys.Signals, sql.Db, Web, Api, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
     let c = ag.cfg.clone()
     let first = ag.clone()
     first.live = true
@@ -414,7 +464,7 @@ priv fn full_screen(ag: Agent, w: std.sys.SignalWatcher) -> u8 needs { Sys, std.
     let last = ""
     provide { Desk.Live(wch.waker()) } {
         provide { Front.Screen } {
-            provide { Llm.Router(c) } {
+            provide { Llm.Router(c), Front.Aloud } {
                 let on = s.yolo
                 Desk.edit({ mut d => d.yolo = on })
                 scope {
@@ -555,14 +605,14 @@ pub fn main() -> u8 {
                     let posts = fork { post_worker(c) }
                     end = try {
                         if extra.is_empty() {
-                            session(c, a, cwd, w)?
+                            provide { Hub.Live, pty.PtySys } { session(c, a, cwd, w)? }
                         } else {
                             open_store()?
                             let sig = match std.sys.Signals.poll_fd(w) { .Some(f) => f.raw_fd(), .None => -1 }
                             if is_cli_command(extra) {
                                 let (code, go) = cli_command(c, extra, argv[1..].to_vec())?
                                 // `sessions browse` ends with a session to go on with.
-                                if go.is_empty() { code } else { session(c, Args { resume: go }, cwd, w)? }
+                                if go.is_empty() { code } else { provide { Hub.Live, pty.PtySys } { session(c, Args { resume: go }, cwd, w)? } }
                             } else { provide { pty.PtySys } { extra_command(c, extra, argv[1..].to_vec(), sig) } }
                         }
                     }
