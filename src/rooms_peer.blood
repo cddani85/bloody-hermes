@@ -1,9 +1,375 @@
-/// Group chats: members that live on another machine.
+/// Group chats: members that live on another machine, and copies of a room's log.
+///
+/// The machine of such a member gives out a code that is good for one agent in one room. The room's
+/// machine sends each turn there with it, asks how far it is, and passes questions on to the person.
+/// The code and the four routes under `/api/room-link/` are our own; the calls of the app and their
+/// shapes are Hermes Agent's (MIT, Nous Research).
 namespace bhermes
 
-priv fn peer_turn(c: Config, row: i64) needs { Hub, Sys, Api, http.Client } {}
+const LINK_CODE: str = "bhroom1."
+
+@derive(sql.Row) pub struct LinkRow { pub room: str, pub member: str, pub url: str, pub secret: str, pub state: str, pub reason: str, pub since: i64 }
+@derive(sql.Row) pub struct GrantRow { pub hash: str, pub profile: str, pub room: str, pub member: str, pub home: str, pub until: i64, pub session: str }
+@derive(sql.Row) pub struct GuestRow { pub task: str, pub gen: i64, pub rid: str, pub upfrom: i64 }
+
+priv fn secret_hash(s: str) -> str { std.text.to_hex(std.crypto.sha256(std.bytes.of_str("room-link:$s")).to_vec()) }
+
+/// "tls", "loopback" or "overlay" for an address that words can be sent to, or why not.
+pub fn link_way(url: str) -> std.Result<str, str> {
+    let (scheme, rest) = if url.starts_with("https://") { ("https", url[8..].clone()) } else if url.starts_with("http://") { ("http", url[7..].clone()) } else { return .Err("The address starts with https:// or http://") }
+    let end = (try rest.find("/")).ok() ?? rest.len()
+    let host = std.text.ascii_lower_str(rest[..end].clone())
+    if host.is_empty() || host.contains("@") || rest.contains("?") || rest.contains("#") || rest.contains(" ") { return .Err("The address is a machine and a port, such as https://desk.example:9120") }
+    if scheme == "https" { return .Ok("tls") }
+    if !host.starts_with("[") && (try host.find(":")).ok() is .Some(i) { host = host[..i].clone() }
+    if host == "localhost" || host == "127.0.0.1" || host.starts_with("[::1]") { return .Ok("loopback") }
+    let p = host.split(".")
+    // Tailscale encrypts what goes between its machines.
+    if p.len() == 4 && p[0] == "100" && (parsed_u64(p[1]) ?? 0) >= 64 && (parsed_u64(p[1]) ?? 999) < 128 && parsed_u64(p[2]) is .Some(_) && parsed_u64(p[3]) is .Some(_) { return .Ok("overlay") }
+    .Err("Everybody on the way could read http. Use https, an address of Tailscale, or a tunnel to this machine.")
+}
+
+pub fn peer_link(c: Config) -> str {
+    let url = c.at("hosted_rooms.link_url", "")
+    "{\"enabled\":true,\"profile\":${js(profile_name(c))},\"endpoint\":{\"available\":${link_way(url) is .Ok(_)},\"url\":${if url.is_empty() { "null" } else { js(url) }}}}"
+}
+
+priv fn peer_catalog(c: Config, gateway: str) -> str {
+    let policy = "\"version\":1,\"target_profile\":${js(profile_name(c))},\"enabled_toolsets\":[],\"approval_mode\":\"manual\",\"max_iterations\":${parsed_i64(c.at("agent.max_turns", "90")) ?? 90}"
+    let body = "\"installation_id\":${js(gateway)},\"protocol_versions\":[2],\"link_modes\":[\"direct\"],\"persistent_process\":true,\"text\":true,\"attachments\":false,\"execution_policy\":{$policy,\"policy_digest\":${js(secret_hash(policy))}}"
+    "{$body,\"catalog_digest\":${js(secret_hash(body))}}"
+}
+
+/// How the links of a room are, for its status.
+priv fn peer_routes(r: Room) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for s in r.seats {
+        if s.peer.is_empty() { continue }
+        let rows = sql"SELECT room, member, url, secret, state, reason, since FROM room_links WHERE room = ${r.id} AND member = ${s.id}".query_as<LinkRow>()?
+        let o = Obj.new()
+        o.text("room_id", r.id)
+        o.text("member_id", s.id)
+        o.text("status", if rows.is_empty() { "unregistered" } else { rows[0].state.clone() })
+        if !rows.is_empty() { o.raw("reason", if rows[0].reason.is_empty() { "null" } else { js(rows[0].reason) }); o.raw("since", room_time(rows[0].since)) }
+        out.push(o.done())
+    }
+    out
+}
+
+/// Forgets the ways to other machines. What they gave out ends by its time, or by `groups.peer.revoke` there.
+priv fn peer_part(r: Room) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM room_links WHERE room = ${r.id}".exec()? }
+
+// ── On the room's machine ───────────────────────────────────────────────────────────────────────
+
+priv fn peer_post(l: LinkRow, what: str, body: str, ms: u64) -> std.Result<std.json.Value, str> needs { Api } {
+    let c = json_call("POST", "${l.url}/api/room-link/$what", l.secret, body)
+    c.timeout_ms = ms
+    c.max_bytes = 2_000_000
+    match try Api.call(c) {
+        .Ok(r) => {
+            let v = json_of(std.text.from_utf8_lossy(r.body))
+            if r.status == 200 && v.is_object() { .Ok(v) } else if r.status == 401 || r.status == 403 { .Err("!The other machine no longer accepts this code.") } else { .Err("The other machine answered ${r.status}.") }
+        }
+        .Err(_) => .Err("The other machine cannot be reached.")
+    }
+}
+
+priv fn link_note(l: LinkRow, state: str, why: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    if sql"UPDATE room_links SET state = ${state}, reason = ${why}, since = ${now} WHERE room = ${l.room} AND member = ${l.member} AND (state <> ${state} OR reason <> ${why})".exec()? > 0 { room_touch(l.room)? }
+}
+
+/// Runs one turn of a member on another machine: hands it over, then asks every second until it is done.
+priv fn peer_turn(c: Config, row: i64) needs { Hub, Sys, Api, http.Client } {
+    let path = rooms_db(c)
+    try {
+        provide { sql.sqlite.Open(held_path(path), .{ trusted: true }), Brief(path) } {
+            let task = sql"SELECT task FROM room_turns WHERE rowid = ${row}".scalar<str>()?
+            let why = peer_run(task)?
+            if !why.is_empty() { let _ = sql"UPDATE room_turns SET state = 'back', error = ${why} WHERE task = ${task}".exec()? }
+        }
+    } catch { e => serve_log(c, "group chats: a member on another machine: $e") }
+}
+
+priv fn peer_run(task: str) -> str needs { Sys, Api, sql.Db } fails { sql.Error } {
+    let .Some(t) = turn_row(task)? else { return "" }
+    let links = sql"SELECT room, member, url, secret, state, reason, since FROM room_links WHERE room = ${t.room} AND member = ${t.member}".query_as<LinkRow>()?
+    if links.is_empty() { return "This member has no way to its machine yet. Add its code in the settings of the group chat." }
+    let l = links[0].clone()
+    let .Some(r) = room_find(t.room)? else { return "" }
+    let id = "\"task_id\":${js(task)},\"execution_generation\":${t.gen}"
+    let started = false
+    let lost: i64 = 0
+    loop {
+        let .Some(now) = turn_row(task)? else { return "" }
+        if now.gen != t.gen || now.state != "running" { return "" }
+        if now.answer == "stop" {
+            if started { let _ = peer_post(l, "stop", "{$id}", 10_000) }
+            return "stopped"
+        }
+        let got = if !started { peer_post(l, "turn", "{$id,\"room_id\":${js(t.room)},\"room_name\":${js(r.name)},\"prompt\":${js(t.prompt)}}", 30_000) } else if !now.answer.is_empty() {
+            let _ = sql"UPDATE room_turns SET answer = '', ask = '' WHERE task = ${task}".exec()?
+            peer_post(l, "answer", "{$id,\"answer\":${now.answer}}", 15_000)
+        } else { peer_post(l, "state", "{$id}", 15_000) }
+        match got {
+            .Err(why) => {
+                if why.starts_with("!") { link_note(l, "reauthorization_required", why[1..].clone())?; return why[1..].clone() }
+                lost += 1
+                link_note(l, "offline", why)?
+                if lost > 60 { return why }
+            }
+            .Ok(v) => {
+                if lost > 0 || l.state != "ready" { link_note(l, "ready", "")?; l.state = "ready" }
+                lost = 0
+                started = true
+                if arg_bool(v, "gone", false) { return "The other machine was started again during this turn." }
+                if arg_bool(v, "done", false) {
+                    let (said, tools, error) = (clip(arg_str(v, "text", ""), ROOM_TEXT * 2), json_member(v, "tools").as_str() ?? "", clip(arg_str(v, "error", ""), 2000))
+                    if !tools.is_empty() && !json_of("{$tools}").is_object() { tools = "" }
+                    if arg_str(v, "status", "") == "interrupted" && error.is_empty() { error = "The turn was stopped on the other machine." }
+                    let _ = sql"UPDATE room_turns SET state = 'back', said = ${said}, tools = ${tools}, error = ${error} WHERE task = ${task} AND gen = ${t.gen}".exec()?
+                    return ""
+                }
+                let ask = json_member(v, "ask")
+                let (asks, tool, ms) = (if ask.is_object() { ask.encode() } else { "" }, clip(arg_str(v, "tool", ""), 128), now_ms())
+                if now.answer.is_empty() && (asks != now.ask || tool != now.tool) {
+                    let _ = sql"UPDATE room_turns SET ask = ${asks}, tool = ${tool}, moved = ${ms} WHERE task = ${task}".exec()?
+                    room_touch(t.room)?
+                }
+            }
+        }
+        let on: Option<()> = try std.tasks.sleep(std.time.millis(if lost > 0 { 5000 } else { 700 }))
+        if on is .None { return "" }
+    }
+}
 priv fn peer_seen(row: TurnDb) -> Seen { Seen { done: row.state == "back", text: row.said.clone(), status: if row.error.is_empty() { "complete" } else { "error" }, error: row.error.clone(), tools: row.tools.clone() } }
-priv fn peer_routes(r: Room) -> Vec<str> needs { sql.Db } fails { sql.Error } { [] }
-priv fn peer_part(r: Room) needs { sql.Db } fails { sql.Error } {}
-priv fn peer_link(c: Config) -> str { "{\"enabled\":false}" }
-priv fn peer_call(w: Caller, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys, Web, Api, http.Client, sql.Db } fails { RpcError, sql.Error } { .None }
+
+// ── On the member's machine ─────────────────────────────────────────────────────────────────────
+
+/// `/api/room-link/…`: what another machine asks with its code. Nothing else can be reached with it.
+pub fn room_link_rest(s: Site, r: Req) -> Option<Res> needs { Hub, Sys } {
+    let .Some(what) = path_after(r.path, "/api/room-link/") else { return .None }
+    if r.method != "POST" { return .Some(Res.fail(405, "Method Not Allowed")) }
+    let word = bearer_of(r)
+    let path = rooms_db(s.cfg)
+    if word.len() < 32 || !(std.sys.Fs.exists(path) ?? false) || r.body.len() > 400_000 { return .Some(Res.fail(401, "Unauthorized")) }
+    .Some(try {
+        provide { sql.sqlite.Open(held_path(path), .{ trusted: true }), Brief(path) } {
+            rooms_open()?
+            let now = now_ms()
+            let hash = secret_hash(word)
+            let rows = sql"SELECT hash, profile, room, member, home, until, session FROM room_grants WHERE hash = ${hash} AND until > ${now}".query_as<GrantRow>()?
+            if rows.is_empty() { Res.fail(401, "Unauthorized") } else { guest_call(s.cfg, rows[0], what, r.json())? }
+        }
+    } catch { _ => Res.fail(500, "Database error") })
+}
+
+priv fn guest_call(c: Config, g: GrantRow, what: str, v: std.json.Value) -> Res needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    if profile_config(c, g.profile) is .None { return Res.fail(403, "That agent is gone") }
+    if what == "probe" { return Res.ok("{\"installation_id\":${js(rooms_gateway()?)},\"profile\":${js(g.profile)}}") }
+    let task = arg_str(v, "task_id", "")
+    let gen = arg_i64(v, "execution_generation", 1)
+    if !room_word(task) { return Res.fail(400, "task_id required") }
+    let had = sql"SELECT task, gen, rid, upfrom FROM room_guests WHERE hash = ${g.hash} AND task = ${task} AND gen = ${gen}".query_as<GuestRow>()?
+    if what == "turn" {
+        if !had.is_empty() { return guest_state(had[0]) }
+        let prompt = arg_str(v, "prompt", "")
+        if prompt.trim().is_empty() || prompt.len() > ROOM_PROMPT * 2 { return Res.fail(400, "prompt required") }
+        // One turn at a time: what came before is over for the other side.
+        for x in sql"SELECT task, gen, rid, upfrom FROM room_guests WHERE hash = ${g.hash}".query_as<GuestRow>()? { let _ = stop_turn(x.rid, true) }
+        // The code belongs to the first room that uses it.
+        let room = arg_str(v, "room_id", "")
+        if g.room.is_empty() { let _ = sql"UPDATE room_grants SET room = ${room} WHERE hash = ${g.hash}".exec()? } else if g.room != room { return Res.fail(403, "This code is for another group chat") }
+        let seat = RoomSeat { id: "guest", profile: g.profile.clone(), handle: g.profile.clone() }
+        let r = Room { id: "guest-${g.hash[..24]}", name: clip(arg_str(v, "room_name", "Group chat"), 200), seats: [seat.clone()] }
+        let rid = match seat_session(c, r, seat)? { .Ok(x) => x, .Err(e) => return Res.fail(503, e) }
+        let from: i64 = 0
+        Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { from = h.live[i].seq; if h.live[i].mode == .Yolo { h.live[i].mode = .Ask } } })
+        let now = now_ms()
+        let _ = sql"DELETE FROM room_guests WHERE hash = ${g.hash} AND (task = ${task} OR at < ${now - 86_400_000})".exec()?
+        let _ = sql"INSERT INTO room_guests(task, hash, gen, rid, upfrom, at) VALUES(${task}, ${g.hash}, ${gen}, ${rid}, ${from}, ${now})".exec()?
+        let _ = submit_prompt(rid, Prompt { text: prompt, kind: "room" }, false)
+        return Res.ok("{\"done\":false}")
+    }
+    if had.is_empty() { return Res.ok("{\"gone\":true}") }
+    if what == "stop" { return Res.ok("{\"stopped\":${stop_turn(had[0].rid, true)}}") }
+    if what == "answer" {
+        let a = json_member(v, "answer")
+        let (id, choice, rid) = (arg_str(a, "request_id", ""), if arg_str(a, "choice", "") == "once" { "once" } else { "deny" }, had[0].rid.clone())
+        Hub.edit({ mut h => for i in 0..h.open.len() { if h.open[i].id == id && h.open[i].rid == rid && h.open[i].answer is .None { h.open[i].answer = .Some("{\"choice\":\"$choice\"}") } } })
+        return guest_state(had[0])
+    }
+    if what == "state" { guest_state(had[0]) } else { Res.fail(404, "Not Found") }
+}
+
+priv fn guest_state(x: GuestRow) -> Res needs { Hub } {
+    let s = session_seen(RoomTurn { task: x.task.clone(), room: "", seat: RoomSeat {}, rid: x.rid.clone(), from: x.upfrom })
+    let o = Obj.new()
+    o.flag("gone", s.gone)
+    o.flag("done", s.done)
+    o.text("text", s.text)
+    o.text("status", s.status)
+    o.text("error", s.error)
+    o.text("tool", s.tool)
+    o.text("tools", s.tools)
+    o.raw("ask", if s.ask.is_empty() { "null" } else { s.ask })
+    Res.ok(o.done())
+}
+
+// ── The calls of the app ────────────────────────────────────────────────────────────────────────
+
+/// What a code says: the address, the secret, the agent and its machine.
+pub fn read_link_code(s: str) -> Option<std.json.Value> {
+    if !s.trim().starts_with(LINK_CODE) { return .None }
+    let .Some(b) = decode_upload("data:x;base64,${s.trim()[LINK_CODE.len()..]}") else { return .None }
+    let v = json_of(std.text.from_utf8_lossy(b))
+    if arg_str(v, "grant", "").len() < 32 || !room_word(arg_str(v, "profile", "")) || !room_word(arg_str(v, "install", "")) { return .None }
+    .Some(v)
+}
+
+priv fn peer_call(w: Caller, method: str, p: std.json.Value) -> Option<str> needs { Hub, Sys, Web, Api, http.Client, sql.Db } fails { RpcError, sql.Error } {
+    let c = w.cfg
+    .Some(match method {
+        "groups.peer.invite" => {
+            let days = arg_i64(p, "ttl_seconds", 30 * 86_400)
+            let until = now_ms() + std.num.clamp(days, 60, 365 * 86_400) * 1000
+            let url = arg_str(p, "target_url", c.at("hosted_rooms.link_url", "")).trim()
+            while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+            let fine = link_way(url)
+            if !url.is_empty() && fine is .Err(e) { fail rpc_err(4120, e) }
+            let secret = "${new_id()}${new_id()}${new_id()}${new_id()}"
+            let (hash, who, now, gateway) = (secret_hash(secret), profile_name(c), now_ms(), rooms_gateway()?)
+            let (room, member, home) = (arg_str(p, "room_id", ""), arg_str(p, "member_id", ""), arg_str(p, "home_install_id", ""))
+            let _ = sql"INSERT INTO room_grants(hash, profile, room, member, home, until, made) VALUES(${hash}, ${who}, ${room}, ${member}, ${home}, ${until}, ${now})".exec()?
+            let code = Obj.new()
+            code.text("url", url)
+            code.text("grant", secret)
+            code.text("profile", who)
+            code.text("install", gateway)
+            code.text("name", arg_str(profile_meta(c), "display_name", ""))
+            let end = "{\"available\":${fine is .Ok(_)},\"url\":${if url.is_empty() { "null" } else { js(url) }}${if url.is_empty() { ",\"reason\":\"no_address\"" } else { "" }}}"
+            "{\"grant\":${js(secret)},\"target_profile\":${js(who)},\"catalog\":${peer_catalog(c, gateway)},\"endpoint\":$end,\"code\":${js("$LINK_CODE${std.enc.base64_str(std.bytes.of_str(code.done()).view_of(), .Standard)}")},\"expires_at\":${room_time(until)}}"
+        }
+        "groups.peer.list" => {
+            let out: Vec<str> = []
+            let now = now_ms()
+            for g in sql"SELECT hash, profile, room, member, home, until, session FROM room_grants WHERE until > ${now} ORDER BY made DESC".query_as<GrantRow>()? { out.push("{\"id\":${js(g.hash[..16])},\"profile\":${js(g.profile)},\"used\":${!g.room.is_empty()},\"expires_at\":${room_time(g.until)}}") }
+            "{\"grants\":${json_array(out)}}"
+        }
+        "groups.peer.revoke" => {
+            let (hash, id) = (secret_hash(arg_str(p, "grant", "")), arg_str(p, "id", "-"))
+            for x in sql"SELECT hash, profile, room, member, home, until, session FROM room_grants".query_as<GrantRow>()? {
+                if x.hash != hash && x.hash[..16] != id { continue }
+                for g in sql"SELECT task, gen, rid, upfrom FROM room_guests WHERE hash = ${x.hash}".query_as<GuestRow>()? { let _ = stop_turn(g.rid, true) }
+                let _ = sql"DELETE FROM room_guests WHERE hash = ${x.hash}".exec()?
+                room_forget(c, Room { id: "guest-${x.hash[..24]}" })?
+                let _ = sql"DELETE FROM room_grants WHERE hash = ${x.hash}".exec()?
+                return .Some("{\"revoked\":true}")
+            }
+            "{\"revoked\":false}"
+        }
+        "groups.peer.register" => {
+            let r = own_room(p, 4121)?
+            let id = arg_str(p, "member_id", "")
+            let at = seat_place(r, id)
+            if at >= r.seats.len() || r.seats[at].peer.is_empty() { fail rpc_err(4121, "That member does not live on another machine") }
+            let code = read_link_code(arg_str(p, "code", "")) ?? std.json.Value.Null
+            let url = arg_str(p, "target_url", "").trim()
+            if url.is_empty() { url = arg_str(code, "url", "") }
+            while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+            let way = match link_way(url) { .Ok(x) => x, .Err(e) => fail rpc_err(4121, e) }
+            let l = LinkRow { room: r.id.clone(), member: id, url, secret: arg_str(p, "grant", arg_str(code, "grant", "")), state: "ready", reason: "", since: now_ms() }
+            let v = match peer_post(l, "probe", "{}", 15_000) { .Ok(v) => v, .Err(e) => fail rpc_err(5120, if e.starts_with("!") { e[1..].clone() } else { e }) }
+            let (install, who) = (arg_str(v, "installation_id", ""), arg_str(v, "profile", ""))
+            // The member was pinned to one machine and one agent when it was seated.
+            if install != arg_str(json_of(r.seats[at].target), "installation_id", "") || who != r.seats[at].profile { fail rpc_err(4121, "This code is for another agent or another machine than the member") }
+            let _ = sql"INSERT INTO room_links(room, member, url, secret, since) VALUES(${l.room}, ${l.member}, ${l.url}, ${l.secret}, ${l.since}) ON CONFLICT(room, member) DO UPDATE SET url = ${l.url}, secret = ${l.secret}, state = 'ready', reason = '', since = ${l.since}".exec()?
+            room_touch(r.id)?
+            "{\"registered\":true,\"mode\":\"direct\",\"transport_security\":${js(way)},\"target_install_id\":${js(install)},\"target_profile\":${js(who)}}"
+        }
+        // This program keeps no list of other machines; a code brings the address along.
+        "groups.peer.reachable" => {
+            let o = Obj.new()
+            for id in json_strings(json_member(p, "connection_ids")) { o.raw(json_name(id), "{\"reachable\":false,\"reason\":\"unknown_connection\"}") }
+            o.done()
+        }
+        "groups.peer.seat" => fail rpc_err(4128, "No machine is saved here. Add the member with a code from its own machine.")
+        "groups.replicate" => replica_take(p)?
+        "groups.replica_state" => {
+            let id = room_field(p, "room_id", 4117)?
+            let .Some(r) = room_find(id)? else { fail rpc_err(4117, "No copy of this group chat is here") }
+            let size = sql"SELECT COALESCE(SUM(length(payload)), 0) FROM room_events WHERE room = ${id}".scalar<i64>()?
+            let last = room_latest(id)?
+            "{\"room_id\":${js(id)},\"name\":${js(r.name)},\"members\":${seats_json(r.seats)},\"authority\":{\"gateway_id\":${js(r.gateway)},\"epoch\":${r.epoch}},\"last_seq\":$last,\"latest_seq\":$last,\"event_bytes\":$size,\"created_at\":${room_time(r.made)},\"updated_at\":${room_time(r.changed)}}"
+        }
+        "groups.promote" => {
+            let id = room_field(p, "room_id", 4118)?
+            if !arg_bool(p, "confirm", false) { fail rpc_err(4118, "promotion requires confirm=true: the machine that ran this group chat must not go on with it") }
+            let .Some(r) = room_find(id)? else { fail rpc_err(4118, "No copy of this group chat is here") }
+            let me = rooms_gateway()?
+            if r.gone > 0 || r.gateway == me { fail rpc_err(4118, "This group chat is not a copy") }
+            let (old, was, epoch) = (r.gateway.clone(), r.epoch, r.epoch + 1)
+            let _ = sql"UPDATE rooms SET gateway = ${me}, epoch = ${epoch}, replica = 0 WHERE id = ${id}".exec()?
+            let .Some(n) = room_find(id)? else { fail rpc_err(5118, "The group chat is gone") }
+            let (e, _) = room_add(n, "claim:$epoch", "authority.claimed", room_gate(n), "{\"previous_gateway_id\":${js(old)},\"previous_epoch\":$was,\"reason\":${js(clip(arg_str(p, "reason", ""), 500))}}")?
+            let _ = sql"UPDATE rooms SET planned = ${e.seq} WHERE id = ${id}".exec()?
+            "{\"room_id\":${js(id)},\"authority_gateway_id\":${js(me)},\"authority_epoch\":$epoch,\"previous_gateway_id\":${js(old)},\"previous_epoch\":$was,\"claim_seq\":${e.seq},\"latest_seq\":${e.seq}}"
+        }
+        "groups.demote" => {
+            let id = room_field(p, "room_id", 4119)?
+            let .Some(r) = room_find(id)? else { fail rpc_err(4119, "Group chat not found") }
+            let (who, epoch) = (arg_str(p, "observed_gateway_id", ""), arg_i64(p, "observed_epoch", 0))
+            let again = r.gateway == who && r.epoch == epoch
+            if !again {
+                if !room_word(who) || epoch <= r.epoch { fail rpc_err(4119, "Only a newer owner takes a group chat over") }
+                let _ = room_add(r, "lost:$epoch", "authority.lost", room_gate(r), "{\"gateway_id\":${js(who)},\"epoch\":$epoch}")?
+                let _ = sql"UPDATE rooms SET gateway = ${who}, epoch = ${epoch}, planned = latest, stamp = stamp + 1 WHERE id = ${id}".exec()?
+            }
+            "{\"room_id\":${js(id)},\"authority_gateway_id\":${js(who)},\"authority_epoch\":$epoch,\"idempotent\":$again}"
+        }
+        _ => return .None
+    })
+}
+
+/// Keeps a page of another machine's log. Pages come in order, and a newer owner's replace nothing old.
+priv fn replica_take(p: std.json.Value) -> str needs { sql.Db, std.sys.Clock } fails { RpcError, sql.Error } {
+    let id = room_field(p, "room_id", 4116)?
+    let page = json_member(p, "page")
+    let (who, epoch) = (arg_str(json_member(page, "authority"), "gateway_id", ""), arg_i64(json_member(page, "authority"), "epoch", 0))
+    if !room_word(who) || epoch < 1 { fail rpc_err(4116, "page.authority required") }
+    let name = clip(arg_str(p, "room_name", "Group chat"), 200)
+    let members = json_member(p, "members").encode()
+    let now = now_ms()
+    match room_find(id)? {
+        .Some(r) => {
+            if r.gateway == rooms_gateway()? || r.gone > 0 { fail rpc_err(4116, "This group chat belongs to this machine") }
+            if epoch < r.epoch || epoch == r.epoch && who != r.gateway { fail rpc_err(4116, "This page is from a former owner") }
+            let _ = sql"UPDATE rooms SET name = ${name}, members = ${members}, gateway = ${who}, epoch = ${epoch}, changed = ${now} WHERE id = ${id}".exec()?
+        }
+        .None => {
+            if sql"SELECT count(*) FROM rooms WHERE replica = 1".scalar<i64>()? >= 256 { fail rpc_err(4116, "There are 256 copies already") }
+            let _ = sql"INSERT INTO rooms(id, name, members, made, changed, gateway, epoch, replica) VALUES(${id}, ${name}, ${members}, ${now}, ${now}, ${who}, ${epoch}, 1)".exec()?
+        }
+    }
+    let at = room_latest(id)?
+    let took: i64 = 0
+    for e in json_items(json_member(page, "events")) {
+        let seq = arg_i64(e, "seq", 0)
+        if seq <= at { continue }
+        if seq != at + 1 || seq > ROOM_EVENTS { fail rpc_err(4116, "The page does not follow event $at") }
+        let (eid, kind, actor, payload) = (arg_str(e, "event_id", ""), arg_str(e, "kind", ""), json_member(e, "actor").encode(), json_member(e, "payload").encode())
+        if eid.is_empty() || eid.len() > 200 || payload.len() > 262_144 || !json_member(e, "payload").is_object() { fail rpc_err(4116, "Event $seq is not valid") }
+        let (thread, about, ep) = (arg_str(json_member(e, "payload"), "thread_id", ""), arg_str(json_member(e, "payload"), "discussion_event_id", ""), arg_i64(e, "authority_epoch", epoch))
+        let made = ((match e.get_view("created_at") { .Some(x) => x.as_f64() ?? 0.0, .None => 0.0 }) * 1000.0).to_i64()
+        let _ = sql"INSERT INTO room_events(room, seq, id, kind, actor, epoch, payload, at, thread, about) VALUES(${id}, ${seq}, ${eid}, ${kind}, ${actor}, ${ep}, ${payload}, ${made}, ${thread}, ${about})".exec()?
+        at = seq
+        took += 1
+    }
+    let _ = sql"UPDATE rooms SET latest = ${at}, planned = ${at} WHERE id = ${id}".exec()?
+    "{\"room_id\":${js(id)},\"stored_seq\":$at,\"ingested\":$took,\"authority\":{\"gateway_id\":${js(who)},\"epoch\":$epoch},\"caught_up\":${at >= arg_i64(page, "latest_seq", at)}}"
+}
+
+test "words go to another machine only by a way that nobody else can read" {
+    assert link_way("https://a.example:9120") == .Ok("tls") && link_way("http://127.0.0.1:9") == .Ok("loopback") && link_way("http://[::1]:9") == .Ok("loopback") && link_way("http://100.90.1.2:9") == .Ok("overlay")
+    for bad in ["http://192.168.1.2:9", "http://100.9.1.2", "http://127.0.0.1.evil.example", "ftp://x", "https://u:p@x", "https://", "http://100.90.evil.example"] { assert link_way(bad) is .Err(_) }
+}

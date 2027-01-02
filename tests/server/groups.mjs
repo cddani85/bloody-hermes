@@ -114,10 +114,43 @@ ok('run again', (await c.ask('groups.retry', { room_id: 'r2', member_id: 'a', ta
 e = await quiet('r2'); ok('and it answers', e && said(e).join() === 'ada: a b c d e f' && e.find(x => x.kind === 'turn.started' && x.payload.execution_generation === 2), e && said(e))
 ok('both rooms are there', (await c.ask('groups.list_all')).rooms.map(x => x.room_id).join() === 'r2,r1')
 
+// A member on another machine, which is a second server with a home of its own
+const h2 = home('groups-far', MP), s2 = start(h2, ['serve', '--host', '127.0.0.1', '--port', '0'], { HERMES_DASHBOARD_SESSION_TOKEN: TOKEN }), l2 = await until(() => /^HERMES_BACKEND_READY port=(\d+)$/m.exec(s2.out)), url2 = `http://127.0.0.1:${l2[1]}`
+const c2 = await socket(`ws://127.0.0.1:${l2[1]}/api/ws?token=${TOKEN}`); await c2.event('gateway.ready'); c2.ask = async (n, p = {}) => { try { return await c2.call(n, p) } catch (e) { return { error: e.message, code: e.code } } }
+ok('a code only for an address that nobody can listen to', (await c2.ask('groups.peer.invite', { target_url: 'http://192.168.0.9:1' })).code === 4120)
+const inv = await c2.ask('groups.peer.invite', { target_url: url2 + '/' }), far = { member_id: 'f', profile: 'default', handle: 'far', target: { kind: 'peer', peer_id: 'p1', installation_id: inv.catalog?.installation_id, profile: 'default', capability_digest: inv.catalog?.catalog_digest } }
+ok('a code', inv.code?.startsWith('bhroom1.') && inv.endpoint.available && inv.target_profile === 'default', inv)
+await c.ask('groups.create', { room_id: 'r3', name: 'Far', members: [mem[0], far] })
+ok('without it the member says so', await (async () => { await c.ask('groups.send', { room_id: 'r3', payload: { text: '@far hi ' + plan({ final: 'x' }) } }); const e = await quiet('r3'); return e?.find(x => x.kind === 'turn.failed')?.payload.error.includes('no way to its machine') })())
+ok('a wrong code', (await c.ask('groups.peer.register', { room_id: 'r3', member_id: 'f', target_url: url2, grant: 'x'.repeat(40) })).code === 5120 && (await c.ask('groups.peer.register', { room_id: 'r3', member_id: 'a', code: inv.code })).code === 4121)
+const reg = await c.ask('groups.peer.register', { room_id: 'r3', member_id: 'f', code: inv.code }); ok('the right one', reg.registered && reg.transport_security === 'loopback', reg)
+await c.ask('groups.send', { room_id: 'r3', payload: { text: '@far look ' + plan({ steps: [[['terminal', { command: 'rm -rf /tmp/q_no_such_dir' }]]], final: 'from far away' }) } })
+const fa = (await until(async () => { const x = (await c.ask('groups.state', { room_id: 'r3' })).driver_status; return x?.pending_actions[0] && x }, 15000))?.pending_actions[0]
+ok('its question comes to the room', fa?.kind === 'approval' && fa.member_id === 'f' && (await c.ask('groups.approve', { room_id: 'r3', ...fa, choice: 'once' })).approved, fa)
+e = await quiet('r3', 2); ok('and its answer', e && said(e).join() === 'far: from far away' && e.find(x => x.kind === 'turn.tools'), e?.slice(-3))
+ok('the code opens nothing else', (await fetch(url2 + '/api/sessions', { headers: { authorization: 'Bearer ' + inv.grant } })).status === 401 && (await fetch(url2 + '/api/room-link/probe', { method: 'POST', headers: { authorization: 'Bearer ' + 'y'.repeat(48) } })).status === 401)
+ok('and no second room', (await fetch(url2 + '/api/room-link/turn', { method: 'POST', headers: { authorization: 'Bearer ' + inv.grant }, body: JSON.stringify({ task_id: 't', room_id: 'other', prompt: 'x' }) })).status === 403)
+await c.ask('groups.send', { room_id: 'r3', payload: { text: '@far slow ' + plan({ final: 'a b c d e f g h i', wait: 500 }) } }); await until(async () => (await c.ask('groups.state', { room_id: 'r3' })).driver_status.working); await sleep(900)
+await c.ask('groups.stop', { room_id: 'r3' }); ok('a stop reaches it', await until(async () => (await log('r3')).at(-1).kind === 'turn.cancelled', 6000) && await until(async () => !(await c2.ask('session.active_list')).sessions.some(x => x.status === 'working'), 6000))
+ok('taken back', (await c2.ask('groups.peer.list')).grants.length === 1 && (await c2.ask('groups.peer.revoke', { grant: inv.grant })).revoked)
+await c.ask('groups.send', { room_id: 'r3', payload: { text: '@far again ' + plan({ final: 'x' }) } }); e = await quiet('r3', 3)
+ok('then it ends', e?.filter(x => x.kind === 'turn.failed').at(-1)?.payload.error.includes('no longer accepts') && (await c.ask('groups.state', { room_id: 'r3' })).driver_status.peer_routes[0].status === 'reauthorization_required')
+
+// A copy of a room on the other machine, which goes on with it
+const whole = await c.ask('groups.log', { room_id: 'r2', limit: 500 }), two = (await c.ask('groups.state', { room_id: 'r2' })).room
+const rep = await c2.ask('groups.replicate', { room_id: 'r2', room_name: 'Two', members: two.members, page: whole })
+ok('a copy', rep.caught_up && rep.stored_seq === whole.latest_seq && (await c2.ask('groups.replicate', { room_id: 'r2', room_name: 'Two', members: two.members, page: whole })).ingested === 0 && (await c2.ask('groups.replica_state', { room_id: 'r2' })).last_seq === whole.latest_seq, rep)
+ok('is no room yet', (await c2.ask('groups.list')).rooms.length === 0 && (await c2.ask('groups.send', { room_id: 'r2', payload: { text: 'x' } })).code === 4111)
+ok('a hole is refused', (await c2.ask('groups.replicate', { room_id: 'r2', room_name: 'Two', members: two.members, page: { ...whole, events: [{ ...whole.events[0], seq: 999 }] } })).code === 4116)
+ok('taking over needs a yes', (await c2.ask('groups.promote', { room_id: 'r2' })).code === 4118)
+const pro = await c2.ask('groups.promote', { room_id: 'r2', confirm: true }); ok('taken over', pro.authority_epoch === 2 && (await c2.ask('groups.list')).rooms.length === 1, pro)
+ok('the old one lets go', (await c.ask('groups.demote', { room_id: 'r2', observed_gateway_id: pro.authority_gateway_id, observed_epoch: 2 })).authority_epoch === 2 && (await c.ask('groups.send', { room_id: 'r2', payload: { text: 'x' } })).code === 4111 && (await c.ask('groups.demote', { room_id: 'r2', observed_gateway_id: 'zz', observed_epoch: 2 })).code === 4119)
+s2.kill(); await s2.gone; fs.rmSync(h2.dir, { recursive: true, force: true })
+
 // The end of a room
 const keys = fs.readdirSync(path.join(h.dir, 'rooms'))
 ok('disbanded', (await c.ask('groups.disband', { room_id: 'r1' })).tombstone?.idempotent === false && (await c.ask('groups.disband', { room_id: 'r1' })).tombstone.idempotent && (await c.ask('groups.send', { room_id: 'r1', payload: { text: 'x' } })).code === 4111)
 ok('its files go', keys.includes('r1') && await until(() => !fs.existsSync(path.join(h.dir, 'rooms/r1'))))
-ok('its id stays taken, its log can be read', (await c.ask('groups.create', { room_id: 'r1', name: 'Plan B', members: mem })).code === 4110 && (await c.ask('groups.log', { room_id: 'r1', include_disbanded: true })).events?.length && (await c.ask('groups.list')).rooms.length === 1)
+ok('its id stays taken, its log can be read', (await c.ask('groups.create', { room_id: 'r1', name: 'Plan B', members: mem })).code === 4110 && (await c.ask('groups.log', { room_id: 'r1', include_disbanded: true })).events?.length && (await c.ask('groups.list')).rooms.length === 2)
 s.kill(); await s.gone; fs.rmSync(h.dir, { recursive: true, force: true })
 done()
