@@ -194,7 +194,7 @@ const two = await Promise.all([say(h, 'nous:m-one', 'hi', E), say(h, 'nous:m-one
 ok('hermes: answers', two.every(y => y.out.trim() === 'hello ann'), two)
 let hf = get(HH + '/auth.json'), st = hf.providers.nous, sh = get(HH + '/shared/nous_auth.json')
 ok('hermes: its file has the new tokens everywhere', fresh.has(st.refresh_token) && st.access_token !== nt.access_token && st.agent_key === st.access_token && hf.credential_pool.nous[0].refresh_token === st.refresh_token && sh.refresh_token === st.refresh_token && Date.parse(st.expires_at) > Date.now() + 3e6, hf)
-ok('hermes: the rest of its file is as it was', hf.providers.other.x === 1 && hf.active_provider === 'nous' && /1767225600\.123456/.test(fs.readFileSync(path.join(hd, 'auth.json'), 'utf8')) && (fs.statSync(path.join(hd, 'auth.json')).mode & 0o77) === 0)
+ok('hermes: the rest of its file is as it was', hf.providers.other.x === 1 && hf.active_provider === 'nous' && /1767225600\.123456/.test(fs.readFileSync(path.join(hd, 'auth.json'), 'utf8')) && (WIN || (fs.statSync(path.join(hd, 'auth.json')).mode & 0o77) === 0))
 // Hermes renewed in another profile: only the shared file has the newest tokens
 const nw = mint('nous', 'ann'); spent.add(st.refresh_token); fresh.delete(st.refresh_token); live.delete(st.access_token)
 put(HH + '/auth.json', { ...hf, providers: { ...hf.providers, nous: { ...st, access_token: jwt(claims('nous', 'ann'), 30), obtained_at: undefined, expires_at: undefined } } }); put(HH + '/shared/nous_auth.json', { ...sh, ...nw })

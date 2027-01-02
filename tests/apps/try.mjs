@@ -52,6 +52,8 @@ r = await sh('read -p "name? " n; echo "hello $n"', { background: true, pty: tru
 const t = r.session_id; r = (await tools(['process_manage', { action: 'submit', session_id: t, data: 'ann' }], ['process_manage', { action: 'wait', session_id: t, timeout: 15 }])); ok('typed into it', /hello ann/.test(r[1]?.output || '') && r[1].exit_code === 0, r)
 // Files
 r = await tools(['read_file', { path: 'a.txt' }], ['search_files', { pattern: 'three', path: '.' }], ['search_files', { pattern: '*.txt', target: 'files', path: h.work }]); ok('read', /three/.test(JSON.stringify(r[0])), r[0]); ok('search', /a\.txt/.test(JSON.stringify(r[1])), r[1]); ok('find', /long\.txt/.test(JSON.stringify(r[2])), r[2])
+// Python that keeps its state and calls tools
+r = await tools(['execute_code', { code: 'x = 40\nprint(x + 2)' }], ['execute_code', { code: "from hermes_tools import read_file, terminal\nprint(x, 'three' in read_file('a.txt')['text'], terminal('echo from bash')['output'])" }]); ok('python', /42/.test(r[0]?.output || ''), r[0]); ok('python with tools', /40 True from bash/.test(r[1]?.output || ''), r[1])
 // What stays closed, however its path is spelled
 fs.mkdirSync(dir + '/.ssh'); fs.writeFileSync(dir + '/.ssh/id_rsa', 'PRIVATEKEY'); fs.writeFileSync(dir + '/auth.json', '{"x":"PRIVATEKEY"}'); fs.writeFileSync(dir + '/.env', 'A=PRIVATEKEY\n')
 fs.symlinkSync(dir + '/.ssh', h.work + '/keys', WIN ? 'junction' : 'dir')
