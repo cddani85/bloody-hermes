@@ -80,5 +80,4 @@ A small window opened by a global key, and a transcript that floats above other 
 - What needs the hosted services of Nous Research: billing and plans (`billing.*`, `subscription.*`), the free tier (`free_tier.*`), the portal sign-in and portal pages, Hermes Cloud machines, Hermes Mail (`hermes_mail.*`), hosted connectors (`connectors.*`), the bot relay (`bot_relay.*`), shared metrics (`shared_metrics.*`), sending diagnostics to Nous, and the tips and offers that lead to them (`discovery`).
 - The retirement page of old builds.
 - Plugins for the window of Hermes's own app (`desktop-plugins`, `desktop/plugin.js`): ES modules that draw with React in its web view. They are listed, not run.
-- Group chats between agents (`groups.*`), the wake word and live voice: this server has none of them.
 - Logos and artwork of Nous Research.
