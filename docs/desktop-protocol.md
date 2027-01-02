@@ -715,9 +715,9 @@ Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` i
 | /api/skills/lock | 1 | yes |
 | /api/skills/toggle | 1 | yes |
 | /api/tools | 1 | no |
-| /api/tools/browser/real-profile | 1 | no (tool settings) |
-| /api/tools/computer-use/permissions/grant | 1 | no (tool settings) |
-| /api/tools/computer-use/status | 1 | no (tool settings) |
+| /api/tools/browser/real-profile | 1 | yes |
+| /api/tools/computer-use/permissions/grant | 1 | yes |
+| /api/tools/computer-use/status | 1 | yes |
 | /api/tools/terminal/backend | 1 | yes |
 | /api/tools/terminal/backends | 1 | yes |
 | /api/tools/toolsets | 1 | yes |
