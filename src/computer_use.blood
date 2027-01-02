@@ -141,34 +141,32 @@ priv fn serve_driver(c: Config, job: BrowserJob, mut d: Driver, sig: i32) -> u8 
     }
     let know = tools.done()
     let path = browser_socket(c, job.key)
-    if (try path_parent(path)).ok() is .Some(dir) { let _: Option<()> = try make_private_dir(dir) }
-    let _: Option<()> = try std.sys.Fs.remove(path)
-    let o = Obj.new()
-    o.text("sid", job.sid)
-    o.text("session", "")
-    o.text("from", job.from)
-    o.text("socket", path)
-    o.num("pid", std.sys.Process.pid().to_i64())
-    o.text("backend", job.backend)
-    let _: Option<()> = try std.sys.Fs.write_atomic("${browser_dir(c)}/${job.key}.json", o.done())
     let kept = "{}"
     let me = "{\"session\":\"bhermes-${job.key}\"}"
     if has_arg(std.json.Value.parse(know) ?? .Null, "start_session") { let _ = driver_call(mut d, "tools/call", "{\"name\":\"start_session\",\"arguments\":$me}") }
     provide { std.sys.Unix.Live } {
-        let .Ok(listener) = try std.sys.Unix.listen_with_mode(path, 16, 0o600) else {
+        let .Ok(listener) = local_listen(path, local_ports(c)) else {
             daemon_says("{\"error\":\"the local socket could not be opened\"}")
             return 1
         }
+        let o = Obj.new()
+        o.text("sid", job.sid)
+        o.text("session", "")
+        o.text("from", job.from)
+        o.text("socket", listener.at)
+        o.num("pid", std.sys.Process.pid().to_i64())
+        o.text("backend", job.backend)
+        let _: Option<()> = try gw_write_private("${browser_dir(c)}/${job.key}.json", std.bytes.of_str(o.done()))
         daemon_says("{\"ready\":true}")
         let stop = false
         while !stop && !d.dead {
-            let watch: Vec<i32> = [listener.borrow().raw_fd()]
+            let watch: Vec<i32> = [listener.fd.borrow().raw_fd()]
             if sig >= 0 { watch.push(sig) }
             let ready = ready_fds(watch)
             if ready.contains(1) { stop = true }
             if job.owner > 0 && (try std.sys.Process.kill(job.owner, 0)) is .Err(_) { stop = true }
             if !ready.contains(0) { continue }
-            let .Ok(fd) = try std.sys.Unix.accept(listener) else { continue }
+            let .Some(fd) = local_accept(listener) else { continue }
             let rx = std.bytes.Bytes.new()
             let until = std.sys.Clock.now() + 5_000_000_000
             while std.sys.Clock.now() < until && (rx.len() == 0 || rx.view_of()[rx.len() - 1] != '\n') {
@@ -176,7 +174,21 @@ priv fn serve_driver(c: Config, job: BrowserJob, mut d: Driver, sig: i32) -> u8 
                 let n: Option<u64> = try std.sys.Net.recv(fd, mut rx)
                 if (n ?? 0) == 0 { break }
             }
-            let a = std.json.Value.parse(std.text.from_utf8_lossy(rx.view_of())) ?? .Null
+            let said = std.text.from_utf8_lossy(rx.view_of())
+            // Over a port the secret comes first, alone or with the request.
+            if !listener.word.is_empty() {
+                if said == "${listener.word}\n" {
+                    while std.sys.Clock.now() < until && !said[..said.len() - 1].contains("\n") {
+                        if ready_fds([fd.borrow().raw_fd()]).is_empty() { continue }
+                        let n: Option<u64> = try std.sys.Net.recv(fd, mut rx)
+                        if (n ?? 0) == 0 { break }
+                        said = std.text.from_utf8_lossy(rx.view_of())
+                    }
+                }
+                if !said.starts_with("${listener.word}\n") { std.sys.Net.close_quiet(move fd); continue }
+                said = said[listener.word.len() + 1..].clone()
+            }
+            let a = std.json.Value.parse(said) ?? .Null
             let back = match arg_str(a, "op", "") {
                 "call" => match driver_call(mut d, "tools/call", "{\"name\":${std.json.encode<str>(arg_str(a, "name", ""))},\"arguments\":${std.json.encode<std.json.Value>(jget(a, "args"))}}") {
                     .Ok(v) => "{\"result\":${std.json.encode<std.json.Value>(v)}}"
@@ -197,7 +209,8 @@ priv fn serve_driver(c: Config, job: BrowserJob, mut d: Driver, sig: i32) -> u8 
             let _: Option<()> = try std.sys.Net.send(fd, std.bytes.of_str("$back\n").view_of())
             std.sys.Net.close_quiet(move fd)
         }
-        std.sys.Net.close_quiet(move listener)
+        let LocalEnd { fd, .. } = move listener
+        std.sys.Net.close_quiet(move fd)
     }
     let _: Option<()> = try std.sys.Fs.remove(path)
     if !d.dead && has_arg(std.json.Value.parse(know) ?? .Null, "end_session") { let _ = driver_call(mut d, "tools/call", "{\"name\":\"end_session\",\"arguments\":$me}") }
@@ -246,8 +259,8 @@ priv fn cua_start(c: Config, sid: str) -> std.Result<Cua, str> needs { Sys } {
     let key = short_hash_browser("$sid\ncomputer", 16)
     let from = short_hash_browser(exe, 16)
     if (try make_private_dir(browser_dir(c))) is .Err(e) { return .Err("$e") }
-    let socket = browser_socket(c, key)
     let v = info_of(c, key)
+    let socket = jtext(v, "socket")
     if v is .Null || jtext(v, "from") != from || browser_ask(socket, "{\"op\":\"ping\"}", 10.0) is .Err(_) {
         if !(v is .Null) { end_daemon(c, key) }
         let o = Obj.new()
@@ -257,7 +270,7 @@ priv fn cua_start(c: Config, sid: str) -> std.Result<Cua, str> needs { Sys } {
         o.num("owner", std.sys.Process.pid().to_i64())
         o.text("backend", "computer_use")
         o.text("cdp", exe)
-        match start_daemon(c, "computer-daemon", key, o.done()) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        match start_daemon(c, "computer-daemon", key, o.done()) { .Ok(_) => socket = jtext(info_of(c, key), "socket"), .Err(e) => return .Err(e) }
     }
     let tools = browser_ask(socket, "{\"op\":\"tools\"}", 10.0)
     let s = browser_ask(socket, "{\"op\":\"get\"}", 10.0)

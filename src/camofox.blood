@@ -1,0 +1,287 @@
+/// Camofox: browsing with a Firefox of your own that hides that it is driven, through the REST server
+/// `camofox-browser` that you run yourself. In Hermes Agent it is a catalogue plugin; the names of the
+/// tools and settings are the same here (`CAMOFOX_URL`, `CAMOFOX_API_KEY`, `browser.camofox.*`). While it is
+/// set, these tools take the place of `browser_exec`. Cookies go in from a file and never come out.
+namespace bhermes
+
+pub fn camofox_url(c: Config) -> str {
+    let u = first_text([c.secret("CAMOFOX_URL").trim(), c.at("browser.camofox.url", "").trim()])
+    while u.ends_with("/") { u = u[..u.len() - 1].clone() }
+    u
+}
+
+pub fn camofox_on(c: Config) -> bool { !camofox_url(c).is_empty() && set_cdp(c).is_empty() }
+
+pub fn camofox_schemas(c: Config) -> Vec<str> {
+    let ref_ = "\"ref\":{\"type\":\"string\",\"description\":\"The element's reference from the snapshot, such as '@e5'\"}"
+    let out = [
+        tool_schema("browser_navigate", "Open a page in the browser (Camofox, a Firefox) and get its snapshot: the page as text, in which each thing to click or fill has a reference like @e5. Call it before the other browser tools. For plain reading, web_search and web_extract are faster.", r#"{"type":"object","properties":{"url":{"type":"string","description":"The address, with https://"}},"required":["url"]}"#)
+        tool_schema("browser_snapshot", "The page as text with references. Take a new one after anything that changes the page: old references no longer fit. Long pages come in parts; `offset` reads on.", r#"{"type":"object","properties":{"offset":{"type":"integer","default":0,"description":"Where to read on, from an earlier answer"}}}"#)
+        tool_schema("browser_click", "Click the element with this reference.", "{\"type\":\"object\",\"properties\":{$ref_},\"required\":[\"ref\"]}")
+        tool_schema("browser_type", "Empty the field with this reference and type a text into it. Never guess a password.", "{\"type\":\"object\",\"properties\":{$ref_,\"text\":{\"type\":\"string\",\"description\":\"The text\"}},\"required\":[\"ref\",\"text\"]}")
+        tool_schema("browser_scroll", "Scroll the page.", r#"{"type":"object","properties":{"direction":{"type":"string","enum":["up","down"]}},"required":["direction"]}"#)
+        tool_schema("browser_back", "Go back to the page before.", r#"{"type":"object","properties":{}}"#)
+        tool_schema("browser_press", "Press a key, such as Enter, Tab, Escape or ArrowDown.", r#"{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}"#)
+        tool_schema("browser_get_images", "The pictures of the page: address, description, size.", r#"{"type":"object","properties":{}}"#)
+        tool_schema("browser_vision", "Take a screenshot and answer a question about what it shows. For what the text snapshot cannot tell: captchas, charts, layout.", r#"{"type":"object","properties":{"question":{"type":"string","description":"What you want to know"}},"required":["question"]}"#)
+        tool_schema("browser_console", "Evaluate JavaScript in the page and get the value, such as document.title. Cookies and passwords are hidden.", r#"{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}"#)
+    ]
+    if !c.secret("CAMOFOX_API_KEY").is_empty() { out.push(tool_schema("browser_import_cookies", "Sign the browser in with cookies the user exported to a cookies.txt file (Netscape format) in their cookie folder. You give the file's name and learn only how many cookies went in.", r#"{"type":"object","properties":{"cookies_path":{"type":"string","description":"The file's name inside the cookie folder"},"domain_suffix":{"type":"string","description":"Only cookies of this domain and below it"}},"required":["cookies_path"]}"#)) }
+    out
+}
+
+/// What is known about a session's tab.
+priv struct Fox { c: Config, url: str, user: str, group: str, tab: str, file: str }
+
+priv fn fox_kept(c: Config) -> bool { c.at("browser.camofox.managed_persistence", "false") == "true" || !fox_user(c).is_empty() }
+priv fn fox_user(c: Config) -> str { first_text([c.secret("CAMOFOX_USER_ID").trim(), c.at("browser.camofox.user_id", "").trim()]) }
+
+priv fn fox_of(c: Config, sid: str) -> Fox needs { std.sys.Fs } {
+    let file = "${browser_dir(c)}/camofox-${short_hash_browser(sid, 16)}.fox"
+    let named = fox_user(c)
+    let user = if !named.is_empty() { named } else if fox_kept(c) { "bhermes_${short_hash_browser(c.home, 12)}" } else { "bhermes_${short_hash_browser("${c.home}\n$sid", 16)}" }
+    let group = first_text([c.secret("CAMOFOX_SESSION_KEY").trim(), c.at("browser.camofox.session_key", "").trim(), "task_${short_hash_browser(sid, 16)}"])
+    Fox { c: c.clone(), url: camofox_url(c), user, group, tab: (std.sys.Fs.read_text(file) ?? "").trim(), file }
+}
+
+/// The key goes only where nobody on the way can read it.
+priv fn fox_safe(url: str) -> bool {
+    let .Some(u) = url_parts(url) else { return false }
+    u.scheme == "https" || is_one(u.host, ["localhost", "127.0.0.1", "::1", "[::1]"])
+}
+
+priv fn fox_call(f: Fox, method: str, path: str, body: str) -> std.Result<ApiReply, str> needs { Api } {
+    let h: Vec<(str, str)> = [("Accept", "application/json")]
+    if !body.is_empty() { h.push(("Content-Type", "application/json")) }
+    let key = f.c.secret("CAMOFOX_API_KEY")
+    if !key.is_empty() && fox_safe(f.url) { h.push(("Authorization", "Bearer $key")) }
+    match try Api.call(ApiCall { method: method.clone(), url: "${f.url}$path", headers: h, body: std.bytes.of_str(body), timeout_ms: std.num.clamp(parsed_u64(f.c.at("browser.command_timeout", "30")) ?? 30, 30, 600) * 1000 }) {
+        .Ok(r) if r.status < 300 => .Ok(r)
+        .Ok(r) => {
+            let why = jtext(r.json(), "error")
+            .Err("Camofox answered HTTP ${r.status}${if why.is_empty() { "" } else { ": ${clip(mask_keys(why), 300)}" }}")
+        }
+        .Err(e) => .Err("Cannot reach Camofox at ${hidden_url(f.url)}: ${mask_keys("$e")}. Is the server running? (npm start in camofox-browser, or its Docker image)")
+    }
+}
+
+priv fn fox_who(f: Fox) -> str { "userId=${percent_encoded(f.user)}" }
+priv fn fox_body(f: Fox, more: Vec<(str, str)>) -> str {
+    let o = Obj.new()
+    o.text("userId", f.user)
+    for m in more { o.text(m.0, m.1) }
+    o.done()
+}
+
+priv fn fox_eval(f: Fox, code: str) -> std.Result<std.json.Value, str> needs { Api } {
+    match fox_call(f, "POST", "/tabs/${percent_encoded(f.tab)}/evaluate", fox_body(f, [("expression", code.clone())])) {
+        .Ok(r) => .Ok(r.json())
+        .Err(e) => .Err(if e.contains("HTTP 404") || e.contains("HTTP 405") || e.contains("HTTP 501") { "This Camofox server cannot run JavaScript; update it. Use browser_snapshot or browser_vision instead." } else { e })
+    }
+}
+
+/// `text` without what stands in password fields and in the page's cookies.
+priv fn fox_hide(f: Fox, text: str) -> str needs { Api } {
+    let no: Vec<str> = []
+    if fox_eval(f, PASSWORD_FIELDS) is .Ok(v) { for x in jlist(v, "result") { if x.as_str() is .Some(s) && s.len() >= 4 { no.push(s) } } }
+    if fox_eval(f, "document.cookie") is .Ok(v) { for p in jtext(v, "result").split(";") { if (try p.find("=")).ok() is .Some(i) { let x = p[i + 1..].trim(); if is_secret_value(x) { no.push(x) } } } }
+    mask_keys(hide_values(text, no))
+}
+
+const FOX_PART: u64 = 30_000
+
+priv fn fox_snapshot(f: Fox, from: u64, mut o: Obj) needs { Api } {
+    match fox_call(f, "GET", "/tabs/${percent_encoded(f.tab)}/snapshot?${fox_who(f)}", "") {
+        .Ok(r) => {
+            let v = r.json()
+            let all = fox_hide(f, jtext(v, "snapshot"))
+            let at = std.num.min(from, all.len())
+            while at > 0 && at < all.len() && !all.is_char_boundary(at) { at -= 1 }
+            let end = std.num.min(at + FOX_PART, all.len())
+            while end < all.len() && !all.is_char_boundary(end) { end -= 1 }
+            o.text("snapshot", all[at..end].clone())
+            o.num("element_count", arg_i64(v, "refsCount", 0))
+            if end < all.len() { o.text("more", "${all.len() - end} characters are left; go on with browser_snapshot(offset=$end)") }
+        }
+        .Err(e) => o.text("snapshot_error", e)
+    }
+}
+
+/// An address as the server sees it: in a container, this machine is another host.
+priv fn fox_address(c: Config, url: str) -> str {
+    if c.at("browser.camofox.rewrite_loopback_urls", "false") != "true" { return url.clone() }
+    let host = c.at("browser.camofox.loopback_host_alias", "host.docker.internal")
+    for h in ["://localhost", "://127.0.0.1", "://[::1]"] {
+        let .Some(i) = (try url.find(h)).ok() else { continue }
+        let rest = url[i + h.len()..].clone()
+        if rest.is_empty() || starts_any(rest, [":", "/", "?", "#"]) { return "${url[..i]}://$host$rest" }
+    }
+    url.clone()
+}
+
+priv fn fox_navigate(mut f: Fox, a: std.json.Value) -> str needs { Sys, Web, Api } {
+    let url = arg_str(a, "url", "").trim()
+    let c = f.c.clone()
+    // On this machine or network it may open what the user can open there.
+    let near = allow_private(c) || url_parts(f.url) is .Some(p) && host_class(p.host) is .Some(.Private)
+    if url_refusal(c, url, near) is .Some(no) { return exec_error(no.why) }
+    let to = fox_address(c, url)
+    let got: std.Result<ApiReply, str> = if f.tab.is_empty() { .Err("") } else { fox_call(f, "POST", "/tabs/${percent_encoded(f.tab)}/navigate", fox_body(f, [("url", to.clone())])) }
+    if got is .Err(_) {
+        // No tab yet, or the server forgot it.
+        let o = Obj.new()
+        o.text("userId", f.user)
+        o.text("sessionKey", f.group)
+        o.text("url", to)
+        got = fox_call(f, "POST", "/tabs", o.done())
+        if got is .Ok(r) {
+            f.tab = first_text([jtext(r.json(), "tabId"), jtext(r.json(), "id")])
+            if f.tab.is_empty() { return exec_error("Camofox opened no tab") }
+            let _: Option<()> = try { make_private_dir(browser_dir(c))?; gw_write_private(f.file, std.bytes.of_str("${f.tab}\n"))? }
+        }
+    }
+    let r = match got { .Ok(r) => r, .Err(e) => return exec_error(e) }
+    let at = first_text([jtext(r.json(), "url"), to.clone()])
+    // A redirect may have gone where the address itself could not.
+    if at != to && at.starts_with("http") && url_refusal(c, at, near) is .Some(no) {
+        let _ = fox_call(f, "POST", "/tabs/${percent_encoded(f.tab)}/navigate", fox_body(f, [("url", "about:blank")]))
+        return exec_error(no.why)
+    }
+    let o = Obj.new()
+    o.flag("success", true)
+    o.text("url", at)
+    o.text("title", jtext(r.json(), "title"))
+    fox_snapshot(f, 0, mut o)
+    o.done()
+}
+
+/// Cookies out of a cookies.txt, as JSON for the server. Comments and lines that are none are left out.
+pub fn netscape_cookies(text: str, domain: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let want = std.text.ascii_lower_str(domain.trim())
+    while want.starts_with(".") { want = want[1..].clone() }
+    for raw in text.lines() {
+        let l = raw.replace("\r", "")
+        let only = l.starts_with("#HttpOnly_")
+        if only { l = l[10..].clone() } else if l.starts_with("#") { continue }
+        let p = l.split("\t")
+        if p.len() < 7 || p[5].is_empty() { continue }
+        let host = std.text.ascii_lower_str(if p[0].starts_with(".") { p[0][1..].clone() } else { p[0].clone() })
+        if !want.is_empty() && host != want && !host.ends_with(".$want") { continue }
+        let o = Obj.new()
+        o.text("name", p[5])
+        o.text("value", std.text.join(p[6..].to_vec(), "\t"))
+        o.text("domain", p[0])
+        o.text("path", p[2])
+        o.num("expires", parsed_i64(p[4]) ?? -1)
+        o.flag("httpOnly", only)
+        o.flag("secure", p[3] == "TRUE")
+        out.push(o.done())
+    }
+    out
+}
+
+priv fn fox_cookies(f: Fox, a: std.json.Value) -> str needs { Sys, Api } {
+    let c = f.c.clone()
+    if c.secret("CAMOFOX_API_KEY").is_empty() { return exec_error("Cookies can only be imported when CAMOFOX_API_KEY is set, here and on the server") }
+    if !fox_safe(f.url) { return exec_error("Cookies are not sent to ${hidden_url(f.url)}: it is another machine and the connection is not encrypted. Use https") }
+    let dir = full_path(c, c.user_home, c.at("browser.camofox.cookies_dir", "${c.user_home}/.camofox/cookies"))
+    let name = arg_str(a, "cookies_path", "").trim()
+    let path = real_path(if is_whole_path(name) { name } else { "$dir/$name" })
+    if name.is_empty() || !strictly_under(path, real_path(dir)) { return exec_error("The file must be in the cookie folder, $dir") }
+    let .Some(x) = real_stat(path) else { return exec_error("There is no such file in $dir") }
+    if x.kind != .File || x.len > 5_000_000 { return exec_error("That is not a cookies.txt file") }
+    let rows = netscape_cookies(std.sys.Fs.read_text(path) ?? "", arg_str(a, "domain_suffix", ""))
+    if rows.is_empty() { return exec_error("The file holds no cookie in the Netscape format${if arg_str(a, "domain_suffix", "").is_empty() { "" } else { " for that domain" }}") }
+    match fox_call(f, "POST", "/sessions/${percent_encoded(f.user)}/cookies", "{\"cookies\":${json_array(rows)}}") {
+        .Ok(_) => "{\"success\":true,\"imported\":${rows.len()}}"
+        .Err(e) => exec_error(e)
+    }
+}
+
+pub fn run_camofox(x: ToolCtx, name: str, a: std.json.Value) -> str needs { Sys, sql.Db, Llm, Web, Api, Front } {
+    if !camofox_on(x.cfg) { return exec_error("Camofox is not set up (CAMOFOX_URL)") }
+    let f = fox_of(x.cfg, x.sid)
+    if name == "browser_navigate" { return fox_navigate(mut f, a) }
+    if name == "browser_import_cookies" {
+        if x.mode != .Yolo && (x.mode == .Deny || !Front.agree("the browser signed in with your cookies", "cookies from ${arg_str(a, "cookies_path", "")}")) { return exec_error("BLOCKED: the user did not allow these cookies") }
+        return fox_cookies(f, a)
+    }
+    if f.tab.is_empty() { return exec_error("No page is open yet. Call browser_navigate first.") }
+    let at = "/tabs/${percent_encoded(f.tab)}"
+    let o = Obj.new()
+    o.flag("success", true)
+    let want = arg_str(a, "ref", "").trim()
+    while want.starts_with("@") { want = want[1..].clone() }
+    if is_one(name, ["browser_click", "browser_type"]) && want.is_empty() { return exec_error("ref is required, such as '@e5' from browser_snapshot") }
+    let did = match name {
+        "browser_snapshot" => { fox_snapshot(f, std.num.max(arg_i64(a, "offset", 0), 0).to_u64(), mut o); return o.done() }
+        "browser_click" => fox_call(f, "POST", "$at/click", fox_body(f, [("ref", want.clone())]))
+        "browser_type" => fox_call(f, "POST", "$at/type", fox_body(f, [("ref", want.clone()), ("text", arg_str(a, "text", ""))]))
+        "browser_scroll" => {
+            let way = arg_str(a, "direction", "")
+            if way != "up" && way != "down" { return exec_error("direction must be 'up' or 'down'") }
+            fox_call(f, "POST", "$at/scroll", fox_body(f, [("direction", way)]))
+        }
+        "browser_back" => fox_call(f, "POST", "$at/back", fox_body(f, []))
+        "browser_press" => fox_call(f, "POST", "$at/press", fox_body(f, [("key", arg_str(a, "key", ""))]))
+        "browser_console" => {
+            let code = arg_str(a, "expression", "").trim()
+            if code.is_empty() { return exec_error("expression is required") }
+            if names_metadata(code) { return exec_error("Blocked: the expression targets a cloud metadata endpoint") }
+            match fox_eval(f, code) {
+                .Ok(v) => { o.raw("result", clip_json(fox_hide(f, std.json.encode<std.json.Value>(jget(v, "result"))), result_cap(x.cfg, 50_000))); return o.done() }
+                .Err(e) => return exec_error(e)
+            }
+        }
+        "browser_get_images" => match fox_eval(f, "JSON.stringify([...document.images].slice(0,200).map(i=>({src:i.src.slice(0,500),alt:i.alt,width:i.naturalWidth,height:i.naturalHeight})).filter(i=>i.src&&!i.src.startsWith('data:')))") {
+            .Ok(v) => {
+                let rows = std.json.Value.parse(jtext(v, "result")) ?? .Null
+                o.raw("images", if rows.is_null() { "[]" } else { std.json.encode<std.json.Value>(rows) })
+                o.num("count", rows.len().to_i64())
+                return o.done()
+            }
+            .Err(e) => return exec_error(e)
+        }
+        "browser_vision" => {
+            let r = match fox_call(f, "GET", "$at/screenshot?${fox_who(f)}", "") { .Ok(r) => r, .Err(e) => return exec_error(e) }
+            let dir = "${browser_workspace(x.cfg, x.sid)}/screenshots"
+            let path = "$dir/${new_id()}.png"
+            let wrote: std.Result<(), std.sys.IoError> = try { make_private_dir(dir)?; gw_write_private(path, r.body)? }
+            if wrote is .Err(e) { return exec_error("$e") }
+            return run_vision_analyze(x, json_of("{\"image_url\":${js(path)},\"question\":${js(arg_str(a, "question", "What is on this page?"))}}"))
+        }
+        _ => return exec_error("unknown browser tool '$name'")
+    }
+    match did {
+        .Ok(r) => {
+            let url = jtext(r.json(), "url")
+            if !url.is_empty() { o.text("url", url) }
+            match name { "browser_click" => o.text("clicked", want), "browser_type" => o.text("element", want), _ => {} }
+            o.done()
+        }
+        .Err(e) => exec_error(e)
+    }
+}
+
+/// Ends a session's browser on the server. One that is meant to last stays signed in there.
+pub fn end_camofox(c: Config, sid: str) needs { std.sys.Fs, Api } {
+    let f = fox_of(c, sid)
+    if f.tab.is_empty() { return }
+    let _: Option<()> = try std.sys.Fs.remove(f.file)
+    let _ = if fox_kept(c) { fox_call(f, "DELETE", "/tabs/${percent_encoded(f.tab)}?${fox_who(f)}", "") } else { fox_call(f, "DELETE", "/sessions/${percent_encoded(f.user)}", "") }
+}
+
+test "a cookies file is read and narrowed" {
+    let t = "# Netscape HTTP Cookie File\n.a.com\tTRUE\t/\tTRUE\t1999999999\tsid\tv1\n#HttpOnly_b.a.com\tFALSE\t/x\tFALSE\t0\tk\tv\t2\nnota.com\tFALSE\t/\tFALSE\t0\tz\ty\nbroken\n"
+    assert netscape_cookies(t, "").len() == 3
+    let got = netscape_cookies(t, ".A.com")
+    assert got.len() == 2 && jtext(json_of(got[1]), "value") == "v\t2" && arg_bool(json_of(got[1]), "httpOnly", false) && !arg_bool(json_of(got[1]), "secure", true)
+}
+
+test "the key and cookies stay off open networks" {
+    assert fox_safe("http://localhost:9377") && fox_safe("https://fox.example.com") && !fox_safe("http://192.168.1.5:9377") && !fox_safe("http://localhost.evil.com:1")
+    let c = test_config("fox")
+    c.put("browser.camofox.rewrite_loopback_urls", "true")
+    assert fox_address(c, "http://localhost:3000/a") == "http://host.docker.internal:3000/a" && fox_address(c, "http://localhost.evil.com/") == "http://localhost.evil.com/"
+}

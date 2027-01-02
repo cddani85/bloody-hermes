@@ -48,7 +48,19 @@ priv struct Cdp {
     near: bool
     launched: bool
     cfg: Config
+    /// The browser holds the user's own sign-ins: cookies and passwords stay out of every answer.
+    guarded: bool = false
+    /// Where files land while they load, when it is not the workspace.
+    down_dir: str = ""
+    /// A browser with room for one page.
+    one_page: bool = false
+    /// Answers that wait until they are looked through for cookies and passwords.
+    held: Vec<HeldReply> = []
+    hidden: Vec<str> = []
+    hidden_at: u64 = 0
 }
+
+priv struct HeldReply { client: u64, rid: i64, session: str, json: str }
 
 pub fn browser_dir(c: Config) -> str { "${c.home}/browser" }
 /// The socket of the process for `key`. Socket paths are short, so a long home folder moves it.
@@ -210,7 +222,9 @@ priv fn on_message(mut b: Cdp, s: str) needs { std.sys.Net, std.sys.Poll, std.sy
     if has_arg(v, "id") {
         let id = arg_i64(v, "id", 0).to_u64()
         let .Some(w) = b.waiting.remove(id) else { return }
-        if w.client == 0 { b.answer = .Some(v) } else if has_arg(v, "error") { reply_error(mut b, w.client, w.rid, "${w.method}: ${jtext(v, "error.message")} ${jtext(v, "error.data")}".trim()) } else { reply(mut b, w.client, w.rid, std.json.encode<std.json.Value>(jget(v, "result"))) }
+        if w.client == 0 { b.answer = .Some(v) } else if has_arg(v, "error") { reply_error(mut b, w.client, w.rid, "${w.method}: ${jtext(v, "error.message")} ${jtext(v, "error.data")}".trim()) } else if b.guarded && !w.method.starts_with("Input.") && w.method != "Page.captureScreenshot" {
+            b.held.push(HeldReply { client: w.client, rid: w.rid, session: w.session.clone(), json: std.json.encode<std.json.Value>(jget(v, "result")) })
+        } else { reply(mut b, w.client, w.rid, std.json.encode<std.json.Value>(jget(v, "result"))) }
         return
     }
     let method = jtext(v, "method")
@@ -218,7 +232,7 @@ priv fn on_message(mut b: Cdp, s: str) needs { std.sys.Net, std.sys.Poll, std.sy
     let p = jget(v, "params")
     on_event(mut b, method, session, p)
     if method.starts_with("Target.") && session.is_empty() { return }
-    if s.len() > 100_000 { return }
+    if s.len() > 100_000 || b.guarded && (method.ends_with("ExtraInfo") || s.contains("\"postData")) { return }
     b.events.push_back(s.clone())
     if b.events.len() > MOST_EVENTS { let _ = b.events.pop_front() }
 }
@@ -315,6 +329,8 @@ priv fn on_event(mut b: Cdp, method: str, session: str, p: std.json.Value) needs
         }
         "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
             let g = jtext(p, "guid")
+            // Every session hears of the files of all, when they share the browser.
+            if !b.down_dir.is_empty() && !(tab_of(b, jtext(p, "frameId")) is .Some(i) && b.tabs[i].ours) { return }
             if !b.downloads.any({ d => d.guid == g }) { b.downloads.push(Download { guid: g, url: jtext(p, "url"), file: "${b.workspace}/downloads/${safe_name(jtext(p, "suggestedFilename"))}", state: "inProgress", bytes: 0 }) }
         }
         "Browser.downloadProgress" | "Page.downloadProgress" => {
@@ -328,7 +344,7 @@ priv fn on_event(mut b: Cdp, method: str, session: str, p: std.json.Value) needs
                 // Files arrive under their id, so that a page cannot overwrite another file here.
                 if b.downloads[i].state == "completed" && was == "inProgress" {
                     let to = free_path(b.downloads[i].file)
-                    if (try std.sys.Fs.rename("${b.workspace}/downloads/$g", to)) is .Ok(_) { b.downloads[i].file = to }
+                    if (try std.sys.Fs.rename("${if b.down_dir.is_empty() { "${b.workspace}/downloads" } else { b.down_dir.clone() }}/$g", to)) is .Ok(_) { b.downloads[i].file = to }
                 }
             }
         }
@@ -353,7 +369,9 @@ priv fn free_path(p: str) -> str needs { std.sys.Fs } {
 
 /// Why the browser must not open `url`. Files and pages without an address are fine.
 priv fn page_refusal(b: Cdp, url: str) -> Option<str> needs { Web, std.sys.Fs } {
-    let low = std.text.ascii_lower_str(url)
+    let low = std.text.ascii_lower_str(url.trim())
+    // Its own pages list what the user saved in it.
+    if b.guarded { for no in ["chrome:", "devtools:", "edge:", "brave:", "chromium:", "chrome-untrusted:", "view-source:chrome", "about:"] { if low.starts_with(no) && low != "about:blank" && low != "about:srcdoc" { return .Some("Blocked: the browser's own pages stay closed while it holds the user's sign-ins") } } }
     for ok in ["about:", "data:", "blob:", "chrome:", "chrome-error:"] { if low.starts_with(ok) { return .None } }
     if low.starts_with("file:") { return if b.launched { .None } else { .Some("Blocked: this browser may not open local files") } }
     match url_refusal(b.cfg, url, b.near) { .Some(no) => .Some(no.why), .None => .None }
@@ -383,6 +401,7 @@ priv fn attach_tab(mut b: Cdp, target: str) -> std.Result<str, str> needs { std.
 }
 
 priv fn open_tab(mut b: Cdp, reuse: bool) -> std.Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Web, std.sys.Fs } {
+    if b.one_page && !b.current.is_empty() { return .Ok(b.current.clone()) }
     if reuse && tab_of(b, b.current) is .Some(i) && b.tabs[i].ours && (b.tabs[i].url == "about:blank" || b.tabs[i].url.is_empty()) { return .Ok(b.current.clone()) }
     let r = cdp_call(mut b, "", "Target.createTarget", if b.launched { "{\"url\":\"about:blank\"}" } else { "{\"url\":\"about:blank\",\"background\":true}" })
     let id = match r { .Ok(v) => jtext(v, "targetId"), .Err(e) => return .Err(e) }
@@ -428,6 +447,79 @@ priv fn names_metadata(s: str) -> bool {
     false
 }
 
+/// Why a command stays undone in a browser that holds the user's sign-ins: it would hand them over.
+pub fn sign_in_guard(method: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(method)
+    if low.contains("cookie") && low.contains("get") || low.starts_with("autofill.") || low.starts_with("tracing.") || low.starts_with("fetch.") || is_one(low, ["network.getrequestpostdata", "target.exposedevtoolsprotocol", "target.sendmessagetotarget", "network.setrequestinterception"]) {
+        return .Some("Blocked: $method could show cookies or passwords of the user, who is signed in to this browser. Work with the page itself instead.")
+    }
+    if low == "browser.close" || low.starts_with("browser.crash") || low == "browser.setdownloadbehavior" { return .Some("Blocked: this is the user's browser") }
+    .None
+}
+
+/// Whether a cookie's value is a secret rather than a word like `en-US`.
+priv fn is_secret_value(v: str) -> bool {
+    if v.len() >= 20 { return true }
+    let digit = false
+    let letter = false
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b >= '0' && b <= '9' { digit = true } else if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' { letter = true }
+    }
+    v.len() >= 8 && digit && letter
+}
+
+const HIDDEN_SIGN: str = "[hidden: the user's sign-in]"
+const PASSWORD_FIELDS: str = "(()=>{const o=[],f=d=>{for(const e of d.querySelectorAll('*')){if(e.type==='password'&&e.value)o.push(e.value);if(e.shadowRoot)f(e.shadowRoot);if(e.tagName==='IFRAME'){try{if(e.contentDocument)f(e.contentDocument)}catch(_){}}}};f(document);return o})()"
+
+/// Hides `values` in `text`, also where they stand escaped in JSON or in an address.
+pub fn hide_values(text: str, values: Vec<str>) -> str {
+    let out = text.clone()
+    for v in values {
+        if v.is_empty() { continue }
+        let q = std.json.encode<str>(v)
+        for x in [v.clone(), q[1..q.len() - 1].clone(), percent_encoded(v)] { if out.contains(x) { out = out.replace(x, HIDDEN_SIGN) } }
+    }
+    out
+}
+
+/// The cookies and filled password fields that must not be seen now.
+priv fn hidden_now(mut b: Cdp, session: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Web, std.sys.Fs } {
+    if b.hidden_at == 0 || now_ns() - b.hidden_at > 1_000_000_000 {
+        if cdp_call(mut b, "", "Storage.getCookies", "{}") is .Ok(v) {
+            let all: Vec<str> = []
+            for k in jlist(v, "cookies") {
+                let x = jtext(k, "value")
+                if is_secret_value(x) { all.push(x) }
+            }
+            // The longest first, so that none leaves the rest of another behind.
+            all.sort_by { x, y => y.len().cmp(x.len()) }
+            b.hidden = all
+        }
+        b.hidden_at = now_ns()
+    }
+    let out = b.hidden.clone()
+    if !session.is_empty() && session_tab(b, session) is .Some(_) && !b.dialogs.any({ d => d.session == session }) {
+        if cdp_call(mut b, session, "Runtime.evaluate", "{\"expression\":${std.json.encode<str>(PASSWORD_FIELDS)},\"returnByValue\":true,\"timeout\":2000}") is .Ok(v) {
+            for x in jlist(v, "result.value") { if x.as_str() is .Some(s) && s.len() >= 4 { out.push(s) } }
+        }
+    }
+    out
+}
+
+/// Lets the waiting answers go, without what they must not show.
+priv fn let_go(mut b: Cdp) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Web, std.sys.Fs } {
+    while !b.held.is_empty() {
+        let now = b.held.clone()
+        b.held.clear()
+        for h in now {
+            // Most answers are a few words; only a longer one can hold a secret.
+            let json = if h.json.len() < 8 { h.json.clone() } else { hide_values(h.json, hidden_now(mut b, h.session)) }
+            reply(mut b, h.client, h.rid, json)
+        }
+    }
+}
+
 priv struct Asked { stop: bool = false }
 
 /// Answers one request line of a client.
@@ -439,6 +531,10 @@ priv fn serve_line(mut b: Cdp, client: u64, line: str) -> Asked needs { std.sys.
         "cdp" => {
             let method = arg_str(a, "method", "")
             let params = jget(a, "params")
+            if b.guarded && sign_in_guard(method) is .Some(why) {
+                reply_error(mut b, client, rid, why)
+                return Asked {}
+            }
             let top = method.starts_with("Browser.") || method.starts_with("Target.") || method.starts_with("Storage.") || method.starts_with("SystemInfo.")
             let session = arg_str(a, "session_id", "")
             if session.is_empty() && !top {
@@ -529,6 +625,10 @@ priv fn serve_line(mut b: Cdp, client: u64, line: str) -> Asked needs { std.sys.
         "drain_events" => {
             let rows: Vec<str> = []
             while b.events.pop_front() is .Some(e) { rows.push(e) }
+            if b.guarded && !rows.is_empty() {
+                let no = hidden_now(mut b, "")
+                rows = [hide_values(r, no) for r in rows]
+            }
             reply(mut b, client, rid, json_array(rows))
         }
         "network" => {
@@ -582,6 +682,11 @@ priv fn serve_line(mut b: Cdp, client: u64, line: str) -> Asked needs { std.sys.
             .Some(why) => reply_error(mut b, client, rid, why)
             .None => reply(mut b, client, rid, "true")
         }
+        // What a program printed, before the model reads it.
+        "mask" => {
+            let no = if b.guarded { hidden_now(mut b, current_session(b)) } else { [] }
+            reply(mut b, client, rid, json_array([std.json.encode<str>(hide_values(t.as_str() ?? "", no)) for t in jlist(a, "texts")]))
+        }
         "stop" => {
             reply(mut b, client, rid, "true")
             return Asked { stop: true }
@@ -624,7 +729,55 @@ pub fn find_browser(c: Config) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// A browser that runs for this process, and how it ends.
-priv struct Started { child: Option<std.sys.IoChild>, profile: str = "", url: str = "", cloud: str = "", cloud_id: str = "", near: bool = false }
+priv struct Started { child: Option<std.sys.IoChild>, profile: str = "", url: str = "", cloud: str = "", cloud_id: str = "", near: bool = false, shared: bool = false, panda: bool = false }
+
+const BASE_FEATURES: str = "--disable-features=Translate,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,AutofillServerCommunication,CertificateTransparencyComponentUpdater"
+
+/// Whether a browser gets a window: asked for, and there is a screen for it.
+pub fn shows_window(c: Config) -> bool {
+    c.at("browser.headed", "false") == "true" && (on_windows() || mac_host() || !c.secret("DISPLAY").is_empty() || !c.secret("WAYLAND_DISPLAY").is_empty())
+}
+
+priv fn must_sandbox(c: Config) -> bool { !is_one(std.text.ascii_lower_str(c.at("browser.chromium_sandbox", "auto").trim()), ["", "auto"]) }
+
+/// Adds the user's own flags. Chromium follows only the last `--disable-features`, so all become one. The
+/// answer says why the browser must not start, or is "".
+pub fn own_flags(c: Config, mut args: Vec<str>) -> str {
+    let more = c.names("browser.chromium_args")
+    for x in if more.is_empty() { std.text.split_whitespace(c.at("browser.chromium_args", "")) } else { more } {
+        if must_sandbox(c) && is_one(x.trim(), ["--no-sandbox", "--disable-setuid-sandbox", "--disable-namespace-sandbox"]) { return "browser.chromium_sandbox is 'required', so Chromium is not started with ${x.trim()}. Remove that flag from browser.chromium_args, or set browser.chromium_sandbox: auto." }
+        args.push(x.clone())
+    }
+    let off: Vec<str> = []
+    let mark = "--disable-features="
+    for x in args { if x.starts_with(mark) { let fs = x[mark.len()..].clone(); for f in fs.split(",") { if !f.is_empty() && !off.contains(f) { off.push(f.clone()) } } } }
+    args.retain({ x => !x.starts_with(mark) })
+    if !off.is_empty() { args.push("$mark${std.text.join(off, ",")}") }
+    ""
+}
+
+/// Waits until the browser wrote where it listens. `.Err` when it ended or took too long.
+priv fn await_port(c: Config, mut child: std.sys.IoChild, dir: str) -> std.Result<(u64, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let end = now_ns() + std.num.clamp(parsed_u64(c.at("browser.command_timeout", "30")) ?? 30, 120, 3600) * 1_000_000_000
+    while now_ns() < end {
+        let said = std.sys.Fs.read_text("$dir/DevToolsActivePort") ?? ""
+        let ls = said.lines()
+        if ls.len() >= 2 && ls[1].starts_with("/devtools/") && parsed_u64(ls[0]) is .Some(n) { return .Ok((n, ls[1].clone())) }
+        match try child.wait_within(100_000_000) { .Ok(.None) => {}, _ => return .Err("it ended") }
+    }
+    .Err("it did not answer in time")
+}
+
+/// How many cookies the browser at `url` has, -1 when it does not say. None is kept or shown.
+priv fn cookies_left(c: Config, url: str) -> i64 needs { Sys, std.sys.TlsRoots, http.HostLookup, tls.Tls, Web } {
+    let .Ok(d) = dial_cdp(url) else { return -1 }
+    let Dialed { ws, raw } = move d
+    let b = Cdp { ws: move ws, raw, policy: "", dialog_ns: 0, workspace: "", near: true, launched: false, cfg: c.clone() }
+    let n: i64 = match cdp_call(mut b, "", "Storage.getCookies", "{}") { .Ok(v) => jlist(v, "cookies").len().to_i64(), .Err(_) => -1 }
+    let Cdp { ws, .. } = move b
+    ws.abort()
+    n
+}
 
 priv fn start_local(c: Config, key: str) -> std.Result<Started, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Some(exe) = find_browser(c) else { return .Err("No Chromium-based browser was found. Install Chrome or Chromium, or set browser.executable_path in config.yaml.") }
@@ -634,20 +787,22 @@ priv fn start_local(c: Config, key: str) -> std.Result<Started, str> needs { std
     match try make_private_dir(profile) { .Ok(_) => {}, .Err(e) => return .Err("$e") }
     let _: Option<()> = try std.sys.Fs.remove("$profile/DevToolsActivePort")
     let cmd = std.sys.command(exe)
-    cmd.args = ["--remote-debugging-port=0", "--user-data-dir=$profile", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-sync", "--disable-features=Translate,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,AutofillServerCommunication,CertificateTransparencyComponentUpdater", "--disable-component-extensions-with-background-pages", "--disable-domain-reliability", "--no-pings", "--password-store=basic"]
-    if c.at("browser.headed", "false") != "true" {
+    cmd.args = ["--remote-debugging-port=0", "--user-data-dir=$profile", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-sync", BASE_FEATURES, "--disable-component-extensions-with-background-pages", "--disable-domain-reliability", "--no-pings", "--password-store=basic"]
+    if !shows_window(c) {
         cmd.args.push("--headless=new")
         cmd.args.push("--mute-audio")
     }
     // Chromium's sandbox needs rights that root and most containers do not have.
     let boxed = std.sys.Fs.exists("/.dockerenv") ?? false
     let root = (std.sys.Fs.read_text("/proc/self/status") ?? "").contains("\nUid:\t0\t")
-    if boxed || root {
+    if (boxed || root) && !must_sandbox(c) {
         cmd.args.push("--no-sandbox")
         cmd.args.push("--disable-dev-shm-usage")
     }
-    let more = c.names("browser.chromium_args")
-    for x in if more.is_empty() { std.text.split_whitespace(c.at("browser.chromium_args", "")) } else { more } { cmd.args.push(x.clone()) }
+    let args = cmd.args.clone()
+    let refused = own_flags(c, mut args)
+    if !refused.is_empty() { return .Err(refused) }
+    cmd.args = args
     cmd.args.push("about:blank")
     cmd.env = .Some(plain_env(c))
     let log = std.sys.Stream.File { path: "${browser_dir(c)}/$key.chrome.log" }
@@ -655,16 +810,12 @@ priv fn start_local(c: Config, key: str) -> std.Result<Started, str> needs { std
         .Ok(x) => x
         .Err(e) => return .Err("The browser could not be started: $e")
     }
-    for _ in 0..300u64 {
-        let port = std.sys.Fs.read_text("$profile/DevToolsActivePort") ?? ""
-        let ls = port.lines()
-        if ls.len() >= 2 && port.contains("\n") { return .Ok(Started { child: .Some(child), profile: if set.is_empty() { profile } else { "" }, url: "ws://127.0.0.1:${ls[0]}${ls[1]}", near: true }) }
-        let over = match try child.wait_within(100_000_000) { .Ok(.Some(_)) => true, .Ok(.None) => false, .Err(_) => true }
-        if over { break }
-    }
+    if await_port(c, mut child, profile) is .Ok(at) { return .Ok(Started { child: .Some(child), profile: if set.is_empty() { profile } else { "" }, url: "ws://127.0.0.1:${at.0}${at.1}", near: true }) }
     child.abort()
     let said = std.sys.Fs.read_text("${browser_dir(c)}/$key.chrome.log") ?? ""
-    .Err("The browser did not start: ${clip(said.trim(), 400)}")
+    let boxing = has_any(said, ["No usable sandbox", "SUID sandbox helper", "without --no-sandbox", "Failed to move to new namespace"])
+    let hint = if !boxing { "" } else if must_sandbox(c) { " Chromium's sandbox could not start, and browser.chromium_sandbox is 'required', so it was not started without one. Run bhermes as a non-root user on a host that allows unprivileged user namespaces, or set browser.chromium_sandbox: auto." } else { " Chromium's sandbox could not start; add --no-sandbox to browser.chromium_args." }
+    .Err("The browser did not start.$hint ${clip(said.trim(), 400)}")
 }
 
 /// The environment for a browser or a helper: what programs need, without any key.
@@ -679,7 +830,7 @@ pub fn plain_env(c: Config) -> Vec<str> {
 
 /// Ends the browser: politely first, so that it writes its files, then the whole process group.
 priv fn end_browser(c: Config, move s: Started) needs { Sys, Api } {
-    let Started { child, profile, url: _, cloud, cloud_id, near: _ } = move s
+    let Started { child, profile, url: _, cloud, cloud_id, near: _, shared: _, panda: _ } = move s
     match move child {
         .Some(k) => {
             let _ = try k.wait_within(3_000_000_000)
@@ -714,7 +865,15 @@ pub fn run_browser_daemon(c: Config, sig: i32) -> u8
     let note = ""
     let began: std.Result<Started, str> = if job.backend == "cdp" {
         match cdp_ws_url(job.cdp) { .Ok(u) => .Ok(Started { child: .None, url: u }), .Err(e) => .Err(e) }
-    } else if job.backend == "local" { start_local(c, job.key) } else {
+    } else if job.backend == "local" { start_local(c, job.key) } else if job.backend == "lightpanda" { start_panda(c, job.key, true) } else if job.backend == "real" {
+        match start_real(c, job.key, job.sid) {
+            .Ok(x) => .Ok(move x)
+            .Err(e) => {
+                note = "$REAL_MARK$e Using a fresh browser without the user's logins for this session instead; tell the user if the task needs their accounts."
+                start_local(c, job.key)
+            }
+        }
+    } else {
         match rent_browser(c, job.backend, job.key) {
             .Ok(x) => .Ok(Started { child: .None, url: x.1, cloud: job.backend.clone(), cloud_id: x.0 })
             .Err(e) => {
@@ -731,7 +890,9 @@ pub fn run_browser_daemon(c: Config, sig: i32) -> u8
         }
     }
     let code = serve_browser(c, job, s, note, sig)
+    let shared = s.shared
     end_browser(c, move s)
+    if shared { leave_real(c, job.key) }
     // Last, because it tells others that the browser is gone.
     for x in [".log", ".chrome.log", ".json"] { if code != 0 && x == ".log" { continue }; let _: Option<()> = try std.sys.Fs.remove("${browser_dir(c)}/${job.key}$x") }
     code
@@ -756,14 +917,12 @@ priv fn serve_dialed(c: Config, job: BrowserJob, s: Started, note: str, sig: i32
     needs { Sys, std.sys.TlsRoots, http.HostLookup, tls.Tls, Web, Api } {
     let Dialed { ws, raw } = move d
     let policy = c.at("browser.dialog_policy", "must_respond")
-    let b = Cdp { ws: move ws, raw, policy, dialog_ns: std.num.clamp(parsed_u64(c.at("browser.dialog_timeout_s", "300")) ?? 300, 1, 86_400) * 1_000_000_000, workspace: job.workspace.clone(), near: s.near || allow_private(c), launched: s.near, cfg: c.clone() }
+    let b = Cdp { ws: move ws, raw, policy, dialog_ns: std.num.clamp(parsed_u64(c.at("browser.dialog_timeout_s", "300")) ?? 300, 1, 86_400) * 1_000_000_000, workspace: job.workspace.clone(), near: s.near || allow_private(c), launched: s.near && !s.shared, cfg: c.clone(), guarded: s.shared || job.backend == "cdp", down_dir: if s.shared { "${browser_dir(c)}/downloads" } else { "" }, one_page: s.panda }
     let path = browser_socket(c, job.key)
-    if (try path_parent(path)).ok() is .Some(dir) { let _: Option<()> = try make_private_dir(dir) }
-    let _: Option<()> = try std.sys.Fs.remove(path)
     let _ = cdp_call(mut b, "", "Target.setDiscoverTargets", "{\"discover\":true}")
-    if b.launched {
-        let dir = "${job.workspace}/downloads"
-        let _: Option<()> = try std.sys.Fs.make_dir_all(dir)
+    if b.launched || s.shared {
+        let dir = if s.shared { b.down_dir.clone() } else { "${job.workspace}/downloads" }
+        let _: Option<()> = try { std.sys.Fs.make_dir_all("${job.workspace}/downloads")?; make_private_dir(dir)? }
         let _ = cdp_call(mut b, "", "Browser.setDownloadBehavior", "{\"behavior\":\"allowAndName\",\"downloadPath\":${std.json.encode<str>(dir)},\"eventsEnabled\":true}")
     }
     let o = Obj.new()
@@ -771,20 +930,21 @@ priv fn serve_dialed(c: Config, job: BrowserJob, s: Started, note: str, sig: i32
     o.text("sid", job.sid)
     o.text("session", job.session)
     o.text("from", job.from)
-    o.text("socket", path)
     o.num("owner", job.owner.to_i64())
     o.text("backend", if note.is_empty() { job.backend } else { "local" })
     o.text("profile", s.profile)
     if s.child is .Some(k) { o.num("browser_pid", k.pid().to_i64()) }
     o.text("note", note)
     let info = "${browser_dir(c)}/${job.key}.json"
-    let _: Option<()> = try std.sys.Fs.write_atomic(info, o.done())
     let code: u8 = 0
     provide { std.sys.Unix.Live } {
-        match try std.sys.Unix.listen_with_mode(path, 16, 0o600) {
-            .Ok(fd) => {
+        match local_listen(path, local_ports(c)) {
+            .Ok(l) => {
+                o.text("socket", l.at)
+                let _: Option<()> = try gw_write_private(info, std.bytes.of_str(o.done()))
                 daemon_says("{\"ready\":true,\"note\":${std.json.encode<str>(note)}}")
-                serve_clients(mut b, fd, job.owner, sig)
+                serve_clients(mut b, l, job.owner, sig)
+                let LocalEnd { fd, .. } = move l
                 std.sys.Net.close_quiet(move fd)
             }
             .Err(e) => {
@@ -807,9 +967,9 @@ priv fn serve_dialed(c: Config, job: BrowserJob, s: Started, note: str, sig: i32
     code
 }
 
-priv struct ClientBuf { id: u64, rx: std.bytes.Bytes }
+priv struct ClientBuf { id: u64, rx: std.bytes.Bytes, known: bool }
 
-priv fn serve_clients(mut b: Cdp, listener: std.os.Fd, owner: u64, sig: i32) needs { Sys, std.sys.Unix, tls.Tls, Web } {
+priv fn serve_clients(mut b: Cdp, listener: LocalEnd, owner: u64, sig: i32) needs { Sys, std.sys.Unix, tls.Tls, Web } {
     let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
     let bufs: Vec<ClientBuf> = []
     let next: u64 = 1
@@ -817,7 +977,7 @@ priv fn serve_clients(mut b: Cdp, listener: std.os.Fd, owner: u64, sig: i32) nee
     let used = now_ns()
     let stop = false
     while !stop && !b.gone {
-        let watch: Vec<i32> = [b.raw, listener.borrow().raw_fd()]
+        let watch: Vec<i32> = [b.raw, listener.fd.borrow().raw_fd()]
         if sig >= 0 { watch.push(sig) }
         let first = watch.len()
         for f in fds.view_linear() { watch.push(f.borrow().raw_fd()) }
@@ -826,9 +986,9 @@ priv fn serve_clients(mut b: Cdp, listener: std.os.Fd, owner: u64, sig: i32) nee
         for i in ready {
             if i == 2 && sig >= 0 { stop = true }
             if i == 1 {
-                if (try std.sys.Unix.accept(listener)).ok() is .Some(fd) {
+                if local_accept(listener) is .Some(fd) {
                     fds.push_linear(move fd)
-                    bufs.push(ClientBuf { id: next, rx: std.bytes.Bytes.new() })
+                    bufs.push(ClientBuf { id: next, rx: std.bytes.Bytes.new(), known: listener.word.is_empty() })
                     next += 1
                 }
             }
@@ -844,15 +1004,23 @@ priv fn serve_clients(mut b: Cdp, listener: std.os.Fd, owner: u64, sig: i32) nee
                 closed.push(bufs[k].id)
                 continue
             }
-            used = now
+            // Without the secret nothing is kept, so that a stranger cannot fill the memory either.
+            if !bufs[k].known && bufs[k].rx.len() > 200 && std.bytes.find_byte(bufs[k].rx.view_of(), 0, 200, '\n') >= 200 { closed.push(bufs[k].id); continue }
+            if bufs[k].known { used = now }
             loop {
                 let end = std.bytes.find_byte(bufs[k].rx.view_of(), 0, bufs[k].rx.len(), '\n')
                 if end >= bufs[k].rx.len() { break }
                 let line = std.text.from_utf8_lossy(bufs[k].rx.view_of()[0..end])
                 bufs[k].rx.consume(end + 1)
+                if !bufs[k].known {
+                    if line != listener.word { closed.push(bufs[k].id); break }
+                    bufs[k].known = true
+                    continue
+                }
                 if serve_line(mut b, bufs[k].id, line).stop { stop = true }
             }
         }
+        let_go(mut b)
         // Commands that got no answer in time, and dialogs nobody answered.
         let late: Vec<u64> = []
         b.waiting.for_each({ k, w => if w.until < now { late.push(k) } })
@@ -902,6 +1070,23 @@ priv fn ready_fds(fds: Vec<i32>) -> Vec<u64> needs { std.sys.Poll } {
 
 test "a download keeps to its folder" {
     assert safe_name("../../etc/passwd") == "passwd" && safe_name("a\\b.txt") == "b.txt" && safe_name("..") == "download" && safe_name("") == "download"
+}
+
+test "a browser with the user's sign-ins keeps them" {
+    for m in ["Network.getAllCookies", "Network.getCookies", "Storage.getCookies", "network.getcookies", "Fetch.enable", "Autofill.trigger", "Network.getRequestPostData", "Browser.close", "Tracing.start"] { assert sign_in_guard(m) is .Some(_) }
+    for m in ["Runtime.evaluate", "Page.navigate", "DOM.getDocument", "Network.enable", "Target.getTargets"] { assert sign_in_guard(m) is .None }
+    assert is_secret_value("abc12345") && !is_secret_value("en-US") && !is_secret_value("collapsed")
+    assert hide_values("{\"v\":\"a=s3cr\\\"et99; b\"}", ["s3cr\"et99"]) == "{\"v\":\"a=$HIDDEN_SIGN; b\"}"
+}
+
+test "the user's flags become part of ours" {
+    let c = test_config("flags")
+    c.put("browser.chromium_args", "--lang=de --disable-features=Foo")
+    let a: Vec<str> = ["--disable-features=Bar", "--x"]
+    assert own_flags(c, mut a) == "" && a == ["--x", "--lang=de", "--disable-features=Bar,Foo"]
+    c.put("browser.chromium_sandbox", "required")
+    c.put("browser.chromium_args", "--no-sandbox")
+    assert own_flags(c, mut a).contains("required")
 }
 
 test "no command may name a cloud metadata address" {
