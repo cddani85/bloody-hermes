@@ -1,7 +1,7 @@
 // Fake endpoints of every platform but Telegram, all on one port, told apart by path prefix.
 // `/ctl/...` is how the test makes messages arrive and reads what the gateway sent.
-import http from 'node:http'; import {accept,body,parse} from './ws.mjs'; import * as apps from './apps.mjs'
-const Q={},BZ=[];let X=[]
+import crypto from 'node:crypto'; import http from 'node:http'; import {accept,body,parse} from './ws.mjs'; import * as apps from './apps.mjs'
+const Q={},BZ=[];let bz=[],bzOn=false;let X=[]
 const PORT=+(process.env.PORT||18450); let log=[],n=100,mm=[],sse=[],nt=[],mxq=[],mxw=[],since=0,fail=[]
 const mxev=[],waq=[];let waw=[]
 const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=200,h={})=>{r.writeHead(s,{'content-type':'application/json',...h});r.end(JSON.stringify(o))}
@@ -19,7 +19,7 @@ const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=20
  // the phone behind the WhatsApp bridge, for the stand-in of its library
  if(p==='/ctl/wa'){waq.push(JSON.parse(raw));waw.splice(0).forEach(f=>f());return J({})}
  if(p==='/ctl/wapull'){const give=()=>J(waq.splice(0));if(waq.length)return give();let t;const g=()=>{clearTimeout(t);waw=waw.filter(x=>x!==g);give()};t=setTimeout(g,5000);waw.push(g);return}
- if(p==='/ctl/bz'){const v=JSON.parse(raw);if(v.get)return J(BZ.filter(x=>x.ch===v.get));BZ.push(v);return J({})} if(p.startsWith('/bz/')){rec();return J({accepted:true,event_id:'bz'+(++n)})}
+ if(p==='/ctl/bz'){const v=JSON.parse(raw);if(v.get)return J(BZ.filter(x=>x.ch===v.get));BZ.push(v);for(const c of bz)c.tell(v);return J({})} if(p==='/ctl/bzws'){bzOn=JSON.parse(raw).on;for(const c of bz)c.drop();bz=[];return J({})} if(p.startsWith('/bz/')){rec();return J({accepted:true,event_id:'bz'+(++n)})}
  if(p.startsWith('/wa/')||p.startsWith('/dv/')||p.startsWith('/ph/')){rec();return J({})}
  // a queue for each stand-in of a library: the check puts things in, the stand-in waits for them
  if(p.startsWith('/ctl/qpull/')){const k=p.slice(11),o=Q[k]??=[];const end=Date.now()+4000;const t=setInterval(()=>{if(o.length||Date.now()>end||r.destroyed){clearInterval(t);if(!r.destroyed)J(o.splice(0))}},15);return}
@@ -83,6 +83,11 @@ const srv=http.createServer(async(q,r)=>{const raw=await body(q);const J=(o,s=20
  // bluebubbles
  if(p.startsWith('/bb/')){if(u.searchParams.get('password')!=='bpw'&&u.searchParams.get('guid')!=='bpw')return J({status:401},401);rec();if(p.includes('/attachment/')&&p.endsWith('/download'))return r.end('bb file');if(p.endsWith('/webhook')&&q.method==='GET')return J({status:200,data:[]});return J({status:200,data:{guid:'B'+(++n)}})}
  rec();J({},404)})
-srv.on('upgrade',(q,s)=>{if(q.url.startsWith('/xai/')){log.push({xai:{open:q.url,as:q.headers['sec-websocket-protocol']}});const c=accept(q,s,{text:t=>{const m=JSON.parse(t);if(m.type==='input_audio_buffer.append'){const b=Buffer.from(m.audio,'base64');if(b.some(x=>x))log.push({xai:{loud:b.length}});return}log.push({xai:m});if(m.type==='session.update')c.send({type:'session.updated'});if(m.type==='response.create'||m.item?.type==='force_message'){const id='r'+(++n);c.send({type:'response.created',response:{id}});c.send({type:'response.done',response:{id,status:'completed'}})}},close:()=>{X=X.filter(x=>x!==c)}});X.push(c);return}
+// Buzz's relay: it asks who is there, checks the signed event, and sends what is subscribed to.
+const sha=x=>crypto.createHash('sha256').update(x).digest('hex')
+function relay(q,s){if(!bzOn)return s.destroy();let me='';const subs={},tell=v=>{for(const[i,f]of Object.entries(subs))if(f.kinds.includes(v.kind)&&(f['#h']?f['#h'].includes(v.ch):f['#p'].includes(v.to)))c.send(['EVENT',i,v])}
+ const c=accept(q,s,{text:t=>{const m=JSON.parse(t);log.push({bzws:m});if(m[0]==='AUTH'){const e=m[1],ok=sha(JSON.stringify([0,e.pubkey,e.created_at,e.kind,e.tags,e.content]))===e.id&&e.sig.length===128&&e.tags[0][1].startsWith('ws://127.0.0.1:')&&e.tags[1][1]==='chal"1';me=ok?e.pubkey:'';return c.send(['OK',e.id,ok,ok?'':'auth-required: no'])}
+  if(!me)return c.close(1008);if(m[0]==='REQ'){if(m[2]['#h']?.[0]==='C2')return c.send(['CLOSED',m[1],'restricted: not a channel member']);subs[m[1]]=m[2];for(const v of BZ)if(m[2]['#h']?.includes(v.ch)&&v.created_at>=(m[2].since||0))c.send(['EVENT',m[1],v])}},close:()=>{bz=bz.filter(x=>x!==c)}});c.tell=tell;bz.push(c);c.send(['AUTH','chal"1'])}
+srv.on('upgrade',(q,s)=>{if(q.url==='/')return relay(q,s);if(q.url.startsWith('/xai/')){log.push({xai:{open:q.url,as:q.headers['sec-websocket-protocol']}});const c=accept(q,s,{text:t=>{const m=JSON.parse(t);if(m.type==='input_audio_buffer.append'){const b=Buffer.from(m.audio,'base64');if(b.some(x=>x))log.push({xai:{loud:b.length}});return}log.push({xai:m});if(m.type==='session.update')c.send({type:'session.updated'});if(m.type==='response.create'||m.item?.type==='force_message'){const id='r'+(++n);c.send({type:'response.created',response:{id}});c.send({type:'response.done',response:{id,status:'completed'}})}},close:()=>{X=X.filter(x=>x!==c)}});X.push(c);return}
  if(apps.upgrade(q,s,PORT))return;const c=accept(q,s,{text:t=>{const m=JSON.parse(t);log.push({ws:m});if(m.action==='authentication_challenge'){c.send({status:m.data.token==='mtok'?'OK':'FAIL',seq_reply:m.seq});c.send({event:'hello'})}},close:()=>{mm=mm.filter(x=>x!==c)}});mm.push(c)})
 srv.listen(PORT,'127.0.0.1')

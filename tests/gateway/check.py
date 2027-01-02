@@ -140,7 +140,7 @@ TEAMS_CLIENT_SECRET=tsec
 TEAMS_TENANT_ID=ten
 TEAMS_ALLOWED_USERS=aad1
 BUZZ_RELAY_URL=http://127.0.0.1:%d
-BUZZ_PRIVATE_KEY=bzkey
+BUZZ_PRIVATE_KEY=0000000000000000000000000000000000000000000000000000000000000003
 BUZZ_ALLOWED_USERS=aa11
 PHOTON_PROJECT_ID=ph1
 PHOTON_PROJECT_SECRET=phsec
@@ -165,9 +165,9 @@ node_ = shutil.which('node'); put(TMP + '/v24.cjs', "Object.defineProperty(proce
 put(TMP + '/bin/buzz', f'''#!/usr/bin/env python3
 import json, os, sys, urllib.request
 a = sys.argv[1:]; say = lambda p, o: json.load(urllib.request.urlopen(urllib.request.Request({D!r} + p, json.dumps(o).encode(), {{'content-type': 'application/json'}})))
-if os.environ.get('BUZZ_PRIVATE_KEY') != 'bzkey': print('{{"error":"auth","message":"no key"}}'); sys.exit(3)
+if os.environ.get('BUZZ_PRIVATE_KEY') != '0000000000000000000000000000000000000000000000000000000000000003': print('{{"error":"auth","message":"no key"}}'); sys.exit(3)
 if a[:2] == ['users', 'get']: r = [{{'pubkey': 'aa11' if '--pubkey' in a else 'bb22', 'display_name': 'Ann' if '--pubkey' in a else 'Hermes'}}]
-elif a[:2] == ['channels', 'list']: r = [{{'channel_id': 'C1', 'name': 'general'}}, {{'channel_id': 'D1', 'name': 'DM'}}]
+elif a[:2] == ['channels', 'list']: r = [{{'channel_id': 'C1', 'name': 'general'}}, {{'channel_id': 'D1', 'name': 'DM'}}, *([{{'channel_id': c, 'name': n}} for c, n in (('C2', 'closed'), ('D2', 'DM'))] if os.path.exists({TMP!r} + '/more_channels') else [])]
 elif a[:2] == ['channels', 'members']: r = [{{'pubkey': 'aa11'}}]
 elif a[:2] == ['messages', 'get']: r = say('/ctl/bz', {{'get': a[a.index('--channel') + 1]}})
 elif a[:2] == ['messages', 'send']: r = say('/bz/send', {{'args': a[2:], 'text': sys.stdin.read()}})
@@ -350,7 +350,17 @@ def line():
 def buzz():
     say = lambda text, ch='D1', who='aa11', **k: js(D + '/ctl/bz', {'ch': ch, 'id': f'z{fresh()}', 'pubkey': who, 'created_at': int(time.time()), 'kind': 9, 'content': text, 'tags': [], **k})
     clear(); say('hello'); s = see('buzz', 'echo 1: hello'); check('D1' in s['a']['args'] and '--reply-to' in s['a']['args'], 'buzz: an answer in the thread', s['a']); idle()
-    clear(); say('nobody asked', ch='C1'); say('hey', who='cc33'); check(quiet('buzz', 'echo'), 'buzz: neither strangers nor talk among others start a turn', [x['a'] for x in out('buzz')]); say('@Hermes: in the channel', ch='C1'); see('buzz', 'in the channel'); idle()
+    clear(); say('nobody asked', ch='C1'); say('hey', who='cc33'); check(quiet('buzz', 'echo'), 'buzz: neither strangers nor talk among others start a turn', [x['a'] for x in out('buzz')]); say('@Hermes: in the channel', ch='C1'); see('buzz', 'in the channel'); idle(); check('so new messages are asked for' in log(), 'buzz: asks when there is no socket')
+    # A gateway of its own on the relay's socket.
+    js(D + '/ctl/bzws', {'on': True}); put(TMP + '/more_channels', '1'); home = TMP + '/bz'; put(home + '/config.yaml', f'model: {{default: mock, base_url: {M}/v1}}\nbuzz: {{transport: websocket, poll_interval: 60, cli_path: {TMP}/bin/buzz}}\n'); put(home + '/.env', 'OPENAI_API_KEY=k\n')
+    e = {k: v for k, v in env.items() if not k.endswith(('_TOKEN', '_SECRET')) and k.split('_')[0] not in ('TELEGRAM', 'DISCORD', 'SLACK')}; e['BHERMES_HOME'] = home
+    put(home + '/.env', f"OPENAI_API_KEY=k\nBUZZ_RELAY_URL={D}\nBUZZ_PRIVATE_KEY=0000000000000000000000000000000000000000000000000000000000000003\nBUZZ_ALLOWED_USERS=aa11\n"); told = lambda: open(TMP + '/bz.log').read()
+    socks = lambda w: [x['bzws'] for x in js(D + '/log') if 'bzws' in x and w in json.dumps(x['bzws'])]
+    clear(); g = subprocess.Popen([B, 'gateway', 'run'], env=e, stderr=open(TMP + '/bz.log', 'a'), stdout=subprocess.DEVNULL, cwd=W); procs.insert(0, g); until(lambda: 'buzz: connected' in told(), lambda: 'Buzz on a socket; ' + told(), 15)
+    until(lambda: 'does not let us into a channel' in told(), 'the closed channel'); check(socks('"AUTH"') and len(socks('"REQ"')) == 5 and 'so new messages' not in told(), 'buzz: signs in on the socket and follows each channel', socks(''))
+    clear(); say('by socket', ch='D2'); see('buzz', 'by socket'); say('let me in', ch='D2', who='cc33'); check(quiet('buzz', 'let me in'), 'buzz: a stranger on the socket')
+    js(D + '/ctl/bzws', {'on': False}); time.sleep(.5); say('while it was away', ch='D2'); js(D + '/ctl/bzws', {'on': True}); see('buzz', 'while it was away', 20); time.sleep(.5); check(len([x for x in out('buzz') if 'while it was away' in x['a'].get('text', '')]) == 1, 'buzz: nothing lost or twice after a break', out('buzz'))
+    g.send_signal(signal.SIGTERM); g.wait(20); procs.remove(g); js(D + '/ctl/bzws', {'on': False}); os.remove(TMP + '/more_channels')
 
 def photon():
     say = lambda text, who='+4915', **k: js(D + '/ctl/q/photon', {'id': f'p{fresh()}', 'chat': 'any;-;' + who, 'from': who, 'text': text, **k})
@@ -524,7 +534,7 @@ def restart():
     g = procs[-1]; clear(); tg('slow'); tgsee('word3'); g.send_signal(signal.SIGTERM); time.sleep(.15); tg('one more', who=7)
     check(g.wait(30) == 0, 'it stops'); tgsee('shutting down'); g = gateway(); check(until(lambda: [x for x in tgtext() if 'one more' in x or 'not accepting another turn' in x], 'word about a late message', 15), 'a late message is answered or refused'); idle()
     clear(); tg('slow again'); tgsee('word3'); g.kill(); g.wait(); g = gateway(); tgsee('back online', 15); tgsee('now back online', 15); check(True, 'a turn goes on after a crash'); idle()
-    t = log(); check(not [w for w in ('1:tok', 'tsec', 'ttok', 'gtok', 'utok', 'rtok', 'wtok', 'wsec', 'ltok', 'bzkey', 'phsec', 'graphstate', 'main-key') if w in t], 'no secrets in the log')
+    t = log(); check(not [w for w in ('1:tok', 'tsec', 'ttok', 'gtok', 'utok', 'rtok', 'wtok', 'wsec', 'ltok', '0000000000000000000000000000000000000000000000000000000000000003', 'phsec', 'graphstate', 'main-key') if w in t], 'no secrets in the log')
     g.send_signal(signal.SIGTERM); check(g.wait(20) == 0, 'it stops again')
 
 node('model.mjs', PORT); node('telegram.mjs', PORT + 1); node('telegram.mjs', at(6), TOKEN='2:tok'); node('platforms.mjs', PORT + 2, CERTS=CERTS); time.sleep(.5)
