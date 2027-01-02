@@ -24,6 +24,8 @@ export function plan(port, script = {}) {
       if (p === '/oai/oauth/token') return say(200, { access_token: `${b64({ alg: 'none' })}.${b64({ iat: now(), exp: now() + 36000, sub: 'ann', client_id: CID, email: 'ann@example.org', 'https://api.openai.com/auth': { chatgpt_account_id: 'ws-ann' } })}.sig`, refresh_token: 'rt-1', expires_in: 36000, token_type: 'Bearer' })
       if (p === '/backend/wham/usage') return say(200, { plan_type: 'plus', rate_limit: { primary_window: { used_percent: 12, limit_window_seconds: 18000, reset_at: now() + 7200 } } })
       if (p.startsWith('/backend/codex/images/')) { drawn.push({ path: p, h: q.headers, body: j }); return say(200, { size: '1024x1024', quality: 'medium', data: [{ b64_json: PNG }] }) }
+      // A Mac opens the sign-in page in its browser, which asks for more than the page.
+      if (q.method === 'GET' && !p.endsWith('/models')) { r.writeHead(404); return r.end() }
       if (q.method === 'GET') {
         const v = u.searchParams.get('client_version') || ''; lists.push(v)
         return say(200, { models: MODELS.filter(m => !m.minimal_client_version || +v.split('.')[0] >= +m.minimal_client_version.split('.')[0]) })
