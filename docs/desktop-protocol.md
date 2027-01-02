@@ -486,6 +486,8 @@ that only the original's contract has it. The status comes from calling each one
 
 138 yes, 10 fixed answers, 96 no. Of the 244 that the desktop app calls itself: 138 yes, 10 fixed, 96 no.
 
+Ours alone, for a ChatGPT plan without a client ID: the card of `openai-codex` in `/api/providers/oauth` has `cli_login` (the server can have Codex sign in), `cli_missing` (Codex is not installed), `sign_in_label` (the text of the button) and the state of Codex in `subtitle`. Its `start` answers `flow: "cli_login"` with `cli_message`, what the person is told, and runs `bhermes auth codex`. While that waits, `poll` names the sign-in page that Codex opened in `page_url`.
+
 | Route | Uses | Status |
 |---|---|---|
 | /api/status | 39 | yes |
