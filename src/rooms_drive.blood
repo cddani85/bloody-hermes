@@ -1,0 +1,570 @@
+/// Group chats: runs the turns. Each member has a session of its own, in its own profile, that no
+/// list shows; a turn is a prompt to it, and the answer becomes a message in the room. What people
+/// and this task have to tell each other goes through `rooms.db`, so a room can be used from another
+/// server on the same machine. Only one server runs the turns; the others take over when it is gone.
+/// The states and the events are Hermes Agent's (MIT, Nous Research).
+namespace bhermes
+
+/// A turn that runs. `rid` is the member's live session here, "" when it works on another machine.
+pub struct RoomTurn {
+    pub task: str
+    pub room: str
+    pub seat: RoomSeat
+    pub place: i64 = 0
+    pub round: i64 = 0
+    pub thread: str = ""
+    pub about: str = ""
+    pub upto: i64 = 0
+    pub gen: i64 = 1
+    pub lead: bool = false
+    pub must: bool = false
+    pub rid: str = ""
+    /// Events of the session up to this number belong to earlier turns.
+    pub from: i64 = 0
+    /// The log was read up to here for a stop or a newer message.
+    pub looked: i64 = 0
+    pub ending: str = ""
+    pub tool: str = ""
+    pub ask: str = ""
+}
+
+@derive(sql.Row) pub struct TurnDb { pub task: str, pub room: str, pub member: str, pub thread: str, pub about: str, pub round: i64, pub place: i64, pub upto: i64, pub gen: i64, pub state: str, pub lead: i64, pub must: i64, pub prompt: str, pub began: i64, pub moved: i64, pub tool: str, pub ask: str, pub answer: str, pub said: str, pub tools: str, pub error: str }
+
+pub fn room_turns(room: str, states: str) -> Vec<TurnDb> needs { sql.Db } fails { sql.Error } {
+    let like = "%,$states,%"
+    let rows = sql"SELECT task, room, member, thread, about, round, place, upto, gen, state, lead, must, prompt, began, moved, tool, ask, answer, said, tools, error FROM room_turns WHERE (room = ${room} OR ${room} = '') AND state IN ('running', 'lost', 'again') ORDER BY began".query_as<TurnDb>()?
+    let out: Vec<TurnDb> = []
+    for r in rows { if states.is_empty() || like.contains(",${r.state},") { out.push(r.clone()) } }
+    out
+}
+
+/// Runs the rooms of this machine until the server stops.
+pub fn rooms_run(c: Config) needs { Hub, Sys, Web, Api, http.Client } {
+    let path = rooms_db(c)
+    while !std.tasks.scope_cancelled() {
+        if std.sys.Fs.exists(path) ?? false {
+            try {
+                provide { sql.sqlite.Open(held_path(path), .{ trusted: true }), Brief(path) } {
+                    rooms_open()?
+                    rooms_loop(c)
+                }
+            } catch { e => serve_log(c, "group chats: $e") }
+        }
+        let on: Option<()> = try std.tasks.sleep(std.time.millis(700))
+        if on is .None { return }
+    }
+}
+
+/// What the loop remembers from one look to the next.
+priv struct Watch { me: str, turns: Vec<RoomTurn> = [], told: Map<str, i64> = Map.new(), asked: Vec<str> = [], mine: bool = false, beat: i64 = 0, fresh: bool = true }
+
+priv fn rooms_loop(c: Config) needs { Hub, Sys, Web, Api, http.Client, sql.Db } {
+    let w = Watch { me: new_id() }
+    scope {
+        let busy = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !std.tasks.scope_cancelled() {
+            match try rooms_tick(c, mut w) {
+                .Ok(work) => for x in work {
+                    // A task can be handed numbers, so it gets the rows to look at.
+                    let (n, seq) = x
+                    busy.push_linear(fork { if seq == 0 { peer_turn(c, n) } else { room_route(c, n, seq) } })
+                }
+                .Err(e) => { serve_log(c, "group chats: $e"); break }
+            }
+            busy = reap(move busy)
+            let on: Option<()> = try std.tasks.sleep(std.time.millis(if w.turns.is_empty() { 300 } else { 120 }))
+            if on is .None { break }
+        }
+        Vec.drain_with(move busy) { move t => t.cancel() }
+    }
+}
+
+/// One look at every room. Answers the work to start beside it: the row of a turn on another
+/// machine and 0, or the row of a room and the number of a message that the router is asked about.
+priv fn rooms_tick(c: Config, mut w: Watch) -> Vec<(i64, i64)> needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    let work: Vec<(i64, i64)> = []
+    let now = now_ms()
+    if now - w.beat > 1000 || now < w.beat {
+        w.beat = now
+        let had = w.mine
+        w.mine = sql"UPDATE rooms_self SET driver = ${w.me}, beat = ${now} WHERE driver = ${w.me} OR beat < ${now - 6000} OR beat > ${now + 60_000}".exec()? > 0
+        // What another server was doing when it ended is uncertain; a person decides.
+        if w.mine && !had { rooms_adopt()? }
+        if !w.mine {
+            for t in w.turns { if !t.rid.is_empty() { let _ = stop_turn(t.rid, true) } }
+            w.turns = []
+        }
+    }
+    for x in sql"SELECT id, stamp FROM rooms".query_as<RoomStamp>()? {
+        let old = w.told.get(x.id) ?? 0
+        if old == x.stamp { continue }
+        w.told.insert(x.id.clone(), x.stamp)
+        if !w.fresh { Hub.cast("groups.changed", "{\"room_id\":${js(x.id)}}") }
+    }
+    w.fresh = false
+    if !w.mine { return work }
+    let left: Vec<RoomTurn> = []
+    for x in w.turns {
+        let t = x.clone()
+        if !turn_look(c, mut t)? { left.push(t) }
+    }
+    w.turns = move left
+    for id in rooms_waiting()? {
+        let on = false
+        for t in w.turns { if t.room == id { on = true } }
+        if on { continue }
+        let .Some(r) = room_find(id)? else { continue }
+        let (next, route) = room_next(c, r)?
+        if next is .Some(t) {
+            if t.rid.is_empty() && t.ending.is_empty() { work.push((sql"SELECT rowid FROM room_turns WHERE task = ${t.task}".scalar<i64>()?, 0)) }
+            w.turns.push(t)
+        }
+        if route > 0 && !w.asked.contains("$id $route") {
+            w.asked.push("$id $route")
+            work.push((sql"SELECT rowid FROM rooms WHERE id = ${id}".scalar<i64>()?, route))
+        }
+    }
+    work
+}
+
+@derive(sql.Row) pub struct RoomStamp { pub id: str, pub stamp: i64 }
+
+/// Turns that nobody runs any more wait for the person: running them again could do a thing twice.
+priv fn rooms_adopt() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for t in room_turns("", "running")? {
+        let .Some(r) = room_find(t.room)? else { continue }
+        // The answer was written and only the end of the turn is missing.
+        if room_event(r.id, "dmsg:${t.task}")? is .Some(e) {
+            let _ = room_add(r, "dend:${t.task}:${t.gen}", "turn.settled", room_gate(r), turn_coords(t, "\"seen_through_seq\":${t.upto},\"message_event_id\":${js(e.id)},\"passed\":false"))?
+            let _ = sql"DELETE FROM room_turns WHERE task = ${t.task}".exec()?
+            continue
+        }
+        let _ = room_add(r, "ddefer:${t.task}:${t.gen}", "turn.deferred", room_gate(r), turn_coords(t, "\"execution_generation\":${t.gen},\"reason\":\"The server ended during this turn.\""))?
+        let _ = sql"UPDATE room_turns SET state = 'lost', ask = '', tool = '' WHERE task = ${t.task}".exec()?
+    }
+}
+
+/// Rooms where something is left to do.
+priv fn rooms_waiting() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let lost: Vec<str> = []
+    for x in sql"SELECT DISTINCT room AS id FROM room_turns WHERE state = 'lost'".query_as<RoomId>()? { lost.push(x.id.clone()) }
+    let out: Vec<str> = []
+    for x in sql"SELECT id FROM rooms WHERE gone = 0 AND planned < latest ORDER BY changed LIMIT 64".query_as<RoomId>()? { if !lost.contains(x.id) { out.push(x.id.clone()) } }
+    for x in sql"SELECT DISTINCT room AS id FROM room_seats WHERE room IN (SELECT id FROM rooms WHERE gone > 0)".query_as<RoomId>()? { out.push(x.id.clone()) }
+    out
+}
+@derive(sql.Row) pub struct RoomId { pub id: str }
+
+/// The oldest message that is the last of its thread and that was neither stopped nor finished.
+/// What came before the last time that nothing was left needs no second look, unless it goes on.
+priv fn room_open_talk(room: str) -> Option<RoomEvent> needs { sql.Db } fails { sql.Error } {
+    let from = sql"SELECT planned FROM rooms WHERE id = ${room}".scalar<i64>()?
+    let stop = sql"SELECT COALESCE(MAX(seq), 0) FROM room_events WHERE room = ${room} AND kind IN ('room.stop_requested', 'authority.claimed')".scalar<i64>()?
+    let best: Option<RoomEvent> = .None
+    for x in sql"SELECT seq, id, kind, actor, epoch, payload, at FROM room_events WHERE room = ${room} AND seq > ${from} AND kind IN ('message.user', 'room.continued') ORDER BY seq".query_as<RoomEventDb>()? {
+        let .Some(d) = room_event(room, if x.kind == "message.user" { x.id } else { arg_str(json_of(x.payload), "discussion_event_id", "") })? else { continue }
+        if d.seq <= stop { continue }
+        if best is .Some(b) && b.seq <= d.seq { continue }
+        let thread = arg_str(d.p, "thread_id", "")
+        if sql"SELECT count(*) FROM room_events WHERE room = ${room} AND thread = ${thread} AND seq > ${d.seq} AND kind = 'message.user'".scalar<i64>()? > 0 { continue }
+        let on = sql"SELECT COALESCE(MAX(seq), 0) FROM room_events WHERE room = ${room} AND about = ${d.id} AND kind = 'room.continued'".scalar<i64>()?
+        if sql"SELECT count(*) FROM room_events WHERE room = ${room} AND about = ${d.id} AND kind = 'room.activity' AND seq > ${on}".scalar<i64>()? > 0 { continue }
+        best = .Some(d)
+    }
+    best
+}
+
+/// The events of a thread, with the places of attached files.
+priv fn thread_events(c: Config, room: str, thread: str) -> Vec<RoomEvent> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<RoomEvent> = []
+    for r in sql"SELECT seq, id, kind, actor, epoch, payload, at FROM room_events WHERE room = ${room} AND thread = ${thread} ORDER BY seq".query_as<RoomEventDb>()? {
+        let e = room_event_of(r)
+        let files: Vec<str> = []
+        for f in json_items(json_member(e.p, "attachments")) {
+            let x = Rec.from_value(f) ?? Rec.new()
+            x.put("path", room_file_path(c, room, arg_str(f, "attachment_id", ""), arg_str(f, "name", "")))
+            files.push(x.done())
+        }
+        if !files.is_empty() {
+            let x = Rec.from_value(e.p) ?? Rec.new()
+            x.put_raw("attachments", json_array(files))
+            e.p = json_of(x.done())
+        }
+        out.push(e)
+    }
+    out
+}
+
+pub fn room_file_path(c: Config, room: str, id: str, name: str) -> str { "${main_home(c.home)}/rooms/$room/$id/${plain_name(name)}" }
+
+/// Starts what a room has to do next: a turn, or a question to the router about the message it names.
+priv fn room_next(c: Config, r: Room) -> (Option<RoomTurn>, i64) needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    if r.gone > 0 { room_forget(c, r)?; return (.None, 0) }
+    for t in room_turns(r.id, "again")? { return (.Some(turn_start(c, r, t)?), 0) }
+    let latest = room_latest(r.id)?
+    let .Some(d) = room_open_talk(r.id)? else {
+        let _ = sql"UPDATE rooms SET planned = ${latest} WHERE id = ${r.id}".exec()?
+        return (.None, 0)
+    }
+    let evs = thread_events(c, r.id, arg_str(d.p, "thread_id", ""))?
+    for e in evs { if e.id == d.id { d = e.clone() } }
+    let (rounds, messages) = room_limits(c)
+    let p = room_plan(r, room_settings(r.id, d.seq)?, evs, d, rounds, messages)
+    if p.what == "route" { return (.None, d.seq) }
+    if p.what != "turn" {
+        let grants: i64 = 0
+        for e in evs { if e.kind == "room.continued" { grants += 1 } }
+        let o = Obj.new()
+        o.text("status", p.what)
+        o.text("reason_code", p.why)
+        o.text("thread_id", arg_str(d.p, "thread_id", ""))
+        o.text("discussion_event_id", d.id)
+        let _ = room_add(r, "dact:${d.seq}:$grants", "room.activity", room_gate(r), o.done())?
+        return (.None, 0)
+    }
+    let seat = r.seats[p.seat]
+    let task = "dtask:${std.text.to_hex(std.crypto.sha256(std.bytes.of_str("${r.id}|${d.id}|${seat.id}|${p.round}|${p.upto}|${p.lead}")).to_vec())[..40]}"
+    let now = now_ms()
+    let (lead, must) = (if p.lead { 1i64 } else { 0i64 }, if p.must { 1i64 } else { 0i64 })
+    let thread = arg_str(d.p, "thread_id", "")
+    let _ = sql"INSERT INTO room_turns(task, room, member, thread, about, round, place, upto, state, lead, must, prompt, began, moved) VALUES(${task}, ${r.id}, ${seat.id}, ${thread}, ${d.id}, ${p.round}, ${p.place}, ${p.upto}, 'running', ${lead}, ${must}, ${p.prompt}, ${now}, ${now}) ON CONFLICT(task) DO UPDATE SET state = 'running', gen = gen + 1, prompt = ${p.prompt}, began = ${now}, moved = ${now}, tool = '', ask = '', answer = '', said = '', tools = '', error = ''".exec()?
+    for t in room_turns(r.id, "running")? { if t.task == task { return (.Some(turn_start(c, r, t)?), 0) } }
+    (.None, 0)
+}
+
+pub fn room_limits(c: Config) -> (i64, i64) {
+    let x = c
+    (std.num.clamp(parsed_i64(x.at("hosted_rooms.discussion.max_rounds", "3")) ?? 3, 1, 50), std.num.clamp(parsed_i64(x.at("hosted_rooms.discussion.max_messages", "10")) ?? 10, 1, 500))
+}
+
+/// What every event about a turn names, and what else it says.
+pub fn turn_coords(t: TurnDb, more: str) -> str {
+    let o = Obj.new()
+    o.text("discussion_event_id", t.about)
+    o.text("thread_id", t.thread)
+    o.text("member_id", t.member)
+    o.num("member_index", t.place)
+    o.num("round_index", t.round)
+    o.text("task_id", t.task)
+    o.text("turn_id", "d${t.round}.${t.place}.${t.upto}.${clip(t.task.replace("dtask:", ""), 24)}")
+    if t.lead > 0 { o.flag("lead_routing", true) }
+    let s = o.done()
+    if more.is_empty() { s } else { "${s[..s.len() - 1]},$more}" }
+}
+
+priv fn turn_row(task: str) -> Option<TurnDb> needs { sql.Db } fails { sql.Error } {
+    for t in room_turns("", "")? { if t.task == task { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn turn_start(c: Config, r: Room, row: TurnDb) -> RoomTurn needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    let now = now_ms()
+    let gen = if row.state == "again" { row.gen + 1 } else { row.gen }
+    let _ = sql"UPDATE room_turns SET state = 'running', gen = ${gen}, began = ${now}, moved = ${now}, tool = '', ask = '', answer = '', said = '', tools = '', error = '' WHERE task = ${row.task}".exec()?
+    let at = seat_place(r, row.member)
+    let t = RoomTurn { task: row.task.clone(), room: r.id.clone(), seat: if at < r.seats.len() { r.seats[at].clone() } else { RoomSeat { id: row.member.clone() } }, place: row.place, round: row.round, thread: row.thread.clone(), about: row.about.clone(), upto: row.upto, gen, lead: row.lead > 0, must: row.must > 0, looked: room_latest(r.id)? }
+    let x = row.clone()
+    x.gen = gen
+    let _ = room_add(r, "dbegin:${t.task}:$gen", "turn.started", room_gate(r), turn_coords(x, "\"execution_generation\":$gen"))?
+    if at >= r.seats.len() { t.ending = "gone"; return t }
+    if !t.seat.peer.is_empty() { return t }
+    match seat_session(c, r, t.seat)? {
+        .Err(why) => t.ending = "failed:$why"
+        .Ok(rid) => {
+            Hub.edit({ mut h => let i = h.at(rid); if i < h.live.len() { t.from = h.live[i].seq } })
+            t.rid = rid.clone()
+            let p = Prompt { text: row.prompt.clone(), kind: "room" }
+            p.images = room_images(c, r.id, t.thread, row.upto)?
+            let _ = submit_prompt(rid, p, false)
+        }
+    }
+    t
+}
+
+/// The pictures of the message that is answered, as pictures.
+priv fn room_images(c: Config, room: str, thread: str, upto: i64) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let out: Vec<str> = []
+    if c.at("agent.image_input_mode", "auto") == "text" { return out }
+    let last: Vec<RoomEvent> = []
+    for e in thread_events(c, room, thread)? { if e.seq <= upto && e.kind == "message.user" { last = [e.clone()] } }
+    for e in last {
+        for f in json_items(json_member(e.p, "attachments")) {
+            if out.len() >= 4 || arg_str(f, "kind", "") != "image" { continue }
+            let url = image_url(arg_str(f, "path", ""))
+            if !url.is_empty() { out.push(url) }
+        }
+    }
+    out
+}
+
+/// The live session of a member, opened when it is not. It works in the room's folder if there is one.
+priv fn seat_session(c: Config, r: Room, s: RoomSeat) -> std.Result<str, str> needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    let .Some(mc) = profile_config(c, s.profile) else { return .Err("The profile ${s.profile} is gone.") }
+    let mc = mc.reload()
+    if mc.model.is_empty() { return .Err("The profile ${s.profile} has no model.") }
+    let folder = room_folder(r.id)?
+    let cwd = if !folder.is_empty() && is_folder(folder) { folder } else { let own = full_path(mc, mc.user_home, mc.at("terminal.cwd", "")); if mc.at("terminal.cwd", "").is_empty() || !is_folder(own) { mc.user_home.clone() } else { own } }
+    let rows = sql"SELECT session FROM room_seats WHERE room = ${r.id} AND member = ${s.id} AND profile = ${s.profile}".query_as<SeatKey>()?
+    let key = if rows.is_empty() { "" } else { rows[0].session.clone() }
+    let title = "${r.name}: @${s.handle}"
+    let path = db_path(mc)
+    let used: std.Result<str, sql.Error> = try {
+        provide { sql.sqlite.Open(held_path(path), .{ trusted: true }), Brief(path) } {
+            open_store()?
+            open_serve_store()?
+            if !key.is_empty() && find_session(key)?.is_empty() { key = "" }
+            if key.is_empty() {
+                key = new_session_id()
+                add_session(key, cwd, mc.model, "", "")?
+                touch_session(key, "group", "")?
+                let _ = sql"UPDATE srv_meta SET hidden = 1 WHERE id = ${key}".exec()?
+            }
+            let _ = sql"UPDATE sessions SET cwd = ${cwd} WHERE id = ${key}".exec()?
+            key.clone()
+        }
+    }
+    if used is .Err(e) { return .Err("The store of the profile ${s.profile} could not be opened: $e") }
+    let _ = sql"INSERT INTO room_seats(room, member, profile, session) VALUES(${r.id}, ${s.id}, ${s.profile}, ${key}) ON CONFLICT(room, member) DO UPDATE SET profile = ${s.profile}, session = ${key}".exec()?
+    let rid = clip(new_id(), 12)
+    let now = now_s()
+    let mode = open_mode(mc)
+    let moved = false
+    Hub.edit({ mut h =>
+        let i = h.by_key(key)
+        if i == h.live.len() {
+            h.opened += 1
+            h.live.push(Live { rid: rid.clone(), key: key.clone(), num: h.opened, cfg: mc.clone(), cwd: cwd.clone(), mode, source: "group", stored: true, title: title.clone(), started: now, active: now })
+        } else {
+            rid = h.live[i].rid.clone()
+            if !h.live[i].running {
+                h.live[i].cfg = mc.clone()
+                h.live[i].mode = mode
+                h.live[i].title = title.clone()
+                if h.live[i].cwd != cwd { h.live[i].cwd = cwd.clone(); h.live[i].agent = .None; moved = true }
+            }
+        }
+    })
+    if moved { close_shell(mc, key) }
+    .Ok(rid)
+}
+@derive(sql.Row) pub struct SeatKey { pub session: str }
+
+// ── While a turn runs ───────────────────────────────────────────────────────────────────────────
+
+/// What a member's session says about its turn.
+priv struct Seen { done: bool = false, text: str = "", status: str = "", error: str = "", tool: str = "", tools: str = "", ask: str = "", gone: bool = false }
+
+priv fn session_seen(t: RoomTurn) -> Seen needs { Hub } {
+    let s = Seen {}
+    let (end, last, asks) = ("", "", "")
+    let done: Vec<str> = []
+    let other: Vec<str> = []
+    Hub.edit({ mut h =>
+        let i = h.at(t.rid)
+        if i >= h.live.len() { s.gone = true; return }
+        for (n, line) in h.live[i].ring {
+            if n <= t.from || !end.is_empty() { continue }
+            if line.starts_with("{\"type\":\"tool.start\"") { last = line.clone() } else if line.starts_with("{\"type\":\"tool.complete\"") { last = ""; done.push(line.clone()) } else if line.starts_with("{\"type\":\"message.complete\"") { end = line.clone() }
+        }
+        for o in h.open {
+            if o.rid != t.rid || o.answer is .Some(_) { continue }
+            if o.method == "approval" { if asks.is_empty() { asks = o.params.clone() } } else { other.push(o.id.clone()) }
+        }
+        // Nobody sits at a member's session, so a question belongs in its reply.
+        for o in other { for k in 0..h.open.len() { if h.open[k].id == o { h.open[k].answer = .Some(if h.open[k].method == "clarify" { "{\"answers\":{\"q1\":\"Nobody can answer here. Ask in your reply to the room.\"}}" } else { "{}" }) } } }
+    })
+    s.ask = asks
+    if !last.is_empty() { s.tool = arg_str(json_member(json_of(last), "payload"), "name", "") }
+    if !end.is_empty() {
+        let p = json_member(json_of(end), "payload")
+        s.done = true
+        s.text = arg_str(p, "text", "")
+        s.status = arg_str(p, "status", "complete")
+        s.error = arg_str(p, "error", "")
+        let rows: Vec<str> = []
+        for d in done {
+            let x = json_member(json_of(d), "payload")
+            let r = json_member(x, "result")
+            if rows.len() < 32 { rows.push("{\"name\":${js(clip(arg_str(x, "name", ""), 128))},\"status\":\"${if has_arg(r, "error") && !json_member(r, "error").is_null() { "error" } else { "ok" }}\",\"duration_s\":${json_member(x, "duration_s").encode()}}") }
+        }
+        if !rows.is_empty() { s.tools = "\"tools\":${json_array(rows)},\"omitted\":${done.len() - rows.len()}" }
+    }
+    s
+}
+
+/// Looks at a turn. True when it is over.
+priv fn turn_look(c: Config, mut t: RoomTurn) -> bool needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    let .Some(r) = room_find(t.room)? else { if !t.rid.is_empty() { let _ = stop_turn(t.rid, true) }; return true }
+    let .Some(row) = turn_row(t.task)? else { return true }
+    // A stop, a newer message to the same member, or the end of the room.
+    if t.ending.is_empty() {
+        if r.gone > 0 { t.ending = "stopped" }
+        for e in sql"SELECT seq, id, kind, actor, epoch, payload, at FROM room_events WHERE room = ${t.room} AND seq > ${t.looked} ORDER BY seq".query_as<RoomEventDb>()? {
+            t.looked = e.seq
+            if e.kind == "room.stop_requested" || e.kind == "authority.lost" { t.ending = "stopped" }
+            let p = json_of(e.payload)
+            if e.kind == "message.user" && arg_str(p, "thread_id", "") == t.thread {
+                let to = room_named(arg_str(p, "text", ""), r.seats)
+                if to.is_empty() || to.contains(seat_place(r, t.seat.id)) { t.ending = "superseded_by_newer_user_event" }
+            }
+        }
+        if !t.ending.is_empty() {
+            if !t.rid.is_empty() { let _ = stop_turn(t.rid, true) } else { let _ = sql"UPDATE room_turns SET answer = 'stop' WHERE task = ${t.task}".exec()? }
+        }
+    }
+    if t.ending.starts_with("failed:") { turn_failed(r, row, t.ending[7..].clone(), "start")?; return true }
+    if t.ending == "gone" { turn_cancelled(r, row, "member_removed")?; return true }
+    let s = if t.rid.is_empty() { peer_seen(row) } else { session_seen(t) }
+    if s.gone { turn_failed(r, row, "The member's session was closed.", "closed")?; return true }
+    if s.done {
+        if !t.ending.is_empty() { turn_cancelled(r, row, t.ending)? } else if s.status == "interrupted" { turn_cancelled(r, row, "interrupted")? } else if s.status == "error" { turn_failed(r, row, if s.error.is_empty() { "The turn failed." } else { s.error.clone() }, "provider")? } else { turn_settled(r, row, s)? }
+        return true
+    }
+    if t.rid.is_empty() { return false }
+    if !row.answer.is_empty() && !s.ask.is_empty() {
+        let a = json_of(row.answer)
+        let id = arg_str(json_of(s.ask), "request_id", "")
+        if arg_str(a, "request_id", "") == id {
+            let choice = arg_str(a, "choice", "deny")
+            Hub.edit({ mut h => for i in 0..h.open.len() { if h.open[i].id == id && h.open[i].rid == t.rid && h.open[i].answer is .None { h.open[i].answer = .Some("{\"choice\":${js(choice)}}") } } })
+            s.ask = ""
+        }
+        let _ = sql"UPDATE room_turns SET answer = '' WHERE task = ${t.task}".exec()?
+    }
+    if s.tool != t.tool || s.ask != t.ask {
+        t.tool = s.tool.clone()
+        t.ask = s.ask.clone()
+        let now = now_ms()
+        let _ = sql"UPDATE room_turns SET tool = ${s.tool}, ask = ${s.ask}, moved = ${now} WHERE task = ${t.task}".exec()?
+        room_touch(t.room)?
+    }
+    false
+}
+
+priv fn turn_over(r: Room, row: TurnDb) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM room_turns WHERE task = ${row.task}".exec()?
+    room_touch(r.id)?
+}
+
+pub fn turn_failed(r: Room, row: TurnDb, why: str, code: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if row.lead > 0 { give_to(r, row, [])? }
+    let _ = room_add(r, "dend:${row.task}:${row.gen}", "turn.failed", room_gate(r), turn_coords(row, "\"error\":${js(clip(why, 2000))},\"reason_code\":${js(code)}"))?
+    turn_over(r, row)?
+}
+
+pub fn turn_cancelled(r: Room, row: TurnDb, why: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = room_add(r, "dend:${row.task}:${row.gen}", "turn.cancelled", room_gate(r), turn_coords(row, "\"reason\":${js(why)}"))?
+    turn_over(r, row)?
+}
+
+/// Writes whom the lead gave the message to; nobody in the answer means the lead itself.
+priv fn give_to(r: Room, row: TurnDb, ids: Vec<str>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let o = Obj.new()
+    o.text("discussion_event_id", row.about)
+    o.text("thread_id", row.thread)
+    o.text("task_id", row.task)
+    o.text("lead_member_id", row.member)
+    o.raw("member_ids", std.json.encode<Vec<str>>(if ids.is_empty() { [row.member.clone()] } else { ids.clone() }))
+    o.flag("fallback", ids.is_empty())
+    let _ = room_add(r, "dassign:${row.task}", "room.assignment", room_gate(r), o.done())?
+}
+
+priv fn turn_settled(r: Room, row: TurnDb, s: Seen) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let msg = ""
+    if row.lead > 0 { give_to(r, row, read_assign(s.text, r))? } else if is_pass(s.text) {
+        if row.must > 0 {
+            let at = seat_place(r, row.member)
+            turn_failed(r, row, "@${if at < r.seats.len() { r.seats[at].handle } else { row.member }} was directly addressed but returned no visible reply.", "no_reply")?
+            return
+        }
+    } else {
+        msg = "dmsg:${row.task}"
+        let text = s.text.trim()
+        let note = "\n\n[Reply truncated. Ask the Bot to share the full result as a file.]"
+        if text.len() > ROOM_TEXT { text = "${clip(text, ROOM_TEXT - note.len())}$note" }
+        let at = seat_place(r, row.member)
+        let seat = if at < r.seats.len() { r.seats[at].clone() } else { RoomSeat { id: row.member.clone(), handle: row.member.clone() } }
+        let a = Obj.new()
+        a.text("kind", "member")
+        a.text("id", seat.id)
+        a.text("profile", seat.profile)
+        a.text("handle", seat.handle)
+        if !seat.name.is_empty() { a.text("display_name", seat.name) }
+        if !seat.peer.is_empty() { a.text("connection_id", seat.peer) }
+        let _ = room_add(r, msg, "message.member", a.done(), turn_coords(row, "\"text\":${js(text)}"))?
+    }
+    if !s.tools.is_empty() { let _ = room_add(r, "dtools:${row.task}:${row.gen}", "turn.tools", room_gate(r), turn_coords(row, "\"message_event_id\":${if msg.is_empty() { "null" } else { js(msg) }},${s.tools}"))? }
+    let _ = room_add(r, "dend:${row.task}:${row.gen}", "turn.settled", room_gate(r), turn_coords(row, "\"seen_through_seq\":${row.upto},\"message_event_id\":${if msg.is_empty() { "null" } else { js(msg) }},\"passed\":${msg.is_empty() && row.lead == 0}"))?
+    turn_over(r, row)?
+}
+
+/// The sessions and files of a room that was closed for good.
+priv fn room_forget(c: Config, r: Room) needs { Hub, Sys, sql.Db } fails { sql.Error } {
+    for s in sql"SELECT member, profile, session FROM room_seats WHERE room = ${r.id}".query_as<SeatRow>()? {
+        if profile_config(c, s.profile) is .Some(mc) {
+            let rid = ""
+            Hub.edit({ mut h => let i = h.by_key(s.session); if i < h.live.len() { rid = h.live[i].rid.clone() } })
+            if !rid.is_empty() { close_live(mc, rid) }
+            let path = db_path(mc)
+            let _: Option<()> = try { provide { sql.sqlite.Open(held_path(path), .{ trusted: true }), Brief(path) } { open_store()?; open_serve_store()?; delete_session(mc, s.session)? } }
+        }
+        let _ = sql"DELETE FROM room_seats WHERE room = ${r.id} AND member = ${s.member}".exec()?
+    }
+    let _ = sql"DELETE FROM room_turns WHERE room = ${r.id}".exec()?
+    let _ = sql"DELETE FROM room_files WHERE room = ${r.id}".exec()?
+    if room_word(r.id) { let _: Option<()> = try std.sys.Fs.remove_tree("${main_home(c.home)}/rooms/${r.id}") }
+}
+@derive(sql.Row) pub struct SeatRow { pub member: str, pub profile: str, pub session: str }
+
+// ── The router ──────────────────────────────────────────────────────────────────────────────────
+
+/// Asks one model, without tools, whom a message is for, and writes the answer into the log.
+/// Whatever goes wrong means everyone.
+priv fn room_route(c: Config, row: i64, seq: i64) needs { Hub, Sys, Api, http.Client } {
+    let path = rooms_db(c)
+    try {
+        provide { sql.sqlite.Open(held_path(path), .{ trusted: true }), Brief(path) } {
+            let room = sql"SELECT id FROM rooms WHERE rowid = ${row}".scalar<str>()?
+            let about = sql"SELECT id FROM room_events WHERE room = ${room} AND seq = ${seq}".scalar<str>()?
+            let .Some(r) = room_find(room)? else { return }
+            let .Some(d) = room_event(room, about)? else { return }
+            let desc: Vec<str> = []
+            for s in r.seats {
+                if s.peer.is_empty() && profile_config(c, s.profile) is .Some(x) { desc.push(arg_str(profile_meta(x), "description", "")) } else { desc.push("") }
+            }
+            let recent: Vec<RoomEvent> = []
+            for e in sql"SELECT seq, id, kind, actor, epoch, payload, at FROM room_events WHERE room = ${room} AND kind IN ('message.user', 'message.member') AND seq < ${d.seq} ORDER BY seq DESC LIMIT 5".query_as<RoomEventDb>()? { recent.push(room_event_of(e)) }
+            recent.reverse()
+            let m = profile_config(c, "default") ?? c.clone()
+            m = m.reload()
+            use_model(mut m, m.at("auxiliary.group_router.model", ""), m.at("auxiliary.group_router.provider", ""))
+            let got: std.Result<str, RpcError> = try one_shot(m, ROUTER_SYSTEM, router_prompt(r, room_settings(room, d.seq)?, desc, recent, d))
+            let ids: Option<Vec<str>> = match got { .Ok(text) => read_router(text, r), .Err(_) => .None }
+            let o = Obj.new()
+            o.text("discussion_event_id", about)
+            o.text("thread_id", arg_str(d.p, "thread_id", ""))
+            o.raw("member_ids", std.json.encode<Vec<str>>(ids ?? []))
+            o.flag("everyone", (ids ?? []).is_empty())
+            o.flag("fallback", ids is .None)
+            let _ = room_add(r, "droute:$about", "room.routed", room_gate(r), o.done())?
+        }
+    } catch { e => serve_log(c, "group chats: the router failed: $e") }
+}
+
+test "the store gives a room's open talk, and none after a stop" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        rooms_open()?
+        let c = test_config("rooms-store")
+        let r = Room { id: "r", name: "Plan", seats: [RoomSeat { id: "a", profile: "ada", handle: "ada" }, RoomSeat { id: "b", profile: "bob", handle: "bob" }], gateway: rooms_gateway()? }
+        let (members, now) = (seats_json(r.seats), now_ms())
+        let _ = sql"INSERT INTO rooms(id, name, members, made, changed, gateway) VALUES('r', 'Plan', ${members}, ${now}, ${now}, ${r.gateway})".exec()?
+        assert rooms_waiting()?.is_empty() && room_open_talk("r")? is .None
+        let (e, new) = room_add(r, "u1", "message.user", room_actor("user", "desktop", ""), "{\"thread_id\":\"t\",\"text\":\"hi\"}")?
+        assert new && e.seq == 1 && !room_add(r, "u1", "message.user", "{}", "{}")?.1
+        assert rooms_waiting()? == ["r"] && thread_events(c, "r", "t")?.len() == 1
+        assert match room_open_talk("r")? { .Some(d) => d.id == "u1", .None => false }
+        assert room_settings("r", 1)?.routing == "everyone" && room_folder("r")?.is_empty() && room_turns("r", "again")?.is_empty()
+        let _ = room_add(r, "s", "room.stop_requested", "{}", "{}")?
+        assert room_open_talk("r")? is .None
+    } }
+}
