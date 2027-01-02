@@ -124,8 +124,15 @@ def say(text): print(f'{time.strftime("%H:%M:%S")}  {text}', flush=True)
 def put(p, text):
     with open(p, 'w', encoding='utf-8', opener=lambda f, m: os.open(f, m, 0o600)) as f: f.write(text)
 port = 0
+def link_install(h):
+    """Hermes looks for its Python packages and tools under its settings folder. Without these links it would prepare them again in every new one."""
+    for n in ('installs', 'tools'):
+        for d in HERMES_DIRS:
+            if os.path.isdir(f'{d}/{n}'): os.symlink(f'{d}/{n}', f'{h}/{n}'); break
 def home_of(agent, where, effort):
-    h = f'{where}/home-{agent}'; os.makedirs(h); agent_conf = f'agent:\n  service_tier: fast\n  reasoning_effort: {effort}\n'
+    h = f'{where}/home-{agent}'; os.makedirs(h)
+    if agent == 'hermes': link_install(h)
+    agent_conf = f'agent:\n  service_tier: fast\n  reasoning_effort: {effort}\n'
     if a.stand_in: put(h + '/config.yaml', f'model:\n  default: stand-in\n  provider: custom\n  base_url: http://127.0.0.1:{port}/v1\n  api_key: none\n  context_length: 200000\n'); return h
     put(h + '/config.yaml', f'model:\n  default: {a.model}\n  provider: openai-codex\n{agent_conf}auth:\n  adopt_external_logins: false\n'); t = token()
     row = {'id': 'bench1', 'label': 'bench', 'auth_type': 'oauth', 'priority': 0, 'source': 'device_code' if agent == 'hermes' else 'sign-in', 'access_token': t, 'base_url': a.plan_at or 'https://chatgpt.com/backend-api/codex'}
@@ -291,7 +298,7 @@ def pack():
 def check_fence():
     """The fence is tried before anything else: the test folder works, and your files cannot be read or changed."""
     if not fenced: return
-    d = RUN + '/fence'; os.makedirs(d, exist_ok=True); mine = f'{HOME}/.bloody-hermes-fence-{os.getpid()}'; put(mine, 'x')
+    d = RUN + '/fence'; shutil.rmtree(d, ignore_errors=True); os.makedirs(d); link_install(d); mine = f'{HOME}/.bloody-hermes-fence-{os.getpid()}'; put(mine, 'x')
     sh = lambda c, *x: subprocess.run(inside(['/bin/sh', '-c', c, 'sh', *x]), capture_output=True, text=True, cwd=d)
     try:
         good = sh('echo x > "$1/a" && cat "$1/a" && "$2" --version && "$3" -c "import pytest" && HERMES_HOME="$1" "$4" --version', d, BIN['bhermes'], BASE + '/py/bin/python3', BIN['hermes'])
