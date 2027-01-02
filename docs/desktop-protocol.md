@@ -226,9 +226,9 @@ that only the original's contract has it. The status comes from calling each one
 | groups.promote | 1 | no (group chats) |
 | groups.replica_state | 1 | no (group chats) |
 | groups.replicate | 1 | no (group chats) |
-| handoff.fail | 1 | no (hand-off) |
-| handoff.request | 1 | no (hand-off) |
-| handoff.state | 1 | no (hand-off) |
+| handoff.fail | 1 | yes |
+| handoff.request | 1 | yes |
+| handoff.state | 1 | yes |
 | hermes_mail.control | 1 | no (Hermes Mail) |
 | image.detach | 1 | yes |
 | inbox.read | 1 | yes |
