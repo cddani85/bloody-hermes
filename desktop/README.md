@@ -36,9 +36,11 @@ link thread  --lines-->  server_got  --events, answers-->  screens  -->  App  --
 
 | File | What it is |
 |---|---|
-| `main` `loop` | Options; the window loop and its two threads |
+| `main` `loop` | Options; the window loop and its three threads |
 | `link/` | The connection: child process, WebSocket, reconnecting. All reading and writing happens on its thread |
 | `work` | Files, folders, pictures: the second thread |
+| `sound_run` `sound/` | Microphone and loudspeaker through a program of the system: the third thread. `sound/` is a copy of `src/sound` of the server; a test compares them |
+| `voice` | Dictation, conversation, reading aloud, the wake word and their page |
 | `server` | Takes lines of the server: finds who asked, passes events on, opens the questions |
 | `app` | The store, and `ask`, `rest`, `toast`, `keep`, `focus` |
 | `msg` `update` | Every message, and where it goes |

@@ -1,0 +1,155 @@
+/// The third thread: the microphone and the loudspeakers of this computer. It sleeps until a talk opens
+/// them, and what it hears goes straight to the server, past the window.
+namespace desk
+
+pub enum SoundAsk {
+    /// Opens the loudspeakers, and the microphone if `mic`. `to` is the id of a talk, or "wake".
+    Open { to: str, mic: bool, input: str, output: str }
+    /// Sound of the server: base64 of 24 kHz samples.
+    Play(str)
+    Flush
+    /// The microphone stays open and sends silence.
+    Mute(bool)
+    /// Closes both, at once or when everything has been heard.
+    End(bool)
+    Devices
+    Quit
+}
+pub enum SoundNews {
+    /// How loud it is, from 0 to 1.
+    Level(f32)
+    /// It is closed. `why` says what went wrong.
+    Over { to: str, why: str }
+    Devices(str)
+}
+
+const HEAR_RATE: u64 = 16_000
+const SPEAK_RATE: u64 = 24_000
+
+/// The folders with programs, and an environment without anybody's keys.
+pub fn sound_gear(config: str) -> sound.Gear needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for k in ["PATH", "HOME", "USER", "LANG", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "PULSE_SERVER", "PULSE_RUNTIME_PATH", "PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_REMOTE", "DBUS_SESSION_BUS_ADDRESS", "ALSA_CONFIG_PATH", "TMPDIR", "SystemRoot", "SystemDrive", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ComSpec", "PATHEXT"] { if std.sys.Env.var_non_empty(k) is .Some(x) { env.push("$k=$x") } }
+    let windows = std.os.target_os() == WINDOWS
+    let dirs: Vec<str> = []
+    for d in (std.sys.Env.var_non_empty("PATH") ?? "").split(if windows { ";" } else { ":" }) { let x = d.replace("\\", "/"); if x.starts_with("/") || windows && x.len() > 2 && x[1..3] == ":/" { dirs.push(x) } }
+    if !windows { for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] { if !dirs.contains(d) { dirs.push(d.clone()) } } }
+    let at = config.replace("\\", "/")
+    let i: Option<u64> = try at.rfind("/")
+    sound.Gear { dirs, work: "${match i { .Some(n) => at[0..n].clone(), .None => "." }}/runtime", env: .Some(env) }
+}
+
+pub fn sound_run(asks: std.sync.Channel<SoundAsk>, news: std.sync.Channel<SoundNews>, down: std.sync.Channel<LinkDown>, host: std.sync.Atomic<u64>, gear: sound.Gear) needs { Poke, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let next: Option<SoundAsk> = .None
+    loop {
+        let ask = match next { .Some(x) => x.clone(), .None => match try asks.recv() { .Ok(x) => move x, .Err(_) => return } }
+        next = .None
+        match ask {
+            .Quit => return
+            .Devices => {
+                let rows: Vec<str> = []
+                for d in gear.devices() { rows.push(obj().b("input", d.input).s("id", d.id).s("name", d.name).end()) }
+                let _ = news.try_send(.Devices(obj().raw("devices", "[${joined(rows, ",")}]").s("mic", gear.lacks(true)).s("speaker", gear.lacks(false)).end()))
+                wake(host)
+            }
+            .Open { to, mic, input, output } => {
+                let g = gear.clone()
+                g.input = input.clone()
+                g.output = output.clone()
+                next = sound_open(to, mic, g, asks, news, down, host)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One opening of the devices. Answers the message that it did not take.
+fn sound_open(to: str, mic: bool, g: sound.Gear, asks: std.sync.Channel<SoundAsk>, news: std.sync.Channel<SoundNews>, down: std.sync.Channel<LinkDown>, host: std.sync.Atomic<u64>) -> Option<SoundAsk> needs { Poke, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let (ears, mouth): (std.sync.Channel<Vec<u8>>, std.sync.Channel<sound.Play>) = (std.sync.Channel.new(64), std.sync.Channel.new(0))
+    let until: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+    let (next, why): (Option<SoundAsk>, str) = (.None, "")
+    scope {
+        let play = fork { sound.play(g, SPEAK_RATE, mouth, until) }
+        let rec = fork { if mic { sound.record(g, HEAR_RATE, ears) } else { "" } }
+        let (muted, ends, shown, peak, last): (bool, bool, u64, f64, u64) = (false, false, 0, 0.0, std.sys.Clock.now())
+        loop {
+            let now = std.sys.Clock.now()
+            let idle = true
+            match asks.try_recv() {
+                .Ok(x) => {
+                    idle = false
+                    match x {
+                        .Play(b) => { let pcm: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(b).view_of(), .Standard); if pcm is .Some(p) { last = now; let _ = mouth.try_send(.Sound(p.clone())) } }
+                        .Flush => { let _ = mouth.try_send(.Flush) }
+                        .Mute(on) => muted = on
+                        .End(now_) => if now_ { break } else { ends = true }
+                        y => { next = .Some(y.clone()); break }
+                    }
+                }
+                .Err(.Empty) => {}
+                .Err(_) => { next = .Some(.Quit); break }
+            }
+            while ears.try_recv() is .Ok(pcm) {
+                idle = false
+                peak = std.num.max<f64>(peak, if muted { 0.0 } else { sound.level(pcm.view_of()) })
+                let said = if muted { std.bytes.Bytes.zeroed(pcm.len()).view_of().to_vec() } else { pcm.clone() }
+                let b = std.enc.base64_str(said.view_of(), .Standard)
+                // Without an id: nobody waits for an answer.
+                let _ = down.try_send(.Line(if to == "wake" { "{\"jsonrpc\":\"2.0\",\"method\":\"wake.feed\",\"params\":{\"pcm\":\"$b\",\"sample_rate\":$HEAR_RATE}}" } else { "{\"jsonrpc\":\"2.0\",\"method\":\"voice.live.audio\",\"params\":{\"id\":${quoted(to)},\"audio\":\"$b\",\"muted\":$muted}}" }))
+            }
+            if mic && to != "wake" && now - shown > 100_000_000 { shown = now; let _ = news.try_send(.Level(std.num.min<f64>(1.0, std.f64.sqrt(peak / 6000.0)).to_f32())); peak = 0.0; wake(host) }
+            if mic && rec.is_finished() { why = "microphone"; break }
+            if play.is_finished() { why = "speaker"; break }
+            if ends && now - last > 300_000_000 && until.load(.SeqCst) <= (std.sys.Clock.now() / 1_000_000).to_i64() { break }
+            if idle { let _: Option<()> = try std.tasks.sleep(std.time.millis(8)) }
+        }
+        std.sync.Channel.close(ears)
+        let _ = mouth.try_send(.Stop)
+        let (a, b) = (rec.join().ok() ?? "", play.join().ok() ?? "")
+        why = if why == "microphone" { if a.is_empty() { "The microphone was closed." } else { a } } else if why == "speaker" { if b.is_empty() { "The loudspeaker was closed." } else { b } } else { "" }
+    }
+    let _ = (std.sync.Channel.into_vec(move ears), std.sync.Channel.into_vec(move mouth))
+    let _ = news.try_send(.Over { to: to.clone(), why })
+    wake(host)
+    next
+}
+
+test "the sound of a talk goes past the window" {
+    if std.os.target_os() == WINDOWS || std.os.target_os() == MAC { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, Poke } {
+        let dir = "/tmp/desk-sound-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+        for (name, body) in [("arecord", "while :; do head -c 1280 /dev/urandom; sleep 0.04; done"), ("aplay", "exec cat > $dir/out")] {
+            std.sys.Fs.write("$dir/$name", std.bytes.of_str("#!/bin/sh\n$body\n"))?
+            let _: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { program: "chmod", args: ["755", "$dir/$name"], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000, env: .None })
+        }
+        let g = sound.Gear { dirs: [dir.clone()], work: dir.clone(), env: .Some(["PATH=/usr/bin:/bin"]) }
+        let (asks, news, down): (std.sync.Channel<SoundAsk>, std.sync.Channel<SoundNews>, std.sync.Channel<LinkDown>) = (std.sync.Channel.new(0), std.sync.Channel.new(0), std.sync.Channel.new(0))
+        let host: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        scope {
+            let run = fork { sound_run(asks, news, down, host, g) }
+            let _ = asks.try_send(.Open { to: "t1", mic: true, input: "", output: "" })
+            let _ = asks.try_send(.Play("AAAAAAAAAAA="))
+            let heard = down.recv_timeout(5_000_000_000)
+            assert heard is .Ok(.Line(l)) && l.contains("\"voice.live.audio\"") && l.contains("\"id\":\"t1\"") && !l.contains("\"id\":1")
+            let _ = asks.try_send(.Mute(true))
+            let quiet = false
+            for _i in 0..60 { if down.recv_timeout(1_000_000_000) is .Ok(.Line(l)) { if l.contains("\"muted\":true") { assert l.contains("\"audio\":\"AAAA") && !l.contains("BA"); quiet = true; break } } }
+            assert quiet
+            let _ = asks.try_send(.End(false))
+            let over = false
+            for _i in 0..200 { match news.recv_timeout(5_000_000_000) { .Ok(.Over { to, why }) => { assert to == "t1" && why.is_empty(); over = true; break }, .Ok(_) => {}, .Err(_) => break } }
+            assert over
+            let _ = asks.try_send(.Quit)
+            run.join_ok()
+        }
+        let played: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$dir/out", 1_000_000)
+        assert played is .Some(b) && !b.is_empty()
+        let _ = (std.sync.Channel.into_vec(move asks), std.sync.Channel.into_vec(move news), std.sync.Channel.into_vec(move down))
+    }
+}
+
+test "the server and the app share their sound programs" {
+    provide { std.sys.Host } { for f in ["sound", "helpers"] { assert (std.sys.Fs.read_text("src/sound/$f.blood") ?? "a") == (std.sys.Fs.read_text("../src/sound/$f.blood") ?? "b") } }
+}

@@ -39,6 +39,7 @@ A call marked with * has no answer from `bhermes serve` yet: see `docs/desktop-p
 | Webhooks | `screens/webhooks` | List, create with a secret shown once, switch, delete | `/api/webhooks…` |
 | Inbox | `screens/inbox` | Results of routines and chats, unread, mark as read | `inbox.list` `.read`, `inbox.changed` |
 | Command center | `screens/command` | Server and gateway state, logs; tokens and cost; doctor, security check, backup | `/api/status` `logs` `analytics/usage`, `/api/ops/…`, `/api/actions/ID/status` |
+| Voice (composer, strip, page, Settings: voice) | `voice` `sound_run` `sound/` | Dictation, live conversation with its strip over the field (level, words, mute, end), reading an answer or every answer aloud, the wake word, engine, microphone and loudspeaker, a sound test. Sound runs in a helper program of the system. A conversation asks for approvals in the window, never by voice | `voice.live.…`, `voice.live` event, `wake.…`, `wake.detected`, `/api/audio/…`, `/api/config` |
 | Board | `screens/board*` | Columns with cards to drag, page of a card, new task, several boards, who decides. It asks the server every few seconds | `/api/plugins/kanban/…` |
 
 Missing of these: downloading and running local models (`/api/local-models/…`), sending a backup to another machine through a service, update channels.
@@ -69,5 +70,5 @@ A small window opened by a global key, and a transcript that floats above other 
 - Pets: overlay, settings, generation (`pet.*`).
 - What needs the hosted services of Nous Research: billing and plans (`billing.*`, `subscription.*`), the free tier (`free_tier.*`), the portal sign-in and portal pages, Hermes Cloud machines, Hermes Mail (`hermes_mail.*`), hosted connectors (`connectors.*`), the bot relay (`bot_relay.*`), shared metrics (`shared_metrics.*`), sending diagnostics to Nous, and the tips and offers that lead to them (`discovery`).
 - The retirement page of old builds.
-- Group chats between agents (`groups.*`), the remote display, the wake word and live voice: this server has none of them.
+- Group chats between agents (`groups.*`), the remote display: this server has none of them.
 - Logos and artwork of Nous Research.

@@ -3,35 +3,17 @@
 // PORT+1 and PORT+2 are used. Needs `script` (util-linux) for a terminal.
 import fs from 'node:fs'; import path from 'node:path'; import { spawn } from 'node:child_process'
 import { ok, done, model, seen, home, base, until, sleep, PORT, BIN, WIN } from './lib.mjs'
-import { wsServer, realtime, pcm, rms } from './voice_mock.mjs'
+import { speech, gear } from './voice_mock.mjs'
 if (WIN) { console.log('skipped on Windows'); process.exit(0) }
-const V = PORT + 2, at = `http://127.0.0.1:${V}`, words = [], spoken = [], script = [], log = []
 await model(PORT + 1)
-await wsServer(V, (q, r, body) => {
-  if (q.url === '/openai/audio/transcriptions') { r.setHeader('content-type', 'application/json'); return r.end(JSON.stringify({ text: words.shift() ?? 'Nothing planned.' })) }
-  if (q.url === '/openai/audio/speech') { spoken.push(JSON.parse(body).input); r.writeHead(200, { 'content-type': 'audio/pcm' }); return r.end(pcm(300, 24000, 2500)) }
-  if (q.url === '/xai/realtime/client_secrets') { r.setHeader('content-type', 'application/json'); return r.end('{"value":"tok","expires_at":99}') }
-  r.writeHead(404); r.end('{}')
-}, c => { if (new URL(c.url, at).pathname !== '/xai/realtime') return false; realtime(c, log, script, 16000) })
+const { words, spoken, script, log, conf, keys } = await speech(PORT + 2)
 const all = []
 function house(name, more, interfaces = 'cli') {
-  const h = home(name, PORT + 1), tools = path.join(h.dir, 'tools'), LOUD = path.join(h.dir, 'LOUD'), OPEN = path.join(h.dir, 'OPEN'), OUT = path.join(h.dir, 'OUT')
-  fs.mkdirSync(tools); fs.writeFileSync(OUT, '')
-  fs.appendFileSync(path.join(h.dir, 'config.yaml'), `display:\n  interface: ${interfaces}\nstt:\n  provider: openai\n  openai:\n    api_key: k\n    base_url: ${at}/openai\ntts:\n  provider: openai\n  openai:\n    api_key: k\n    base_url: ${at}/openai\nvoice:\n  silence_duration: 0.6\n${more}`)
-  fs.writeFileSync(path.join(h.dir, '.env'), `XAI_API_KEY=x\nXAI_BASE_URL=${at}/xai\n`)
-  const js = (n, t) => fs.writeFileSync(path.join(tools, n), `#!${process.execPath}\nconst fs = require('fs'); if (process.argv.some(a => /^-[lL]$/.test(a))) process.exit()\n${t}`, { mode: 0o755 })
-  js('arecord', `fs.writeFileSync(${JSON.stringify(OPEN)}, String(process.pid)); process.on('exit', () => {})
-setInterval(() => { const b = Buffer.alloc(1280); if (fs.existsSync(${JSON.stringify(LOUD)})) for (let i = 0; i < 640; i++) b.writeInt16LE(i % 2 ? 9000 : -9000, i * 2); process.stdout.write(b) }, 40); process.stdout.on('error', () => process.exit())`)
-  js('aplay', `process.stdin.on('data', d => fs.appendFileSync(${JSON.stringify(OUT)}, d)); process.stdin.on('end', () => process.exit())`)
-  const env = path.join(h.dir, 'cache/wakewords/env'); fs.mkdirSync(env + '/bin', { recursive: true }); fs.writeFileSync(env + '/openwakeword.txt', 'pyopen-wakeword==1.1.0')
-  fs.writeFileSync(path.join(h.dir, 'stub.mjs'), `const say = v => process.stdout.write(JSON.stringify(v) + '\\n'); say({ event: 'ready', frame_length: 1280, unheard: [] })
-let b = Buffer.alloc(0), loud = 0; process.stdin.on('end', () => process.exit()); process.stdin.on('data', d => { b = Buffer.concat([b, d]); while (b.length >= 4) { const n = b.readUInt32LE(0); if (b.length < n + 4) return; const x = b.subarray(4, 4 + n); b = b.subarray(4 + n); if (!n) { loud = 0; continue } for (let i = 0; i + 1 < n; i += 2) if (Math.abs(x.readInt16LE(i)) > 5000) loud++; if (loud > 3000) { loud = 0; say({ event: 'wake', phrase: 'hey hermes', profile: '' }) } } })`)
-  fs.writeFileSync(env + '/bin/python3', `#!/bin/sh\nexec ${process.execPath} ${h.dir}/stub.mjs "$@"\n`, { mode: 0o755 })
-  const p = spawn('script', ['-qfec', `stty cols 110 rows 40; exec ${BIN}`, '/dev/null'], { cwd: h.work, env: { ...base(h.dir), TERM: 'xterm-256color', PATH: tools + ':' + process.env.PATH, BHERMES_HOME: h.dir }, stdio: ['pipe', 'pipe', 'pipe'] })
+  const h = home(name, PORT + 1, `display:\n  interface: ${interfaces}\n${conf}voice:\n  silence_duration: 0.6\n${more}`), g = gear(h); keys(h)
+  const p = spawn('script', ['-qfec', `stty cols 110 rows 40; exec ${BIN}`, '/dev/null'], { cwd: h.work, env: { ...base(h.dir), TERM: 'xterm-256color', PATH: g.path, BHERMES_HOME: h.dir }, stdio: ['pipe', 'pipe', 'pipe'] })
   all.push(p); let raw = ''; p.stdout.on('data', d => raw += d); p.stderr.on('data', d => raw += d)
   const plain = () => raw.replace(/\x1b\[[0-9;?<>=:$]*[A-Za-z]/g, ' ').replace(/\x1b[\]P][^\x07\x1b]*(\x07|\x1b\\)/g, '')
-  const x = { h, p, out: () => plain(), from: 0, mark() { x.from = plain().length }, has: re => until(() => re.test(plain().slice(x.from)), 15000), key: t => p.stdin.write(t), open: () => { try { return process.kill(+fs.readFileSync(OPEN, 'utf8'), 0) } catch { return false } },
-    speak: async (ms = 700) => { fs.writeFileSync(LOUD, ''); await sleep(ms); fs.unlinkSync(LOUD) }, heard: () => fs.statSync(OUT).size, yaml: () => fs.readFileSync(path.join(h.dir, 'config.yaml'), 'utf8'), files: () => fs.readdirSync(h.dir, { recursive: true }).filter(f => /\.(wav|mp3|ogg|pcm)$/.test(f)) }
+  const x = { h, p, out: () => plain(), from: 0, mark() { x.from = plain().length }, has: re => until(() => re.test(plain().slice(x.from)), 15000), key: t => p.stdin.write(t), ...g, yaml: () => fs.readFileSync(path.join(h.dir, 'config.yaml'), 'utf8'), files: () => fs.readdirSync(h.dir, { recursive: true }).filter(f => /\.(wav|mp3|ogg|pcm)$/.test(f)) }
   p.gone = new Promise(r => p.on('exit', r)); return x
 }
 process.on('exit', () => { for (const p of all) p.kill() })
