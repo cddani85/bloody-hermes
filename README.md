@@ -159,6 +159,8 @@ How to read it:
 
 To repeat it, see `bench/`. The paths at the top of `bench.py` are from the machine it ran on.
 
+To compare both with a real hosted model on your own plan, sign in with both, set `agent.service_tier` to `fast` in both, and run `python bench/live.py`.
+
 ## Real-world tests
 
 Ten realistic tasks with a real model, [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) in a 2-bit version on
